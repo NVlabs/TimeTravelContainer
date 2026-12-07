@@ -1314,6 +1314,49 @@ esac
 	}
 }
 
+// TestStopDaemonContainersSignalsEveryBranchBeforeWaiting checks that a
+// daemon's stop sends each running branch its stop signal before it waits for
+// any to exit: stopped one after another, each branch whose init ignored the
+// signal held the stop for a grace period of its own.
+func TestStopDaemonContainersSignalsEveryBranchBeforeWaiting(t *testing.T) {
+	timeout := 0
+	branches := []Branch{
+		{ID: defaultBranchID, State: "running"},
+		{ID: "b1", ParentID: defaultBranchID, State: "running"},
+		{ID: "b2", ParentID: defaultBranchID, State: "running"},
+	}
+	var inspected []InspectBranch
+	for _, branch := range branches {
+		inspected = append(inspected, InspectBranch{Metadata: branch})
+	}
+	b := &fakeBackend{
+		// No branch's init exits on its stop signal: waits end once one is
+		// killed.
+		waitRelease: make(chan struct{}),
+		families:    []Family{{ID: "web", Branches: branches}},
+		inspectInfo: InspectInfo{
+			HostConfig: InspectHostConfig{StopTimeout: &timeout},
+			TTC:        TTCInspectInfo{Branches: inspected},
+		},
+	}
+	if err := stopDaemonContainers(b); err != nil {
+		t.Fatalf("stopDaemonContainers: %v", err)
+	}
+	stops := 0
+	for _, call := range b.signals {
+		if call.signal == 9 {
+			break
+		}
+		stops++
+	}
+	if stops != len(branches) {
+		t.Errorf("signals=%+v: %d stop signals before the first kill, want %d", b.signals, stops, len(branches))
+	}
+	if len(b.discards) != len(branches) {
+		t.Errorf("discards=%+v, want each of the %d branches released", b.discards, len(branches))
+	}
+}
+
 func TestBranchOwnedByBackendRequiresExplicitBranchOwner(t *testing.T) {
 	backend := &runtimeBackend{nodeID: "node-a"}
 	if branchOwnedByBackend(backend, Family{NodeID: "node-b"}, Branch{ID: "main"}) {

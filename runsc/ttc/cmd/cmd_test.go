@@ -7180,7 +7180,13 @@ func (b *fakeBackend) signal(target selector, signal int, all bool) error {
 	b.signals = append(b.signals, signalCall{target: target, signal: signal, all: all})
 	if signal == 9 {
 		if b.waitRelease != nil {
-			close(b.waitRelease)
+			// Waits end once any branch is killed; a stop of several kills
+			// each that has not exited by then.
+			select {
+			case <-b.waitRelease:
+			default:
+				close(b.waitRelease)
+			}
 		}
 		if b.killErr != nil {
 			return b.killErr

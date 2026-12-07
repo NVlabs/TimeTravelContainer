@@ -3033,10 +3033,47 @@ func branchOwnedByBackend(backend backend, family Family, branch Branch) bool {
 	return branch.NodeID == runtime.nodeID
 }
 
+// stopDaemonContainers stops every branch of the backend's families that
+// runs, is paused or dehydrated, or has exited, as a daemon's stop does.
 func stopDaemonContainers(backend backend) error {
-	families, err := backend.listFamilies()
+	targets, err := daemonStopTargets(backend)
+	if err != nil || len(targets) == 0 {
+		return err
+	}
+	// One stop of them all sends every running branch its stop signal before
+	// it waits for any, and waits for them for one grace period. Stopped one
+	// after another, each branch whose init ignores the signal, as an init
+	// does that does not handle it, held the daemon's stop for a grace period
+	// of its own: 10 s each, 50 minutes for a family of 300 branches.
+	values := make([]string, len(targets))
+	for i, target := range targets {
+		values[i] = target.selector.String()
+	}
+	if runStop(values, io.Discard, io.Discard, backend) == nil {
+		return nil
+	}
+	// A branch that could not be stopped kept those after it from being
+	// signaled: those left are stopped one by one, each failure apart.
+	targets, err = daemonStopTargets(backend)
 	if err != nil {
 		return err
+	}
+	var stopErrors []error
+	for _, target := range targets {
+		if err := runStop([]string{target.selector.String()}, io.Discard, io.Discard, backend); err != nil {
+			stopErrors = append(stopErrors, fmt.Errorf("stopping %s: %w", target.selector, err))
+		}
+	}
+	return errors.Join(stopErrors...)
+}
+
+// daemonStopTargets returns the branches that a daemon's stop stops, in the
+// order of their families and names, and removes the runtimes left of
+// families that have no record.
+func daemonStopTargets(backend backend) ([]daemonStopTarget, error) {
+	families, err := backend.listFamilies()
+	if err != nil {
+		return nil, err
 	}
 	var targets []daemonStopTarget
 	for _, family := range families {
@@ -3048,11 +3085,11 @@ func stopDaemonContainers(backend backend) error {
 				// longer possible to perform branch-aware shutdown, but leaving the
 				// orphan behind would make every future daemon stop fail forever.
 				if err := runtime.removeOrphanRuntime(family.ID); err != nil {
-					return fmt.Errorf("removing orphan runtime %q: %w", family.ID, err)
+					return nil, fmt.Errorf("removing orphan runtime %q: %w", family.ID, err)
 				}
 				continue
 			} else if err != nil {
-				return fmt.Errorf("inspecting metadata for runtime %q: %w", family.ID, err)
+				return nil, fmt.Errorf("inspecting metadata for runtime %q: %w", family.ID, err)
 			}
 		}
 		for _, branch := range family.Branches {
@@ -3075,13 +3112,7 @@ func stopDaemonContainers(backend backend) error {
 		}
 		return targets[i].selector.branch < targets[j].selector.branch
 	})
-	var stopErrors []error
-	for _, target := range targets {
-		if err := runStop([]string{target.selector.String()}, io.Discard, io.Discard, backend); err != nil {
-			stopErrors = append(stopErrors, fmt.Errorf("stopping %s: %w", target.selector, err))
-		}
-	}
-	return errors.Join(stopErrors...)
+	return targets, nil
 }
 
 func dehydrateDaemonContainers(backend backend) error {
