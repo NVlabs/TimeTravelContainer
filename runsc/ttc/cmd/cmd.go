@@ -657,7 +657,7 @@ func runNode(args []string, stdout io.Writer, backend backend) error {
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(records)
 		}
-		writer := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		writer := newTable(stdout)
 		fmt.Fprintln(writer, "NODE\tADDRESS\tSTATE\tMEMORY\tTARGET\tRESERVED\tLEASE")
 		now := time.Now()
 		for _, record := range records {
@@ -2999,7 +2999,7 @@ func runExecList(args []string, stdout, stderr io.Writer, backend backend) error
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(sessions)
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	table := newTable(stdout)
 	fmt.Fprintln(table, "ID	PID	STATE	TTY	CREATED")
 	for _, session := range sessions {
 		fmt.Fprintf(table, "%s\t%d\t%s\t%t\t%s\n", session.ID, session.PID, session.State, session.Terminal, session.CreatedAt.Local().Format(time.RFC3339))
@@ -3665,7 +3665,7 @@ func runImages(args []string, stdout, stderr io.Writer, backend backend) error {
 		}
 		return nil
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	table := newTable(stdout)
 	fmt.Fprintln(table, "REPOSITORY\tTAG\tIMAGE ID\tPLATFORM\tROOTFS\tSIZE\tCREATED")
 	now := time.Now()
 	for _, info := range infos {
@@ -4250,7 +4250,7 @@ func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
 	if *format != "" {
 		return writePsFormat(stdout, rows, *format)
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	table := newTable(stdout)
 	if *sizeOutput {
 		fmt.Fprintln(table, "CONTAINER\tBRANCH\tIMAGE\tSTATE\tCREATED\tPARENT\tSIZE")
 	} else {
@@ -4762,7 +4762,7 @@ func topColumnValue(process ProcessInfo, key string) string {
 }
 
 func writeTopTable(w io.Writer, processes []ProcessInfo, columns []topColumn) error {
-	table := tabwriter.NewWriter(w, 0, 4, 2, byte(32), 0)
+	table := newTable(w)
 	for i, column := range columns {
 		if i != 0 {
 			fmt.Fprint(table, "\t")
@@ -5900,7 +5900,7 @@ func runPort(args []string, stdout, stderr io.Writer, backend backend) error {
 			encoder.SetIndent("", "  ")
 			return encoder.Encode(bindings)
 		}
-		table := tabwriter.NewWriter(stdout, 0, 4, 2, 32, 0)
+		table := newTable(stdout)
 		fmt.Fprintln(table, "TARGET\tHOST ENDPOINT\tCONTAINER PORT\tPROTOCOL")
 		for _, binding := range bindings {
 			fmt.Fprintf(table, "%s@%s\t%s:%d\t%d\t%s\n", target.container, binding.Branch(), binding.HostIP, binding.HostPort, binding.ContainerPort, binding.Protocol)
@@ -6301,13 +6301,37 @@ func runStats(args []string, stdout, stderr io.Writer, b backend) error {
 	return writeResourceStats(stdout, stats, false)
 }
 
+// table is a tabwriter whose output reaches its writer when it is flushed, in
+// writes of up to 64 KiB. A tabwriter writes each cell and each cell's
+// padding apart, and each write to a daemon's client is a frame, a system
+// call, of its own: 6,000 of them for a table of 300 branches.
+type table struct {
+	*tabwriter.Writer
+	out *bufio.Writer
+}
+
+// newTable returns a table of left-aligned columns, padded with two spaces at
+// least, that writes to w.
+func newTable(w io.Writer) *table {
+	out := bufio.NewWriterSize(w, 64<<10)
+	return &table{Writer: tabwriter.NewWriter(out, 0, 4, 2, ' ', 0), out: out}
+}
+
+// Flush writes what the table holds to its writer.
+func (t *table) Flush() error {
+	if err := t.Writer.Flush(); err != nil {
+		return err
+	}
+	return t.out.Flush()
+}
+
 func writeResourceStats(stdout io.Writer, stats FamilyResourceStats, jsonOutput bool) error {
 	if jsonOutput {
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(stats)
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+	table := newTable(stdout)
 	fmt.Fprintln(table, "TARGET\tSTATE\tSTORAGE\tMEM PRIVATE\tMEM SHARED\tMEM BACKING\tDISK PRIVATE\tDISK SHARED\tREMOTE DEPENDENT\tIMAGE CACHE")
 	for _, branch := range stats.Branches {
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t-\n", branch.Target, branch.State, branch.StorageState,
@@ -6430,7 +6454,7 @@ func runVolume(args []string, stdout io.Writer, b backend) error {
 					if *asJSON {
 						return json.NewEncoder(stdout).Encode(list)
 					}
-					tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+					tw := newTable(stdout)
 					fmt.Fprintln(tw, "DRIVER\tVOLUME NAME\tNODE")
 					for _, volume := range list {
 						fmt.Fprintf(tw, "%s\t%s\t%s\n", volume.Driver, volume.Name, volume.Node)
@@ -6455,7 +6479,7 @@ func runVolume(args []string, stdout io.Writer, b backend) error {
 			}
 			return json.NewEncoder(stdout).Encode(listing)
 		}
-		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		tw := newTable(stdout)
 		fmt.Fprintln(tw, "DRIVER\tVOLUME NAME")
 		for _, info := range list {
 			fmt.Fprintf(tw, "%s\t%s\n", driver, info.Name)

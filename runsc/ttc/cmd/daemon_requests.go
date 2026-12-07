@@ -10,7 +10,6 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 	"time"
 )
 
@@ -68,7 +67,7 @@ func runDaemonMutationList(dataRoot string, args []string, stdout, stderr io.Wri
 	if *jsonOutput {
 		return writeDaemonMutationJSON(stdout, records)
 	}
-	table := tabwriter.NewWriter(stdout, 0, 4, 2, 32, 0)
+	table := newTable(stdout)
 	fmt.Fprintln(table, "REQUEST ID\tSTATE\tOUTCOME\tSTATUS\tCREATED\tREQUESTER\tCOMMAND")
 	for _, record := range records {
 		status := "-"
