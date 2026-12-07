@@ -4,8 +4,13 @@
 package cmd
 
 import (
+	"encoding/json"
 	"reflect"
+	"strconv"
 	"testing"
+	"time"
+
+	"gvisor.dev/gvisor/runsc/boot"
 )
 
 func TestRunscCommandUsesEmbeddedRuntime(t *testing.T) {
@@ -74,4 +79,73 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 			t.Errorf("embeddedRuntimeCommand(%q) of a missing sandbox: answered %t, err %v; want an error", args, answered, err)
 		}
 	}
+}
+
+// fillDistinct sets every field of v, a settable struct, and of the structs
+// it holds, to a value no other field has.
+func fillDistinct(v reflect.Value, next *int) {
+	switch v.Kind() {
+	case reflect.Struct:
+		if v.Type() == reflect.TypeFor[time.Time]() {
+			*next++
+			v.Set(reflect.ValueOf(time.Unix(int64(1_800_000_000+*next), int64(*next)).UTC()))
+			return
+		}
+		for i := range v.NumField() {
+			if v.Type().Field(i).IsExported() {
+				fillDistinct(v.Field(i), next)
+			}
+		}
+	case reflect.String:
+		*next++
+		v.SetString("value-" + strconv.Itoa(*next))
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		*next++
+		v.SetInt(int64(*next))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		*next++
+		v.SetUint(uint64(*next))
+	}
+}
+
+// TestRunscBranchInfoOfIsItsEncoding checks that the embedded runtime's
+// listing of a branch is what decoding runsc's encoding of it gives.
+func TestRunscBranchInfoOfIsItsEncoding(t *testing.T) {
+	var branch boot.BranchInfo
+	next := 0
+	fillDistinct(reflect.ValueOf(&branch).Elem(), &next)
+	encoded, err := json.Marshal(branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want runscBranchInfo
+	if err := json.Unmarshal(encoded, &want); err != nil {
+		t.Fatal(err)
+	}
+	got := runscBranchInfoOf(branch)
+	if !got.CreatedAt.Equal(want.CreatedAt) {
+		t.Fatalf("CreatedAt %v, want %v", got.CreatedAt, want.CreatedAt)
+	}
+	got.CreatedAt, want.CreatedAt = time.Time{}, time.Time{}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("runscBranchInfoOf(%+v) = %+v, want %+v", branch, got, want)
+	}
+	// Each field of the listing was set.
+	var zero runscBranchInfo
+	wantValue, zeroValue := reflect.ValueOf(want), reflect.ValueOf(zero)
+	var unset func(path string, v, z reflect.Value)
+	unset = func(path string, v, z reflect.Value) {
+		if v.Kind() == reflect.Struct && v.Type() != reflect.TypeFor[time.Time]() {
+			for i := range v.NumField() {
+				unset(path+"."+v.Type().Field(i).Name, v.Field(i), z.Field(i))
+			}
+			return
+		}
+		if v.Type() != reflect.TypeFor[time.Time]() && v.Equal(z) {
+			t.Errorf("%s is not listed", path)
+		}
+	}
+	unset("runscBranchInfo", wantValue, zeroValue)
 }

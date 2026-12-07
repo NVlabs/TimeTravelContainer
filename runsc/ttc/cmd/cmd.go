@@ -14248,15 +14248,20 @@ func (f Family) branchesUnknown() bool {
 // runtime listed in output, or of its main branch alone if the runtime could
 // not list them, err saying why.
 func runtimeFamily(state runtimeSandboxState, output []byte, err error) Family {
+	var branches []runscBranchInfo
+	if err == nil {
+		if decodeErr := json.Unmarshal(output, &branches); decodeErr != nil {
+			err = fmt.Errorf("decoding runsc branch list: %v", decodeErr)
+		}
+	}
+	return runtimeFamilyOf(state, branches, err)
+}
+
+// runtimeFamilyOf is runtimeFamily of the branches the runtime listed.
+func runtimeFamilyOf(state runtimeSandboxState, branches []runscBranchInfo, err error) Family {
 	family := Family{ID: state.ID, State: normalizeLifecycleState(state.Status), SandboxPID: state.PID, Branches: []Branch{}}
 	if err != nil {
 		family.Error = err.Error()
-		family.Branches = append(family.Branches, Branch{ID: defaultBranchID, State: normalizeLifecycleState(state.Status)})
-		return family
-	}
-	var branches []runscBranchInfo
-	if err := json.Unmarshal(output, &branches); err != nil {
-		family.Error = fmt.Sprintf("decoding runsc branch list: %v", err)
 		family.Branches = append(family.Branches, Branch{ID: defaultBranchID, State: normalizeLifecycleState(state.Status)})
 		return family
 	}

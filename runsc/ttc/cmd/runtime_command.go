@@ -84,14 +84,17 @@ func embeddedRuntimeFamilies(root string, ids []string) ([]Family, error) {
 		if state.ID == "" {
 			return
 		}
-		var output []byte
-		branches, err := c.Sandbox.ListBranches()
+		listed, err := c.Sandbox.ListBranches()
+		var branches []runscBranchInfo
 		if err != nil {
 			err = fmt.Errorf("timetravel branches failed: %v", err)
 		} else {
-			output, err = json.Marshal(branches)
+			branches = make([]runscBranchInfo, len(listed))
+			for j, branch := range listed {
+				branches[j] = runscBranchInfoOf(branch)
+			}
 		}
-		families[i] = runtimeFamily(runtimeSandboxState{ID: state.ID, PID: state.Pid, Status: string(state.Status)}, output, err)
+		families[i] = runtimeFamilyOf(runtimeSandboxState{ID: state.ID, PID: state.Pid, Status: string(state.Status)}, branches, err)
 	})
 	listed := families[:0]
 	for _, family := range families {
@@ -101,6 +104,44 @@ func embeddedRuntimeFamilies(root string, ids []string) ([]Family, error) {
 	}
 	sort.Slice(listed, func(i, j int) bool { return listed[i].ID < listed[j].ID })
 	return listed, nil
+}
+
+// runscBranchInfoOf returns branch as runsc's branch listing does, without
+// encoding and decoding it: of a family of 300 branches, which most commands
+// on the family list, a listing spent 3 ms on that.
+func runscBranchInfoOf(branch boot.BranchInfo) runscBranchInfo {
+	info := runscBranchInfo{
+		ID:               branch.ID,
+		ParentID:         branch.ParentID,
+		FilesystemBranch: branch.FilesystemBranch,
+		State:            string(branch.State),
+		CreatedAt:        branch.CreatedAt,
+		InitPID:          int32(branch.InitPID),
+		InitState:        branch.InitState,
+		SharesMemory:     branch.SharesMemory,
+		Quarantined:      branch.Quarantined,
+	}
+	metrics := &info.ForkMetrics
+	metrics.SourceDowntime = branch.ForkMetrics.SourceDowntime
+	metrics.Total = branch.ForkMetrics.Total
+	forked := branch.ForkMetrics.Kernel
+	metrics.Kernel.Validation = forked.Validation
+	metrics.Kernel.SharedMemoryPreparation = forked.SharedMemoryPreparation
+	metrics.Kernel.MappingInvalidation = forked.MappingInvalidation
+	metrics.Kernel.VFSPreparation = forked.VFSPreparation
+	metrics.Kernel.DevicePreparation = forked.DevicePreparation
+	metrics.Kernel.FilesystemMetadataFlush = forked.FilesystemMetadataFlush
+	metrics.Kernel.FilesystemRuntimeInvalidation = forked.FilesystemRuntimeInvalidation
+	metrics.Kernel.FilesystemBranchSeal = forked.FilesystemBranchSeal
+	metrics.Kernel.FilesystemNamespacePrune = forked.FilesystemNamespacePrune
+	metrics.Kernel.MemoryPreparation = forked.MemoryPreparation
+	metrics.Kernel.MetadataStream = forked.MetadataStream
+	metrics.Kernel.MetadataBytes = forked.MetadataBytes
+	metrics.Kernel.MetadataRecord = forked.MetadataRecord
+	metrics.Kernel.MetadataObjects = forked.MetadataObjects
+	metrics.Kernel.ChildRestore = forked.ChildRestore
+	metrics.Kernel.Total = forked.Total
+	return info
 }
 
 // forEachConcurrently calls do with each index below n, on at most limit
