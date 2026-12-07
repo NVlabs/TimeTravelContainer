@@ -14,6 +14,7 @@ go_library(
         "clone_darwin.go",
         "clone_linux.go",
         "gpu.go",
+        "record_cache.go",
         "record_journal.go",
         "spec.go",
         "store.go",
@@ -46,6 +47,7 @@ go_test(
     srcs = [
         "clone_test.go",
         "gpu_test.go",
+        "record_cache_test.go",
         "record_journal_test.go",
         "spec_test.go",
         "store_test.go",

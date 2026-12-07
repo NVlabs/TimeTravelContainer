@@ -58,6 +58,8 @@ type recordChange struct {
 
 // containerRecord is what readContainerRecord read of a family's record.
 type containerRecord struct {
+	// dir is the family's directory.
+	dir      string
 	snapshot []byte
 	journal  []byte
 	// complete is the length of the journal's complete lines. What follows
@@ -76,6 +78,7 @@ func readContainerRecord(dir string) (containerRecord, error) {
 		return containerRecord{}, err
 	}
 	return containerRecord{
+		dir:      dir,
 		snapshot: snapshot,
 		journal:  journal,
 		complete: bytes.LastIndexByte(journal, '\n') + 1,
@@ -85,13 +88,27 @@ func readContainerRecord(dir string) (containerRecord, error) {
 // decode returns the record: the snapshot, with the journal's changes to it
 // applied.
 func (r containerRecord) decode() (ContainerInfo, error) {
+	return recordDecodings.decode(r)
+}
+
+// decodeRecord decodes snapshot, and applies journal, complete changes, to it.
+func decodeRecord(snapshot, journal []byte) (ContainerInfo, error) {
 	var info ContainerInfo
-	if err := json.Unmarshal(r.snapshot, &info); err != nil {
+	if err := json.Unmarshal(snapshot, &info); err != nil {
 		return ContainerInfo{}, err
 	}
+	if err := applyRecordChanges(&info, journal); err != nil {
+		return ContainerInfo{}, err
+	}
+	return info, nil
+}
+
+// applyRecordChanges applies journal, complete changes, to info, a decoded
+// snapshot with those before them applied.
+func applyRecordChanges(info *ContainerInfo, journal []byte) error {
 	token := info.RecordToken
 	var index map[string]int
-	for journal := r.journal[:r.complete]; len(journal) != 0; {
+	for len(journal) != 0 {
 		end := bytes.IndexByte(journal, '\n')
 		line := journal[:end]
 		journal = journal[end+1:]
@@ -100,7 +117,7 @@ func (r containerRecord) decode() (ContainerInfo, error) {
 		}
 		var change recordChange
 		if err := json.Unmarshal(line, &change); err != nil {
-			return ContainerInfo{}, fmt.Errorf("decoding record journal: %w", err)
+			return fmt.Errorf("decoding record journal: %w", err)
 		}
 		if token == "" || change.Token != token {
 			// A change to another snapshot.
@@ -109,7 +126,7 @@ func (r containerRecord) decode() (ContainerInfo, error) {
 		switch {
 		case change.Family != nil:
 			branches := info.Branches
-			info = *change.Family
+			*info = *change.Family
 			info.Branches = branches
 			info.RecordToken = token
 		case change.Branch != nil:
@@ -129,7 +146,7 @@ func (r containerRecord) decode() (ContainerInfo, error) {
 			}
 		}
 	}
-	return info, nil
+	return nil
 }
 
 // branchIndexes returns the indexes of branches, by ID.

@@ -16,7 +16,7 @@ import (
 
 // newJournalFamily writes the record of family "demo" of n branches, main and
 // b1..b(n-1), all running, and returns its store and directory.
-func newJournalFamily(t *testing.T, n int) (Store, string) {
+func newJournalFamily(t testing.TB, n int) (Store, string) {
 	t.Helper()
 	root := t.TempDir()
 	dir := filepath.Join(root, "containers", "demo")
