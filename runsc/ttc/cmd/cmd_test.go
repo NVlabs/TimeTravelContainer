@@ -918,6 +918,51 @@ func TestSmapsRollupOfThisProcess(t *testing.T) {
 	if children := processChildren(); !slices.Contains(children[os.Getppid()], os.Getpid()) {
 		t.Fatalf("this process is not among its parent's children: %v", children[os.Getppid()])
 	}
+	if children := processChildrenOf(os.Getppid()); !slices.Contains(children, os.Getpid()) {
+		t.Fatalf("this process is not among its parent's children: %v", children)
+	}
+}
+
+// TestProcessChildrenOfEveryThread checks that the children a process's
+// threads started are each its children, as the stub processes of a Sentry's
+// threads are, and that the scan of the host's processes finds the same.
+func TestProcessChildrenOfEveryThread(t *testing.T) {
+	var started []int
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Each on a thread of its own, which exits with it.
+			runtime.LockOSThread()
+			child := exec.Command("sleep", "30")
+			if err := child.Start(); err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			started = append(started, child.Process.Pid)
+			mu.Unlock()
+			t.Cleanup(func() {
+				_ = child.Process.Kill()
+				_ = child.Wait()
+			})
+		}()
+	}
+	wg.Wait()
+	slices.Sort(started)
+	children := processChildrenOf(os.Getpid())
+	for _, pid := range started {
+		if !slices.Contains(children, pid) {
+			t.Fatalf("children %v lack %d of %v", children, pid, started)
+		}
+	}
+	scanned := processChildren()[os.Getpid()]
+	slices.Sort(scanned)
+	if !slices.Equal(children, scanned) {
+		t.Fatalf("children %v, scanned %v", children, scanned)
+	}
 }
 
 func TestParseSelector(t *testing.T) {

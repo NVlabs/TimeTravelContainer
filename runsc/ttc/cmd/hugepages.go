@@ -7,8 +7,10 @@ import (
 	"bufio"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gvisor.dev/gvisor/runsc/container"
 )
@@ -33,7 +35,7 @@ func (b *runtimeBackend) applicationHugePages(id string) (mapped, huge uint64, o
 	if err != nil || c.Status == container.Stopped || c.SandboxPid() <= 0 {
 		return 0, 0, false
 	}
-	for _, stub := range processChildren()[c.SandboxPid()] {
+	for _, stub := range processChildrenOf(c.SandboxPid()) {
 		rss, pmd, err := smapsRollup(stub)
 		if err != nil {
 			continue
@@ -44,6 +46,46 @@ func (b *runtimeBackend) applicationHugePages(id string) (mapped, huge uint64, o
 	}
 	return mapped, huge, ok
 }
+
+// processChildrenOf returns the children of process pid. Each of its threads
+// lists the children it started, in /proc/PID/task/TID/children; only on a
+// kernel without those files does a scan of every process's parent find them.
+// The scan, which read the stat of each of the host's processes, 470 on a
+// developer's machine, was a third of what a stats of a family of 300
+// branches cost ttcd.
+func processChildrenOf(pid int) []int {
+	if !threadChildrenListed() {
+		return processChildren()[pid]
+	}
+	taskDir := filepath.Join("/proc", strconv.Itoa(pid), "task")
+	tasks, err := os.ReadDir(taskDir)
+	if err != nil {
+		return nil
+	}
+	var children []int
+	for _, task := range tasks {
+		// A thread that exited meanwhile has none: they are another's.
+		listed, err := os.ReadFile(filepath.Join(taskDir, task.Name(), "children"))
+		if err != nil {
+			continue
+		}
+		for _, field := range strings.Fields(string(listed)) {
+			if child, err := strconv.Atoi(field); err == nil {
+				children = append(children, child)
+			}
+		}
+	}
+	// A child whose thread exited between the reads is listed by both.
+	slices.Sort(children)
+	return slices.Compact(children)
+}
+
+// threadChildrenListed reports whether the kernel lists the children of each
+// thread, as one built for checkpoint and restore does.
+var threadChildrenListed = sync.OnceValue(func() bool {
+	_, err := os.Stat("/proc/thread-self/children")
+	return err == nil
+})
 
 // processChildren returns the host's processes by their parents.
 func processChildren() map[int][]int {
