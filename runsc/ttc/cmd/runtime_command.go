@@ -304,6 +304,18 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 			return nil, true, fmt.Errorf("loading container: %v", err)
 		}
 		output = c.State()
+	case len(args) >= 4 && args[0] == "timetravel" && args[2] == "filesystem-publish":
+		// timetravel ID filesystem-publish BRANCH...: what `ttc stats` asks of
+		// each of a family's live branches, a process each, 8 ms a branch.
+		c, err := loadEmbeddedContainer(root, args[1], container.LoadOpts{SkipCheck: true})
+		if err != nil {
+			return nil, true, fmt.Errorf("loading container: %v", err)
+		}
+		for _, branch := range args[3:] {
+			if err := c.Sandbox.PublishBranchFilesystemMetadata(branch); err != nil {
+				return nil, true, fmt.Errorf("timetravel filesystem-publish failed: %v", err)
+			}
+		}
 	case len(args) >= 3 && args[0] == "timetravel":
 		// timetravel ID ACTION [BRANCH], or timetravel --signal N [--all] ID
 		// signal BRANCH.

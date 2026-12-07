@@ -133,7 +133,7 @@ func (*TimeTravel) Usage() string {
 		"timetravel [flags] <container-id> distributed-restore <session-id>\n" +
 		"timetravel [flags] <container-id> pause|resume|quarantine|unquarantine|destroy <branch-id>\n" +
 		"timetravel [flags] <container-id> filesystem-snapshot <branch-id> <volume-id> <child-filesystem-branch>\n" +
-		"timetravel [flags] <container-id> filesystem-publish <branch-id>\n" +
+		"timetravel [flags] <container-id> filesystem-publish <branch-id>...\n" +
 		"timetravel [flags] <container-id> filesystem-gc\n" +
 		"timetravel [flags] <container-id> filesystem-reclaim <filesystem-branch>\n" +
 		"timetravel [flags] <container-id> rename <branch-id> <new-branch-id>\n" +
@@ -233,7 +233,10 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		}
 		wantArgs = f.NArg()
 	}
-	if (action == "fork" && f.NArg() < wantArgs) || (action != "fork" && f.NArg() != wantArgs) {
+	// A fork names one branch or more to make, and a publication one branch
+	// or more to publish.
+	many := action == "fork" || action == "filesystem-publish"
+	if (many && f.NArg() < wantArgs) || (!many && f.NArg() != wantArgs) {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
@@ -548,7 +551,11 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 			ChildWorking:  childWorking,
 		})
 	case "filesystem-publish":
-		err = cont.Sandbox.PublishBranchFilesystemMetadata(f.Arg(2))
+		for _, branch := range f.Args()[2:] {
+			if err = cont.Sandbox.PublishBranchFilesystemMetadata(branch); err != nil {
+				break
+			}
+		}
 	case "filesystem-gc":
 		err = cont.Sandbox.CollectFilesystemGarbage()
 	case "filesystem-reclaim":

@@ -20075,17 +20075,32 @@ func (b *runtimeBackend) rootfsSize(target selector) (uint64, error) {
 // This deliberately does not fsync file payloads: diff and accounting require
 // a current coherent graph view, not a guest-visible durability operation.
 func (b *runtimeBackend) publishLiveFilesystemMetadata(container string, branches ...ttcbundle.BranchInfo) error {
+	var live []string
 	for _, branch := range branches {
 		state := normalizeLifecycleState(branch.State)
 		if state != "running" && state != "paused" {
 			continue
 		}
-		if _, err := b.command("timetravel", container, "filesystem-publish", branch.ID); err != nil {
-			return fmt.Errorf("publishing live filesystem metadata for %s@%s: %w", container, branch.ID, err)
+		live = append(live, branch.ID)
+	}
+	// One runtime command publishes them all, which ttcd answers itself: a
+	// command for each branch, a process each, was 8 ms of `ttc stats` for
+	// each of a family's branches, 2.4 s of 300.
+	for len(live) != 0 {
+		batch := live[:min(len(live), maxPublishBatch)]
+		live = live[len(batch):]
+		args := append([]string{"timetravel", container, "filesystem-publish"}, batch...)
+		if _, err := b.command(args...); err != nil {
+			return fmt.Errorf("publishing live filesystem metadata of %s: %w", container, err)
 		}
 	}
 	return nil
 }
+
+// maxPublishBatch is the number of branches whose metadata one runtime
+// command publishes at most, which keeps its arguments well within the
+// host's limit.
+const maxPublishBatch = 512
 
 func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 	resolved, info, err := b.resolveSelector(target)
