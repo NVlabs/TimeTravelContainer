@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/boot"
 )
 
@@ -148,4 +149,34 @@ func TestRunscBranchInfoOfIsItsEncoding(t *testing.T) {
 		}
 	}
 	unset("runscBranchInfo", wantValue, zeroValue)
+}
+
+// TestProcessInfosOfIsTheirEncoding checks that the embedded runtime's lists
+// of a branch's processes are what decoding runsc's encoding of them gives.
+func TestProcessInfosOfIsTheirEncoding(t *testing.T) {
+	var process controlapi.Process
+	next := 0
+	fillDistinct(reflect.ValueOf(&process).Elem(), &next)
+	process.Threads = []int32{7, 9}
+	for _, listed := range [][]*controlapi.Process{nil, {}, {&process, nil, {PID: 3, Threads: []int32{}}}} {
+		encoded, err := json.Marshal(listed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []ProcessInfo
+		if err := json.Unmarshal(encoded, &want); err != nil {
+			t.Fatal(err)
+		}
+		if got := processInfosOf(listed); !reflect.DeepEqual(got, want) {
+			t.Fatalf("processInfosOf(%s) = %+v, want %+v", encoded, got, want)
+		}
+	}
+	// Each field of a process was set.
+	got := processInfosOf([]*controlapi.Process{&process})[0]
+	value := reflect.ValueOf(got)
+	for i := range value.NumField() {
+		if value.Field(i).IsZero() {
+			t.Errorf("ProcessInfo.%s is not listed", value.Type().Field(i).Name)
+		}
+	}
 }

@@ -70,6 +70,7 @@ go_library(
 		"//pkg/log",
         "//pkg/memutil",
 		"//pkg/sentry/checkpoint",
+        "//pkg/sentry/control/controlapi",
         "//pkg/sentry/devices/nvproxy",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/kernel",

@@ -43,6 +43,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -11418,6 +11419,9 @@ func (b *runtimeBackend) inspectFamily(name string, all bool) (InspectInfo, erro
 	// The running branches of other nodes, by node.
 	var remoteNodes []string
 	remoteBranches := make(map[string][]int)
+	// The running branches of this node, whose processes are listed at once.
+	var listed []selector
+	var listedBranches []int
 	for i := range result.TTC.Branches {
 		branch := &result.TTC.Branches[i]
 		// A standalone daemon's branches run in the family's own runtime,
@@ -11458,12 +11462,16 @@ func (b *runtimeBackend) inspectFamily(name string, all bool) (InspectInfo, erro
 			}
 			continue
 		}
-		processes, err := b.processesOf(physical)
-		if err != nil {
-			branch.ProcessError = err.Error()
+		listed = append(listed, physical)
+		listedBranches = append(listedBranches, i)
+	}
+	processes, processErrs := b.processesOfMany(listed)
+	for k, i := range listedBranches {
+		if processErrs[k] != nil {
+			result.TTC.Branches[i].ProcessError = processErrs[k].Error()
 			continue
 		}
-		branch.Processes = processes
+		result.TTC.Branches[i].Processes = processes[k]
 	}
 	b.listRemoteProcesses(containerInfo.ID, result.TTC.Branches, remoteNodes, remoteBranches)
 	return result, nil
@@ -11570,14 +11578,22 @@ func (b *runtimeBackend) processesOfBranches(container string, branches []string
 		// Without it, each branch's are read.
 		authority, _ = b.distributedSource.authority.AuthorityStateOf(query)
 	}
+	var targets []selector
+	var targetBranches []string
 	for _, branch := range branches {
-		var entry branchProcesses
 		target, _, err := b.resolveSelectorIn(info, selector{container: container, branch: branch}, authority)
-		if err == nil {
-			entry.Processes, err = b.processesOf(target)
-		}
 		if err != nil {
-			entry.Error = err.Error()
+			listed[branch] = branchProcesses{Error: err.Error()}
+			continue
+		}
+		targets = append(targets, target)
+		targetBranches = append(targetBranches, branch)
+	}
+	processes, errs := b.processesOfMany(targets)
+	for k, branch := range targetBranches {
+		entry := branchProcesses{Processes: processes[k]}
+		if errs[k] != nil {
+			entry = branchProcesses{Error: errs[k].Error()}
 		}
 		listed[branch] = entry
 	}
@@ -20059,6 +20075,67 @@ func (b *runtimeBackend) processes(target selector) ([]ProcessInfo, error) {
 		return nil, err
 	}
 	return b.processesOf(resolved)
+}
+
+// processesOfMany is processesOf of each of targets. With the runtime
+// embedded, it reads the state of each physical runtime once for all of its
+// branches, and takes the lists of its Sentry as they are: an inspect of a
+// family of 300 branches read the runtime's state once for each, a third of
+// what it cost ttcd, and encoded and decoded each list.
+func (b *runtimeBackend) processesOfMany(targets []selector) ([][]ProcessInfo, []error) {
+	processes := make([][]ProcessInfo, len(targets))
+	errs := make([]error, len(targets))
+	if !embeddedRuntime(b.runsc) {
+		for i, target := range targets {
+			processes[i], errs[i] = b.processesOf(target)
+		}
+		return processes, errs
+	}
+	var runtimes []string
+	byRuntime := make(map[string][]int)
+	for i, target := range targets {
+		if _, ok := byRuntime[target.container]; !ok {
+			runtimes = append(runtimes, target.container)
+		}
+		byRuntime[target.container] = append(byRuntime[target.container], i)
+	}
+	for _, id := range runtimes {
+		// As the embedded runtime's ps does.
+		c, loadErr := loadEmbeddedContainer(b.root, id, container.LoadOpts{SkipCheck: true})
+		for _, i := range byRuntime[id] {
+			if loadErr != nil {
+				errs[i] = fmt.Errorf("loading container: %v", loadErr)
+				continue
+			}
+			listed, err := c.Sandbox.BranchProcesses(targets[i].branch, c.ID)
+			if err != nil {
+				errs[i] = fmt.Errorf("timetravel ps failed: %v", err)
+				continue
+			}
+			processes[i] = processInfosOf(listed)
+		}
+	}
+	return processes, errs
+}
+
+// processInfosOf returns the processes a Sentry listed as runsc's ps lists
+// them.
+func processInfosOf(listed []*controlapi.Process) []ProcessInfo {
+	if listed == nil {
+		return nil
+	}
+	processes := make([]ProcessInfo, len(listed))
+	for i, process := range listed {
+		if process == nil {
+			continue
+		}
+		processes[i] = ProcessInfo{
+			UID: uint32(process.UID), PID: process.PID, PPID: process.PPID, PGID: process.PGID,
+			Threads: process.Threads, C: process.C, TTY: process.TTY, STime: process.STime,
+			Time: process.Time, Cmd: process.Cmd,
+		}
+	}
+	return processes
 }
 
 // processesOf is processes of a branch whose physical runtime and branch
