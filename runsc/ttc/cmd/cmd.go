@@ -20690,6 +20690,15 @@ func (b *runtimeBackend) finalizeObservedInitExit(target selector) (bool, error)
 	if info.AutoRemove {
 		return false, nil
 	}
+	// The follower of an earlier init of the branch, whose exit its stop
+	// recorded, may leave its wait status after the stop removed the last,
+	// and a start run another init before this runs: taken for its exit, it
+	// marked the running branch exited, and discarded it. The runtime marks
+	// a branch exited before any wait for its init returns: one that runs
+	// the branch has not run this exit's init.
+	if state, err := b.runtimeBranchState(target); err == nil && (state == "running" || state == "paused") {
+		return false, nil
+	}
 	b.recordWaitState(target, status)
 	if err := b.discard(target); err != nil {
 		return false, fmt.Errorf("releasing naturally exited branch %s: %w", target, err)

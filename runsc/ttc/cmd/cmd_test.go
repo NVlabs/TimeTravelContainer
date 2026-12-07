@@ -4482,6 +4482,42 @@ func TestFinalizeObservedInitExit(t *testing.T) {
 	}
 }
 
+// TestFinalizeObservedInitExitOfAnEarlierInit checks that a wait status that
+// the console follower of an earlier init of a branch left, which its stop had
+// already finalized, is not taken for the exit of the init that a start ran
+// since, which the runtime runs: finalized, it marked the running branch
+// exited, and discarded it.
+func TestFinalizeObservedInitExitOfAnEarlierInit(t *testing.T) {
+	b, store := observedInitExitFixture(t)
+	script := `#!/bin/sh
+[ "$3" = list ] && { printf '[{"id":"demo","pid":%s,"status":"running"}]\n' "$PPID"; exit 0; }
+[ "$3" = timetravel ] && [ "$4" = demo ] && [ "$5" = branches ] && { echo '[{"ID":"main","State":"running"}]'; exit 0; }
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(b.runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := b.finalizeObservedInitExit(selector{container: "demo", branch: defaultBranchID})
+	if err != nil {
+		t.Fatalf("finalizeObservedInitExit: %v", err)
+	}
+	if changed {
+		t.Error("an earlier init's exit was finalized")
+	}
+	info, err := store.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := persistentBranchInfo(info, defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.State != "running" || branch.ExitStatus != nil {
+		t.Fatalf("a running branch became %q with status %v", branch.State, branch.ExitStatus)
+	}
+}
+
 // An exit in a family a long operation works on is left to the operation;
 // reconciliation finalizes it once the operation is over.
 func TestReconcileLeavesTheExitsOfABusyFamily(t *testing.T) {
