@@ -180,6 +180,25 @@ func (f *FDTable) forEachUpTo(ctx context.Context, maxFd int32, fn func(fd int32
 	})
 }
 
+// forEachLocked calls fn for each of the table's files below maxFd, in
+// order, as forEachUpTo does, but takes no reference on them: while f.mu is
+// held, nothing removes a file from the table, whose reference keeps it. fn
+// may remove a file and take the table's reference, but must not drop it.
+// A fork or an exec of a process of many files, which other processes
+// share, spent most of its time on the references' atomic operations.
+//
+// +checklocks:f.mu
+func (f *FDTable) forEachLocked(maxFd int32, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
+	f.fdBitmap.ForEach(0, uint32(maxFd), func(ufd uint32) bool {
+		fd := int32(ufd)
+		file, flags, ok := f.get(fd)
+		if !ok || file == nil {
+			return true
+		}
+		return fn(fd, file, flags)
+	})
+}
+
 // ForEach acquires f.mu and iterates over all non-nil files upto maxFd in sorted order.
 func (f *FDTable) ForEach(ctx context.Context, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
 	f.mu.Lock()
@@ -467,7 +486,7 @@ func (f *FDTable) Fork(ctx context.Context, maxFd int32) *FDTable {
 	clone := f.k.NewFDTable()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.forEachUpTo(ctx, maxFd, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
+	f.forEachLocked(maxFd, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		// The set function here will acquire an appropriate table
 		// reference for the clone. We don't need anything else.
 		if df := clone.set(fd, file, flags); df != nil {
@@ -506,9 +525,9 @@ func (f *FDTable) RemoveIf(ctx context.Context, cond func(*vfs.FileDescription, 
 	var files []*vfs.FileDescription
 
 	f.mu.Lock()
-	f.forEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
+	f.forEachLocked(MaxFdLimit, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		if cond(file, flags) {
-			// Clear from table.
+			// Clear from table, taking its reference.
 			if df := f.set(fd, nil, FDFlags{}); df != nil {
 				f.fdBitmap.Remove(uint32(fd))
 				files = append(files, df)

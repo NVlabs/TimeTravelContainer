@@ -376,6 +376,78 @@ func BenchmarkFork(b *testing.B) {
 	})
 }
 
+// Fork and RemoveIf take no references of their own on a table's files: a
+// file keeps one for each table that holds it.
+func TestFDTableForkAndRemoveIfReferences(t *testing.T) {
+	runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		const n = 100
+		base := fd.ReadRefs()
+		for i := 0; i < n; i++ {
+			if _, err := fdTable.NewFDAt(ctx, int32(i), fd, FDFlags{CloseOnExec: i%2 == 0}); err != nil {
+				t.Fatalf("fdTable.NewFDAt(%d): %v", i, err)
+			}
+		}
+		if got, want := fd.ReadRefs(), base+n; got != want {
+			t.Fatalf("references with the table: got %d, want %d", got, want)
+		}
+		forked := fdTable.Fork(ctx, MaxFdLimit)
+		if got, want := fd.ReadRefs(), base+2*n; got != want {
+			t.Fatalf("references with the table and its fork: got %d, want %d", got, want)
+		}
+		// Close the fork's close-on-exec files, as exec does.
+		forked.RemoveIf(ctx, func(_ *vfs.FileDescription, flags FDFlags) bool {
+			return flags.CloseOnExec
+		})
+		if got, want := fd.ReadRefs(), base+n+n/2; got != want {
+			t.Fatalf("references after the fork's exec: got %d, want %d", got, want)
+		}
+		for i := 0; i < n; i++ {
+			file, flags := forked.Get(int32(i))
+			if kept := file != nil; kept != (i%2 == 1) {
+				t.Errorf("fork's FD %d kept: %t, its flags %+v", i, kept, flags)
+			}
+			if file != nil {
+				file.DecRef(ctx)
+			}
+		}
+		forked.DecRef(ctx)
+		if got, want := fd.ReadRefs(), base+n; got != want {
+			t.Fatalf("references after the fork's release: got %d, want %d", got, want)
+		}
+		fdTable.RemoveIf(ctx, func(*vfs.FileDescription, FDFlags) bool { return true })
+		if got := fd.ReadRefs(); got != base {
+			t.Fatalf("references after the table's removal of all: got %d, want %d", got, base)
+		}
+	})
+}
+
+// BenchmarkForkExecExit forks, from several goroutines at once, tables of
+// many files that they share, as processes forked from one parent fork
+// processes that exec and exit: each forks its own table, closes its
+// close-on-exec files, and releases it.
+func BenchmarkForkExecExit(b *testing.B) {
+	runTest(b, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		for i := 0; i < maxFD; i++ {
+			if _, err := fdTable.NewFDAt(ctx, int32(i), fd, FDFlags{}); err != nil {
+				b.Fatalf("fdTable.NewFDAt(%d): %v", i, err)
+			}
+		}
+		closeOnExec := func(_ *vfs.FileDescription, flags FDFlags) bool {
+			return flags.CloseOnExec
+		}
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			own := fdTable.Fork(ctx, maxFD)
+			defer own.DecRef(ctx)
+			for pb.Next() {
+				forked := own.Fork(ctx, maxFD)
+				forked.RemoveIf(ctx, closeOnExec)
+				forked.DecRef(ctx)
+			}
+		})
+	})
+}
+
 func BenchmarkCreateWithMaxFD(b *testing.B) {
 	const maxLimit = 1 << 31
 	runTest(b, func(ctx context.Context, _ *FDTable, fd *vfs.FileDescription, limitSet *limits.LimitSet) {
