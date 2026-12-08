@@ -358,11 +358,20 @@ func (app *runApp) execute(t *Task) taskRunState {
 				}
 			}
 
-			// Fixup SIGSEGV err code if necessary; MProtect is capable of unmapping
-			// address ranges from the user process, in which case the initial
-			// signal may very well have appeared as SEGV_MAPERR, but we know better.
-			if sig == linux.SIGSEGV && err == linuxerr.EPERM {
-				info.Code = 2 // SEGV_ACCERR
+			// The SIGSEGV's code is what the MM found, as Linux reports it:
+			// SEGV_ACCERR for an access a mapping does not permit, though
+			// MProtect may have unmapped it from the address space, and
+			// SEGV_MAPERR otherwise, as for an address no mapping covers. The
+			// KVM platform reports every write and execute fault as
+			// SEGV_ACCERR: valgrind took a write to the stack it reserves its
+			// program to grow for one to a page the program may not write,
+			// and killed it.
+			if sig == linux.SIGSEGV {
+				if err == linuxerr.EPERM {
+					info.Code = 2 // SEGV_ACCERR
+				} else {
+					info.Code = 1 // SEGV_MAPERR
+				}
 			}
 			t.Arch().SetSignalFault(addr, at)
 
@@ -383,11 +392,14 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			// Continue to signal handling.
 			//
-			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
-			// other info bits stay the same (address, etc.).
+			// Convert a BusError error to a SIGBUS from a SIGSEGV, at the
+			// same address.
 			if _, ok := err.(*memmap.BusError); ok {
 				sig = linux.SIGBUS
 				info.Signo = int32(linux.SIGBUS)
+				// As Linux reports a fault on a page a mapping covers but its
+				// file does not.
+				info.Code = 2 // BUS_ADRERR
 			}
 		}
 

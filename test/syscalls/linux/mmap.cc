@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -681,6 +686,51 @@ TEST_F(MMapTest, MprotectProtNone) {
       (void)*static_cast<volatile char*>(p);  // trigger fault
     }
 
+    TEST_CHECK(si_code_received == SEGV_ACCERR);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// Verify that a write to, or an instruction fetch from, an address no mapping
+// covers raises SEGV_MAPERR, and a write to a read-only mapping SEGV_ACCERR. A
+// stack that a program grows as it faults below it, as valgrind grows that of
+// the program it runs, grows only on SEGV_MAPERR.
+TEST_F(MMapTest, FaultSignalCodes) {
+  const auto rest = [&] {
+    void* p = mmap(nullptr, 2 * kPageSize, PROT_READ,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(p != MAP_FAILED);
+    char* readonly = static_cast<char*>(p);
+    char* unmapped = readonly + kPageSize;
+    TEST_PCHECK(munmap(unmapped, kPageSize) == 0);
+
+    struct sigaction sa = {};
+    sa.sa_sigaction = MprotectProtNoneHandler;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    si_code_received = 0;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      *reinterpret_cast<volatile char*>(unmapped) = 1;
+    }
+    TEST_CHECK(si_code_received == SEGV_MAPERR);
+
+    si_code_received = 0;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      (void)*reinterpret_cast<volatile char*>(unmapped);
+    }
+    TEST_CHECK(si_code_received == SEGV_MAPERR);
+
+    si_code_received = 0;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      reinterpret_cast<void (*)()>(unmapped)();
+    }
+    TEST_CHECK(si_code_received == SEGV_MAPERR);
+
+    si_code_received = 0;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      *reinterpret_cast<volatile char*>(readonly) = 1;
+    }
     TEST_CHECK(si_code_received == SEGV_ACCERR);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -1588,6 +1638,36 @@ TEST_P(MMapFileParamTest, SigBusDeath) {
     EXPECT_EXIT(std::copy(start, start + kPageSize, in.data()),
                 ::testing::KilledBySignal(SIGBUS), "");
   }
+}
+
+// The SIGBUS raised by an access past the end of a mapped file has code
+// BUS_ADRERR.
+TEST_P(MMapFileParamTest, SigBusCode) {
+  SKIP_IF(!FSSupportsMap());
+
+  uintptr_t addr;
+  ASSERT_THAT(addr = Map(0, 2 * kPageSize, prot(), flags(), fd_.get(), 0),
+              SyscallSucceeds());
+  const bool write = prot() & PROT_WRITE;
+  const auto rest = [&] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = MprotectProtNoneHandler;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+
+    // MMapFileTest makes a file kPageSize/2 long.
+    auto* beyond = reinterpret_cast<volatile char*>(addr + kPageSize);
+    si_code_received = 0;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      if (write) {
+        *beyond = 1;
+      } else {
+        (void)*beyond;
+      }
+    }
+    TEST_CHECK(si_code_received == BUS_ADRERR);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
 // Tests that SIGBUS is not raised when reading or writing to a file-mapped
