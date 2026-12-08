@@ -3359,6 +3359,12 @@ func drainSourceDependenciesSelected(backend *runtimeBackend, source *distribute
 }
 
 func drainSourceDependency(backend *runtimeBackend, source *distributedSourceRuntime, store cluster.TransactionCatalog, tx cluster.Transaction) error {
+	return drainSourceDependencyFor(backend, source, store, tx, false)
+}
+
+// drainSourceDependencyFor is drainSourceDependency. removal reports that the
+// drain is a removal's, which cancels the fork itself if its target is gone.
+func drainSourceDependencyFor(backend *runtimeBackend, source *distributedSourceRuntime, store cluster.TransactionCatalog, tx cluster.Transaction, removal bool) error {
 	// Drive both halves of the independence barrier. Drain materializes
 	// remote memory and advances Published -> Draining. MarkIndependent
 	// verifies memory completion, materializes every deferred filesystem
@@ -3385,10 +3391,10 @@ func drainSourceDependency(backend *runtimeBackend, source *distributedSourceRun
 	// distributed target ... failed permanently while transaction remained
 	// published", the target's branch gone and its transaction not yet
 	// canceled. A canceled migration keeps its source; see
-	// monitorSparseMigrationCleanup.
+	// monitorSparseMigrationCleanup. A removal takes a failed fork as well.
 	sourceRuntime, _ := migrationSourceRuntime(tx)
 	canceledFork := func(tx cluster.Transaction) bool {
-		if tx.State != cluster.TransactionCanceled || tx.Identity.Migration {
+		if tx.Identity.Migration || (tx.State != cluster.TransactionCanceled && (!removal || tx.State != cluster.TransactionFailed)) {
 			return false
 		}
 		_, _ = backend.command("timetravel", sourceRuntime, distributedSourceTerminalCommand(&tx), tx.Identity.TransactionID)
@@ -3447,6 +3453,24 @@ func drainSourceDependency(backend *runtimeBackend, source *distributedSourceRun
 			if !distributedDrainRetryable(stepErr) {
 				// The target's branch went before its transaction was
 				// canceled, which comes next; see canceledFork.
+				if !tx.Identity.Migration && distributedTargetGone(stepErr) && removal && store != nil {
+					// A removal's drain is that cancel's own, and
+					// cancels. A removal cancels a fork whose target an
+					// aborted migration had moved on after discarding
+					// the migration's source, the fork's target, and
+					// the fork's graph handoff may have begun draining
+					// it meanwhile, which its target cancels no longer:
+					// the removal waited for itself and failed,
+					// "draining distributed target ... failed
+					// permanently while transaction remained draining:
+					// ... file does not exist", the fork left draining.
+					canceled, err := cancelForkWithoutTarget(store, tx)
+					if err != nil {
+						return err
+					}
+					tx = *canceled
+					continue
+				}
 				if !tx.Identity.Migration && distributedTargetGone(stepErr) && (targetGone.IsZero() || time.Since(targetGone) < distributedTargetGoneWait) {
 					if targetGone.IsZero() {
 						targetGone = time.Now()
@@ -3568,7 +3592,7 @@ func (b *runtimeBackend) cancelDistributedForkTargets(transactionIDs []string) e
 			}
 			continue
 		case cluster.TransactionDraining:
-			if err := drainSourceDependency(b, b.distributedSource, store, *tx); err != nil {
+			if err := b.finishRemovedForkTarget(store, *tx); err != nil {
 				return fmt.Errorf("finishing removable distributed target %q: %w", transactionID, err)
 			}
 			continue
@@ -3596,7 +3620,7 @@ func (b *runtimeBackend) cancelDistributedForkTargets(transactionIDs []string) e
 				return fmt.Errorf("retiring removable distributed target %q: %w", transactionID, err)
 			}
 		case cluster.TransactionDraining:
-			if err := drainSourceDependency(b, b.distributedSource, store, *canceled); err != nil {
+			if err := b.finishRemovedForkTarget(store, *canceled); err != nil {
 				return fmt.Errorf("finishing raced distributed target %q: %w", transactionID, err)
 			}
 		default:
@@ -3604,6 +3628,45 @@ func (b *runtimeBackend) cancelDistributedForkTargets(transactionIDs []string) e
 		}
 	}
 	return nil
+}
+
+// finishRemovedForkTarget finishes a removed remote fork whose target began
+// draining before the removal canceled it, which its target then leaves to
+// the independence barrier: the drain makes it independent or, its target
+// gone, cancels it, and the removal retires it as any other.
+func (b *runtimeBackend) finishRemovedForkTarget(store cluster.TransactionCatalog, tx cluster.Transaction) error {
+	if err := drainSourceDependencyFor(b, b.distributedSource, store, tx, true); err != nil {
+		return err
+	}
+	current, err := store.Load(tx.Identity.TransactionID)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("loading finished distributed transaction %q: %w", tx.Identity.TransactionID, err)
+	}
+	b.distributedSource.abortExport(tx.Identity.TransactionID)
+	if err := b.retireTransactionWithoutBranch(store, *current); err != nil {
+		return fmt.Errorf("retiring distributed transaction %q: %w", tx.Identity.TransactionID, err)
+	}
+	return nil
+}
+
+// cancelForkWithoutTarget cancels in the authority a remote fork whose target
+// is gone, which no target cancels then.
+func cancelForkWithoutTarget(store cluster.TransactionCatalog, tx cluster.Transaction) (*cluster.Transaction, error) {
+	for !tx.Terminal() {
+		canceled, err := store.Advance(tx.Identity.TransactionID, tx.Revision, cluster.TransactionCanceled, "", time.Now())
+		if err == nil {
+			return canceled, nil
+		}
+		current, loadErr := store.Load(tx.Identity.TransactionID)
+		if loadErr != nil || current.Revision == tx.Revision {
+			return nil, fmt.Errorf("canceling distributed transaction %q, its target gone: %w", tx.Identity.TransactionID, errors.Join(err, loadErr))
+		}
+		tx = *current
+	}
+	return &tx, nil
 }
 
 // retireTransactionWithoutBranch retires a finished remote fork whose target

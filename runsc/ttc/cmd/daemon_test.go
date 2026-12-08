@@ -398,6 +398,124 @@ func TestSourceDrainSettlesAForkRemovedMeanwhile(t *testing.T) {
 	}
 }
 
+// memoryTransactionCatalog is a transaction authority in memory, enough for a
+// source's drain and a removal's retirement.
+type memoryTransactionCatalog struct {
+	cluster.TransactionCatalog
+	mu      sync.Mutex
+	records map[string]cluster.Transaction
+}
+
+func (c *memoryTransactionCatalog) Load(id string) (*cluster.Transaction, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tx, ok := c.records[id]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return &tx, nil
+}
+
+func (c *memoryTransactionCatalog) Advance(id string, revision uint64, next cluster.TransactionState, failure string, now time.Time) (*cluster.Transaction, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tx, ok := c.records[id]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	if tx.State != next && tx.Revision != revision {
+		return nil, errors.New("stale transaction revision")
+	}
+	if err := tx.Advance(next, failure, now); err != nil {
+		return nil, err
+	}
+	c.records[id] = tx
+	return &tx, nil
+}
+
+func (c *memoryTransactionCatalog) Delete(id string, revision uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tx, ok := c.records[id]
+	if !ok {
+		return os.ErrNotExist
+	}
+	if tx.Revision != revision {
+		return errors.New("stale transaction revision")
+	}
+	delete(c.records, id)
+	return nil
+}
+
+// A removal cancels a remote fork whose target an aborted migration had moved
+// on once it discards the migration's source, the fork's target. The fork's
+// graph handoff may have begun draining it meanwhile, which its target then
+// cancels no longer, and draining a target gone waits for a cancel: the
+// removal's own, which cancels it then rather than wait for itself.
+func TestRemovalCancelsADrainingForkWhoseTargetIsGone(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{id: {
+		Identity: cluster.ForkIdentity{TransactionID: id, SourceNodeID: "node-a", TargetNodeID: "node-b", SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: id},
+		State:    cluster.TransactionDraining, Revision: 8, SourceNeeded: true,
+	}}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+id+"/independent":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "loading container: file does not exist"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+id+"/cancel":
+			// The target leaves a draining fork to the independence barrier.
+			tx, _ := transactions.Load(id)
+			_ = json.NewEncoder(w).Encode(tx)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/forks/"+id:
+			tx, err := transactions.Load(id)
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(tx)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\necho \"$@\" >> "+calls+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{
+		root: t.TempDir(), runsc: runsc, nodeID: "node-a", stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{
+			peers:        map[string]*cluster.Client{"node-b": {BaseURL: server.URL, HTTP: server.Client()}},
+			placements:   placements,
+			transactions: transactions,
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- backend.cancelDistributedForkTargets([]string{id}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cancelDistributedForkTargets: %v", err)
+		}
+	case <-time.After(distributedTargetGoneWait / 2):
+		t.Fatal("the removal waited for a cancel of its own")
+	}
+	if tx, err := transactions.Load(id); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the fork's transaction remains: %+v, %v", tx, err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil || !strings.Contains(string(data), "timetravel web distributed-cancel "+id) {
+		t.Fatalf("the source's session was not canceled: %q, %v", data, err)
+	}
+}
+
 func TestDistributedTargetGone(t *testing.T) {
 	for _, test := range []struct {
 		err  error
