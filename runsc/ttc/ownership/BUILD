@@ -10,13 +10,19 @@ package(
 
 go_library(
     name = "ownership",
-    srcs = ["manifest.go"],
+    srcs = [
+        "decode.go",
+        "manifest.go",
+    ],
     visibility = ["//runsc:__subpackages__"],
 )
 
 go_test(
     name = "ownership_test",
     size = "small",
-    srcs = ["manifest_test.go"],
+    srcs = [
+        "decode_test.go",
+        "manifest_test.go",
+    ],
     library = ":ownership",
 )

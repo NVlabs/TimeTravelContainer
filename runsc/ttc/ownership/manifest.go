@@ -204,13 +204,15 @@ func Validate(name string) error {
 // ReadFrom loads and validates a manifest from r. name identifies the source
 // in validation errors.
 func ReadFrom(name string, r io.Reader) (*Manifest, error) {
-	data, err := io.ReadAll(r)
+	data, err := readAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("reading ownership manifest %q: %w", name, err)
 	}
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return nil, fmt.Errorf("decoding ownership manifest %q: %w", name, err)
+	if !decodeManifest(data, &manifest) {
+		if err := json.Unmarshal(data, &manifest); err != nil {
+			return nil, fmt.Errorf("decoding ownership manifest %q: %w", name, err)
+		}
 	}
 	if manifest.Version != currentVersion {
 		return nil, fmt.Errorf("ownership manifest %q has version %d, want %d", name, manifest.Version, currentVersion)
@@ -219,6 +221,9 @@ func ReadFrom(name string, r io.Reader) (*Manifest, error) {
 		return nil, fmt.Errorf("ownership manifest %q has no entries", name)
 	}
 	for entry := range manifest.Entries {
+		if canonical(entry) {
+			continue
+		}
 		clean, err := CleanPath(entry)
 		if err != nil {
 			return nil, fmt.Errorf("invalid ownership manifest %q: %w", name, err)
@@ -228,12 +233,14 @@ func ReadFrom(name string, r io.Reader) (*Manifest, error) {
 		}
 	}
 	for entry, mode := range manifest.Modes {
-		clean, err := CleanPath(entry)
-		if err != nil {
-			return nil, fmt.Errorf("invalid ownership manifest %q modes: %w", name, err)
-		}
-		if clean != entry {
-			return nil, fmt.Errorf("ownership manifest %q contains non-canonical mode path %q", name, entry)
+		if !canonical(entry) {
+			clean, err := CleanPath(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid ownership manifest %q modes: %w", name, err)
+			}
+			if clean != entry {
+				return nil, fmt.Errorf("ownership manifest %q contains non-canonical mode path %q", name, entry)
+			}
 		}
 		if _, ok := manifest.Entries[entry]; !ok {
 			return nil, fmt.Errorf("ownership manifest %q contains a mode for unknown path %q", name, entry)
