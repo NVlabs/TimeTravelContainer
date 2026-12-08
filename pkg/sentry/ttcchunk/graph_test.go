@@ -4,10 +4,13 @@
 package ttcchunk
 
 import (
+	"bytes"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
@@ -104,5 +107,65 @@ func TestNextGraphTableBatch(t *testing.T) {
 	// graphTablesPerTransaction; a transaction may write 8 MiB.
 	if worst := graphTablesPerTransactionLimit * graphTransactionJournalBytes / graphTablesPerTransaction; worst > (8<<20)/2 {
 		t.Fatalf("a batch of new tables may write %d bytes", worst)
+	}
+}
+
+// BenchmarkImportZeroImage imports, from a stream, the capture of a 6 GiB
+// branch whose pages are all zero: all of an import's work but writing pages.
+func BenchmarkImportZeroImage(b *testing.B) {
+	const objects = 6144
+	stored := make([]StoredBinding, 0, objects*PagesPerChunk)
+	encoded := make([][]byte, objects)
+	for object := range objects {
+		chunk := Chunk{Logical: pgalloc.LogicalChunkID{Allocator: testAllocator(1), Sequence: uint64(object)}}
+		id := graphCaptureObjectID(uint64(object + 1))
+		for slot := range PagesPerChunk {
+			version := pgalloc.PageVersionID{Allocator: testAllocator(2), Sequence: uint64(object*PagesPerChunk + slot)}
+			chunk.Pages = append(chunk.Pages, Page{Slot: uint8(slot), Version: version, Zero: true})
+			stored = append(stored, capturedBinding(pgalloc.CapturedPageBinding{
+				OldOffset: uint64(object*PagesPerChunk+slot) * hostarch.PageSize, References: 1,
+				Page:    pgalloc.LogicalPageID{Allocator: chunk.Logical.Allocator, Sequence: chunk.Logical.Sequence*PagesPerChunk + uint64(slot)},
+				Version: version, Chunk: chunk.Logical, Slot: uint8(slot),
+			}, id))
+		}
+		data, err := Encode(chunk)
+		if err != nil {
+			b.Fatal(err)
+		}
+		encoded[object] = data
+	}
+	var stream bytes.Buffer
+	if err := writeStoredCaptureHeader(&stream, graphCaptureMagic, stored, objects); err != nil {
+		b.Fatal(err)
+	}
+	for object, data := range encoded {
+		if err := writeGraphCaptureObject(&stream, graphCaptureObjectID(uint64(object+1)), data); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for range b.N {
+		b.StopTimer()
+		directory := b.TempDir()
+		graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		origin, err := graph.AllocateWorking()
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
+		if _, err := ImportGraphCapture(bytes.NewReader(stream.Bytes()), graph, data, origin, "bench/memory"); err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		data.Close()
+		graph.Close()
+		b.StartTimer()
 	}
 }

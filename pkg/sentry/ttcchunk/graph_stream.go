@@ -575,14 +575,14 @@ func ImportGraphCaptureReusing(r io.Reader, graph *ttcsnapshot.Store, data *ttcs
 		}
 	}
 	next := 0
-	// Each object is read into buffer, and its chunk refers to it until the
+	// Each object is read into room, and its chunk refers to it until the
 	// next is read.
-	var buffer []byte
+	var room captureObjectRoom
 	source.chunk = func(expected ID) (Chunk, error) {
 		for next < len(carried) {
 			id := carried[next]
 			next++
-			chunk, err := readGraphCaptureObject(r, id, id == expected, &buffer)
+			chunk, err := readGraphCaptureObject(r, id, id == expected, &room)
 			if err != nil {
 				return Chunk{}, err
 			}
@@ -609,10 +609,18 @@ func ImportGraphCaptureReusing(r io.Reader, graph *ttcsnapshot.Store, data *ttcs
 	return importCapture(graph, data, origin, manifest, rootPrefix, source, reuse)
 }
 
+// captureObjectRoom is where the objects of a capture stream are read, one
+// after another, and the list of each one's pages: that of a 6 GiB branch's
+// objects, made for each, was a tenth of the garbage of its import.
+type captureObjectRoom struct {
+	data  []byte
+	pages []Page
+}
+
 // readGraphCaptureObject reads the next object of a capture stream, which
 // must be expected, and decodes it if decode is set. The object is read into
-// *buffer, grown as needed, and the chunk's pages refer to it.
-func readGraphCaptureObject(r io.Reader, expected ID, decode bool, buffer *[]byte) (Chunk, error) {
+// room, grown as needed, and the chunk refers to it.
+func readGraphCaptureObject(r io.Reader, expected ID, decode bool, room *captureObjectRoom) (Chunk, error) {
 	var id ID
 	if _, err := io.ReadFull(r, id[:]); err != nil {
 		return Chunk{}, fmt.Errorf("reading graph memory object %s identity: %w", expected, err)
@@ -633,16 +641,17 @@ func readGraphCaptureObject(r io.Reader, expected ID, decode bool, buffer *[]byt
 		}
 		return Chunk{}, nil
 	}
-	if uint64(cap(*buffer)) < length {
-		*buffer = make([]byte, maxGraphCaptureObjectBytes)
+	if uint64(cap(room.data)) < length {
+		room.data = make([]byte, maxGraphCaptureObjectBytes)
 	}
-	encoded := (*buffer)[:length]
+	encoded := room.data[:length]
 	if _, err := io.ReadFull(r, encoded); err != nil {
 		return Chunk{}, fmt.Errorf("reading graph memory object %s: %w", id, err)
 	}
-	chunk, err := decodeInPlace(encoded)
+	chunk, err := decodeInPlace(encoded, room.pages)
 	if err != nil {
 		return Chunk{}, fmt.Errorf("decoding graph memory object %s: %w", id, err)
 	}
+	room.pages = chunk.Pages[:0]
 	return chunk, nil
 }

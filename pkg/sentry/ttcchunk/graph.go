@@ -470,7 +470,19 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 			}
 		}
 	}
-	tables, newChunks := planCaptureTables(resources, mappings, chunks)
+	// The tables are planned while the pages stream, as the source waits to
+	// send them meanwhile: planning those of a 6 GiB branch took 100 ms. The
+	// stream reads the objects and their slots, as planning does, and
+	// changes neither.
+	type plannedTables struct {
+		tables    []ttcsnapshot.NewMemoryTable
+		newChunks [][]ttcsnapshot.ObjectID
+	}
+	planned := make(chan plannedTables, 1)
+	go func() {
+		tables, newChunks := planCaptureTables(resources, mappings, chunks)
+		planned <- plannedTables{tables: tables, newChunks: newChunks}
+	}()
 
 	// Collection must not see an installed chunk before a transaction naming
 	// it commits, or it would remove it as unreferenced.
@@ -509,6 +521,7 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 			filled++
 			return installer.install(chunk)
 		}
+		var pages []Page
 		for _, object := range incomplete {
 			// The chunk's pages are read into the source's buffer, and so are
 			// copied before the next object is read.
@@ -516,8 +529,7 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 			if err != nil {
 				return fmt.Errorf("reading memory chunk %s: %w", object.id, err)
 			}
-			pages, err := object.missingPages(chunk)
-			if err != nil {
+			if pages, err = object.missingPages(chunk, pages); err != nil {
 				return err
 			}
 			for _, page := range pages {
@@ -555,6 +567,8 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 		if err := data.SyncObjects(chunks); err != nil {
 			return fmt.Errorf("syncing graph memory chunks: %w", err)
 		}
+		plan := <-planned
+		tables, newChunks := plan.tables, plan.newChunks
 		batch := graphTablesPerTransaction
 		for begin := 0; begin < len(tables); {
 			end := min(begin+batch, len(tables))
@@ -767,12 +781,12 @@ func planCaptureTables(resources []*importedResource, mappings []importedMapping
 }
 
 // missingPages checks chunk against the manifest and returns the pages of it
-// the graph lacks, in slot order.
-func (object *importedObject) missingPages(chunk Chunk) ([]Page, error) {
+// the graph lacks, in slot order, in pages' room.
+func (object *importedObject) missingPages(chunk Chunk, pages []Page) ([]Page, error) {
 	if chunk.Logical != object.logical {
 		return nil, fmt.Errorf("memory chunk %s has logical coordinate %+v, manifest references %+v", object.id, chunk.Logical, object.logical)
 	}
-	var pages []Page
+	pages = pages[:0]
 	var found [slotBitmapBytes]byte
 	for _, page := range chunk.Pages {
 		// The graph holds the others already, or the manifest does not map
@@ -796,7 +810,10 @@ func (object *importedObject) missingPages(chunk Chunk) ([]Page, error) {
 	if found != object.missing {
 		return nil, fmt.Errorf("memory chunk %s contains %d of the %d pages the graph lacks", object.id, countBits(&found), countBits(&object.missing))
 	}
-	slices.SortFunc(pages, func(left, right Page) int { return cmp.Compare(left.Slot, right.Slot) })
+	// They are, as a chunk's encoding holds them.
+	if bySlot := func(left, right Page) int { return cmp.Compare(left.Slot, right.Slot) }; !slices.IsSortedFunc(pages, bySlot) {
+		slices.SortFunc(pages, bySlot)
+	}
 	return pages, nil
 }
 

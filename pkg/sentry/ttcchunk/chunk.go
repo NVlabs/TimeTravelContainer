@@ -144,7 +144,7 @@ func encodeHeader(chunk Chunk, payloadPages int) ([]byte, [][]byte, error) {
 
 // Decode validates capture-stream chunk data.
 func Decode(data []byte) (Chunk, error) {
-	chunk, err := decodeInPlace(data)
+	chunk, err := decodeInPlace(data, nil)
 	if err != nil {
 		return Chunk{}, err
 	}
@@ -156,8 +156,9 @@ func Decode(data []byte) (Chunk, error) {
 	return chunk, nil
 }
 
-// decodeInPlace is Decode, except that the pages' data are slices of data.
-func decodeInPlace(data []byte) (Chunk, error) {
+// decodeInPlace is Decode, except that the pages' data are slices of data,
+// and their list is pages, if it has room for them.
+func decodeInPlace(data []byte, pages []Page) (Chunk, error) {
 	if len(data) < headerBytes || !bytes.Equal(data[:16], formatMagic[:]) {
 		return Chunk{}, errors.New("invalid TTC memory chunk header")
 	}
@@ -199,7 +200,10 @@ func decodeInPlace(data []byte) (Chunk, error) {
 	if payloadEnd != len(data) {
 		return Chunk{}, fmt.Errorf("memory chunk has %d bytes, expected %d", len(data), payloadEnd)
 	}
-	result.Pages = make([]Page, 0, validPages)
+	if cap(pages) < validPages {
+		pages = make([]Page, 0, validPages)
+	}
+	result.Pages = pages[:0]
 	offset := headerBytes
 	payloadOffset := metadataEnd
 	for slot := 0; slot < PagesPerChunk; slot++ {
