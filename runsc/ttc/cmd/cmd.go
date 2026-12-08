@@ -19600,13 +19600,12 @@ func (b *runtimeBackend) readGraphMemoryImage(catalog ttcsnapshot.MemoryCatalog,
 	relayed := make(map[ttcsnapshot.ObjectID]ttcsnapshot.Object)
 	missing := make(map[ttcsnapshot.ObjectID]bool)
 	for _, objectID := range adapted.Chunks {
-		if file, err := b.snapshotData.Open(objectID, ttcsnapshot.MemoryChunkBytes); err == nil {
-			file.Close()
+		if present, err := b.snapshotData.Present(objectID, ttcsnapshot.MemoryChunkBytes); err != nil {
+			return ttcchunk.GraphManifestResult{}, nil, nil, fmt.Errorf("checking local memory chunk %s: %w", objectID, err)
+		} else if present {
 			if b.snapshotResolver == nil {
 				continue
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return ttcchunk.GraphManifestResult{}, nil, nil, fmt.Errorf("opening local memory chunk %s: %w", objectID, err)
 		} else {
 			missing[objectID] = true
 		}

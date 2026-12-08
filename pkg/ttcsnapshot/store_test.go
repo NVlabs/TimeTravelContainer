@@ -3189,6 +3189,73 @@ func TestLocalDataStoreReplaceDeferredIsAtomic(t *testing.T) {
 	}
 }
 
+// A store, by its path or by a descriptor of its directory, finds an object
+// present as Open would open it: absent if it has no file, and an error if
+// its file is not a regular file of the length asked for.
+func TestLocalDataStorePresent(t *testing.T) {
+	for _, descriptor := range []bool{false, true} {
+		root := filepath.Join(t.TempDir(), "objects")
+		data, err := OpenLocalDataStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if descriptor {
+			data.Close()
+			directory, err := os.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err = OpenLocalDataStoreFD(directory); err != nil {
+				t.Fatal(err)
+			}
+			directory.Close()
+		}
+		installed := ObjectID{Snapshot: 1, Kind: ObjectKindMemoryChunk, Ordinal: 1}
+		if err := data.Install(installed, bytes.NewReader(make([]byte, 4096)), 4096); err != nil {
+			t.Fatal(err)
+		}
+		absent := ObjectID{Snapshot: 1, Kind: ObjectKindMemoryChunk, Ordinal: 2}
+		for _, test := range []struct {
+			id      ObjectID
+			length  int64
+			present bool
+			fails   bool
+		}{
+			{installed, 4096, true, false},
+			{installed, -1, true, false},
+			{installed, 8192, false, true},
+			{absent, 4096, false, false},
+		} {
+			present, err := data.Present(test.id, test.length)
+			if present != test.present || (err != nil) != test.fails {
+				t.Errorf("descriptor %t: %s of %d bytes is present %t (%v), want %t, failing %t", descriptor, test.id.key(), test.length, present, err, test.present, test.fails)
+			}
+			file, openErr := data.Open(test.id, test.length)
+			if openErr == nil {
+				file.Close()
+			}
+			if opened := openErr == nil; opened != test.present || (openErr != nil && !errors.Is(openErr, os.ErrNotExist)) != test.fails {
+				t.Errorf("descriptor %t: %s of %d bytes opens %t (%v), unlike its presence", descriptor, test.id.key(), test.length, opened, openErr)
+			}
+		}
+		// A directory where an object's file would be is no object.
+		relative, err := objectRelativePath(absent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, relative), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if present, err := data.Present(absent, 4096); present || err == nil {
+			t.Errorf("descriptor %t: a directory is a present object (%t, %v)", descriptor, present, err)
+		}
+		if err := os.Remove(filepath.Join(root, relative)); err != nil {
+			t.Fatal(err)
+		}
+		data.Close()
+	}
+}
+
 // An empty object is created in place, without a temporary file, in a store
 // with a host path and in one with only a directory descriptor. Installing it
 // again finds it there; replacing an object with an empty one replaces it

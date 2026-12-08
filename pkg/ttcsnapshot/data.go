@@ -1442,6 +1442,35 @@ func (store *LocalDataStore) OpenFile(id ObjectID, flags int, length int64) (*os
 	return file, nil
 }
 
+// Present reports whether the store holds object id complete, length bytes
+// long, as Open would open it: false if it has no file of id, and an error if
+// its file is not a regular file of length bytes. Opened and closed, the
+// 6,144 chunks of a 6 GiB branch's image took twice as long.
+func (store *LocalDataStore) Present(id ObjectID, length int64) (bool, error) {
+	relative, err := objectRelativePath(id)
+	if err != nil {
+		return false, err
+	}
+	var stat unix.Stat_t
+	if store.rootFD != nil {
+		err = unix.Fstatat(int(store.rootFD.Fd()), relative, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	} else if store.root == "" {
+		return false, errors.New("donated TTC bulk-object store has no host path")
+	} else {
+		err = unix.Stat(filepath.Join(store.root, relative), &stat)
+	}
+	if errors.Is(err, unix.ENOENT) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if length >= 0 && stat.Size != length || stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return false, fmt.Errorf("TTC bulk object %s has length %d, want %d", id.key(), stat.Size, length)
+	}
+	return true, nil
+}
+
 // Fetch implements ObjectSource for authoritative standalone objects and
 // node-local caches. The graph-independent source API intentionally carries
 // the length with the reader so callers can reject incomplete providers.
