@@ -4370,8 +4370,9 @@ func memoryPageIndexContents(index *memoryPageIndex) map[memoryPageBlockKey][]me
 }
 
 // The page index answers as a map of each page and place to its holders
-// does, through any holds and releases, giving a page's places in order, and
-// lets go of the allocators and chunks no record names.
+// does, through any holds and releases, one at a time or several together,
+// giving a page's places in order, and lets go of the allocators and chunks
+// no record names.
 func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 	type key struct {
 		identity MemoryPageIdentity
@@ -4424,22 +4425,53 @@ func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 			}
 		}
 	}
-	for step := 0; step < 20000; step++ {
+	for step := 0; step < 30000; step++ {
 		k := key{identities[rng.Intn(len(identities))], locations[rng.Intn(len(locations))]}
-		if rng.Intn(2) == 0 {
+		switch rng.Intn(3) {
+		case 0:
 			index.hold(&k.identity, k.location)
 			model[k]++
-		} else if model[k] != 0 {
-			index.release(&k.identity, k.location)
-			if model[k]--; model[k] == 0 {
-				delete(model, k)
+		case 1:
+			if model[k] != 0 {
+				index.release(&k.identity, k.location)
+				if model[k]--; model[k] == 0 {
+					delete(model, k)
+				}
+			}
+		case 2:
+			// Several pages released together, as a table's are: held or
+			// not, some more than once, of blocks in a row or not.
+			batch := make([]MemoryTableEntry, 1+rng.Intn(8))
+			for i := range batch {
+				k := key{identities[rng.Intn(len(identities))], locations[rng.Intn(len(locations))]}
+				if i != 0 && rng.Intn(4) == 0 {
+					k.identity = batch[i-1].Identity
+				}
+				batch[i] = MemoryTableEntry{Identity: k.identity, Location: k.location}
+			}
+			if rng.Intn(2) == 0 {
+				sort.Slice(batch, func(a, b int) bool {
+					if c := bytes.Compare(batch[a].Identity.LogicalAllocator[:], batch[b].Identity.LogicalAllocator[:]); c != 0 {
+						return c < 0
+					}
+					return batch[a].Identity.LogicalSequence < batch[b].Identity.LogicalSequence
+				})
+			}
+			index.releaseAll(batch)
+			for _, entry := range batch {
+				k := key{entry.Identity, entry.Location}
+				if model[k] != 0 {
+					if model[k]--; model[k] == 0 {
+						delete(model, k)
+					}
+				}
 			}
 		}
 		if step%97 == 0 {
 			check(step)
 		}
 	}
-	check(20000)
+	check(30000)
 	for k, holders := range model {
 		for ; holders != 0; holders-- {
 			index.release(&k.identity, k.location)

@@ -113,3 +113,28 @@ func BenchmarkCommitSharedMemoryTables(b *testing.B) {
 		b.StartTimer()
 	}
 }
+
+// BenchmarkReleaseMemoryImage releases the image of a 6 GiB branch, as a
+// dehydration releases the one it supersedes, and collects what it held.
+func BenchmarkReleaseMemoryImage(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		store, _, _, _ := benchmarkMemoryImage(b, 6144)
+		b.StartTimer()
+		if err := store.ReleaseRoots([]string{"image/memory"}); err != nil {
+			b.Fatal(err)
+		}
+		for {
+			collected, err := store.Collect(4096)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if collected == 0 {
+				break
+			}
+		}
+		b.StopTimer()
+		store.Close()
+		b.StartTimer()
+	}
+}
