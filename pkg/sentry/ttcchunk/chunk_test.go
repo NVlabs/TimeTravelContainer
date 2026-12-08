@@ -326,7 +326,7 @@ func TestGraphCaptureWritesTheChunkEncoding(t *testing.T) {
 	if err := WriteGraphCapture(&stream, snapshot, bindings); err != nil {
 		t.Fatal(err)
 	}
-	groups, manifest, err := planGraphCapture(bindings, nil)
+	groups, manifest, _, err := planGraphCapture(bindings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1424,7 +1424,7 @@ func TestPlanGraphCaptureKeepsItsOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		groups, manifest, err := planGraphCapture(bindings, nil)
+		groups, manifest, _, err := planGraphCapture(bindings)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1454,7 +1454,7 @@ func BenchmarkPlanGraphCapture(b *testing.B) {
 	bindings := captureBindings(1550, 1, true, 1)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, _, err := planGraphCapture(bindings, nil); err != nil {
+		if _, _, _, err := planGraphCapture(bindings); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1692,7 +1692,7 @@ func capturedChunks(t testing.TB, chunks, pages int) (*testCapture, []byte) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { capture.snapshot.Close() })
-	groups, manifest, err := planGraphCapture(capture.bindings, nil)
+	groups, manifest, _, err := planGraphCapture(capture.bindings)
 	if err != nil {
 		t.Fatal(err)
 	}

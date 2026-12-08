@@ -75,23 +75,29 @@ func BasePageBindings(bindings []CapturedPageBinding) []CapturedPageBinding {
 		return bindings
 	}
 	result := make([]CapturedPageBinding, 0, len(bindings)+huge*int(pagesPerHugePage()-1))
-	for _, binding := range bindings {
-		if !binding.Huge {
-			result = append(result, binding)
+	for i := range bindings {
+		if !bindings[i].Huge {
+			result = append(result, bindings[i])
 			continue
 		}
-		binding.Huge = false
 		for k := uint64(0); k < pagesPerHugePage(); k++ {
-			page := binding
-			page.OldOffset += k * hostarch.PageSize
-			page.StreamOffset += k * hostarch.PageSize
-			page.Page.Sequence += k
-			page.Version.Sequence += k
-			page.Chunk, page.Slot = page.Page.Chunk()
-			result = append(result, page)
+			result = append(result, bindings[i].BasePage(k))
 		}
 	}
 	return result
+}
+
+// BasePage returns the binding of base page k of the 2 MiB page that b binds
+// whole, as BasePageBindings replaces b with it.
+func (b *CapturedPageBinding) BasePage(k uint64) CapturedPageBinding {
+	page := *b
+	page.Huge = false
+	page.OldOffset += k * hostarch.PageSize
+	page.StreamOffset += k * hostarch.PageSize
+	page.Page.Sequence += k
+	page.Version.Sequence += k
+	page.Chunk, page.Slot = page.Page.Chunk()
+	return page
 }
 
 // CapturedMemoryLayout is the exact branch-reachable byte layout pinned for a

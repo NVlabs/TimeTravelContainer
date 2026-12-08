@@ -39,9 +39,7 @@ func WriteGraphCapture(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindings [
 	if w == nil || snapshot == nil {
 		return errors.New("graph memory capture requires a writer and snapshot")
 	}
-	// An object holds a half of a 2 MiB page, or base pages.
-	bindings, huge := expandHugeBindings(bindings)
-	groups, manifest, err := planGraphCapture(bindings, huge)
+	groups, manifest, bindings, err := planGraphCapture(bindings)
 	if err != nil {
 		return err
 	}
@@ -59,9 +57,7 @@ func WriteFilteredGraphCapture(stream io.ReadWriter, snapshot *pgalloc.RemoteSna
 	if stream == nil || snapshot == nil {
 		return errors.New("graph memory capture requires a stream and snapshot")
 	}
-	// An object holds a half of a 2 MiB page, or base pages.
-	bindings, huge := expandHugeBindings(bindings)
-	groups, manifest, err := planGraphCapture(bindings, huge)
+	groups, manifest, bindings, err := planGraphCapture(bindings)
 	if err != nil {
 		return err
 	}
@@ -170,62 +166,70 @@ type capturedObject struct {
 // prefixes. Made anew for each object, the list and the prefix, with what
 // encoding it took, were 31 KB of garbage per MiB the Sentry streamed.
 type captureRoom struct {
-	data    []byte
-	pages   []Page
-	prefix  []byte
-	indexes []int32
+	data   []byte
+	pages  []Page
+	prefix []byte
+	// offsets are where the capture stream holds the pages.
+	offsets []uint64
 }
 
 // readGraphCaptureGroup reads the pages of group, of the capture's bindings,
 // or only those in need if it is set, into room, and returns the object they
 // are written as, which refers to room until room is read into again.
 func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte, room *captureRoom) (capturedObject, error) {
-	indexes := group.bindings
-	if need != nil {
-		indexes = room.indexes[:0]
-		for _, index := range group.bindings {
-			if hasBit(need, bindings[index].Slot) {
-				indexes = append(indexes, index)
+	pages, offsets := room.pages[:0], room.offsets[:0]
+	if group.half != 0 {
+		// A half of a 2 MiB page planned whole holds a page in each slot.
+		whole := &bindings[group.whole]
+		half := whole.StreamOffset + uint64(group.half-1)*SparseHalfBytes
+		for slot := range PagesPerChunk {
+			if need == nil || hasBit(need, uint8(slot)) {
+				version := group.version
+				version.Sequence += uint64(slot)
+				pages = append(pages, Page{Slot: uint8(slot), Version: version})
+				offsets = append(offsets, half+uint64(slot)*hostarch.PageSize)
 			}
 		}
-		room.indexes = indexes
+	} else {
+		for _, index := range group.bindings {
+			if binding := &bindings[index]; need == nil || hasBit(need, binding.Slot) {
+				pages = append(pages, Page{Slot: binding.Slot, Version: binding.Version})
+				offsets = append(offsets, binding.StreamOffset)
+			}
+		}
 	}
-	if cap(room.data) < len(indexes)*hostarch.PageSize {
+	room.pages, room.offsets = pages, offsets
+	if cap(room.data) < len(pages)*hostarch.PageSize {
 		room.data = make([]byte, PagesPerChunk*hostarch.PageSize)
 	}
-	data := room.data[:len(indexes)*hostarch.PageSize]
+	data := room.data[:len(pages)*hostarch.PageSize]
 	// Pages the capture stream holds one after another are read with one copy.
-	for begin := 0; begin < len(indexes); {
-		first := &bindings[indexes[begin]]
+	for begin := 0; begin < len(offsets); {
 		end := begin + 1
-		for end < len(indexes) && bindings[indexes[end]].StreamOffset == bindings[indexes[end-1]].StreamOffset+hostarch.PageSize {
+		for end < len(offsets) && offsets[end] == offsets[end-1]+hostarch.PageSize {
 			end++
 		}
-		pages := data[begin*hostarch.PageSize : end*hostarch.PageSize]
-		n, err := snapshot.CopyStreamAt(pages, int64(first.StreamOffset))
-		if err != nil || n != len(pages) {
+		read := data[begin*hostarch.PageSize : end*hostarch.PageSize]
+		n, err := snapshot.CopyStreamAt(read, int64(offsets[begin]))
+		if err != nil || n != len(read) {
 			if err == nil {
 				err = io.ErrUnexpectedEOF
 			}
-			return capturedObject{}, fmt.Errorf("reading captured pages at stream offset %#x: %w", first.StreamOffset, err)
+			return capturedObject{}, fmt.Errorf("reading captured pages at stream offset %#x: %w", offsets[begin], err)
 		}
 		begin = end
 	}
-	chunk := Chunk{Logical: group.logical, Pages: room.pages[:0]}
 	payloadPages := 0
-	for position, index := range indexes {
-		binding := &bindings[index]
+	for position := range pages {
 		page := data[position*hostarch.PageSize : (position+1)*hostarch.PageSize : (position+1)*hostarch.PageSize]
-		entry := Page{Slot: binding.Slot, Version: binding.Version}
 		if bytes.Equal(page, zeroGraphCapturePage[:]) {
-			entry.Zero = true
+			pages[position].Zero = true
 		} else {
-			entry.Data = page
+			pages[position].Data = page
 			payloadPages++
 		}
-		chunk.Pages = append(chunk.Pages, entry)
 	}
-	room.pages = chunk.Pages
+	chunk := Chunk{Logical: group.logical, Pages: pages}
 	length := headerBytes + len(chunk.Pages)*entryBytes + payloadPages*hostarch.PageSize
 	if length > maxGraphCaptureObjectBytes {
 		return capturedObject{}, fmt.Errorf("graph memory object %s has invalid size %d", group.id, length)
@@ -300,6 +304,12 @@ type graphCaptureGroup struct {
 	// sequences start from version, and holds nothing else.
 	huge    bool
 	version pgalloc.PageVersionID
+	// half is 1 or 2 if the group is the lower or upper half of the 2 MiB
+	// page that binding whole of the capture binds, planned whole: the group
+	// holds its pages in every slot, and lists no bindings. It is 0 if the
+	// group lists its bindings.
+	half  uint8
+	whole int32
 }
 
 // expandHugeBindings returns bindings with the binding of each 2 MiB page
@@ -332,11 +342,46 @@ func graphCaptureObjectID(sequence uint64) ID {
 
 // planGraphCapture assigns transport-local object IDs using metadata only.
 // It performs no page reads, which lets the manifest precede a bounded stream
-// of one-chunk payloads. It returns the capture's objects and its manifest.
+// of one-chunk payloads. It returns the capture's objects, its manifest, and
+// the bindings that its objects read.
 //
-// huge, if not nil, marks the bindings of base pages of 2 MiB pages: each half
-// of one is an object of its own.
-func planGraphCapture(bindings []pgalloc.CapturedPageBinding, huge []bool) ([]graphCaptureGroup, Manifest, error) {
+// An object holds a half of a 2 MiB page, or base pages. A 2 MiB page is
+// planned whole, from its binding, unless its halves share their logical
+// chunks with other pages, or the bindings are out of order or invalid: the
+// plan is then of base pages, those of each 2 MiB page bound one by one, and
+// it is the same plan. The 2 MiB pages of a 6 GiB branch, so expanded, were
+// 1.5 million bindings, 200 MB that the Sentry's collector scanned, to plan
+// and compact back into 6,144 runs, which took a third of a second.
+func planGraphCapture(bindings []pgalloc.CapturedPageBinding) ([]graphCaptureGroup, Manifest, []pgalloc.CapturedPageBinding, error) {
+	for i := range bindings {
+		if bindings[i].Huge {
+			groups, manifest, err := planCapturePages(bindings, nil, true)
+			if err != errPlanBasePages {
+				return groups, manifest, bindings, err
+			}
+			break
+		}
+	}
+	bindings, huge := expandHugeBindings(bindings)
+	groups, manifest, err := planCapturePages(bindings, huge, false)
+	return groups, manifest, bindings, err
+}
+
+// errPlanBasePages is what planCapturePages returns, planning 2 MiB pages
+// whole, if the capture's plan must be one of base pages: if the halves of a
+// 2 MiB page share their logical chunks with other pages, or the bindings
+// are out of order, which that plan sorts, or invalid, which it reports.
+var errPlanBasePages = errors.New("the capture is planned as base pages")
+
+// planCapturePages returns the objects and the manifest of a capture of
+// bindings.
+//
+// If whole is true, the 2 MiB pages that bindings bind are planned whole,
+// each half an object of its own, of a logical chunk that holds nothing
+// else, or planCapturePages returns errPlanBasePages. If whole is false,
+// bindings bind base pages, and huge, if not nil, marks those of base pages
+// of 2 MiB pages: each half of one is an object of its own.
+func planCapturePages(bindings []pgalloc.CapturedPageBinding, huge []bool, whole bool) ([]graphCaptureGroup, Manifest, error) {
 	isHuge := func(index int32) bool { return huge != nil && huge[index] }
 	if len(bindings) > math.MaxInt32 {
 		return nil, Manifest{}, fmt.Errorf("a capture of %d pages", len(bindings))
@@ -351,18 +396,42 @@ func planGraphCapture(bindings []pgalloc.CapturedPageBinding, huge []bool) ([]gr
 		id pgalloc.LogicalChunkID
 		// count is the number of the chunk's bindings.
 		count int32
+		// half is true if the chunk is a half of a 2 MiB page planned whole,
+		// which the page's binding is listed in if it is the lower half.
+		half bool
 	}
 	chunkIndexes := make(map[pgalloc.LogicalChunkID]int32)
 	var chunks []captureChunk
 	chunkOf := make([]int32, len(bindings))
 	current := int32(-1)
 	for i := range bindings {
+		if whole && bindings[i].Huge {
+			// Its halves are chunks of their own, the lower and the next.
+			if bindings[i].Page.Sequence%(2*PagesPerChunk) != 0 || bindings[i].OldOffset > math.MaxUint64-(hostarch.HugePageSize-hostarch.PageSize) {
+				return nil, Manifest{}, errPlanBasePages
+			}
+			lower, _ := bindings[i].Page.Chunk()
+			for half := range uint64(2) {
+				id := pgalloc.LogicalChunkID{Allocator: lower.Allocator, Sequence: lower.Sequence + half}
+				if _, ok := chunkIndexes[id]; ok {
+					return nil, Manifest{}, errPlanBasePages
+				}
+				chunkIndexes[id] = int32(len(chunks))
+				chunks = append(chunks, captureChunk{id: id, half: true})
+			}
+			chunkOf[i] = int32(len(chunks) - 2)
+			chunks[chunkOf[i]].count = 1
+			current = -1
+			continue
+		}
 		if id := bindings[i].Chunk; current < 0 || chunks[current].id != id {
 			at, ok := chunkIndexes[id]
 			if !ok {
 				at = int32(len(chunks))
 				chunkIndexes[id] = at
 				chunks = append(chunks, captureChunk{id: id})
+			} else if chunks[at].half {
+				return nil, Manifest{}, errPlanBasePages
 			}
 			current = at
 		}
@@ -410,7 +479,8 @@ func planGraphCapture(bindings []pgalloc.CapturedPageBinding, huge []bool) ([]gr
 			slices.SortFunc(listed, compareInChunk)
 		}
 	}
-	groups := make([]graphCaptureGroup, 0)
+	// Each chunk is an object, or more if its pages are of several versions.
+	groups := make([]graphCaptureGroup, 0, len(chunks))
 	// objects are the groups of the bindings, by index.
 	objects := make([]int32, len(bindings))
 	// The order keeps a logical chunk's bindings together, and a page's of
@@ -420,6 +490,33 @@ func planGraphCapture(bindings []pgalloc.CapturedPageBinding, huge []bool) ([]gr
 	var previous *pgalloc.CapturedPageBinding
 	for _, index := range order {
 		binding := &bindings[index]
+		if whole && binding.Huge {
+			// Its halves are the objects of their chunks, which follow
+			// one another; the plan of base pages reports what is invalid.
+			if binding.References == 0 || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
+				return nil, Manifest{}, errPlanBasePages
+			}
+			lower, _ := binding.Page.Chunk()
+			objects[index] = int32(len(groups))
+			for half := range uint64(2) {
+				group := graphCaptureGroup{
+					id:      graphCaptureObjectID(uint64(len(groups) + 1)),
+					logical: pgalloc.LogicalChunkID{Allocator: lower.Allocator, Sequence: lower.Sequence + half},
+					huge:    true,
+					version: binding.Version,
+					half:    uint8(half + 1),
+					whole:   index,
+				}
+				group.version.Sequence += half * PagesPerChunk
+				// It uses every slot.
+				for i := range group.used {
+					group.used[i] = 0xff
+				}
+				groups = append(groups, group)
+			}
+			previous = nil
+			continue
+		}
 		chunk, slot := binding.Page.Chunk()
 		if binding.Chunk != chunk || binding.Slot != slot || binding.References == 0 || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
 			return nil, Manifest{}, fmt.Errorf("invalid captured page binding: %+v", *binding)
@@ -458,15 +555,88 @@ func planGraphCapture(bindings []pgalloc.CapturedPageBinding, huge []bool) ([]gr
 		group.bindings = append(group.bindings, index)
 		objects[index] = int32(groupIndex)
 	}
-	manifest, err := compactBindings(len(bindings), func(i int) StoredBinding {
-		stored := capturedBinding(bindings[i], groups[objects[i]].id)
-		stored.Huge = isHuge(int32(i))
-		return stored
-	})
-	if err != nil {
-		return nil, Manifest{}, err
+	manifest, ok := compactPlannedPages(bindings, groups, objects, huge, whole)
+	if !ok {
+		if whole {
+			return nil, Manifest{}, errPlanBasePages
+		}
+		// compactBindings sorts the pages, or reports the invalid.
+		var err error
+		manifest, err = compactBindings(len(bindings), func(i int) StoredBinding {
+			stored := capturedBinding(bindings[i], groups[objects[i]].id)
+			stored.Huge = isHuge(int32(i))
+			return stored
+		})
+		if err != nil {
+			return nil, Manifest{}, err
+		}
 	}
 	return groups, manifest, nil
+}
+
+// compactPlannedPages is compactBindings of the pages that bindings bind, in
+// the objects that planCapturePages plans of them, with huge and whole as it
+// takes them: objects are the indexes of the groups of the base pages, and
+// of the lower halves of 2 MiB pages planned whole, whose upper halves'
+// follow. It compacts the pages in the order a capture lists them, and
+// returns false if they are out of order or invalid. Each copied out of the
+// capture's bindings at each step, and checked anew, the pages of 1.5 GiB
+// took 42 ms.
+func compactPlannedPages(bindings []pgalloc.CapturedPageBinding, groups []graphCaptureGroup, objects []int32, huge []bool, whole bool) (Manifest, bool) {
+	// page stores the kth page of binding i's 2 MiB page planned whole, in
+	// the object of its half, or else binding i's page, as a plan of base
+	// pages stores them.
+	page := func(i int, k uint64, stored *StoredBinding) {
+		if whole && bindings[i].Huge {
+			*stored = capturedBinding(bindings[i].BasePage(k), groups[objects[i]+int32(k/PagesPerChunk)].id)
+			stored.Huge = true
+			return
+		}
+		*stored = capturedBinding(bindings[i], groups[objects[i]].id)
+		stored.Huge = huge != nil && huge[i]
+	}
+	// The runs are found as the pages are checked, so that the manifest's
+	// are allocated at once, as compactBindings allocates them: each from
+	// the kth page of binding index.
+	type runStart struct {
+		index int32
+		k     uint16
+		pages uint16
+	}
+	var starts []runStart
+	var run ManifestRun
+	// stored is the page checked, and previous the one before.
+	var pages [2]StoredBinding
+	stored, previous := &pages[0], &pages[1]
+	for i := range bindings {
+		page(i, 0, stored)
+		if validateStoredBinding(stored) != nil || (i != 0 && compareBindings(previous, stored) > 0) {
+			return Manifest{}, false
+		}
+		switch {
+		case whole && bindings[i].Huge:
+			// Each half is a run of its own: it fills its object, which
+			// no page before it shares.
+			starts = append(starts, runStart{index: int32(i), pages: PagesPerChunk}, runStart{index: int32(i), k: PagesPerChunk, pages: PagesPerChunk})
+			run.Pages = PagesPerChunk
+			page(i, 2*PagesPerChunk-1, previous)
+			continue
+		case len(starts) != 0 && runCanAppend(&run, stored):
+			run.Pages++
+			starts[len(starts)-1].pages++
+		default:
+			run = newManifestRun(stored)
+			starts = append(starts, runStart{index: int32(i), pages: 1})
+		}
+		stored, previous = previous, stored
+	}
+	manifest := Manifest{Runs: make([]ManifestRun, len(starts))}
+	for i, start := range starts {
+		page(int(start.index), uint64(start.k), stored)
+		manifest.Runs[i] = newManifestRun(stored)
+		manifest.Runs[i].Pages = start.pages
+	}
+	return manifest, true
 }
 
 func writeGraphCaptureUint64(w io.Writer, value uint64) error {

@@ -6,7 +6,9 @@ package ttcchunk
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -379,4 +381,236 @@ func TestManifestOf2MiBPages(t *testing.T) {
 	if encoded, err := EncodeManifest(Manifest{Runs: []ManifestRun{plain}}); err != nil || binary.LittleEndian.Uint32(encoded[len(manifestMagic):]) != manifestVersionSlotted {
 		t.Fatalf("a manifest of base pages encodes as %v, want version %d", err, manifestVersionSlotted)
 	}
+}
+
+// wholePageBindings returns the bindings of a capture of units resident units
+// of 2 MiB, visited in a random order, as a capture visits them: of 2 MiB
+// pages, and of the base pages of pairs of logical chunks, a quarter of whose
+// slots are empty and some of whose pages are bound in two versions. The
+// pages are bound at ascending offsets, and the capture stream holds them in
+// order.
+func wholePageBindings(units int, seed int64) []pgalloc.CapturedPageBinding {
+	random := rand.New(rand.NewSource(seed))
+	var bindings []pgalloc.CapturedPageBinding
+	old, offset := uint64(0), uint64(0)
+	for _, unit := range random.Perm(units) {
+		page := pgalloc.LogicalPageID{Allocator: testAllocator(1), Sequence: uint64(unit) * 2 * PagesPerChunk}
+		version := pgalloc.PageVersionID{Allocator: testAllocator(200), Sequence: uint64(unit) * 8 * PagesPerChunk}
+		if unit%3 != 0 {
+			chunk, slot := page.Chunk()
+			old = (old + hostarch.HugePageSize - 1) &^ (hostarch.HugePageSize - 1)
+			bindings = append(bindings, pgalloc.CapturedPageBinding{OldOffset: old, StreamOffset: offset, References: 1 + uint64(unit%2), Page: page, Version: version, Chunk: chunk, Slot: slot, Huge: true})
+			old += hostarch.HugePageSize
+			offset += hostarch.HugePageSize
+			continue
+		}
+		for k := uint64(0); k < 2*PagesPerChunk; k++ {
+			if random.Intn(4) == 0 {
+				continue
+			}
+			versions := 1
+			if random.Intn(16) == 0 {
+				versions = 2
+			}
+			base := page
+			base.Sequence += k
+			chunk, slot := base.Chunk()
+			for v := range uint64(versions) {
+				bindings = append(bindings, pgalloc.CapturedPageBinding{
+					OldOffset: old, StreamOffset: offset, References: 1, Page: base,
+					Version: pgalloc.PageVersionID{Allocator: version.Allocator, Sequence: version.Sequence + v*2*PagesPerChunk + k},
+					Chunk:   chunk, Slot: slot,
+				})
+				old += hostarch.PageSize
+				offset += hostarch.PageSize
+			}
+		}
+	}
+	return bindings
+}
+
+// wholePageSnapshot returns a snapshot of a MemoryFile's pages, every third
+// zero and the others of bytes their own, whose capture stream holds pages
+// pages.
+func wholePageSnapshot(t *testing.T, pages int) *pgalloc.RemoteSnapshot {
+	t.Helper()
+	mf := newHugeMemoryFile(t)
+	fr, err := mf.Allocate(uint64(pages)*hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndWritePopulate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mf.DecRef(fr) })
+	contents := make([]byte, pages*hostarch.PageSize)
+	for i := range pages {
+		if i%3 != 1 {
+			copy(contents[i*hostarch.PageSize:], testPageContent(uint64(i)))
+		}
+	}
+	dst, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := safemem.CopySeq(dst, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(contents))); err != nil || n != uint64(len(contents)) {
+		t.Fatalf("filling the capture's pages: %d bytes, %v", n, err)
+	}
+	snapshot, err := pgalloc.NewRemoteSnapshot([]pgalloc.RemoteSnapshotRegion{{ID: 1, File: mf, Range: fr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { snapshot.Close() })
+	return snapshot
+}
+
+// readCaptureObject returns object group of a capture of bindings, of the
+// pages need sets, or all of them if it is nil, as it is written.
+func readCaptureObject(t *testing.T, snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte) []byte {
+	t.Helper()
+	object, err := readGraphCaptureGroup(snapshot, bindings, group, need, new(captureRoom))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var written bytes.Buffer
+	if err := object.writeTo(&written); err != nil {
+		t.Fatal(err)
+	}
+	return written.Bytes()
+}
+
+// A capture plans its 2 MiB pages whole, from their bindings, unless it must
+// plan them as base pages, one binding each: the plan is the same, of the
+// same objects, read alike whichever of their pages the daemon lacks, and the
+// capture's stream is too.
+func TestPlanGraphCaptureOf2MiBPagesWhole(t *testing.T) {
+	const units = 18
+	// A unit of base pages may hold twice as many, in two versions.
+	snapshot := wholePageSnapshot(t, (2*units+1)*2*PagesPerChunk)
+	for _, test := range []struct {
+		name string
+		// whole is true if the capture's 2 MiB pages are planned whole.
+		whole  bool
+		change func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding
+	}{
+		{name: "in order", whole: true},
+		{name: "of several files", whole: true, change: func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding {
+			for i := range bindings {
+				bindings[i].ResourceID = checkpoint.ResourceID{ContainerName: "c", Path: fmt.Sprintf("memory-%03d", i/40)}
+			}
+			return bindings
+		}},
+		{name: "out of order", change: func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding {
+			random.Shuffle(len(bindings), func(i, j int) { bindings[i], bindings[j] = bindings[j], bindings[i] })
+			return bindings
+		}},
+		{name: "sharing a half", change: func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding {
+			// Another version of a page of a 2 MiB page, bound last.
+			last := bindings[len(bindings)-1]
+			for {
+				if whole := bindings[random.Intn(len(bindings))]; whole.Huge {
+					page := whole.BasePage(uint64(random.Intn(2 * PagesPerChunk)))
+					page.Version.Sequence += 4 * PagesPerChunk
+					page.OldOffset, page.StreamOffset = last.OldOffset+last.Length(), last.StreamOffset+last.Length()
+					return append(bindings, page)
+				}
+			}
+		}},
+		{name: "unaligned", change: func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding {
+			for {
+				if i := random.Intn(len(bindings)); bindings[i].Huge {
+					bindings[i].Page.Sequence += 4 * 2 * PagesPerChunk * units
+					bindings[i].Page.Sequence += PagesPerChunk
+					return bindings
+				}
+			}
+		}},
+		{name: "invalid", change: func(random *rand.Rand, bindings []pgalloc.CapturedPageBinding) []pgalloc.CapturedPageBinding {
+			bindings[random.Intn(len(bindings))].References = 0
+			return bindings
+		}},
+	} {
+		for seed := int64(0); seed < 4; seed++ {
+			random := rand.New(rand.NewSource(seed))
+			bindings := wholePageBindings(units, seed)
+			if test.change != nil {
+				bindings = test.change(random, bindings)
+			}
+			groups, manifest, read, err := planGraphCapture(bindings)
+			expanded, huge := expandHugeBindings(bindings)
+			wantGroups, wantManifest, wantErr := planCapturePages(expanded, huge, false)
+			if err != nil || wantErr != nil {
+				if err == nil || wantErr == nil || err.Error() != wantErr.Error() {
+					t.Fatalf("%s, seed %d: the plan failed with %v, the plan of base pages with %v", test.name, seed, err, wantErr)
+				}
+				continue
+			}
+			if whole := len(read) == len(bindings); whole != test.whole {
+				t.Fatalf("%s, seed %d: the capture's 2 MiB pages are planned whole: %t, want %t", test.name, seed, whole, test.whole)
+			}
+			if !reflect.DeepEqual(manifest, wantManifest) {
+				t.Fatalf("%s, seed %d: the manifest differs from the plan of base pages'", test.name, seed)
+			}
+			if len(groups) != len(wantGroups) {
+				t.Fatalf("%s, seed %d: %d objects, the plan of base pages %d", test.name, seed, len(groups), len(wantGroups))
+			}
+			for i := range groups {
+				group, want := &groups[i], &wantGroups[i]
+				if group.id != want.id || group.logical != want.logical || group.used != want.used || group.huge != want.huge || group.version != want.version {
+					t.Fatalf("%s, seed %d: object %d differs from the plan of base pages'", test.name, seed, i)
+				}
+				var need *[slotBitmapBytes]byte
+				if i%2 == 1 {
+					need = new([slotBitmapBytes]byte)
+					for slot := range PagesPerChunk {
+						if random.Intn(3) != 0 {
+							setBit(need, uint8(slot))
+						}
+					}
+				}
+				if !bytes.Equal(readCaptureObject(t, snapshot, read, group, need), readCaptureObject(t, snapshot, expanded, want, need)) {
+					t.Fatalf("%s, seed %d: object %d is read unlike the plan of base pages'", test.name, seed, i)
+				}
+			}
+			// An unaligned 2 MiB page's manifest is refused, whatever the plan.
+			var stream, wantStream bytes.Buffer
+			err = WriteGraphCapture(&stream, snapshot, bindings)
+			wantErr = writeGraphCaptureHeader(&wantStream, graphCaptureMagic, wantManifest, len(wantGroups))
+			if wantErr == nil {
+				wantErr = writeGraphCaptureObjects(&wantStream, snapshot, expanded, wantGroups, nil)
+			}
+			if (err == nil) != (wantErr == nil) || (err != nil && err.Error() != wantErr.Error()) {
+				t.Fatalf("%s, seed %d: the capture failed with %v, the plan of base pages' with %v", test.name, seed, err, wantErr)
+			}
+			if !bytes.Equal(stream.Bytes(), wantStream.Bytes()) {
+				t.Fatalf("%s, seed %d: the capture stream differs from the plan of base pages'", test.name, seed)
+			}
+		}
+	}
+}
+
+// BenchmarkPlanGraphCaptureOf2MiBPages plans the capture of 6 GiB of 2 MiB
+// pages, whole and as base pages.
+func BenchmarkPlanGraphCaptureOf2MiBPages(b *testing.B) {
+	bindings := make([]pgalloc.CapturedPageBinding, 3072)
+	for i := range bindings {
+		page := pgalloc.LogicalPageID{Allocator: testAllocator(1), Sequence: uint64(i) * 2 * PagesPerChunk}
+		chunk, slot := page.Chunk()
+		bindings[i] = pgalloc.CapturedPageBinding{
+			ResourceID: checkpoint.ResourceID{Path: "memory"}, OldOffset: uint64(i) * hostarch.HugePageSize, StreamOffset: uint64(i) * hostarch.HugePageSize, References: 1,
+			Page: page, Version: pgalloc.PageVersionID{Allocator: testAllocator(2), Sequence: page.Sequence}, Chunk: chunk, Slot: slot, Huge: true,
+		}
+	}
+	b.Run("whole", func(b *testing.B) {
+		for b.Loop() {
+			if _, _, _, err := planGraphCapture(bindings); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("base pages", func(b *testing.B) {
+		for b.Loop() {
+			expanded, huge := expandHugeBindings(bindings)
+			if _, _, err := planCapturePages(expanded, huge, false); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

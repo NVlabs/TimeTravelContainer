@@ -105,11 +105,11 @@ func compareBindings(left, right *StoredBinding) int {
 	return cmp.Compare(left.Binding.Version.Sequence, right.Binding.Version.Sequence)
 }
 
-func validateStoredBinding(stored StoredBinding) error {
+func validateStoredBinding(stored *StoredBinding) error {
 	binding := &stored.Binding
 	chunk, slot := binding.Page.Chunk()
 	if binding.Chunk != chunk || binding.Slot != slot || binding.References == 0 || stored.Object == (ID{}) || !hostarch.IsPageAligned(binding.OldOffset) {
-		return fmt.Errorf("invalid stored page binding: %+v", stored)
+		return fmt.Errorf("invalid stored page binding: %+v", *stored)
 	}
 	if binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
 		return fmt.Errorf("stored page %+v has zero version allocator", binding.Page)
@@ -155,7 +155,7 @@ func compactBindings(count int, binding func(int) StoredBinding) (Manifest, erro
 	var previous StoredBinding
 	for i := 0; i < count; i++ {
 		stored := binding(i)
-		if err := validateStoredBinding(stored); err != nil {
+		if err := validateStoredBinding(&stored); err != nil {
 			return Manifest{}, err
 		}
 		sorted = sorted && (i == 0 || compareBindings(&previous, &stored) <= 0)
