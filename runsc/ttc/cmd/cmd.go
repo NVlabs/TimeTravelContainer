@@ -9166,7 +9166,12 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 		return fmt.Errorf("creating paused bootstrap for %s exited with status %d", target, status)
 	}
 	bootstrapCreated := true
+	// deleted receives the outcome of the bootstrap's deletion, once begun.
+	var deleted chan error
 	defer func() {
+		if deleted != nil && <-deleted == nil {
+			bootstrapCreated = false
+		}
 		if bootstrapCreated {
 			_, _ = b.command("delete", "--force", runtimeID)
 		}
@@ -9181,7 +9186,16 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 	if err := b.waitForPausedBootstrap(runtimeID, target.branch, 5*time.Second); err != nil {
 		return fmt.Errorf("waiting for paused bootstrap for %s: %w", target, err)
 	}
-	capture, metadata, err := b.captureTransientBranch(runtimeID, target.branch, stagingDir)
+	// The bootstrap is deleted once its Sentry has sent the memory it
+	// captured, while the capture makes the memory durable: deleting it
+	// after the capture took each start 10 ms more.
+	capture, metadata, err := b.captureTransientBranch(runtimeID, target.branch, stagingDir, func() {
+		deleted = make(chan error, 1)
+		go func() {
+			_, err := b.command("delete", "--force", runtimeID)
+			deleted <- err
+		}()
+	})
 	if err != nil {
 		return fmt.Errorf("capturing paused bootstrap for %s: %w", target, err)
 	}
@@ -9202,7 +9216,12 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 			_ = b.discardFailedGraphSnapshot(ttcsnapshot.SnapshotID(capture.SnapshotID))
 		}
 	}()
-	if _, err := b.command("delete", "--force", runtimeID); err != nil {
+	if deleted != nil {
+		err, deleted = <-deleted, nil
+	} else {
+		_, err = b.command("delete", "--force", runtimeID)
+	}
+	if err != nil {
 		return fmt.Errorf("releasing paused bootstrap for %s: %w", target, err)
 	}
 	bootstrapCreated = false
@@ -9283,8 +9302,10 @@ func (b *runtimeBackend) waitForPausedBootstrap(runtimeID, branchID string, time
 
 // captureTransientBranch exports one already-paused bootstrap branch into
 // short-lived files suitable for peer import. The caller owns the returned
-// open files and directory.
-func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID, stagingDir string) (_ boot.BranchDehydrateInfo, _ *os.File, retErr error) {
+// open files and directory. exported is called once the bootstrap's Sentry
+// has sent all the memory it captured, which the capture then imports: the
+// bootstrap has no more to do.
+func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID, stagingDir string, exported func()) (_ boot.BranchDehydrateInfo, _ *os.File, retErr error) {
 	metadataPath := filepath.Join(stagingDir, "metadata.state")
 	metadata, err := os.OpenFile(metadataPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err != nil {
@@ -9338,6 +9359,9 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID, stagingDir 
 	}()
 	_, exportErr := b.commandWithFiles([]*os.File{writer}, "timetravel", "--dehydration-graph-stream-fd=3", "--dehydration-graph-stream-filtered", runtimeID, "dehydrate-export", branchID)
 	_ = writer.Close()
+	if exportErr == nil {
+		exported()
+	}
 	outcome := <-imported
 	if exportErr != nil {
 		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("streaming graph-native bootstrap memory: %w", exportErr)
