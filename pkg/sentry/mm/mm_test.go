@@ -1033,6 +1033,61 @@ func TestFaultMapsWhenTheHostRunsOutOfMappings(t *testing.T) {
 	}
 }
 
+// A family's memory limiter stops its tasks before they run application code,
+// which a population does not reach before it has committed what it
+// populates: mmap(MAP_POPULATE), MAP_LOCKED, mlock and mlockall populate no
+// more than the MemoryFile's commit limit leaves room for, and the rest faults
+// in as it is touched. One mmap(MAP_POPULATE) of more took a family past its
+// cgroup's limit, and the host killed the Sentry.
+func TestPopulationStopsAtTheCommitLimit(t *testing.T) {
+	const length = 64 << 20
+	for _, test := range []struct {
+		name     string
+		populate func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error)
+	}{
+		{name: "MAP_POPULATE", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+			return memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, PlatformEffect: memmap.PlatformEffectCommit})
+		}},
+		{name: "MAP_LOCKED", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+			return memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, MLockMode: memmap.MLockEager})
+		}},
+		{name: "mlock", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+			addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+			if err != nil {
+				return 0, err
+			}
+			return addr, memMgr.MLock(ctx, addr, length, memmap.MLockEager)
+		}},
+		{name: "mlockall", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+			addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+			if err != nil {
+				return 0, err
+			}
+			return addr, memMgr.MLockAll(ctx, MLockAllOpts{Current: true, Mode: memmap.MLockEager})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			memMgr := testMemoryManager(ctx, t)
+			defer memMgr.DecUsers(ctx)
+			const room = 16 * hostarch.PageSize
+			before := memMgr.mf.AccountedBytes()
+			memMgr.mf.SetCommitLimit(before + room)
+			addr, err := test.populate(ctx, memMgr)
+			if err != nil {
+				t.Fatalf("populating: %v", err)
+			}
+			if committed := memMgr.mf.AccountedBytes() - before; committed > room+hostarch.HugePageSize {
+				t.Errorf("populating committed %d KiB with room for %d KiB", committed>>10, room>>10)
+			}
+			memMgr.mf.SetCommitLimit(0)
+			if _, err := memMgr.CopyOut(ctx, addr+length-hostarch.PageSize, []byte{1}, usermem.IOOpts{}); err != nil {
+				t.Fatalf("faulting in the last page: %v", err)
+			}
+		})
+	}
+}
+
 // A remote fork's target installs a 2 MiB page whole, in an aligned 2 MiB
 // page that it maps with one huge pma and reads in one piece of the stream,
 // and a write to it there copies it whole.

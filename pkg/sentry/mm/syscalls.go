@@ -218,6 +218,38 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	return ar.Start, nil
 }
 
+// populatable returns the part of ar, from its start, that a population may
+// commit: all of it, unless mm's MemoryFile has a commit limit, as that of a
+// family with a memory limit has, when as much as the limit leaves room for.
+// The family's limiter stops its tasks before they run application code (see
+// kernel.SetMemoryLimit), which a population does not reach before it has
+// committed all it populates: one mmap(MAP_POPULATE) of more than the room
+// left took a family past its cgroup's limit, and the host's out-of-memory
+// killer killed the Sentry, every process of the family with it. Linux fails
+// no population for want of memory either; what is not populated is
+// committed as the application faults it in, which the limiter sees.
+func (mm *MemoryManager) populatable(ar hostarch.AddrRange) hostarch.AddrRange {
+	room, limited := mm.mf.CommitHeadroom()
+	if !limited || uint64(ar.Length()) <= room {
+		return ar
+	}
+	ar.End = ar.Start + hostarch.Addr(room).RoundDown()
+	return ar
+}
+
+// populateLockedVMA populates as much of ar in the given vma, which mlock
+// locks, as populatable allows; see populateVMA.
+//
+// Preconditions: vseg.Range().IsSupersetOf(ar).
+//
+// +checklocksread:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) populateLockedVMA(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange) {
+	if ar = mm.populatable(ar); ar.Length() != 0 {
+		mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
+	}
+}
+
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
 // into mm.as if it is active.
 //
@@ -274,6 +306,10 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	if !vseg.ValuePtr().effectivePerms.Any() {
 		// Linux doesn't populate inaccessible pages. See
 		// mm/gup.c:populate_vma_page_range.
+		mm.mappingMu.Unlock()
+		return
+	}
+	if ar = mm.populatable(ar); ar.Length() == 0 {
 		mm.mappingMu.Unlock()
 		return
 	}
@@ -566,7 +602,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			nv.dontfork, nv.numaPolicy, nv.numaNodemask = dontfork, numaPolicy, numaNodemask
 			mm.vmas.MergeOutsideRange(ar)
 			if mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, mm.vmas.FindSegment(ar.Start), ar, memmap.PlatformEffectCommit)
+				mm.populateLockedVMA(ctx, mm.vmas.FindSegment(ar.Start), ar)
 			}
 			return oldAddr, nil
 		}
@@ -684,7 +720,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if vma.mlockMode != memmap.MLockNone {
 			mm.lockedAS += uint64(newAR.Length())
 			if vma.mlockMode == memmap.MLockEager {
-				mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
+				mm.populateLockedVMA(ctx, vseg, newAR)
 			}
 		}
 		return newAR.Start, nil
@@ -728,7 +764,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	}
 
 	if vma.mlockMode == memmap.MLockEager {
-		mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
+		mm.populateLockedVMA(ctx, vseg, newAR)
 	}
 
 	return newAR.Start, nil
@@ -1031,7 +1067,11 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.mappingMu.RUnlock()
 				return linuxerr.ENOMEM
 			}
-			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			populate := mm.populatable(vseg.Range().Intersect(ar))
+			if populate.Length() == 0 {
+				continue
+			}
+			_, _, err := mm.getPMAsLocked(ctx, vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
@@ -1128,8 +1168,8 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		mm.activeMu.Lock()
 		mm.mappingMu.DowngradeLock()
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
-			if vseg.ValuePtr().effectivePerms.Any() {
-				mm.getPMAsLocked(ctx, vseg, vseg.Range(), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			if populate := mm.populatable(vseg.Range()); vseg.ValuePtr().effectivePerms.Any() && populate.Length() != 0 {
+				mm.getPMAsLocked(ctx, vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
 			}
 		}
 

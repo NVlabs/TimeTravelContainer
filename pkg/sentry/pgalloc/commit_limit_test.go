@@ -26,13 +26,22 @@ func TestCommitLimit(t *testing.T) {
 			t.Errorf("OverCommitLimit() = %t, want %t", got, over)
 		}
 	}
+	headroom := func(want uint64, limited bool) {
+		t.Helper()
+		if got, gotLimited := mf.CommitHeadroom(); got != want*page || gotLimited != limited {
+			t.Errorf("CommitHeadroom() = %d pages, %t, want %d, %t", got/page, gotLimited, want, limited)
+		}
+	}
+	headroom(0, false)
 	mf.SetCommitLimit(3 * page)
 	accounted(0, false)
+	headroom(3, true)
 	fr, err := mf.Allocate(2*page, AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatal(err)
 	}
 	accounted(2, false)
+	headroom(1, true)
 	home, err := mf.ReserveHome(NewHomeOwner())
 	if err != nil {
 		t.Fatal(err)
@@ -42,6 +51,7 @@ func TestCommitLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	accounted(4, true)
+	headroom(0, true)
 	// Freed pages count until they are released, as they stay committed.
 	mf.DecRef(slots)
 	accounted(4, true)
@@ -51,6 +61,7 @@ func TestCommitLimit(t *testing.T) {
 	accounted(2, true)
 	mf.SetCommitLimit(0)
 	accounted(2, false)
+	headroom(0, false)
 	mf.DecRef(fr)
 	waitForRelease(t, mf)
 	accounted(0, false)

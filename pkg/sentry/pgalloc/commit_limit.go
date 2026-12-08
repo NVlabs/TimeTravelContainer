@@ -32,6 +32,17 @@ func (f *MemoryFile) AccountedBytes() uint64 {
 	return f.accountedBytes
 }
 
+// CommitHeadroom returns how many more bytes of pages f may have committed
+// before OverCommitLimit returns true, and false if f has no commit limit.
+func (f *MemoryFile) CommitHeadroom() (uint64, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.commitLimit == 0 {
+		return 0, false
+	}
+	return f.commitLimit - min(f.accountedBytes, f.commitLimit), true
+}
+
 // HasWaste returns true if f may have waste: pages freed but not yet released,
 // which its releaser releases soon after they are freed, unless it is held.
 func (f *MemoryFile) HasWaste() bool {
