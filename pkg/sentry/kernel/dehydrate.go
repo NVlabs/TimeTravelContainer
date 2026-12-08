@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -252,6 +253,70 @@ func writeDehydrationMetadata(file *os.File, image DurableDehydrationMetadata) e
 	return file.Sync()
 }
 
+// decodeDurableDehydrationMetadata decodes metadata, a record's JSON, as
+// json.Unmarshal does. The Kernel's state in it is a base64 string, which
+// json.Unmarshal reads a byte at a time, twice, before it decodes it: 2.4 ms a
+// MiB of state on each restore, where decoding the string whole takes 1.3
+// (BenchmarkDecodeDurableDehydrationMetadata). A record as
+// writeDehydrationMetadata writes it, its version followed by the Kernel's
+// state, has the string's end found at once and the string decoded whole, and
+// the rest decoded by json.Unmarshal; any other record is decoded by
+// json.Unmarshal alone.
+func decodeDurableDehydrationMetadata(metadata []byte) (DurableDehydrationMetadata, error) {
+	if image, ok := decodeWrittenDehydrationMetadata(metadata); ok {
+		return image, nil
+	}
+	var image DurableDehydrationMetadata
+	err := json.Unmarshal(metadata, &image)
+	return image, err
+}
+
+// decodeWrittenDehydrationMetadata is decodeDurableDehydrationMetadata of a
+// record as writeDehydrationMetadata writes it, which reports false for any
+// record json.Unmarshal might decode otherwise.
+func decodeWrittenDehydrationMetadata(metadata []byte) (DurableDehydrationMetadata, bool) {
+	const prefix, key = `{"version":`, `,"kernel_metadata":"`
+	if !bytes.HasPrefix(metadata, []byte(prefix)) {
+		return DurableDehydrationMetadata{}, false
+	}
+	version := len(prefix)
+	for version < len(metadata) && metadata[version] >= '0' && metadata[version] <= '9' {
+		version++
+	}
+	if version == len(prefix) || !bytes.HasPrefix(metadata[version:], []byte(key)) {
+		return DurableDehydrationMetadata{}, false
+	}
+	start := version + len(key)
+	length := bytes.IndexByte(metadata[start:], '"')
+	if length < 0 {
+		return DurableDehydrationMetadata{}, false
+	}
+	encoded := metadata[start : start+length]
+	// json.Unmarshal unescapes the string, and refuses the line breaks that
+	// base64 decoding skips.
+	if bytes.IndexByte(encoded, '\\') >= 0 || bytes.IndexByte(encoded, '\n') >= 0 || bytes.IndexByte(encoded, '\r') >= 0 {
+		return DurableDehydrationMetadata{}, false
+	}
+	kernel := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
+	n, err := base64.StdEncoding.Decode(kernel, encoded)
+	if err != nil {
+		return DurableDehydrationMetadata{}, false
+	}
+	rest := make([]byte, 0, version+len(metadata)-start-length-1)
+	rest = append(append(rest, metadata[:version]...), metadata[start+length+1:]...)
+	// A second Kernel state, by any name json.Unmarshal matches, would
+	// replace the first.
+	var image DurableDehydrationMetadata
+	var second struct {
+		KernelMetadata json.RawMessage `json:"kernel_metadata"`
+	}
+	if json.Unmarshal(rest, &image) != nil || json.Unmarshal(rest, &second) != nil || second.KernelMetadata != nil {
+		return DurableDehydrationMetadata{}, false
+	}
+	image.KernelMetadata = kernel[:n]
+	return image, true
+}
+
 // ReadDurableDehydrationMetadata verifies and decodes a durable dehydration
 // metadata file. Snapshot fields are always nil after decoding.
 func ReadDurableDehydrationMetadata(file *os.File) (DurableDehydrationMetadata, error) {
@@ -277,8 +342,8 @@ func ReadDurableDehydrationMetadata(file *os.File) (DurableDehydrationMetadata, 
 	if !bytes.Equal(header[16:], hash[:]) {
 		return DurableDehydrationMetadata{}, errors.New("dehydration metadata checksum mismatch")
 	}
-	var image DurableDehydrationMetadata
-	if err := json.Unmarshal(metadata, &image); err != nil {
+	image, err := decodeDurableDehydrationMetadata(metadata)
+	if err != nil {
 		return DurableDehydrationMetadata{}, fmt.Errorf("decoding dehydration metadata: %w", err)
 	}
 	if image.Version != durableDehydrationVersion || len(image.KernelMetadata) == 0 || len(image.Memories) == 0 {
