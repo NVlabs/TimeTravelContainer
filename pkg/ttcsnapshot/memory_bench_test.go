@@ -289,3 +289,50 @@ func BenchmarkOpenMemoryImage(b *testing.B) {
 		b.StartTimer()
 	}
 }
+
+// BenchmarkCommitHugeMemoryImage commits the image of a 6 GiB branch of 2 MiB
+// pages to a graph that holds none of them, as a branch's first dehydration
+// does, in transactions of as many tables as each sub-benchmark names.
+func BenchmarkCommitHugeMemoryImage(b *testing.B) {
+	for _, batch := range []int{256, 1024, 6144} {
+		b.Run(fmt.Sprintf("%d tables", batch), func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				store, err := Open(b.TempDir())
+				if err != nil {
+					b.Fatal(err)
+				}
+				origin, err := store.AllocateWorking()
+				if err != nil {
+					b.Fatal(err)
+				}
+				kinds := make([]ObjectKind, 6144)
+				for i := range kinds {
+					kinds[i] = ObjectKindMemoryChunk
+				}
+				chunks, err := store.ReserveObjects(origin, kinds)
+				if err != nil {
+					b.Fatal(err)
+				}
+				tables := make([]NewMemoryTable, len(kinds))
+				for table := range tables {
+					sequence := uint64(table/2) * pagesPerHugePage
+					page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}
+					tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Entries: hugeHalfEntries(page, uint64(table%2), chunks[table])}
+				}
+				before := store.JournalBytes()
+				b.StartTimer()
+				for begin := 0; begin < len(tables); begin += batch {
+					end := min(begin+batch, len(tables))
+					if err := store.CommitMemoryTables(origin, tables[begin:end], chunks[begin:end]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(store.JournalBytes()-before), "journal-bytes")
+				store.Close()
+				b.StartTimer()
+			}
+		})
+	}
+}

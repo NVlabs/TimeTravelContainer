@@ -167,6 +167,23 @@ const graphTransactionJournalBytes = 2 << 20
 // As many new tables as this write about 4 MiB.
 const graphTablesPerTransactionLimit = 2 * graphTablesPerTransaction
 
+// graphHugeTablesPerTransaction bounds the tables of halves of 2 MiB pages
+// one transaction maps, however few the last mapped. Such a table writes
+// about 90 bytes, shared or not, and as many as this about 90 KB; mapped
+// graphTablesPerTransactionLimit at a time, the 6,153 tables of a 6 GiB
+// branch of 2 MiB pages took 25 transactions, each synced.
+const graphHugeTablesPerTransaction = 4 * graphTablesPerTransactionLimit
+
+// leadingHugeHalfTables returns how many of tables lead, up to
+// graphHugeTablesPerTransaction, that map halves of 2 MiB pages.
+func leadingHugeHalfTables(tables []ttcsnapshot.NewMemoryTable) int {
+	n := 0
+	for n < len(tables) && n < graphHugeTablesPerTransaction && len(tables[n].Entries) != 0 && tables[n].Entries[0].Huge {
+		n++
+	}
+	return n
+}
+
 // nextGraphTableBatch returns how many tables the next transaction maps, of
 // remaining, after one that mapped tables and wrote written bytes: as many as
 // would write what graphTablesPerTransaction new tables do, within
@@ -626,7 +643,7 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 		}
 		plan := <-planned
 		tables, newChunks := plan.tables, plan.newChunks
-		batch := graphTablesPerTransaction
+		batch := max(graphTablesPerTransaction, leadingHugeHalfTables(tables))
 		for begin := 0; begin < len(tables); {
 			end := min(begin+batch, len(tables))
 			var chunks []ttcsnapshot.ObjectID
@@ -638,9 +655,10 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 				return fmt.Errorf("committing graph memory tables: %w", err)
 			}
 			// Tables the graph shares write little: more go in the next
-			// transaction. A checkpoint meanwhile leaves the journal
-			// shorter.
-			batch = nextGraphTableBatch(graph.JournalBytes()-before, int64(end-begin), int64(len(tables)-end))
+			// transaction, as do tables of halves of 2 MiB pages, which
+			// write little either way. A checkpoint meanwhile leaves the
+			// journal shorter.
+			batch = max(nextGraphTableBatch(graph.JournalBytes()-before, int64(end-begin), int64(len(tables)-end)), leadingHugeHalfTables(tables[end:]))
 			begin = end
 			if err := checkpointGraphImportIfNeeded(graph, graphImportCheckpointBytes); err != nil {
 				return err

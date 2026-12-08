@@ -4,6 +4,7 @@
 package ttcsnapshot
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -171,11 +172,21 @@ func TestHugePageTablesMapA2MiBPage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A half whose pages do not continue its page's identity is refused.
-	bad := hugeHalfEntries(page, 0, chunks[0])
-	bad[9].Identity.VersionSequence++
-	if err := store.CommitMemoryTables(origin, []NewMemoryTable{{Root: "memory/c", Index: index, Entries: bad}}, nil); err == nil {
-		t.Fatal("a half of a 2 MiB page with a page of another version was committed")
+	// A half whose pages do not continue its page's identity, each at its
+	// slot of the half's chunk, is refused.
+	for what, corrupt := range map[string]func(*MemoryTableEntry){
+		"a page of another version":           func(entry *MemoryTableEntry) { entry.Identity.VersionSequence++ },
+		"a page of another logical allocator": func(entry *MemoryTableEntry) { entry.Identity.LogicalAllocator[0]++ },
+		"a page of another version allocator": func(entry *MemoryTableEntry) { entry.Identity.VersionAllocator[0]++ },
+		"a page of other references":          func(entry *MemoryTableEntry) { entry.Identity.References++ },
+		"a page in another chunk":             func(entry *MemoryTableEntry) { entry.Location.Chunk = chunks[1] },
+		"a page at another place":             func(entry *MemoryTableEntry) { entry.Location.Page++ },
+	} {
+		bad := hugeHalfEntries(page, 0, chunks[0])
+		corrupt(&bad[9])
+		if err := store.CommitMemoryTables(origin, []NewMemoryTable{{Root: "memory/c", Index: index, Entries: bad}}, nil); err == nil {
+			t.Fatalf("a half of a 2 MiB page with %s was committed", what)
+		}
 	}
 	mixed := hugeHalfEntries(page, 0, chunks[0])
 	mixed[5].Huge, mixed[5].Location.Huge = false, false
@@ -278,5 +289,116 @@ func TestHoldFindsTheHalvesAfterOnesTheGraphLacks(t *testing.T) {
 	}
 	if err := store.DeletePins(pins); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The pages of a half of a 2 MiB page are indexed as its table lists them,
+// whether the graph maps them first, maps them at another place too, or maps
+// other pages of their block; released, they leave the index empty.
+func TestHugeHalvesAreIndexedAsTheirPages(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]ObjectKind, 6)
+	for i := range kinds {
+		kinds[i] = ObjectKindMemoryChunk
+	}
+	chunks, err := store.ReserveObjects(origin, kinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// check compares the index with one of the pages of the graph's tables,
+	// each decoded and held.
+	check := func(when string) {
+		t.Helper()
+		want := newMemoryPageIndex()
+		for _, object := range store.Inspect().Objects {
+			if !memoryObjectIndexable(object) {
+				continue
+			}
+			pages, err := appendMemoryObjectPages(nil, object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.holdAll(pages)
+		}
+		store.mu.RLock()
+		defer store.mu.RUnlock()
+		if got, wanted := memoryPageIndexContents(store.memoryPages), memoryPageIndexContents(want); !reflect.DeepEqual(got, wanted) {
+			t.Fatalf("%s, the index holds\n%+v\nwant\n%+v", when, got, wanted)
+		}
+		// Each value is interned for as many records as name it.
+		allocators := make([]uint32, len(store.memoryPages.allocators.uses))
+		chunks := make([]uint32, len(store.memoryPages.chunks.uses))
+		for _, block := range store.memoryPages.blocks {
+			for _, record := range block.records {
+				allocators[record.allocator]++
+				chunks[record.chunk]++
+			}
+		}
+		allocators[0], chunks[0] = 0, 0
+		if !reflect.DeepEqual(allocators, store.memoryPages.allocators.uses) || !reflect.DeepEqual(chunks, store.memoryPages.chunks.uses) {
+			t.Fatalf("%s, allocators are interned for %v records and chunks for %v, want %v and %v", when,
+				store.memoryPages.allocators.uses, store.memoryPages.chunks.uses, allocators, chunks)
+		}
+	}
+	commit := func(root string, tables []NewMemoryTable, chunks []ObjectID) {
+		t.Helper()
+		for i := range tables {
+			tables[i].Root = root
+		}
+		if err := store.CommitMemoryTables(origin, tables, chunks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 4 * pagesPerHugePage, VersionAllocator: [16]byte{2}, VersionSequence: 6 * pagesPerHugePage, References: 1}
+	const index = 3 * pagesPerHugePage
+	commit("memory/a", []NewMemoryTable{
+		{Index: index, Entries: hugeHalfEntries(page, 0, chunks[0])},
+		{Index: index + PagesPerMemoryTable, Entries: hugeHalfEntries(page, 1, chunks[1])},
+	}, chunks[:2])
+	check("once a 2 MiB page is mapped")
+	// Its first half at another place.
+	commit("memory/b", []NewMemoryTable{{Index: index, Entries: hugeHalfEntries(page, 0, chunks[2])}}, chunks[2:3])
+	check("once a half is mapped at another place too")
+	// Base pages of a block, and then a half of a 2 MiB page of their
+	// allocator in the same block, of other versions.
+	next := page
+	next.LogicalSequence += pagesPerHugePage
+	base := hugeHalfEntries(next, 1, chunks[3])
+	for slot := range base {
+		base[slot].Huge, base[slot].Location.Huge = false, false
+		base[slot].Identity.VersionAllocator = [16]byte{3}
+	}
+	commit("memory/c", []NewMemoryTable{{Index: 0, Entries: base[:100]}}, chunks[3:4])
+	next.VersionSequence += 4 * pagesPerHugePage
+	commit("memory/d", []NewMemoryTable{{Index: index, Entries: hugeHalfEntries(next, 1, chunks[4])}}, chunks[4:5])
+	check("once a half of a block with other pages is mapped")
+	// The same table, shared.
+	commit("memory/e", []NewMemoryTable{{Index: index, Entries: hugeHalfEntries(page, 0, chunks[0])}}, nil)
+	check("once a half is shared")
+	if err := store.ReleaseRoots([]string{"memory/a", "memory/b", "memory/c", "memory/d", "memory/e"}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		collected, err := store.Collect(4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if collected == 0 {
+			break
+		}
+	}
+	check("once all are released")
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if pages := memoryPageIndexContents(store.memoryPages); len(pages) != 0 || len(store.memoryPages.allocators.indexes) != 0 || len(store.memoryPages.chunks.indexes) != 0 {
+		t.Fatalf("released, the index holds %+v, %d allocators and %d chunks", pages, len(store.memoryPages.allocators.indexes), len(store.memoryPages.chunks.indexes))
 	}
 }

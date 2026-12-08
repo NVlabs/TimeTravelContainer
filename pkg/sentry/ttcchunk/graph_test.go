@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -109,6 +110,31 @@ func TestNextGraphTableBatch(t *testing.T) {
 	// graphTablesPerTransaction; a transaction may write 8 MiB.
 	if worst := graphTablesPerTransactionLimit * graphTransactionJournalBytes / graphTablesPerTransaction; worst > (8<<20)/2 {
 		t.Fatalf("a batch of new tables may write %d bytes", worst)
+	}
+}
+
+// A transaction maps the tables of halves of 2 MiB pages that lead, up to
+// graphHugeTablesPerTransaction of them, which write little shared or not.
+func TestLeadingHugeHalfTables(t *testing.T) {
+	huge := ttcsnapshot.NewMemoryTable{Entries: []ttcsnapshot.MemoryTableEntry{{Huge: true}}}
+	base := ttcsnapshot.NewMemoryTable{Entries: []ttcsnapshot.MemoryTableEntry{{}}}
+	tables := func(kinds ...ttcsnapshot.NewMemoryTable) []ttcsnapshot.NewMemoryTable { return kinds }
+	for _, test := range []struct {
+		tables []ttcsnapshot.NewMemoryTable
+		want   int
+	}{
+		{nil, 0},
+		{tables(base, huge), 0},
+		{tables(huge, huge, huge, base, huge), 3},
+		{slices.Repeat(tables(huge), 3*graphHugeTablesPerTransaction), graphHugeTablesPerTransaction},
+	} {
+		if got := leadingHugeHalfTables(test.tables); got != test.want {
+			t.Errorf("leadingHugeHalfTables of %d tables = %d, want %d", len(test.tables), got, test.want)
+		}
+	}
+	// Halves of 2 MiB pages write about 90 bytes each.
+	if worst := graphHugeTablesPerTransaction * 128; worst > (8<<20)/2 {
+		t.Fatalf("a batch of halves of 2 MiB pages may write %d bytes", worst)
 	}
 }
 

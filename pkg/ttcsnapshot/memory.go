@@ -210,13 +210,17 @@ func (e *memoryTableEncoder) encodeHugeHalf(entries []MemoryTableEntry) ([]byte,
 		first.Location.Chunk.Kind != ObjectKindMemoryChunk || first.Location.Chunk.validate() != nil || !first.Identity.complete() {
 		return nil, nil, fmt.Errorf("a memory table of %d pages of a 2 MiB page from %+v", len(entries), first.Identity)
 	}
-	for slot, entry := range entries {
-		want := *first
-		want.Slot, want.Location.Page, want.Location.Huge = uint8(slot), uint8(slot), true
-		want.Identity.LogicalSequence += uint64(slot)
-		want.Identity.VersionSequence += uint64(slot)
-		if entry != want {
-			return nil, nil, fmt.Errorf("memory table slot %d is not page %d of a half of a 2 MiB page: %+v", slot, slot, entry)
+	// Each entry is compared where it is, field by field: copied, and
+	// compared with a copy of the first made for it, the entries of a 6 GiB
+	// branch's tables took a fifth of committing them.
+	for slot := range entries {
+		entry := &entries[slot]
+		if entry.Slot != uint8(slot) || entry.Location.Page != uint8(slot) || !entry.Location.Huge || !entry.Huge ||
+			entry.Location.Chunk != first.Location.Chunk || entry.Identity.References != first.Identity.References ||
+			entry.Identity.LogicalSequence != first.Identity.LogicalSequence+uint64(slot) ||
+			entry.Identity.VersionSequence != first.Identity.VersionSequence+uint64(slot) ||
+			entry.Identity.LogicalAllocator != first.Identity.LogicalAllocator || entry.Identity.VersionAllocator != first.Identity.VersionAllocator {
+			return nil, nil, fmt.Errorf("memory table slot %d is not page %d of a half of a 2 MiB page: %+v", slot, slot, *entry)
 		}
 	}
 	data := slices.Grow(e.data[:0], memoryTableHugeHalfSize)
@@ -292,9 +296,29 @@ func appendMemoryTable(entries []MemoryTableEntry, table Object) ([]MemoryTableE
 // appendHugeHalfTable appends to entries those of table, a table of a half of
 // a 2 MiB page, in ascending slot order.
 func appendHugeHalfTable(entries []MemoryTableEntry, table Object) ([]MemoryTableEntry, error) {
+	page, half, chunk, err := decodeHugeHalfTable(table)
+	if err != nil {
+		return nil, err
+	}
+	entries = slices.Grow(entries, PagesPerMemoryTable)
+	for slot := uint64(0); slot < PagesPerMemoryTable; slot++ {
+		identity := page
+		identity.LogicalSequence += half*PagesPerMemoryTable + slot
+		identity.VersionSequence += half*PagesPerMemoryTable + slot
+		entries = append(entries, MemoryTableEntry{
+			Slot: uint8(slot), Location: MemoryPageLocation{Chunk: chunk, Page: uint8(slot), Huge: true}, Identity: identity, Huge: true,
+		})
+	}
+	return entries, nil
+}
+
+// decodeHugeHalfTable returns what table, a table of a half of a 2 MiB page,
+// records: the identity of the page, the half, and the half's chunk.
+func decodeHugeHalfTable(table Object) (MemoryPageIdentity, uint64, ObjectID, error) {
 	data := table.Data
-	if len(data) != memoryTableHugeHalfSize || data[1] > 1 || len(table.Children) != 1 || table.Children[0].Slot != 0 || table.Children[0].Child.Kind != ObjectKindMemoryChunk {
-		return nil, fmt.Errorf("object %s is not a table of a half of a 2 MiB page", table.ID.key())
+	if table.ID.Kind != ObjectKindMemoryTable || len(data) != memoryTableHugeHalfSize || data[0] != memoryTableFormatHugeHalf || data[1] > 1 ||
+		len(table.Children) != 1 || table.Children[0].Slot != 0 || table.Children[0].Child.Kind != ObjectKindMemoryChunk {
+		return MemoryPageIdentity{}, 0, ObjectID{}, fmt.Errorf("object %s is not a table of a half of a 2 MiB page", table.ID.key())
 	}
 	half := uint64(data[1])
 	var page MemoryPageIdentity
@@ -305,19 +329,9 @@ func appendHugeHalfTable(entries []MemoryTableEntry, table Object) ([]MemoryTabl
 	page.References = binary.BigEndian.Uint64(data[50:58])
 	if !page.complete() || page.LogicalSequence%pagesPerHugePage != 0 || page.VersionSequence%pagesPerHugePage != 0 ||
 		page.LogicalSequence > math.MaxUint64-pagesPerHugePage || page.VersionSequence > math.MaxUint64-pagesPerHugePage {
-		return nil, fmt.Errorf("table %s has a 2 MiB page of identity %+v", table.ID.key(), page)
+		return MemoryPageIdentity{}, 0, ObjectID{}, fmt.Errorf("table %s has a 2 MiB page of identity %+v", table.ID.key(), page)
 	}
-	entries = slices.Grow(entries, PagesPerMemoryTable)
-	chunk := table.Children[0].Child
-	for slot := uint64(0); slot < PagesPerMemoryTable; slot++ {
-		identity := page
-		identity.LogicalSequence += half*PagesPerMemoryTable + slot
-		identity.VersionSequence += half*PagesPerMemoryTable + slot
-		entries = append(entries, MemoryTableEntry{
-			Slot: uint8(slot), Location: MemoryPageLocation{Chunk: chunk, Page: uint8(slot), Huge: true}, Identity: identity, Huge: true,
-		})
-	}
-	return entries, nil
+	return page, half, table.Children[0].Child, nil
 }
 
 // legacyMemoryPageRecordSize is the size of a Page object's record, from
@@ -566,6 +580,12 @@ func newMemoryInterned[T comparable]() memoryInterned[T] {
 // memoryIntern returns the index of value in t, which one more record names.
 // (A function: stateify takes no generic receiver.)
 func memoryIntern[T comparable](t *memoryInterned[T], value T) uint32 {
+	return memoryInternFor(t, value, 1)
+}
+
+// memoryInternFor returns the index of value in t, which records more records
+// name.
+func memoryInternFor[T comparable](t *memoryInterned[T], value T, records uint32) uint32 {
 	var zero T
 	if value == zero {
 		return 0
@@ -586,7 +606,7 @@ func memoryIntern[T comparable](t *memoryInterned[T], value T) uint32 {
 		}
 		t.last = index
 	}
-	t.uses[index]++
+	t.uses[index] += records
 	return index
 }
 
@@ -858,6 +878,40 @@ func (index *memoryPageIndex) holdInNewBlock(block *memoryPageBlock, pages []Mem
 	return true
 }
 
+// A half of a 2 MiB page is one block, as holdNewHugeHalf makes it.
+const _ = uint(memoryPageBlockPages-PagesPerMemoryTable) + uint(PagesPerMemoryTable-memoryPageBlockPages)
+
+// holdNewHugeHalf holds the pages of a half of a 2 MiB page, whose identity
+// is page, in chunk, as holdAll holds them, if their block has no records, as
+// when the graph first maps the half, and reports whether it did. The half's
+// pages are the block's, one in each slot: their records are made from the
+// page's identity, with the values they name interned once. Decoded into its
+// pages, held, and each interned, the tables of a 6 GiB branch of 2 MiB pages
+// took half of committing them.
+func (index *memoryPageIndex) holdNewHugeHalf(page *MemoryPageIdentity, half uint64, chunk ObjectID) bool {
+	first := page.LogicalSequence + half*PagesPerMemoryTable
+	key := memoryPageBlockKey{allocator: page.LogicalAllocator, block: first / memoryPageBlockPages}
+	block := index.blocks[key]
+	if block == nil {
+		block = &memoryPageBlock{}
+		index.blocks[key] = block
+	} else if len(block.records) != 0 {
+		return false
+	}
+	records := make([]memoryPageRecord, PagesPerMemoryTable)
+	allocator := memoryInternFor(&index.allocators, page.VersionAllocator, PagesPerMemoryTable)
+	interned := memoryInternFor(&index.chunks, chunk, PagesPerMemoryTable)
+	version := page.VersionSequence + half*PagesPerMemoryTable
+	for slot := range records {
+		records[slot] = memoryPageRecord{
+			slot: uint8(slot), page: uint8(slot), huge: true, allocator: allocator, chunk: interned,
+			holders: 1, versionSequence: version + uint64(slot), references: page.References,
+		}
+	}
+	block.records = records
+	return true
+}
+
 // release records that one fewer live table or page maps the page with
 // identity at location.
 func (index *memoryPageIndex) release(identity *MemoryPageIdentity, location MemoryPageLocation) {
@@ -1018,11 +1072,21 @@ func (s *Store) indexMemoryObjectLocked(object Object) {
 	if !memoryObjectIndexable(object) {
 		return
 	}
-	pages, err := s.memoryObjectPagesLocked(object)
-	if err != nil {
-		return
+	held := false
+	if object.ID.Kind == ObjectKindMemoryTable && len(object.Data) != 0 && object.Data[0] == memoryTableFormatHugeHalf {
+		page, half, chunk, err := decodeHugeHalfTable(object)
+		if err != nil {
+			return
+		}
+		held = s.memoryPages.holdNewHugeHalf(&page, half, chunk)
 	}
-	s.memoryPages.holdAll(pages)
+	if !held {
+		pages, err := s.memoryObjectPagesLocked(object)
+		if err != nil {
+			return
+		}
+		s.memoryPages.holdAll(pages)
+	}
 	if object.ID.Kind == ObjectKindMemoryTable {
 		key := s.memoryTableKey(object.Data, object.Children)
 		s.memoryTables[key] = append(s.memoryTables[key], object.ID)
