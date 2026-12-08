@@ -686,10 +686,18 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject, []*importedResource, []importedMapping, error) {
 	resourceIndexes := make(map[checkpoint.ResourceID]int)
 	var resources []*importedResource
-	for _, run := range manifest.Runs {
-		if _, ok := resourceIndexes[run.ResourceID]; !ok {
-			resourceIndexes[run.ResourceID] = len(resources)
-			resources = append(resources, &importedResource{id: run.ResourceID})
+	// The runs of a resource are adjacent, as are, but for pages mapped
+	// twice, those of an object: each is looked up once while they are, not
+	// once for each run, which took a third of the time a capture of
+	// scattered pages was planned in.
+	for position := range manifest.Runs {
+		id := manifest.Runs[position].ResourceID
+		if position > 0 && id == manifest.Runs[position-1].ResourceID {
+			continue
+		}
+		if _, ok := resourceIndexes[id]; !ok {
+			resourceIndexes[id] = len(resources)
+			resources = append(resources, &importedResource{id: id})
 		}
 	}
 	slices.SortFunc(resources, func(left, right *importedResource) int {
@@ -707,7 +715,10 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 	var capacities []int
 	runObjects := make([]int, len(manifest.Runs))
 	pages := 0
-	for position, run := range manifest.Runs {
+	resource, resourceID := -1, checkpoint.ResourceID{}
+	index := -1
+	for position := range manifest.Runs {
+		run := &manifest.Runs[position]
 		if run.References == 0 {
 			return nil, nil, nil, fmt.Errorf("memory chunk %s is mapped with zero references", run.Object)
 		}
@@ -720,18 +731,24 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 		if run.FirstPage.Allocator != run.Logical.Allocator || run.FirstPage.Sequence != run.Logical.Sequence*PagesPerChunk+uint64(run.FirstSlot) {
 			return nil, nil, nil, fmt.Errorf("memory chunk %s maps page %+v at slot %d of logical chunk %+v", run.Object, run.FirstPage, run.FirstSlot, run.Logical)
 		}
-		index, ok := objectIndexes[run.Object]
+		if resource < 0 || run.ResourceID != resourceID {
+			resource, resourceID = resourceIndexes[run.ResourceID], run.ResourceID
+		}
+		ok := index >= 0 && objects[index].id == run.Object
+		if !ok {
+			index, ok = objectIndexes[run.Object]
+		}
 		if !ok {
 			index = len(objects)
 			objectIndexes[run.Object] = index
-			objects = append(objects, &importedObject{id: run.Object, logical: run.Logical, resource: resourceIndexes[run.ResourceID], huge: run.Huge})
+			objects = append(objects, &importedObject{id: run.Object, logical: run.Logical, resource: resource, huge: run.Huge})
 			capacities = append(capacities, 0)
 		} else if objects[index].huge || run.Huge {
 			// A half of a 2 MiB page is its object's only run.
 			return nil, nil, nil, fmt.Errorf("capture object %s holds a half of a 2 MiB page and more", run.Object)
 		} else if objects[index].logical != run.Logical {
 			return nil, nil, nil, fmt.Errorf("memory chunk %s has logical coordinates %+v and %+v", run.Object, objects[index].logical, run.Logical)
-		} else if objects[index].resource != resourceIndexes[run.ResourceID] {
+		} else if objects[index].resource != resource {
 			return nil, nil, nil, fmt.Errorf("memory chunk %s spans resources", run.Object)
 		}
 		runObjects[position] = index
@@ -749,12 +766,42 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 	}
 
 	mappings := make([]importedMapping, 0, pages)
-	resource, resourceID := -1, checkpoint.ResourceID{}
-	for position, run := range manifest.Runs {
+	// sorted is whether mappings are in resource and page index order, as
+	// each run's are.
+	sorted := true
+	resource, resourceID = -1, checkpoint.ResourceID{}
+	for position := range manifest.Runs {
+		run := &manifest.Runs[position]
 		if resource < 0 || run.ResourceID != resourceID {
 			resource, resourceID = resourceIndexes[run.ResourceID], run.ResourceID
 		}
 		object := objects[runObjects[position]]
+		pageIndex := run.OldOffset / hostarch.PageSize
+		if last := len(mappings) - 1; last >= 0 && (mappings[last].resource > resource || mappings[last].resource == resource && mappings[last].index > pageIndex) {
+			sorted = false
+		}
+		// A run past the slots its object maps yet, as an object's runs are
+		// unless a page is mapped twice, appends its pages' slots to theirs.
+		// Inserted a page at a time, the pages of a 6 GiB branch took a
+		// third of the time its import was planned in.
+		if countBitsBelow(&object.mapped, run.FirstSlot) == len(object.slots) {
+			identity := ttcsnapshot.MemoryPageIdentity{
+				LogicalAllocator: [16]byte(run.Logical.Allocator),
+				LogicalSequence:  run.Logical.Sequence*PagesPerChunk + uint64(run.FirstSlot),
+				VersionAllocator: [16]byte(run.FirstVersion.Allocator),
+				VersionSequence:  run.FirstVersion.Sequence,
+				References:       run.References,
+			}
+			for delta := range run.Pages {
+				slotNumber := run.FirstSlot + uint8(delta)
+				setBit(&object.mapped, slotNumber)
+				object.slots = append(object.slots, importedSlot{identity: identity})
+				mappings = append(mappings, importedMapping{resource: resource, index: pageIndex + uint64(delta), object: object, slot: slotNumber})
+				identity.LogicalSequence++
+				identity.VersionSequence++
+			}
+			continue
+		}
 		for delta := uint16(0); delta < run.Pages; delta++ {
 			slotNumber := uint8(uint16(run.FirstSlot) + delta)
 			identity := ttcsnapshot.MemoryPageIdentity{
@@ -771,7 +818,7 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 			} else if object.slots[rank].identity != identity {
 				return nil, nil, nil, fmt.Errorf("chunk %s slot %d is mapped with conflicting identities %+v and %+v", run.Object, slotNumber, object.slots[rank].identity, identity)
 			}
-			mappings = append(mappings, importedMapping{resource: resource, index: run.OldOffset/hostarch.PageSize + uint64(delta), object: object, slot: slotNumber})
+			mappings = append(mappings, importedMapping{resource: resource, index: pageIndex + uint64(delta), object: object, slot: slotNumber})
 		}
 	}
 	slices.SortFunc(objects, func(left, right *importedObject) int { return bytes.Compare(left.id[:], right.id[:]) })
@@ -779,14 +826,13 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 	// A manifest's runs are in resource and offset order, as compaction
 	// leaves them; so are the places they map, and a page index mapped twice
 	// is mapped by adjacent ones.
-	compare := func(left, right importedMapping) int {
-		if c := cmp.Compare(left.resource, right.resource); c != 0 {
-			return c
-		}
-		return cmp.Compare(left.index, right.index)
-	}
-	if !slices.IsSortedFunc(mappings, compare) {
-		slices.SortFunc(mappings, compare)
+	if !sorted {
+		slices.SortFunc(mappings, func(left, right importedMapping) int {
+			if c := cmp.Compare(left.resource, right.resource); c != 0 {
+				return c
+			}
+			return cmp.Compare(left.index, right.index)
+		})
 	}
 	distinct := mappings[:0]
 	for _, mapping := range mappings {

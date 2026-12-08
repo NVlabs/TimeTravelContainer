@@ -6,10 +6,12 @@ package ttcchunk
 import (
 	"bytes"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
@@ -167,5 +169,88 @@ func BenchmarkImportZeroImage(b *testing.B) {
 		data.Close()
 		graph.Close()
 		b.StartTimer()
+	}
+}
+
+// The runs of two objects of a logical chunk, its pages in two versions, plan
+// each object's pages, whether an object's runs are adjacent or not.
+func TestCaptureImportPlansTheObjectsOfALogicalChunk(t *testing.T) {
+	logical := pgalloc.LogicalChunkID{Allocator: testAllocator(11), Sequence: 9}
+	first, second := graphCaptureObjectID(1), graphCaptureObjectID(2)
+	run := func(object ID, index uint64, slot uint8, version uint64) ManifestRun {
+		return ManifestRun{
+			OldOffset:    index * hostarch.PageSize,
+			References:   1,
+			FirstPage:    pgalloc.LogicalPageID{Allocator: logical.Allocator, Sequence: logical.Sequence*PagesPerChunk + uint64(slot)},
+			FirstVersion: pgalloc.PageVersionID{Allocator: testAllocator(22), Sequence: version},
+			Logical:      logical,
+			FirstSlot:    slot,
+			Pages:        1,
+			Object:       object,
+			ObjectPage:   slot,
+		}
+	}
+	manifest := Manifest{Runs: []ManifestRun{run(first, 0, 0, 100), run(second, 1, 0, 200), run(first, 2, 1, 101), run(second, 3, 2, 202)}}
+	objects, _, mappings, err := planCaptureImport(manifest, "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 2 || objects[0].id != first || objects[1].id != second {
+		t.Fatalf("planned %d objects, want the two", len(objects))
+	}
+	want := map[ID]map[uint8]uint64{first: {0: 100, 1: 101}, second: {0: 200, 2: 202}}
+	for _, object := range objects {
+		got := make(map[uint8]uint64)
+		for index := range object.slots {
+			got[object.slots[index].number()] = object.slots[index].identity.VersionSequence
+		}
+		if !reflect.DeepEqual(got, want[object.id]) {
+			t.Errorf("object %s has versions %v by slot, want %v", object.id, got, want[object.id])
+		}
+	}
+	for index, mapping := range mappings {
+		if run := &manifest.Runs[index]; mapping.index != uint64(index) || mapping.object.id != run.Object || mapping.slot != run.FirstSlot {
+			t.Errorf("page index %d maps slot %d of object %s, want slot %d of %s", mapping.index, mapping.slot, mapping.object.id, run.FirstSlot, run.Object)
+		}
+	}
+}
+
+// BenchmarkPlanCaptureImport plans the import of a capture of 1 GiB, as a
+// daemon plans each it imports: of 2 MiB pages, and of base pages no two of
+// which are a run, every other page of each logical chunk.
+func BenchmarkPlanCaptureImport(b *testing.B) {
+	const hugePages = 512
+	var huge, scattered Manifest
+	for i := range hugePages {
+		page := pgalloc.LogicalPageID{Allocator: testAllocator(7), Sequence: uint64(i) * 2 * PagesPerChunk}
+		version := pgalloc.PageVersionID{Allocator: testAllocator(8), Sequence: uint64(i) * 2 * PagesPerChunk}
+		huge.Runs = append(huge.Runs, hugeManifestRuns(uint64(i)*hostarch.HugePageSize, page, version, graphCaptureObjectID(uint64(2*i+1)), graphCaptureObjectID(uint64(2*i+2)))...)
+	}
+	resource := checkpoint.ResourceID{Path: "/memory"}
+	for i := range hugePages * hostarch.HugePageSize / hostarch.PageSize {
+		logical := pgalloc.LogicalChunkID{Allocator: testAllocator(7), Sequence: uint64(i / (PagesPerChunk / 2))}
+		slot := uint8(2 * (i % (PagesPerChunk / 2)))
+		scattered.Runs = append(scattered.Runs, ManifestRun{
+			ResourceID: resource, OldOffset: 2 * uint64(i) * hostarch.PageSize, References: 1,
+			FirstPage:    pgalloc.LogicalPageID{Allocator: logical.Allocator, Sequence: logical.Sequence*PagesPerChunk + uint64(slot)},
+			FirstVersion: pgalloc.PageVersionID{Allocator: testAllocator(8), Sequence: uint64(i + 1)},
+			Logical:      logical, FirstSlot: slot, Pages: 1, Object: graphCaptureObjectID(logical.Sequence + 1), ObjectPage: slot,
+		})
+	}
+	for _, benchmark := range []struct {
+		name     string
+		manifest Manifest
+	}{
+		{"2 MiB pages", huge},
+		{"scattered base pages", scattered},
+	} {
+		b.Run(benchmark.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, err := planCaptureImport(benchmark.manifest, "bench"); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
