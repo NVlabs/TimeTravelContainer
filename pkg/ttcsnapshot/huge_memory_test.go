@@ -5,6 +5,7 @@ package ttcsnapshot
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"slices"
 	"testing"
@@ -841,5 +842,51 @@ func TestVisitMemoryPageRunsGivesAHalfAtOnce(t *testing.T) {
 		return stop
 	}); err != stop || visits != 1 {
 		t.Errorf("a visit that failed returned %v after %d visits", err, visits)
+	}
+}
+
+// Pages whose last has the greatest logical or version sequence are held as
+// a run as they are one at a time; a run past it is refused.
+func TestHoldMemoryPageRunsToTheLastSequence(t *testing.T) {
+	for _, logical := range []bool{true, false} {
+		store := openTestStore(t)
+		origin, err := store.AllocateWorking()
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks, err := store.ReserveObjects(origin, []ObjectKind{ObjectKindMemoryChunk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 1000, VersionAllocator: [16]byte{2}, VersionSequence: 2000, References: 1}
+		if logical {
+			last.LogicalSequence = math.MaxUint64
+		} else {
+			last.VersionSequence = math.MaxUint64
+		}
+		before := last
+		before.LogicalSequence--
+		before.VersionSequence--
+		if err := store.CommitMemoryTables(origin, []NewMemoryTable{{Root: "memory/a", Index: 0, Entries: []MemoryTableEntry{
+			{Slot: 2, Location: MemoryPageLocation{Chunk: chunks[0], Page: 2}, Identity: before},
+			{Slot: 3, Location: MemoryPageLocation{Chunk: chunks[0], Page: 3}, Identity: last},
+		}}}, chunks); err != nil {
+			t.Fatal(err)
+		}
+		want := []MemoryPageLocation{{Chunk: chunks[0], Page: 2}, {Chunk: chunks[0], Page: 3}}
+		locations, pins, err := store.HoldMemoryPagesReusing("pins/pages", []MemoryPageIdentity{before, last}, MemoryReuse{})
+		if err != nil || !reflect.DeepEqual(locations, want) || len(pins) != 1 {
+			t.Fatalf("logical %t: held one at a time at %+v, pins %v (%v), want %+v", logical, locations, pins, err, want)
+		}
+		got := make([]MemoryPageLocation, 2)
+		pins, err = store.HoldMemoryPageRunsReusing("pins/runs", []MemoryPageRun{{First: before, Pages: 2}}, MemoryReuse{}, func(run, page int, location MemoryPageLocation) {
+			got[page] = location
+		})
+		if err != nil || !reflect.DeepEqual(got, want) || len(pins) != 1 {
+			t.Fatalf("logical %t: held as a run at %+v, pins %v (%v), want %+v", logical, got, pins, err, want)
+		}
+		if _, err := store.HoldMemoryPageRunsReusing("pins/past", []MemoryPageRun{{First: last, Pages: 2}}, MemoryReuse{}, func(int, int, MemoryPageLocation) {}); err == nil {
+			t.Fatalf("logical %t: a run past the greatest sequence was held", logical)
+		}
 	}
 }

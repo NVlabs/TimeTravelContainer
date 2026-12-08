@@ -1450,8 +1450,9 @@ func (s *Store) HoldMemoryPageRunsReusing(pinPrefix string, runs []MemoryPageRun
 	}
 	for index := range runs {
 		run := &runs[index]
-		if run.Pages < 0 || !run.First.complete() ||
-			uint64(run.Pages) > math.MaxUint64-run.First.LogicalSequence || uint64(run.Pages) > math.MaxUint64-run.First.VersionSequence {
+		// A run's last page may have the greatest sequence, as any page may.
+		if run.Pages < 0 || !run.First.complete() || run.Pages > 0 &&
+			(uint64(run.Pages-1) > math.MaxUint64-run.First.LogicalSequence || uint64(run.Pages-1) > math.MaxUint64-run.First.VersionSequence) {
 			return nil, fmt.Errorf("memory page run %d of %d pages from %+v", index, run.Pages, run.First)
 		}
 	}
