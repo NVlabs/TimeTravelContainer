@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package semaphore implements System V semaphores.
 package semaphore
 
@@ -19,6 +22,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bitmap"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -59,6 +63,25 @@ type Registry struct {
 	//
 	// +checklocks:mu
 	indexes map[int32]ipc.ID
+
+	// index is, once built, what indexes and reg say, for lookups that
+	// would otherwise go through every set: semget(2) went through all of
+	// them twice, to count their semaphores and to find a free index, and
+	// making n sets took time in n squared. A restored or cloned Registry,
+	// which saves none, builds it at its first use.
+	//
+	// +checklocks:mu
+	index *setIndex `state:"nosave"`
+}
+
+// setIndex is what a Registry's indexes and sets say, for its lookups.
+type setIndex struct {
+	// byID is the sets' indexes, by ID.
+	byID map[ipc.ID]int32
+	// used is the indexes in use.
+	used bitmap.Bitmap
+	// sems is the number of semaphores of all sets.
+	sems int
 }
 
 // Set represents a set of semaphores that can be operated atomically.
@@ -173,7 +196,7 @@ func (r *Registry) FindOrCreate(ctx context.Context, key ipc.Key, nsems int32, m
 	if r.reg.ObjectCount() >= setsMax {
 		return nil, linuxerr.ENOSPC
 	}
-	if r.totalSems() > int(semsTotalMax-nsems) {
+	if r.indexLocked().sems > int(semsTotalMax-nsems) {
 		return nil, linuxerr.ENOSPC
 	}
 
@@ -208,7 +231,7 @@ func (r *Registry) SemInfo() *linux.SemInfo {
 
 	info := r.IPCInfo()
 	info.SemUsz = uint32(r.reg.ObjectCount())
-	info.SemAem = uint32(r.totalSems())
+	info.SemAem = uint32(r.indexLocked().sems)
 
 	return info
 }
@@ -223,13 +246,7 @@ func (r *Registry) HighestIndex() int32 {
 
 	// By default, highest used index is 0 even though
 	// there is no semaphore set.
-	var highestIndex int32
-	for index := range r.indexes {
-		if index > highestIndex {
-			highestIndex = index
-		}
-	}
-	return highestIndex
+	return int32(r.indexLocked().used.Maximum())
 }
 
 // Remove removes set with give 'id' from the registry and marks the set as
@@ -240,14 +257,21 @@ func (r *Registry) Remove(id ipc.ID, creds *auth.Credentials) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	index, found := r.findIndexByID(id)
+	x := r.indexLocked()
+	index, found := x.byID[id]
 	if !found {
 		return linuxerr.EINVAL
 	}
+	set := r.reg.FindByID(id)
 	if err := r.reg.Remove(id, creds); err != nil {
 		return err
 	}
 	delete(r.indexes, index)
+	delete(x.byID, id)
+	x.used.Remove(uint32(index))
+	if set != nil {
+		x.sems -= set.(*Set).Size()
+	}
 
 	return nil
 }
@@ -264,17 +288,19 @@ func (r *Registry) newSetLocked(ctx context.Context, key ipc.Key, creator *auth.
 		sems:       make([]sem, nsems),
 	}
 
-	err := r.reg.Register(set)
-	if err != nil {
-		return nil, err
-	}
-
-	index, found := r.findFirstAvailableIndex()
-	if !found {
+	x := r.indexLocked()
+	index, err := x.used.FirstZero(0)
+	if err != nil || index >= setsMax {
 		// See linux, ipc/sem.c:newary().
 		return nil, linuxerr.ENOSPC
 	}
-	r.indexes[index] = set.obj.ID
+	if err := r.reg.Register(set); err != nil {
+		return nil, err
+	}
+	r.indexes[int32(index)] = set.obj.ID
+	x.byID[set.obj.ID] = int32(index)
+	x.used.Add(index)
+	x.sems += int(nsems)
 
 	return set, nil
 }
@@ -306,35 +332,26 @@ func (r *Registry) FindByIndex(index int32) *Set {
 	return r.reg.FindByID(id).(*Set)
 }
 
+// indexLocked returns r.index, which it builds if r has none.
+//
 // +checklocks:r.mu
-func (r *Registry) findIndexByID(id ipc.ID) (int32, bool) {
-	for k, v := range r.indexes {
-		if v == id {
-			return k, true
-		}
+func (r *Registry) indexLocked() *setIndex {
+	if r.index != nil {
+		return r.index
 	}
-	return 0, false
-}
-
-// +checklocks:r.mu
-func (r *Registry) findFirstAvailableIndex() (int32, bool) {
-	for index := int32(0); index < setsMax; index++ {
-		if _, present := r.indexes[index]; !present {
-			return index, true
-		}
+	x := &setIndex{
+		byID: make(map[ipc.ID]int32, len(r.indexes)),
+		used: bitmap.New(setsMax),
 	}
-	return 0, false
-}
-
-// +checklocks:r.mu
-func (r *Registry) totalSems() int {
-	totalSems := 0
-	r.reg.ForAllObjects(
-		func(o ipc.Mechanism) {
-			totalSems += o.(*Set).Size()
-		},
-	)
-	return totalSems
+	for index, id := range r.indexes {
+		x.byID[id] = index
+		x.used.Add(uint32(index))
+	}
+	r.reg.ForAllObjects(func(o ipc.Mechanism) {
+		x.sems += o.(*Set).Size()
+	})
+	r.index = x
+	return x
 }
 
 // ID returns semaphore's ID.

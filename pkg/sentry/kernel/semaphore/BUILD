@@ -28,6 +28,7 @@ go_library(
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/bitmap",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/kernel/auth",
