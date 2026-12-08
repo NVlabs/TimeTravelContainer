@@ -939,6 +939,44 @@ func (index *memoryPageIndex) release(identity *MemoryPageIdentity, location Mem
 	index.releaseAll([]MemoryTableEntry{{Identity: *identity, Location: location}})
 }
 
+// holdsHugeHalf reports whether the graph holds each base page of the half of a
+// 2 MiB page whose first page is first in chunk, at its slot, as a table of
+// the half does. cache is as holdingsVia takes it.
+func (index *memoryPageIndex) holdsHugeHalf(cache *memoryPageBlockCache, first *MemoryPageIdentity, chunk ObjectID) bool {
+	key := memoryPageBlockKey{allocator: first.LogicalAllocator, block: first.LogicalSequence / memoryPageBlockPages}
+	if !cache.found || cache.key != key {
+		cache.key, cache.block, cache.found = key, index.blocks[key], true
+	}
+	block := cache.block
+	if block == nil || len(block.records) < PagesPerMemoryTable || first.LogicalSequence%memoryPageBlockPages != 0 {
+		return false
+	}
+	interned, ok := index.chunks.indexes[chunk]
+	if !ok {
+		return false
+	}
+	allocator, ok := index.allocators.indexes[first.VersionAllocator]
+	if !ok {
+		return false
+	}
+	// The records are in slot order: next is the slot none of whose records
+	// is the page's in chunk yet.
+	next := 0
+	for i := range block.records {
+		record := &block.records[i]
+		if slot := int(record.slot); slot < next {
+			continue
+		} else if slot > next {
+			return false
+		}
+		if record.page == record.slot && record.huge && record.chunk == interned && record.allocator == allocator &&
+			record.versionSequence == first.VersionSequence+uint64(next) && record.references == first.References {
+			next++
+		}
+	}
+	return next == PagesPerMemoryTable
+}
+
 // releaseHugeHalf releases the pages of half of the 2 MiB page with identity
 // page, whose bytes chunk holds, as releaseAll would those of its table, if
 // they are all its block holds, each held once, as when no other table maps
@@ -1402,12 +1440,28 @@ func (s *Store) HoldMemoryPageRunsReusing(pinPrefix string, runs []MemoryPageRun
 		identity := run.First
 		for page := 0; page < run.Pages; page++ {
 			location, ok := s.memoryPageLocationLocked(identity, run.Huge, allowed, origins, &blocks)
-			if ok {
-				found(index, page, location)
-				if location.Chunk != chunk {
-					chunk = location.Chunk
-					chunks[chunk] = struct{}{}
+			if ok && location.Chunk != chunk {
+				chunk = location.Chunk
+				chunks[chunk] = struct{}{}
+			}
+			if ok && run.Huge && location.Page == 0 && run.Pages-page >= PagesPerMemoryTable &&
+				s.memoryPages.holdsHugeHalf(&blocks, &identity, location.Chunk) {
+				// The graph holds a half of a 2 MiB page only whole, by a
+				// table of the half, so the least chunk that holds its
+				// first page is the least that holds each, at its slot:
+				// checked in one pass over the block (holdsHugeHalf).
+				// Looked up one at a time, holding 1.5 GiB of 2 MiB
+				// pages the graph holds took 23 ms, this way 9
+				// (BenchmarkHoldHugeMemoryPageRuns).
+				for k := range PagesPerMemoryTable {
+					location.Page = uint8(k)
+					found(index, page+k, location)
 				}
+				page += PagesPerMemoryTable - 1
+				identity.LogicalSequence += PagesPerMemoryTable - 1
+				identity.VersionSequence += PagesPerMemoryTable - 1
+			} else if ok {
+				found(index, page, location)
 			} else if run.Huge && identity.LogicalSequence%PagesPerMemoryTable == 0 {
 				// The base pages that a half of a 2 MiB page holds continue
 				// the identity of its first: the graph holds none of those

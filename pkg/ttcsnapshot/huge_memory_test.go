@@ -5,6 +5,7 @@ package ttcsnapshot
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -642,6 +643,118 @@ func TestHoldMemoryPageRunsAsPages(t *testing.T) {
 	} {
 		if _, err := store.HoldMemoryPageRunsReusing("pins/bad", []MemoryPageRun{run}, MemoryReuse{}, func(int, int, MemoryPageLocation) {}); err == nil {
 			t.Errorf("a run that %s was held", what)
+		}
+	}
+}
+
+// A half of a 2 MiB page held by a run is found whole where its pages are
+// found one at a time: in the least chunk that holds it whole, of those an
+// origin reuse allows, and not in a chunk that holds its pages as base pages;
+// and so are its pages held as base pages, and by a run of a few of them.
+func TestHoldFindsAHalfWholeAsItsPages(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	origins := make([]SnapshotID, 2)
+	var chunks []ObjectID
+	for i := range origins {
+		if origins[i], err = store.AllocateWorking(); err != nil {
+			t.Fatal(err)
+		}
+		reserved, err := store.ReserveObjects(origins[i], []ObjectKind{ObjectKindMemoryChunk, ObjectKindMemoryChunk, ObjectKindMemoryChunk})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, reserved...)
+	}
+	page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 3 * pagesPerHugePage, VersionAllocator: [16]byte{2}, VersionSequence: 5 * pagesPerHugePage, References: 1}
+	// Chunks 0 to 2 are of the first origin, 3 to 5 of the second. The
+	// lower half is whole in chunks 1 and 4, and its pages are base pages
+	// in chunk 0; the upper is whole in chunk 2, and its pages base pages
+	// in chunk 3, but one, in chunk 5.
+	basePages := func(half uint64, chunk ObjectID) []MemoryTableEntry {
+		entries := hugeHalfEntries(page, half, chunk)
+		for slot := range entries {
+			entries[slot].Huge, entries[slot].Location.Huge = false, false
+		}
+		return entries
+	}
+	upper := basePages(1, chunks[3])
+	stray := upper[7]
+	stray.Location.Chunk = chunks[5]
+	upper = slices.Delete(upper, 7, 8)
+	for _, commit := range []struct {
+		origin SnapshotID
+		tables []NewMemoryTable
+		chunks []ObjectID
+	}{
+		{origins[0], []NewMemoryTable{
+			{Root: "memory/a", Index: 0, Half: hugeHalfFirst(page, 0, chunks[1])},
+			{Root: "memory/a", Index: PagesPerMemoryTable, Half: hugeHalfFirst(page, 1, chunks[2])},
+			{Root: "memory/b", Index: 0, Entries: basePages(0, chunks[0])},
+		}, chunks[:3]},
+		{origins[1], []NewMemoryTable{
+			{Root: "memory/c", Index: 0, Half: hugeHalfFirst(page, 0, chunks[4])},
+			{Root: "memory/d", Index: 0, Entries: upper},
+			{Root: "memory/e", Index: 0, Entries: []MemoryTableEntry{stray}},
+		}, chunks[3:]},
+	} {
+		if err := store.CommitMemoryTables(commit.origin, commit.tables, commit.chunks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs := []MemoryPageRun{{First: page, Pages: pagesPerHugePage, Huge: true}, {First: page, Pages: pagesPerHugePage}, {First: page, Pages: 5, Huge: true}}
+	starts := []int{0, pagesPerHugePage, 2 * pagesPerHugePage}
+	// The same pages, one at a time: none continues the one before.
+	var identities []MemoryPageIdentity
+	var huge []bool
+	var at []int
+	for run := range runs {
+		for k := 0; k < min(runs[run].Pages, PagesPerMemoryTable); k++ {
+			for half := 0; half*PagesPerMemoryTable+k < runs[run].Pages; half++ {
+				identity := page
+				identity.LogicalSequence += uint64(half*PagesPerMemoryTable + k)
+				identity.VersionSequence += uint64(half*PagesPerMemoryTable + k)
+				identities = append(identities, identity)
+				huge = append(huge, runs[run].Huge)
+				at = append(at, starts[run]+half*PagesPerMemoryTable+k)
+			}
+		}
+	}
+	for _, reuse := range []MemoryReuse{{}, {Origins: []SnapshotID{origins[1]}, States: []SnapshotState{SnapshotSealedLocal}}} {
+		got := make([]MemoryPageLocation, len(identities))
+		pins, err := store.HoldMemoryPageRunsReusing("pins/runs", runs, reuse, func(run, page int, location MemoryPageLocation) {
+			got[starts[run]+page] = location
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DeletePins(pins); err != nil {
+			t.Fatal(err)
+		}
+		locations, pins, err := store.HoldMemoryPagesOfReusing("pins/pages", identities, huge, reuse)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DeletePins(pins); err != nil {
+			t.Fatal(err)
+		}
+		want := make([]MemoryPageLocation, len(got))
+		for i, location := range locations {
+			want[at[i]] = location
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("with reuse %+v, held by runs, the pages are at\n%+v\nwant\n%+v", reuse, got, want)
+		}
+		// The lower half whole, from the least chunk reuse allows.
+		wantChunk := chunks[1]
+		if len(reuse.Origins) != 0 {
+			wantChunk = chunks[4]
+		}
+		if got[0] != (MemoryPageLocation{Chunk: wantChunk, Huge: true}) || got[PagesPerMemoryTable-1] != (MemoryPageLocation{Chunk: wantChunk, Page: PagesPerMemoryTable - 1, Huge: true}) {
+			t.Fatalf("with reuse %+v, the lower half is held at %+v to %+v", reuse, got[0], got[PagesPerMemoryTable-1])
 		}
 	}
 }

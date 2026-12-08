@@ -306,39 +306,50 @@ func BenchmarkCommitMemoryImage(b *testing.B) {
 	}
 }
 
+// benchmarkHugeMemoryImage returns a store whose tree "image/memory" maps the
+// halves of 2 MiB pages, each in a chunk of its own, and the first page of the
+// first.
+func benchmarkHugeMemoryImage(b *testing.B, halves int) (*Store, MemoryPageIdentity) {
+	b.Helper()
+	store, err := Open(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		b.Fatal(err)
+	}
+	kinds := make([]ObjectKind, halves)
+	for i := range kinds {
+		kinds[i] = ObjectKindMemoryChunk
+	}
+	chunks, err := store.ReserveObjects(origin, kinds)
+	if err != nil {
+		b.Fatal(err)
+	}
+	first := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, VersionAllocator: [16]byte{2}, References: 1}
+	tables := make([]NewMemoryTable, halves)
+	for table := range tables {
+		page := first
+		page.LogicalSequence += uint64(table/2) * pagesPerHugePage
+		page.VersionSequence += uint64(table/2) * pagesPerHugePage
+		tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Half: hugeHalfFirst(page, uint64(table%2), chunks[table])}
+	}
+	for begin := 0; begin < len(tables); begin += 1024 {
+		end := min(begin+1024, len(tables))
+		if err := store.CommitMemoryTables(origin, tables[begin:end], chunks[begin:end]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return store, first
+}
+
 // BenchmarkReleaseHugeMemoryImage releases and collects the image of a 6 GiB
 // branch of 2 MiB pages, as a dehydration releases the image it supersedes.
 func BenchmarkReleaseHugeMemoryImage(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		b.StopTimer()
-		store, err := Open(b.TempDir())
-		if err != nil {
-			b.Fatal(err)
-		}
-		origin, err := store.AllocateWorking()
-		if err != nil {
-			b.Fatal(err)
-		}
-		kinds := make([]ObjectKind, 6144)
-		for i := range kinds {
-			kinds[i] = ObjectKindMemoryChunk
-		}
-		chunks, err := store.ReserveObjects(origin, kinds)
-		if err != nil {
-			b.Fatal(err)
-		}
-		tables := make([]NewMemoryTable, len(kinds))
-		for table := range tables {
-			sequence := uint64(table/2) * pagesPerHugePage
-			page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}
-			tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Half: hugeHalfFirst(page, uint64(table%2), chunks[table])}
-		}
-		for begin := 0; begin < len(tables); begin += 1024 {
-			end := min(begin+1024, len(tables))
-			if err := store.CommitMemoryTables(origin, tables[begin:end], chunks[begin:end]); err != nil {
-				b.Fatal(err)
-			}
-		}
+		store, _ := benchmarkHugeMemoryImage(b, 6144)
 		b.StartTimer()
 		if err := store.ReleaseRoots([]string{"image/memory"}); err != nil {
 			b.Fatal(err)
@@ -354,6 +365,38 @@ func BenchmarkReleaseHugeMemoryImage(b *testing.B) {
 		}
 		b.StopTimer()
 		store.Close()
+		b.StartTimer()
+	}
+}
+
+// BenchmarkHoldHugeMemoryPageRuns holds by runs the pages of 1.5 GiB of 2 MiB
+// pages the graph holds, a run for each half, as the import of a capture of a
+// branch that has not changed since its last does.
+func BenchmarkHoldHugeMemoryPageRuns(b *testing.B) {
+	const halves = 1536
+	store, first := benchmarkHugeMemoryImage(b, halves)
+	defer store.Close()
+	runs := make([]MemoryPageRun, halves)
+	for index := range runs {
+		runs[index] = MemoryPageRun{First: first, Pages: PagesPerMemoryTable, Huge: true}
+		runs[index].First.LogicalSequence += uint64(index * PagesPerMemoryTable)
+		runs[index].First.VersionSequence += uint64(index * PagesPerMemoryTable)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		found := 0
+		pins, err := store.HoldMemoryPageRunsReusing("held", runs, MemoryReuse{}, func(int, int, MemoryPageLocation) { found++ })
+		if err != nil {
+			b.Fatal(err)
+		}
+		if found != halves*PagesPerMemoryTable {
+			b.Fatalf("the graph holds %d of the pages, want %d", found, halves*PagesPerMemoryTable)
+		}
+		b.StopTimer()
+		if err := store.DeletePins(pins); err != nil {
+			b.Fatal(err)
+		}
 		b.StartTimer()
 	}
 }
