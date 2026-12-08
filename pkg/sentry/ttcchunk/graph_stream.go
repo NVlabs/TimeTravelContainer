@@ -48,13 +48,7 @@ func WriteGraphCapture(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindings [
 	if err := writeGraphCaptureHeader(w, graphCaptureMagic, manifest, len(groups)); err != nil {
 		return err
 	}
-	var buffer []byte
-	for index := range groups {
-		if err := writeGraphCaptureGroup(w, snapshot, bindings, &groups[index], nil, &buffer); err != nil {
-			return err
-		}
-	}
-	return nil
+	return writeGraphCaptureObjects(w, snapshot, bindings, groups, nil)
 }
 
 // WriteFilteredGraphCapture writes a capture as WriteGraphCapture does, except
@@ -78,31 +72,103 @@ func WriteFilteredGraphCapture(stream io.ReadWriter, snapshot *pgalloc.RemoteSna
 	if _, err := io.ReadFull(stream, answer); err != nil {
 		return fmt.Errorf("reading which memory pages the daemon lacks: %w", err)
 	}
-	var buffer []byte
 	for index := range groups {
 		group := &groups[index]
-		var need [slotBitmapBytes]byte
-		copy(need[:], answer[index*slotBitmapBytes:])
-		if need == ([slotBitmapBytes]byte{}) {
-			continue
-		}
+		need := (*[slotBitmapBytes]byte)(answer[index*slotBitmapBytes:])
 		for slot := 0; slot < PagesPerChunk; slot++ {
-			if hasBit(&need, uint8(slot)) && !hasBit(&group.used, uint8(slot)) {
+			if hasBit(need, uint8(slot)) && !hasBit(&group.used, uint8(slot)) {
 				return fmt.Errorf("the daemon asked for slot %d of memory object %s, which the capture does not hold", slot, group.id)
 			}
 		}
-		if err := writeGraphCaptureGroup(stream, snapshot, bindings, group, &need, &buffer); err != nil {
+	}
+	return writeGraphCaptureObjects(stream, snapshot, bindings, groups, answer)
+}
+
+// captureReadAhead is how many objects of a capture may be read out of its
+// MemoryFiles ahead of the one being written, into a stream that the daemon
+// has hold several. Each read and then written, while the daemon waited for
+// it, a 6 GiB branch's dehydration took 0.7 s longer.
+const captureReadAhead = 2
+
+// writeGraphCaptureObjects writes the objects of groups, with the pages of
+// the capture's bindings, or, if answer is set, with only the slots of each
+// that answer says the daemon lacks, and not at all if it lacks none. Each
+// object is read while the ones before are written.
+func writeGraphCaptureObjects(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, groups []graphCaptureGroup, answer []byte) error {
+	type readObject struct {
+		object capturedObject
+		buffer *[]byte
+		err    error
+	}
+	// One buffer more than objects may be read ahead, for the one written.
+	free := make(chan *[]byte, captureReadAhead+1)
+	for range captureReadAhead + 1 {
+		free <- new([]byte)
+	}
+	objects := make(chan readObject, captureReadAhead)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer close(objects)
+		for index := range groups {
+			var need *[slotBitmapBytes]byte
+			if answer != nil {
+				need = (*[slotBitmapBytes]byte)(answer[index*slotBitmapBytes:])
+				if *need == ([slotBitmapBytes]byte{}) {
+					continue
+				}
+			}
+			var buffer *[]byte
+			select {
+			case buffer = <-free:
+			case <-stop:
+				return
+			}
+			object, err := readGraphCaptureGroup(snapshot, bindings, &groups[index], need, buffer)
+			select {
+			case objects <- readObject{object: object, buffer: buffer, err: err}:
+			case <-stop:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	// Nothing reads the capture once this returns: its snapshot may close.
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	for read := range objects {
+		if read.err != nil {
+			return read.err
+		}
+		if err := read.object.writeTo(w); err != nil {
 			return err
 		}
+		free <- read.buffer
 	}
 	return nil
 }
 
 var zeroGraphCapturePage [hostarch.PageSize]byte
 
-// writeGraphCaptureGroup reads the pages of group, of the capture's bindings,
-// or only those in need if it is set, and writes them as one object.
-func writeGraphCaptureGroup(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte, buffer *[]byte) error {
+// capturedObject is an object of a capture, its pages read into data.
+type capturedObject struct {
+	// prefix is the object's identity, its length and its chunk's header.
+	prefix []byte
+	data   []byte
+	// pages are the chunk's pages, those that are not zero in data, in
+	// order.
+	pages []Page
+}
+
+// readGraphCaptureGroup reads the pages of group, of the capture's bindings,
+// or only those in need if it is set, into buffer, grown as needed, and
+// returns the object they are written as.
+func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte, buffer *[]byte) (capturedObject, error) {
 	indexes := group.bindings
 	if need != nil {
 		indexes = make([]int32, 0, countBits(need))
@@ -129,7 +195,7 @@ func writeGraphCaptureGroup(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindi
 			if err == nil {
 				err = io.ErrUnexpectedEOF
 			}
-			return fmt.Errorf("reading captured pages at stream offset %#x: %w", first.StreamOffset, err)
+			return capturedObject{}, fmt.Errorf("reading captured pages at stream offset %#x: %w", first.StreamOffset, err)
 		}
 		begin = end
 	}
@@ -149,32 +215,36 @@ func writeGraphCaptureGroup(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindi
 	}
 	header, _, err := encodeHeader(chunk, 0)
 	if err != nil {
-		return err
+		return capturedObject{}, err
 	}
 	length := len(header) + payloadPages*hostarch.PageSize
 	if length > maxGraphCaptureObjectBytes {
-		return fmt.Errorf("graph memory object %s has invalid size %d", group.id, length)
+		return capturedObject{}, fmt.Errorf("graph memory object %s has invalid size %d", group.id, length)
 	}
-	// The object is its identity, its length and its chunk's encoding: the
-	// chunk's header, then the data of its pages that are not zero, in slot
-	// order, as they are in data, written from there a run at a time.
 	prefix := make([]byte, 0, len(group.id)+8+len(header))
 	prefix = append(prefix, group.id[:]...)
 	prefix = binary.LittleEndian.AppendUint64(prefix, uint64(length))
 	prefix = append(prefix, header...)
-	if err := writeGraphCaptureBytes(w, prefix); err != nil {
+	return capturedObject{prefix: prefix, data: data, pages: chunk.Pages}, nil
+}
+
+// writeTo writes object to w: its prefix, then the data of its pages that
+// are not zero, in slot order, as they are in data, written from there a run
+// at a time.
+func (object *capturedObject) writeTo(w io.Writer) error {
+	if err := writeGraphCaptureBytes(w, object.prefix); err != nil {
 		return err
 	}
-	for begin := 0; begin < len(chunk.Pages); {
-		if chunk.Pages[begin].Zero {
+	for begin := 0; begin < len(object.pages); {
+		if object.pages[begin].Zero {
 			begin++
 			continue
 		}
 		end := begin + 1
-		for end < len(chunk.Pages) && !chunk.Pages[end].Zero {
+		for end < len(object.pages) && !object.pages[end].Zero {
 			end++
 		}
-		if err := writeGraphCaptureBytes(w, data[begin*hostarch.PageSize:end*hostarch.PageSize]); err != nil {
+		if err := writeGraphCaptureBytes(w, object.data[begin*hostarch.PageSize:end*hostarch.PageSize]); err != nil {
 			return err
 		}
 		begin = end

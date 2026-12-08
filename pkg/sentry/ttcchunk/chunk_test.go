@@ -259,8 +259,6 @@ func filteredSentry(conn net.Conn, chunk Chunk, object ID) <-chan [slotBitmapByt
 	return answered
 }
 
-// A filtered capture sends only the pages the graph lacks: all of them the
-// first time, and only the rewritten one when a later capture shares the rest.
 // A capture writes each object as the chunk's encoding, the pages read from
 // the snapshot: those that are not zero follow the chunk's header, in slot
 // order, as Encode makes it.
@@ -350,6 +348,8 @@ func TestGraphCaptureWritesTheChunkEncoding(t *testing.T) {
 	}
 }
 
+// A filtered capture sends only the pages the graph lacks: all of them the
+// first time, and only the rewritten one when a later capture shares the rest.
 func TestFilteredGraphCaptureSendsOnlyWhatTheGraphLacks(t *testing.T) {
 	first := testChunk()
 	second := testChunk()
@@ -1621,5 +1621,267 @@ func TestGraphImportFailsWhenAChunkCannotBeWritten(t *testing.T) {
 	}
 	if graph.HasRootUnder("unwritable") {
 		t.Fatal("a failed import left a root")
+	}
+}
+
+// testCapture is a capture of a MemoryFile's pages, as capturedChunks makes
+// it.
+type testCapture struct {
+	file *os.File
+	// start is the offset in file of the capture's first page.
+	start    int64
+	snapshot *pgalloc.RemoteSnapshot
+	bindings []pgalloc.CapturedPageBinding
+}
+
+// capturedChunks is a capture of chunks logical chunks of pages pages each,
+// every third page zero and the others of bytes their own, in a MemoryFile,
+// each page bound at its own offset; and the stream WriteGraphCapture makes of
+// it, its objects encoded one after the other.
+func capturedChunks(t *testing.T, chunks, pages int) (*testCapture, []byte) {
+	t.Helper()
+	file, err := os.CreateTemp("", "ttc-capture-memory-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file.Name()); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(mf.Destroy)
+	fr, err := mf.Allocate(uint64(chunks*pages)*hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndWritePopulate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mf.DecRef(fr) })
+	capture := &testCapture{file: file, start: int64(fr.Start)}
+	want := make(map[pgalloc.LogicalChunkID]*Chunk)
+	for i := range chunks * pages {
+		content := make([]byte, hostarch.PageSize)
+		if i%3 != 1 {
+			content = testPageContent(uint64(i))
+		}
+		if _, err := file.WriteAt(content, capture.start+int64(i)*hostarch.PageSize); err != nil {
+			t.Fatal(err)
+		}
+		chunk := pgalloc.LogicalChunkID{Allocator: testAllocator(1), Sequence: uint64(100 + i/pages)}
+		slot := uint8(2 * (i % pages))
+		version := pgalloc.PageVersionID{Allocator: testAllocator(2), Sequence: uint64(i + 1)}
+		page := pgalloc.LogicalPageID{Allocator: chunk.Allocator, Sequence: chunk.Sequence*PagesPerChunk + uint64(slot)}
+		capture.bindings = append(capture.bindings, pgalloc.CapturedPageBinding{OldOffset: uint64(i) * hostarch.PageSize, Page: page, Chunk: chunk, Slot: slot, Version: version, StreamOffset: uint64(i) * hostarch.PageSize, References: 1})
+		if want[chunk] == nil {
+			want[chunk] = &Chunk{Logical: chunk}
+		}
+		encoded := Page{Slot: slot, Version: version, Data: content}
+		if i%3 == 1 {
+			encoded = Page{Slot: slot, Version: version, Zero: true}
+		}
+		want[chunk].Pages = append(want[chunk].Pages, encoded)
+	}
+	capture.snapshot, err = pgalloc.NewRemoteSnapshot([]pgalloc.RemoteSnapshotRegion{{ID: 1, File: mf, Range: fr}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { capture.snapshot.Close() })
+	groups, manifest, err := planGraphCapture(capture.bindings, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected bytes.Buffer
+	if err := writeGraphCaptureHeader(&expected, graphCaptureMagic, manifest, len(groups)); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range groups {
+		encoded, err := Encode(*want[group.logical])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeGraphCaptureObject(&expected, group.id, encoded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return capture, expected.Bytes()
+}
+
+// testPageContent is a page whose bytes are its own, by seed, and not zero.
+func testPageContent(seed uint64) []byte {
+	content := make([]byte, hostarch.PageSize)
+	for offset := 0; offset < hostarch.PageSize; offset += 8 {
+		binary.LittleEndian.PutUint64(content[offset:], seed<<16|uint64(offset)|1)
+	}
+	return content
+}
+
+// rewrite gives the capture's page i content, as a new version of the page.
+func (capture *testCapture) rewrite(t *testing.T, i int, content []byte) {
+	t.Helper()
+	if _, err := capture.file.WriteAt(content, capture.start+int64(i)*hostarch.PageSize); err != nil {
+		t.Fatal(err)
+	}
+	capture.bindings[i].Version = pgalloc.PageVersionID{Allocator: testAllocator(3), Sequence: uint64(i + 1)}
+}
+
+// A capture of more objects than are read ahead of the one written writes
+// them in order, each as its chunk encodes.
+func TestGraphCaptureWritesObjectsInOrder(t *testing.T) {
+	capture, expected := capturedChunks(t, 4*captureReadAhead+3, 40)
+	var stream bytes.Buffer
+	if err := WriteGraphCapture(&stream, capture.snapshot, capture.bindings); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stream.Bytes(), expected) {
+		t.Fatalf("the capture wrote %d bytes that differ from the %d its chunks encode to", stream.Len(), len(expected))
+	}
+}
+
+// failingWriter takes limit bytes, and then fails.
+type failingWriter struct {
+	limit int
+}
+
+var errWriterFull = errors.New("the writer is full")
+
+func (w *failingWriter) Write(data []byte) (int, error) {
+	if len(data) > w.limit {
+		n := w.limit
+		w.limit = 0
+		return n, errWriterFull
+	}
+	w.limit -= len(data)
+	return len(data), nil
+}
+
+// A capture whose stream fails stops reading the capture, which can then
+// close, and fails with the stream's error, wherever the stream fails.
+func TestGraphCaptureStopsWhenItsStreamFails(t *testing.T) {
+	capture, expected := capturedChunks(t, 4*captureReadAhead+3, 40)
+	for _, limit := range []int{0, 100, len(expected) / 3, len(expected) - 1} {
+		if err := WriteGraphCapture(&failingWriter{limit: limit}, capture.snapshot, capture.bindings); !errors.Is(err, errWriterFull) {
+			t.Fatalf("a capture whose stream failed after %d of %d bytes returned %v", limit, len(expected), err)
+		}
+	}
+	// Nothing reads the snapshot any longer.
+	if err := capture.snapshot.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// countingConn counts the bytes written to its connection.
+type countingConn struct {
+	net.Conn
+	written int
+}
+
+func (conn *countingConn) Write(data []byte) (int, error) {
+	n, err := conn.Conn.Write(data)
+	conn.written += n
+	return n, err
+}
+
+// A Sentry's filtered capture, its objects read ahead of the one it writes,
+// sends what the daemon's graph lacks: every page the first time; then, after
+// some pages changed, only those, in the objects that hold them, the
+// others' skipped. The import shares the rest.
+func TestFilteredGraphCaptureReadsAheadWhatTheGraphLacks(t *testing.T) {
+	const chunks, pages = 4*captureReadAhead + 3, 40
+	capture, _ := capturedChunks(t, chunks, pages)
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	contents := make(map[uint64][]byte, chunks*pages)
+	for i := range chunks * pages {
+		contents[uint64(i)] = make([]byte, hostarch.PageSize)
+		if i%3 != 1 {
+			contents[uint64(i)] = testPageContent(uint64(i))
+		}
+	}
+	// importCapture imports the capture as the Sentry streams it, checks
+	// that the graph holds every page as it is, and returns where, and how
+	// many bytes the Sentry wrote.
+	importCapture := func(prefix string) (map[uint64]ttcsnapshot.MemoryPageLocation, int) {
+		t.Helper()
+		origin, err := graph.AllocateWorking()
+		if err != nil {
+			t.Fatal(err)
+		}
+		daemon, sentry := net.Pipe()
+		stream := &countingConn{Conn: sentry}
+		written := make(chan error, 1)
+		go func() {
+			err := WriteFilteredGraphCapture(stream, capture.snapshot, capture.bindings)
+			sentry.Close()
+			written <- err
+		}()
+		result, err := ImportGraphCapture(daemon, graph, data, origin, prefix)
+		daemon.Close()
+		if writeErr := <-written; writeErr != nil {
+			t.Fatalf("streaming capture %s: %v", prefix, writeErr)
+		}
+		if err != nil {
+			t.Fatalf("importing capture %s: %v", prefix, err)
+		}
+		locations := memoryLocations(t, graph, result.Roots[0].Root)
+		for index, want := range contents {
+			location, ok := locations[index]
+			if !ok {
+				t.Fatalf("capture %s does not map page %d", prefix, index)
+			}
+			file, err := data.Open(location.Chunk, ttcsnapshot.MemoryChunkBytes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, hostarch.PageSize)
+			_, err = file.ReadAt(got, int64(location.Page)*hostarch.PageSize)
+			file.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("capture %s maps page %d at page %d of chunk %s, which holds other bytes", prefix, index, location.Page, location.Chunk)
+			}
+		}
+		return locations, stream.written
+	}
+	first, firstBytes := importCapture("first")
+	// A page that was not zero and is now other bytes, one that was zero and
+	// is now not, and one that was not zero and now is (every third page,
+	// from the second, is zero), in three objects.
+	rewritten := map[int][]byte{
+		pages + 2:   testPageContent(1 << 20),
+		4 * pages:   testPageContent(2 << 20),
+		7*pages + 5: make([]byte, hostarch.PageSize),
+	}
+	for i, content := range rewritten {
+		capture.rewrite(t, i, content)
+		contents[uint64(i)] = content
+	}
+	second, secondBytes := importCapture("second")
+	for index, location := range second {
+		_, changed := rewritten[int(index)]
+		if shared := location == first[index]; shared == changed {
+			t.Errorf("page %d, changed %t, is at %v, and was at %v", index, changed, location, first[index])
+		}
+	}
+	// The first capture sent its manifest and 293 pages; the second its
+	// manifest and two pages.
+	if secondBytes*10 > firstBytes {
+		t.Errorf("the second capture wrote %d bytes, the first %d: more than the pages it changed", secondBytes, firstBytes)
 	}
 }

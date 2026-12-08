@@ -17194,8 +17194,19 @@ func graphCaptureStream() (daemon, sentry *os.File, err error) {
 		_ = unix.Close(fds[1])
 		return nil, nil, fmt.Errorf("creating memory capture stream: %w", err)
 	}
+	// As much of the capture as the host allows is written ahead of the
+	// daemon's reads.
+	_ = unix.SetsockoptInt(fds[1], unix.SOL_SOCKET, unix.SO_SNDBUF, graphCaptureStreamBuffer)
 	return os.NewFile(uintptr(fds[0]), "memory-capture"), os.NewFile(uintptr(fds[1]), "memory-capture-sentry"), nil
 }
+
+// graphCaptureStreamBuffer is how much of a capture its Sentry may have
+// written that the daemon is yet to read: a few of its objects, of up to a MiB
+// each, which the Sentry reads ahead of the stream. With the host's default
+// buffer, of about 200 KiB, a 6 GiB branch's dehydration took 0.5 s longer.
+// The host caps it at net.core.wmem_max, which Linux before 6.18 defaults to
+// the same 200 KiB.
+const graphCaptureStreamBuffer = 4 << 20
 
 // importGraphCapture keeps the sharing of pages the graph already holds inside
 // one reference-authority domain. Standalone origins may share other locally
