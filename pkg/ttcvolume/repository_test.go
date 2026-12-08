@@ -4269,3 +4269,79 @@ func TestForkManySealsTheSourceOnce(t *testing.T) {
 		}
 	}
 }
+
+// Branches removed without collecting keep what only they held until the
+// repository's next collection, which reclaims it for them all.
+func TestReleasedBranchesAreCollectedOnce(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("released-branches")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, err := repository.CreateRegular(MainBranch, RootInode, "value", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repository, MainBranch, ino, "main", 0)
+	directory, err := repository.Directory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := repository.path
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := OpenRepositoryFD(directory, CopyModeFull)
+	directory.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	var objects []string
+	for i := 0; i < 3; i++ {
+		child := fmt.Sprintf("released-%d", i)
+		if err := runtime.Fork(MainBranch, child); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runtime.WriteAt(child, ino, []byte("child"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := runtime.PublishMetadata(); err != nil {
+			t.Fatal(err)
+		}
+		inode, err := runtime.Inode(child, ino)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects = append(objects, objectFile(t, path, inode.Object))
+	}
+	for i := range objects {
+		child := fmt.Sprintf("released-%d", i)
+		if err := runtime.RemoveBranchAndRelease(child); err != nil {
+			t.Fatalf("RemoveBranchAndRelease(%s): %v", child, err)
+		}
+		if _, err := runtime.Branch(child); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s after its removal: %v, want not exist", child, err)
+		}
+	}
+	// A branch that is gone already is released.
+	if err := runtime.RemoveBranchAndRelease("released-0"); err != nil {
+		t.Errorf("releasing a removed branch again: %v", err)
+	}
+	for _, object := range objects {
+		if _, err := os.Stat(object); err != nil {
+			t.Fatalf("a released branch's object before the collection: %v", err)
+		}
+	}
+	if collected, err := runtime.GarbageCollectActive(); err != nil || !collected {
+		t.Fatalf("GarbageCollectActive: %t, %v", collected, err)
+	}
+	for _, object := range objects {
+		if _, err := os.Stat(object); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a released branch's object survived the collection: %v", err)
+		}
+	}
+	if got := readAll(t, runtime, MainBranch, ino); got != "main" {
+		t.Errorf("main reads %q after the collection, want main", got)
+	}
+}

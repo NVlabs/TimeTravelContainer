@@ -1012,10 +1012,12 @@ func TestSandboxFamilyDestroyReclaimsReleasedFilesystemBranch(t *testing.T) {
 	}()
 
 	var reclaimed []string
+	var collected []bool
 	family := NewSandboxFamily(parent, SandboxFamilyOptions{
 		LiveForkEligible: true,
-		ReclaimFilesystemBranch: func(branch string) error {
+		ReclaimFilesystemBranch: func(branch string, collect bool) error {
 			reclaimed = append(reclaimed, branch)
+			collected = append(collected, collect)
 			return nil
 		},
 	})
@@ -1036,8 +1038,48 @@ func TestSandboxFamilyDestroyReclaimsReleasedFilesystemBranch(t *testing.T) {
 	if err := family.DestroyAndReclaim(child.ID); err != nil {
 		t.Fatalf("DestroyAndReclaim: %v", err)
 	}
-	if len(reclaimed) != 1 || reclaimed[0] != child.FilesystemBranch {
-		t.Fatalf("reclaimed filesystem branches=%q, want [%q]", reclaimed, child.FilesystemBranch)
+	if len(reclaimed) != 1 || reclaimed[0] != child.FilesystemBranch || !collected[0] {
+		t.Fatalf("reclaimed filesystem branches=%q, collecting %v, want [%q], collecting", reclaimed, collected, child.FilesystemBranch)
+	}
+	// A removal that leaves the collection to a later one releases it.
+	child, err = family.Fork(&ForkBranchArgs{ID: "released", Paused: true})
+	if err != nil {
+		t.Fatalf("third Fork: %v", err)
+	}
+	if err := family.DestroyAndRelease(child.ID); err != nil {
+		t.Fatalf("DestroyAndRelease: %v", err)
+	}
+	if len(reclaimed) != 2 || reclaimed[1] != child.FilesystemBranch || collected[1] {
+		t.Fatalf("reclaimed filesystem branches=%q, collecting %v, want %q last, not collecting", reclaimed, collected, child.FilesystemBranch)
+	}
+}
+
+// What a ttcd of a build without DestroyBranchArgs.Release or
+// CollectFilesystemGarbageArgs sends decodes as a removal that collects at
+// once and a full collection; what ttcd sends a Sentry of such a build
+// decodes as it did.
+func TestDestroyAndCollectArgsDecodeAcrossBuilds(t *testing.T) {
+	var args DestroyBranchArgs
+	if err := json.Unmarshal([]byte(`{"ID":"gone"}`), &args); err != nil || args.ID != "gone" || args.Release {
+		t.Errorf("an older ttcd's destroy decodes as %+v, %v; want gone, collecting", args, err)
+	}
+	data, err := json.Marshal(&DestroyBranchArgs{BranchArgs: BranchArgs{ID: "gone"}, Release: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var older BranchArgs
+	if err := json.Unmarshal(data, &older); err != nil || older.ID != "gone" {
+		t.Errorf("an older Sentry decodes %s as %+v, %v; want gone", data, older, err)
+	}
+	// urpc decodes into a new value.
+	for _, sent := range []string{`null`, `{}`} {
+		var collect CollectFilesystemGarbageArgs
+		if err := json.Unmarshal([]byte(sent), &collect); err != nil || collect.Released {
+			t.Errorf("an older ttcd's collection %s decodes as %+v, %v; want a full one", sent, collect, err)
+		}
+	}
+	if err := json.Unmarshal([]byte(`{"Released":true}`), &struct{}{}); err != nil {
+		t.Errorf("an older Sentry decodes a collection of what was released: %v", err)
 	}
 }
 
@@ -1054,7 +1096,10 @@ func TestReclaimStoppedFilesystemRefusesUsedBranches(t *testing.T) {
 		distributedSessions: map[string]*distributedForkSession{
 			"session": {filesystemBranch: "b-import", sourceFilesystemBranch: "b-source"},
 		},
-		reclaimFilesystemBranch: func(branch string) error {
+		reclaimFilesystemBranch: func(branch string, collect bool) error {
+			if !collect {
+				t.Errorf("a stopped branch's filesystem branch %q was reclaimed without collecting", branch)
+			}
 			reclaimed = append(reclaimed, branch)
 			return nil
 		},

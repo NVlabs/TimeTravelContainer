@@ -749,7 +749,7 @@ type SandboxFamily struct {
 	forgetFilesystemBranch         func(string)
 	discardFilesystemBranch        func(string)
 	retainFilesystemOrphans        func(string) func(reap bool) error
-	reclaimFilesystemBranch        func(string) error
+	reclaimFilesystemBranch        func(branch string, collect bool) error
 	holdsTransactionSources        func() bool
 	// clockMonotonicRaw is whether the clocks of new branches' Kernels
 	// track host CLOCK_MONOTONIC_RAW, as the loader's do.
@@ -822,9 +822,10 @@ type SandboxFamilyOptions struct {
 	RetainFilesystemOrphans func(string) func(reap bool) error
 	// ReclaimFilesystemBranch removes the persistent filesystem root after a
 	// branch Kernel and all of its open file descriptions have been released.
-	// It also performs runtime-side graph collection when this is the only
-	// Sentry using the repository.
-	ReclaimFilesystemBranch func(string) error
+	// With collect, it also performs runtime-side graph collection when this
+	// is the only Sentry using the repository; without, a later collection
+	// reclaims what only the branch held.
+	ReclaimFilesystemBranch func(branch string, collect bool) error
 	// HoldsTransactionSources reports whether the Sentry's repositories still
 	// read a remote fork's import from its provider: see WaitDefaultExit.
 	HoldsTransactionSources func() bool
@@ -3090,9 +3091,9 @@ func (f *SandboxFamily) PrepareStop(id string) error {
 	return nil
 }
 
-func (f *SandboxFamily) reclaimReleasedFilesystem(branch string) error {
+func (f *SandboxFamily) reclaimReleasedFilesystem(branch string, collect bool) error {
 	if f.reclaimFilesystemBranch != nil {
-		return f.reclaimFilesystemBranch(branch)
+		return f.reclaimFilesystemBranch(branch, collect)
 	}
 	if f.forgetFilesystemBranch != nil {
 		f.forgetFilesystemBranch(branch)
@@ -3129,24 +3130,34 @@ func (f *SandboxFamily) ReclaimStoppedFilesystem(filesystemBranch string) error 
 		}
 	}
 	f.mu.Unlock()
-	return f.reclaimFilesystemBranch(filesystemBranch)
+	return f.reclaimFilesystemBranch(filesystemBranch, true)
 }
 
 // Destroy destroys a branch and removes it from the family. If id currently
 // occupies the loader bookkeeping role, that role moves to an established
 // peer first. This role transfer has no guest-visible or lineage semantics.
 func (f *SandboxFamily) Destroy(id string) error {
-	return f.destroy(id, false)
+	return f.destroy(id, false, false)
 }
 
 // DestroyAndReclaim destroys a branch and releases its persistent filesystem
 // roots after all Kernel and open-file references have been released. It must
 // only be used for logical branch deletion, never stop or migration.
 func (f *SandboxFamily) DestroyAndReclaim(id string) error {
-	return f.destroy(id, true)
+	return f.destroy(id, true, true)
 }
 
-func (f *SandboxFamily) destroy(id string, reclaimFilesystem bool) error {
+// DestroyAndRelease is DestroyAndReclaim, but leaves what only the branch's
+// filesystems held to a later collection of the family's volumes: one after
+// several removals collects for them all.
+func (f *SandboxFamily) DestroyAndRelease(id string) error {
+	return f.destroy(id, true, false)
+}
+
+// destroy destroys branch id. With reclaimFilesystem, it removes the branch's
+// filesystem branch from the family's volumes, and with collect, collects
+// what only the branch held.
+func (f *SandboxFamily) destroy(id string, reclaimFilesystem, collect bool) error {
 	f.dehydrationMu.Lock()
 	defer f.dehydrationMu.Unlock()
 	b, err := f.branch(id)
@@ -3259,7 +3270,7 @@ func (f *SandboxFamily) destroy(id string, reclaimFilesystem bool) error {
 		// stays must lose them now; one reclaimed loses them with the branch.
 		err = errors.Join(err, image.endOrphanRetention(!reclaimFilesystem))
 		if reclaimFilesystem {
-			err = errors.Join(err, f.reclaimReleasedFilesystem(b.filesystemBranch))
+			err = errors.Join(err, f.reclaimReleasedFilesystem(b.filesystemBranch, collect))
 		} else if f.forgetFilesystemBranch != nil {
 			f.forgetFilesystemBranch(b.filesystemBranch)
 		}
@@ -3273,7 +3284,7 @@ func (f *SandboxFamily) destroy(id string, reclaimFilesystem bool) error {
 	if b.k == nil {
 		var releaseErr error
 		if reclaimFilesystem {
-			releaseErr = f.reclaimReleasedFilesystem(b.filesystemBranch)
+			releaseErr = f.reclaimReleasedFilesystem(b.filesystemBranch, collect)
 		} else if f.forgetFilesystemBranch != nil {
 			f.forgetFilesystemBranch(b.filesystemBranch)
 		}
@@ -3305,7 +3316,7 @@ func (f *SandboxFamily) destroy(id string, reclaimFilesystem bool) error {
 	familyMF.Destroy()
 	var releaseErr error
 	if reclaimFilesystem {
-		releaseErr = f.reclaimReleasedFilesystem(b.filesystemBranch)
+		releaseErr = f.reclaimReleasedFilesystem(b.filesystemBranch, collect)
 	} else if f.forgetFilesystemBranch != nil {
 		f.forgetFilesystemBranch(b.filesystemBranch)
 	}

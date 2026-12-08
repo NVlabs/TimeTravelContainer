@@ -134,7 +134,7 @@ func (*TimeTravel) Usage() string {
 		"timetravel [flags] <container-id> pause|resume|quarantine|unquarantine|destroy <branch-id>\n" +
 		"timetravel [flags] <container-id> filesystem-snapshot <branch-id> <volume-id> <child-filesystem-branch>\n" +
 		"timetravel [flags] <container-id> filesystem-publish <branch-id>...\n" +
-		"timetravel [flags] <container-id> filesystem-gc\n" +
+		"timetravel [flags] <container-id> filesystem-gc|filesystem-collect\n" +
 		"timetravel [flags] <container-id> filesystem-reclaim <filesystem-branch>\n" +
 		"timetravel [flags] <container-id> rename <branch-id> <new-branch-id>\n" +
 		"timetravel [flags] <container-id> checkpoint <branch-id>\n" +
@@ -221,7 +221,7 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 	action := f.Arg(1)
 	wantArgs := 3
 	switch action {
-	case "branches", "console-follow-family", "filesystem-gc":
+	case "branches", "console-follow-family", "filesystem-gc", "filesystem-collect":
 		wantArgs = 2
 	case "rename":
 		// The old name and the new one.
@@ -554,6 +554,8 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		err = cont.Sandbox.PublishBranchesFilesystemMetadata(f.Args()[2:])
 	case "filesystem-gc":
 		err = cont.Sandbox.CollectFilesystemGarbage()
+	case "filesystem-collect":
+		err = cont.Sandbox.CollectReleasedFilesystemGarbage()
 	case "filesystem-reclaim":
 		err = cont.Sandbox.ReclaimStoppedBranchFilesystem(f.Arg(2))
 	case "quarantine":
@@ -674,6 +676,8 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		err = cont.Sandbox.DestroyBranch(f.Arg(2))
 	case "destroy-reclaim":
 		err = cont.Sandbox.DestroyBranchAndReclaim(f.Arg(2))
+	case "destroy-release":
+		err = cont.Sandbox.DestroyBranchAndRelease(f.Arg(2))
 	case "prepare-stop":
 		err = cont.Sandbox.PrepareStopBranch(f.Arg(2))
 	case "checkpoint":

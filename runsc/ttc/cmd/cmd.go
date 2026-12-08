@@ -7039,6 +7039,39 @@ type branchRemovals struct {
 	// collectionsDue holds the families whose running Sentry collects what
 	// the removals freed, by ID.
 	collectionsDue map[string]struct{}
+	// released holds the runtimes, by ID, that destroyed branches without
+	// collecting what their filesystems held, which one collection after the
+	// command's removals reclaims for them all: each removal collected, and
+	// each collection read every branch's pointer and synced the volume's
+	// graph: a removal of 90 of a family's 91 branches in one command took
+	// 448 ms on KVM, which takes 389.
+	released map[string]struct{}
+}
+
+// release records that the command's removal of a branch of runtime id
+// released the branch's filesystems without collecting.
+func (r *branchRemovals) release(id string) {
+	if r.released == nil {
+		r.released = make(map[string]struct{})
+	}
+	r.released[id] = struct{}{}
+}
+
+// collectReleased has runtime id collect what the command's removals released
+// in it, if they released any. Before the runtime goes it must: the node's
+// maintenance would collect the data only at its next pass, up to five minutes
+// later.
+func (b *runtimeBackend) collectReleased(id string) {
+	if b.removals == nil {
+		return
+	}
+	if _, ok := b.removals.released[id]; !ok {
+		return
+	}
+	delete(b.removals.released, id)
+	if _, err := b.command("timetravel", id, "filesystem-collect"); err != nil && b.stderr != nil {
+		fmt.Fprintf(b.stderr, "ttc: warning: collecting the filesystem data that removing branches of %s freed, which a later removal tries again: %v\n", id, err)
+	}
 }
 
 // removingBranches runs work, which removes branches, as branchRemovals
@@ -7050,6 +7083,17 @@ func (b *runtimeBackend) removingBranches(work func() error) error {
 	removals := &branchRemovals{}
 	b.removals = removals
 	err := work()
+	for id := range removals.released {
+		// A full collection below reclaims it too.
+		if _, ok := removals.collectionsDue[id]; ok {
+			continue
+		}
+		// A runtime gone, with the family's last running branch, collected
+		// before it went.
+		if info, loadErr := b.containerStore().LoadContainer(id); loadErr == nil && familyRuntimeLive(info, "", b.nodeID) {
+			b.collectReleased(id)
+		}
+	}
 	b.removals = nil
 	for id := range removals.collectionsDue {
 		// A family whose last running branch went in the same command has
@@ -11729,6 +11773,9 @@ func (b *runtimeBackend) removeFamily(name string, force, volumes bool, known *t
 	if err != nil {
 		return fmt.Errorf("checking runtime state before removing %q: %w", name, err)
 	}
+	// What the command's removals of the family's branches released in its
+	// volumes is collected before the runtime goes.
+	b.collectReleased(runtimeID)
 	// The host frees the family's memory as its Sentry exits, which takes
 	// time in proportion to it: other commands go on meanwhile, as they do
 	// while the graph lets the memory go.
@@ -18061,6 +18108,7 @@ final:
 				done()
 				continue final
 			}
+			b.collectReleased(target.container)
 			_, err := b.command("delete", "--force", target.container)
 			done()
 			if err != nil {
@@ -20094,7 +20142,14 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		if deleted, err := b.deleteFinalRuntimeBranch(target); deleted || err != nil {
 			return err
 		}
-		if _, err := b.command("timetravel", target.container, "destroy-reclaim", target.branch); err == nil {
+		// A command that removes several branches collects once, after them
+		// all, what their filesystems held.
+		action := "destroy-reclaim"
+		if b.removals != nil {
+			action = "destroy-release"
+			b.removals.release(target.container)
+		}
+		if _, err := b.command("timetravel", target.container, action, target.branch); err == nil {
 			return nil
 		} else {
 			destroyErr := err

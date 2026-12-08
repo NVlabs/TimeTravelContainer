@@ -2533,13 +2533,25 @@ func (r *Repository) RemoveBranch(id string) error {
 // another Sentry has the same repository open; daemon-side cleanup remains an
 // idempotent fallback.
 func (r *Repository) RemoveBranchAndCollect(id string) error {
+	if err := r.RemoveBranchAndRelease(id); err != nil {
+		return err
+	}
+	_, err := r.GarbageCollectActive()
+	return err
+}
+
+// RemoveBranchAndRelease is RemoveBranchAndCollect without the collection:
+// what only the branch held stays, unreachable, until the repository's next
+// collection, which a runtime that removes several branches runs once for
+// them all (GarbageCollectActive). Each collection reads every branch's
+// pointer and syncs the graph.
+func (r *Repository) RemoveBranchAndRelease(id string) error {
 	// Whether or not the branch goes, its name may come back.
 	defer r.endDiscard(id)
 	if err := r.RemoveBranch(id); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	_, err := r.GarbageCollectActive()
-	return err
+	return nil
 }
 
 // DiscardBranch declares that the runtime is about to delete branch id with

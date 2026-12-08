@@ -1221,10 +1221,14 @@ func New(args Args) (*Loader, error) {
 				return err
 			}
 		},
-		ReclaimFilesystemBranch: func(branch string) error {
+		ReclaimFilesystemBranch: func(branch string, collect bool) error {
 			var result error
 			for source, volume := range l.ttcVolumeRepositories {
-				if err := volume.repository.RemoveBranchAndCollect(branch); err != nil {
+				remove := volume.repository.RemoveBranchAndCollect
+				if !collect {
+					remove = volume.repository.RemoveBranchAndRelease
+				}
+				if err := remove(branch); err != nil {
 					result = errors.Join(result, fmt.Errorf("reclaiming TTC filesystem %q branch %q: %w", source, branch, err))
 				}
 			}

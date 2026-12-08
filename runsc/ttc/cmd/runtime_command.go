@@ -339,6 +339,9 @@ var embeddedBranchActions = map[string]func(c *container.Container, branch strin
 	"destroy-reclaim": func(c *container.Container, branch string) (any, error) {
 		return nil, c.Sandbox.DestroyBranchAndReclaim(branch)
 	},
+	"destroy-release": func(c *container.Container, branch string) (any, error) {
+		return nil, c.Sandbox.DestroyBranchAndRelease(branch)
+	},
 	"prepare-stop": func(c *container.Container, branch string) (any, error) {
 		return nil, c.Sandbox.PrepareStopBranch(branch)
 	},
@@ -493,6 +496,12 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 		switch {
 		case signal < 0 && len(rest) == 2 && rest[1] == "branches":
 			action = func(c *container.Container, _ string) (any, error) { return c.Sandbox.ListBranches() }
+		case signal < 0 && len(rest) == 2 && rest[1] == "filesystem-gc":
+			action = func(c *container.Container, _ string) (any, error) { return nil, c.Sandbox.CollectFilesystemGarbage() }
+		case signal < 0 && len(rest) == 2 && rest[1] == "filesystem-collect":
+			action = func(c *container.Container, _ string) (any, error) {
+				return nil, c.Sandbox.CollectReleasedFilesystemGarbage()
+			}
 		case signal < 0 && len(rest) == 3 && embeddedBranchActions[rest[1]] != nil:
 			action = embeddedBranchActions[rest[1]]
 		case signal >= 0 && len(rest) == 3 && rest[1] == "signal":

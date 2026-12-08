@@ -3081,8 +3081,18 @@ func (s *Sandbox) SnapshotFilesystemBranch(args *boot.FilesystemBranchSnapshotAr
 // CollectFilesystemGarbage has the sandbox collect what no branch of its TTC
 // volumes reaches any longer.
 func (s *Sandbox) CollectFilesystemGarbage() error {
-	if err := s.call(boot.ContMgrCollectFilesystemGarbage, &struct{}{}, nil); err != nil {
+	if err := s.call(boot.ContMgrCollectFilesystemGarbage, &boot.CollectFilesystemGarbageArgs{}, nil); err != nil {
 		return fmt.Errorf("collecting TTC filesystem garbage: %w", err)
+	}
+	return nil
+}
+
+// CollectReleasedFilesystemGarbage has the sandbox collect what the branches
+// it destroyed with DestroyBranchAndRelease held. A sandbox of a build
+// without it runs a full collection.
+func (s *Sandbox) CollectReleasedFilesystemGarbage() error {
+	if err := s.call(boot.ContMgrCollectFilesystemGarbage, &boot.CollectFilesystemGarbageArgs{Released: true}, nil); err != nil {
+		return fmt.Errorf("collecting released TTC filesystem garbage: %w", err)
 	}
 	return nil
 }
@@ -3180,8 +3190,19 @@ func (s *Sandbox) DestroyBranch(id string) error {
 // DestroyBranchAndReclaim destroys one in-memory branch and releases its
 // persistent filesystem roots after its Kernel references are gone.
 func (s *Sandbox) DestroyBranchAndReclaim(id string) error {
-	if err := s.call(boot.ContMgrDestroyBranchAndReclaim, &boot.BranchArgs{ID: id}, nil); err != nil {
+	if err := s.call(boot.ContMgrDestroyBranchAndReclaim, &boot.DestroyBranchArgs{BranchArgs: boot.BranchArgs{ID: id}}, nil); err != nil {
 		return fmt.Errorf("destroying and reclaiming live branch %q: %w", id, err)
+	}
+	return nil
+}
+
+// DestroyBranchAndRelease is DestroyBranchAndReclaim, but leaves what only the
+// branch's filesystems held to CollectReleasedFilesystemGarbage, which
+// collects once for several such removals. A sandbox of a build without it
+// collects at once.
+func (s *Sandbox) DestroyBranchAndRelease(id string) error {
+	if err := s.call(boot.ContMgrDestroyBranchAndReclaim, &boot.DestroyBranchArgs{BranchArgs: boot.BranchArgs{ID: id}, Release: true}, nil); err != nil {
+		return fmt.Errorf("destroying and releasing live branch %q: %w", id, err)
 	}
 	return nil
 }
