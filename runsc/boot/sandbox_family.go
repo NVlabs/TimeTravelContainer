@@ -603,6 +603,19 @@ type ExecSessionsArgs struct {
 	CID      string
 }
 
+// BranchesExecSessionsArgs selects exec sessions in each of several branches.
+type BranchesExecSessionsArgs struct {
+	BranchIDs []string
+	CID       string
+}
+
+// BranchExecSessionsResult is the exec sessions of one branch of a
+// BranchesExecSessionsArgs, or, if they could not be listed, why.
+type BranchExecSessionsResult struct {
+	Sessions []ExecSessionInfo
+	Error    string
+}
+
 // ExecSessionArgs selects one exec session in one branch.
 type ExecSessionArgs struct {
 	BranchID string

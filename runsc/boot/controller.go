@@ -210,6 +210,10 @@ const (
 	// ContMgrExecSessions lists managed exec sessions in one branch.
 	ContMgrExecSessions = "containerManager.ExecSessions"
 
+	// ContMgrBranchesExecSessions is ContMgrExecSessions of several branches
+	// at once.
+	ContMgrBranchesExecSessions = "containerManager.BranchesExecSessions"
+
 	// ContMgrExecWait waits for a managed exec session.
 	ContMgrExecWait = "containerManager.ExecWait"
 
@@ -1522,6 +1526,27 @@ func (cm *containerManager) ExecSessions(args *ExecSessionsArgs, out *[]ExecSess
 		return err
 	}
 	*out = sessions
+	return nil
+}
+
+// BranchesExecSessions lists the managed exec sessions of each of
+// args.BranchIDs, in order, or why they could not be listed: what a fork of
+// many branches asks of the branches it made, each with the sessions it
+// cloned.
+func (cm *containerManager) BranchesExecSessions(args *BranchesExecSessionsArgs, out *[]BranchExecSessionsResult) error {
+	if args == nil {
+		return errors.New("missing exec-session list arguments")
+	}
+	results := make([]BranchExecSessionsResult, len(args.BranchIDs))
+	for i, id := range args.BranchIDs {
+		sessions, err := cm.l.family.ExecSessions(&ExecSessionsArgs{BranchID: id, CID: args.CID})
+		if err != nil {
+			results[i].Error = err.Error()
+			continue
+		}
+		results[i].Sessions = sessions
+	}
+	*out = results
 	return nil
 }
 

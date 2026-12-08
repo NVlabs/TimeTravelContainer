@@ -3279,6 +3279,44 @@ func (s *Sandbox) ExecSessions(args *boot.ExecSessionsArgs) ([]boot.ExecSessionI
 	return sessions, nil
 }
 
+// BranchesExecSessions is ExecSessions of each of branchIDs, in one call: the
+// sessions of each, or, in errs, why they could not be listed. err is the
+// call's own failure. A Sentry of a build without the call, which a newer
+// ttcd may run beside, lists them one by one, over one connection.
+func (s *Sandbox) BranchesExecSessions(branchIDs []string, cid string) (sessions [][]boot.ExecSessionInfo, errs []error, err error) {
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close()
+	sessions = make([][]boot.ExecSessionInfo, len(branchIDs))
+	errs = make([]error, len(branchIDs))
+	var results []boot.BranchExecSessionsResult
+	err = conn.Call(boot.ContMgrBranchesExecSessions, &boot.BranchesExecSessionsArgs{BranchIDs: branchIDs, CID: cid}, &results)
+	if remote := (urpc.RemoteError{}); errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error() {
+		for i, id := range branchIDs {
+			if err := conn.Call(boot.ContMgrExecSessions, &boot.ExecSessionsArgs{BranchID: id, CID: cid}, &sessions[i]); err != nil {
+				errs[i] = fmt.Errorf("listing exec sessions in live branch %q: %w", id, err)
+			}
+		}
+		return sessions, errs, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing exec sessions in live branches: %w", err)
+	}
+	if len(results) != len(branchIDs) {
+		return nil, nil, fmt.Errorf("listing exec sessions in %d live branches listed %d", len(branchIDs), len(results))
+	}
+	for i, result := range results {
+		if result.Error != "" {
+			errs[i] = fmt.Errorf("listing exec sessions in live branch %q: %w", branchIDs[i], urpc.RemoteError{Message: result.Error})
+			continue
+		}
+		sessions[i] = result.Sessions
+	}
+	return sessions, errs, nil
+}
+
 // WaitExecSession waits for a managed exec process by stable session ID.
 func (s *Sandbox) WaitExecSession(args *boot.ExecSessionArgs) (uint32, error) {
 	reader, writer, err := os.Pipe()

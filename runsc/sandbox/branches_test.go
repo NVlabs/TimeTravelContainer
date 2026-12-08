@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
@@ -24,6 +25,7 @@ import (
 // has; its pointer has those calls too.
 type containerManager struct {
 	processes map[string][]*controlapi.Process
+	sessions  map[string][]boot.ExecSessionInfo
 	// calls counts the calls for one branch.
 	calls *int
 }
@@ -48,6 +50,28 @@ func (cm *containerManager) BranchesProcesses(args *boot.BranchesProcessesArgs, 
 			continue
 		}
 		*out = append(*out, boot.BranchProcessesResult{Processes: processes})
+	}
+	return nil
+}
+
+func (cm containerManager) ExecSessions(args *boot.ExecSessionsArgs, out *[]boot.ExecSessionInfo) error {
+	*cm.calls++
+	sessions, ok := cm.sessions[args.BranchID]
+	if !ok {
+		return errNoBranch
+	}
+	*out = sessions
+	return nil
+}
+
+func (cm *containerManager) BranchesExecSessions(args *boot.BranchesExecSessionsArgs, out *[]boot.BranchExecSessionsResult) error {
+	for _, id := range args.BranchIDs {
+		sessions, ok := cm.sessions[id]
+		if !ok {
+			*out = append(*out, boot.BranchExecSessionsResult{Error: errNoBranch.Error()})
+			continue
+		}
+		*out = append(*out, boot.BranchExecSessionsResult{Sessions: sessions})
 	}
 	return nil
 }
@@ -93,6 +117,37 @@ func TestBranchesProcesses(t *testing.T) {
 			t.Errorf("batched=%t: processes %v", batched, processes)
 		}
 		want := `listing processes in live branch "gone": no such branch`
+		if errs[0] != nil || errs[2] != nil || errs[1] == nil || errs[1].Error() != want {
+			t.Errorf("batched=%t: errors %v, want only %q", batched, errs, want)
+		}
+		// A Sentry without the call for several branches is asked for each.
+		if want := map[bool]int{true: 0, false: 3}[batched]; calls != want {
+			t.Errorf("batched=%t: %d calls for one branch, want %d", batched, calls, want)
+		}
+	}
+}
+
+func TestBranchesExecSessions(t *testing.T) {
+	created := time.Unix(1796680417, 0).UTC()
+	status := uint32(256)
+	branches := map[string][]boot.ExecSessionInfo{
+		"a": {{ID: "e1", ContainerID: "family", PID: 7, ConsoleID: "c1", Terminal: true, State: boot.ExecSessionRunning, CreatedAt: created}},
+		"b": {
+			{ID: "e1", ContainerID: "family", PID: 7, ConsoleID: "c1", Terminal: true, State: boot.ExecSessionRunning, CreatedAt: created},
+			{ID: "e2", ContainerID: "family", PID: 9, ConsoleID: "c2", State: boot.ExecSessionExited, CreatedAt: created, ExitStatus: &status},
+		},
+	}
+	for _, batched := range []bool{true, false} {
+		calls := 0
+		s := serve(t, &containerManager{sessions: branches, calls: &calls}, batched)
+		sessions, errs, err := s.BranchesExecSessions([]string{"a", "gone", "b"}, "family")
+		if err != nil {
+			t.Fatalf("batched=%t: %v", batched, err)
+		}
+		if !reflect.DeepEqual(sessions, [][]boot.ExecSessionInfo{branches["a"], nil, branches["b"]}) {
+			t.Errorf("batched=%t: sessions %+v", batched, sessions)
+		}
+		want := `listing exec sessions in live branch "gone": no such branch`
 		if errs[0] != nil || errs[2] != nil || errs[1] == nil || errs[1].Error() != want {
 			t.Errorf("batched=%t: errors %v, want only %q", batched, errs, want)
 		}
