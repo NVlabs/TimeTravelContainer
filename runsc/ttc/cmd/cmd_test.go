@@ -9596,3 +9596,32 @@ func TestAttachedTailRelocks(t *testing.T) {
 		t.Errorf("a second relockAfterAttach took %v", locked[2:])
 	}
 }
+
+// TestWithBranchStateLeavesTheRecordItCopies checks the record a branch's
+// console is set up from once a start beside its peers activates it: the
+// branch is active in it, no longer exited as its last incarnation left it,
+// and the caller's record is unchanged.
+func TestWithBranchStateLeavesTheRecordItCopies(t *testing.T) {
+	status := 137
+	exitedAt := time.Now().UTC()
+	info := ttcbundle.ContainerInfo{ID: "family", Branches: []ttcbundle.BranchInfo{
+		{ID: "main", State: "running"},
+		{ID: "b1", State: "exited", ExitStatus: &status, ExitedAt: &exitedAt},
+	}}
+	for _, state := range []string{"running", "paused"} {
+		activated := withBranchState(info, "b1", state)
+		branch, err := persistentBranchInfo(activated, "b1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.State != state || branch.ExitStatus != nil || branch.ExitedAt != nil {
+			t.Errorf("activated %s: branch %+v, want it %s, with no exit", state, branch, state)
+		}
+		if main, err := persistentBranchInfo(activated, "main"); err != nil || main.State != "running" {
+			t.Errorf("activated %s: main %+v, %v, want it unchanged", state, main, err)
+		}
+	}
+	if branch := info.Branches[1]; branch.State != "exited" || branch.ExitStatus == nil || branch.ExitedAt == nil {
+		t.Errorf("withBranchState changed the record it copied: %+v", branch)
+	}
+}

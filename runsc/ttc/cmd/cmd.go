@@ -19675,7 +19675,13 @@ func (b *runtimeBackend) rehydrateColdPeer(target selector, info ttcbundle.Conta
 	// readers reachable and do not roll the peer back for artifact bookkeeping.
 	b.releaseConsumedStandaloneMemoryBacking(target, branch)
 	b.retainRehydrationPageSource(info.ID, branch, sourceDir)
-	if _, err := b.ensureConsoleDrainIn(info, target, false); err != nil {
+	// The console follows the incarnation activated now. In info, read
+	// before, a branch that a start runs again beside its peers is exited,
+	// as its last incarnation left it: its drain installed that exit's
+	// status for the new init, and followed neither its output nor its
+	// exit, which never released the branch's memory, so that the next
+	// start refused the branch for retaining it.
+	if _, err := b.ensureConsoleDrainIn(withBranchState(info, target.branch, state), target, false); err != nil {
 		return fmt.Errorf("reattaching init console: %w", err)
 	}
 	sessions, err := b.execSessionsOf(target)
@@ -19690,6 +19696,21 @@ func (b *runtimeBackend) rehydrateColdPeer(target selector, info ttcbundle.Conta
 		}
 	}
 	return b.ensurePublishedPortsForBranch(info, target.branch)
+}
+
+// withBranchState returns a copy of info whose branch branchID is active in
+// state, running or paused, as recording its activation left it, without
+// changing info's branches.
+func withBranchState(info ttcbundle.ContainerInfo, branchID, state string) ttcbundle.ContainerInfo {
+	info.Branches = slices.Clone(info.Branches)
+	for i := range info.Branches {
+		if info.Branches[i].ID == branchID {
+			info.Branches[i].State = state
+			info.Branches[i].ExitStatus = nil
+			info.Branches[i].ExitedAt = nil
+		}
+	}
+	return info
 }
 
 func dehydrationNetworkArgs(info ttcbundle.ContainerInfo) (*sentryapi.CreateLinksAndRoutesArgs, error) {
