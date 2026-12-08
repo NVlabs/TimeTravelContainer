@@ -232,9 +232,13 @@ func (e *memoryTableEncoder) encodeHugeHalf(entries []MemoryTableEntry) ([]byte,
 // page whose first base page is first, as NewMemoryTable.Half gives it.
 func (e *memoryTableEncoder) encodeHalf(first *MemoryTableEntry) ([]byte, []Edge, error) {
 	half := first.Identity.LogicalSequence / PagesPerMemoryTable % 2
+	// The 2 MiB page's sequences leave room for all its pages, as pgalloc's
+	// do and as decodeHugeHalfTable reads them.
 	if first.Slot != 0 || first.Location.Page != 0 || !first.Location.Huge || !first.Huge ||
 		first.Identity.LogicalSequence%PagesPerMemoryTable != 0 || first.Identity.VersionSequence%PagesPerMemoryTable != 0 ||
 		first.Identity.VersionSequence/PagesPerMemoryTable%2 != half ||
+		first.Identity.LogicalSequence-half*PagesPerMemoryTable > math.MaxUint64-pagesPerHugePage ||
+		first.Identity.VersionSequence-half*PagesPerMemoryTable > math.MaxUint64-pagesPerHugePage ||
 		first.Location.Chunk.Kind != ObjectKindMemoryChunk || first.Location.Chunk.validate() != nil || !first.Identity.complete() {
 		return nil, nil, fmt.Errorf("a memory table of a half of a 2 MiB page from %+v", *first)
 	}

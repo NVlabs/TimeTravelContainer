@@ -890,3 +890,54 @@ func TestHoldMemoryPageRunsToTheLastSequence(t *testing.T) {
 		}
 	}
 }
+
+// A half of a 2 MiB page whose sequences leave no room for its pages, as
+// pgalloc makes none and its table's decoder refuses, is not committed, in
+// either form of its table; the last 2 MiB page that fits is, and is read
+// back.
+func TestHugeHalfTablesLeaveRoomForTheirPages(t *testing.T) {
+	const top = math.MaxUint64 - pagesPerHugePage + 1
+	for _, test := range []struct {
+		logical, version uint64
+		fits             bool
+	}{
+		{top, 1 << 20, false},
+		{1 << 20, top, false},
+		{top - pagesPerHugePage, top - pagesPerHugePage, true},
+	} {
+		page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: test.logical, VersionAllocator: [16]byte{2}, VersionSequence: test.version, References: 1}
+		for half := uint64(0); half < 2; half++ {
+			for _, entries := range []bool{false, true} {
+				store := openTestStore(t)
+				origin, err := store.AllocateWorking()
+				if err != nil {
+					t.Fatal(err)
+				}
+				chunks, err := store.ReserveObjects(origin, []ObjectKind{ObjectKindMemoryChunk})
+				if err != nil {
+					t.Fatal(err)
+				}
+				table := NewMemoryTable{Root: "memory/a", Index: half * PagesPerMemoryTable, Half: hugeHalfFirst(page, half, chunks[0])}
+				if entries {
+					table = NewMemoryTable{Root: "memory/a", Index: half * PagesPerMemoryTable, Entries: hugeHalfEntries(page, half, chunks[0])}
+				}
+				err = store.CommitMemoryTables(origin, []NewMemoryTable{table}, chunks)
+				if !test.fits {
+					if err == nil {
+						t.Fatalf("committed half %d (entries %t) of the 2 MiB page %+v", half, entries, page)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("half %d (entries %t) of the 2 MiB page %+v: %v", half, entries, page, err)
+				}
+				got := memoryEntriesByIndex(t, store, "memory/a")
+				for _, want := range hugeHalfEntries(page, half, chunks[0]) {
+					if entry := got[half*PagesPerMemoryTable+uint64(want.Slot)]; entry.Identity != want.Identity || entry.Location != want.Location {
+						t.Fatalf("half %d (entries %t) slot %d is %+v, want %+v", half, entries, want.Slot, entry, want)
+					}
+				}
+			}
+		}
+	}
+}
