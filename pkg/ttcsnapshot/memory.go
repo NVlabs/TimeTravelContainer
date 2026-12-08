@@ -772,6 +772,9 @@ func (index *memoryPageIndex) holdInBlock(key memoryPageBlockKey, pages []Memory
 		block = &memoryPageBlock{}
 		index.blocks[key] = block
 	}
+	if len(block.records) == 0 && index.holdInNewBlock(block, pages) {
+		return lacking
+	}
 	// The block's records stay as they are until all of pages are looked
 	// for in them.
 	for i := range pages {
@@ -828,6 +831,31 @@ func (index *memoryPageIndex) holdInBlock(key memoryPageBlockKey, pages []Memory
 	}
 	block.records = records
 	return lacking
+}
+
+// holdInNewBlock makes pages the records of block, which has none, if they
+// are of slots in ascending order, one page in each, as a table lists those
+// of a new block, and reports whether it did. Such pages need not be looked
+// for, sorted or merged: as holdInBlock holds them, each was copied twice,
+// and holding the pages of a 6 GiB branch's first image took a third of
+// committing it.
+func (index *memoryPageIndex) holdInNewBlock(block *memoryPageBlock, pages []MemoryTableEntry) bool {
+	for i := 1; i < len(pages); i++ {
+		if pages[i-1].Identity.LogicalSequence >= pages[i].Identity.LogicalSequence {
+			return false
+		}
+	}
+	records := make([]memoryPageRecord, len(pages))
+	for i := range pages {
+		page := &pages[i]
+		records[i] = memoryPageRecord{
+			slot: uint8(page.Identity.LogicalSequence % memoryPageBlockPages), page: page.Location.Page, huge: page.Location.Huge,
+			allocator: memoryIntern(&index.allocators, page.Identity.VersionAllocator), chunk: memoryIntern(&index.chunks, page.Location.Chunk),
+			holders: 1, versionSequence: page.Identity.VersionSequence, references: page.Identity.References,
+		}
+	}
+	block.records = records
+	return true
 }
 
 // release records that one fewer live table or page maps the page with
