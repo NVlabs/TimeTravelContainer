@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package slimvm
 
 import (
@@ -115,7 +118,10 @@ restart:
 	if _, ok := err.(tryCPUIDError); ok {
 		// Does emulation work for the CPUID?
 		if platform.TryCPUIDEmulate(ctx, mm, ac) {
-			goto restart
+			if platform.ResumeAfterExit(ctx) {
+				goto restart
+			}
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 		}
 		// If not a valid CPUID, then the signal should be
 		// delivered as is and the information is filled.

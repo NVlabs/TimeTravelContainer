@@ -486,6 +486,20 @@ var (
 	ErrContextCPUPreempted = fmt.Errorf("interrupted by CPU preemption")
 )
 
+// ResumeAfterExit reports whether a Context.Switch that handled an exit of the
+// application itself, as by emulating the CPUID instruction that faulted, may
+// run the application again without returning: not once ctx, the task whose
+// application it runs, has been interrupted. An Interrupt that comes as the
+// application exits finds it no longer running, and takes the exit for the
+// one it asks for; the task alone knows of it then, and running the
+// application again would leave it unseen until the application's next system
+// call or fault, forever for a loop of CPUID instructions, whose task then
+// neither handles the signal it was sent nor stops for a checkpoint. A
+// Context.Switch that may not resume returns ErrContextInterrupt.
+func ResumeAfterExit(ctx context.Context) bool {
+	return !ctx.Interrupted()
+}
+
 // SignalInterrupt is a signal reserved for use by implementations of
 // Context.Interrupt(). The sentry guarantees that it will ignore delivery of
 // this signal both to Contexts and to the sentry itself, under the assumption

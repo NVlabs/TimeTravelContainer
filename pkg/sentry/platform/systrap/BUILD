@@ -149,6 +149,7 @@ go_test(
     size = "small",
     srcs = [
         "context_queue_test.go",
+        "cpuid_test.go",
         "host_mappings_test.go",
         "shared_context_test.go",
         "stubfilter_test.go",

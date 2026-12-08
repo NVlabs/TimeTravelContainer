@@ -258,7 +258,10 @@ restart:
 		if err == usertrap.ErrFaultSyscall {
 			isSyscall = true
 		} else if err == usertrap.ErrFaultRestart {
-			goto restart
+			if platform.ResumeAfterExit(ctx) {
+				goto restart
+			}
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 		} else if err != nil {
 			ctx.Warningf("usertrap.HandleFault failed: %v", err)
 		}
@@ -272,7 +275,10 @@ restart:
 
 	// See if this can be handled as a CPUID exception.
 	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
-		goto restart
+		if platform.ResumeAfterExit(ctx) {
+			goto restart
+		}
+		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
 
 	// Handle as a signal.
