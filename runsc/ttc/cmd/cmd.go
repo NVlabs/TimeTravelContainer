@@ -19991,7 +19991,19 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 	defer releaseClients()
 	store := b.containerStore()
 	if paths, pathErr := store.BranchConsolePathsIn(info, target.branch); pathErr == nil {
-		if err := b.stopConsoleDrain(paths); err != nil {
+		// Stopping the drain ends the console, which is no exit of the
+		// branch's init to observe: the branch goes. Observed as one, it took
+		// the family's lifecycle lock and read the family's record, after the
+		// removal, for each branch removed: 100 loads of the record after a
+		// removal of 100 in one command, which the next command on the family
+		// waited 6-10 ms for.
+		finishConsole := func(bool) {}
+		if b.consoleSidecars != nil {
+			finishConsole = b.consoleSidecars.SuppressConsoleExitOnce(paths.Lock)
+		}
+		err := b.stopConsoleDrain(paths)
+		finishConsole(err == nil)
+		if err != nil {
 			return fmt.Errorf("stopping console follower for %s: %w", target, err)
 		}
 	}
