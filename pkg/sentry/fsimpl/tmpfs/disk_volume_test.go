@@ -1132,3 +1132,55 @@ func TestDiskDataFoundLocalIsNotLookedUpAgain(t *testing.T) {
 		t.Fatalf("a file found local was looked up again: %v", err)
 	}
 }
+
+// An index of the files whose caches hold an object finds each of them, as
+// they come and go, whether one file holds the object or several, and drops
+// an object once no file holds it.
+func TestDiskCacheIndexSets(t *testing.T) {
+	files := make([]*regularFile, 4)
+	for i := range files {
+		files[i] = &regularFile{}
+	}
+	var index map[string]diskObjectFiles
+	check := func(step string, want map[string][]*regularFile) {
+		t.Helper()
+		if len(index) != len(want) {
+			t.Fatalf("%s: index has %d objects, want %d", step, len(index), len(want))
+		}
+		for object, wantFiles := range want {
+			got := make(map[*regularFile]int)
+			index[object].each(func(file *regularFile) { got[file]++ })
+			if len(got) != len(wantFiles) {
+				t.Fatalf("%s: object %q has %d files, want %d", step, object, len(got), len(wantFiles))
+			}
+			for _, file := range wantFiles {
+				if got[file] != 1 {
+					t.Fatalf("%s: object %q has file %p %d times, want once", step, object, file, got[file])
+				}
+			}
+		}
+	}
+	updateDiskCacheIndexLocked(&index, files[0], "", "a")
+	check("one file", map[string][]*regularFile{"a": {files[0]}})
+	updateDiskCacheIndexLocked(&index, files[0], "", "a")
+	check("the file again", map[string][]*regularFile{"a": {files[0]}})
+	updateDiskCacheIndexLocked(&index, files[1], "", "a")
+	updateDiskCacheIndexLocked(&index, files[2], "", "a")
+	check("three files", map[string][]*regularFile{"a": {files[0], files[1], files[2]}})
+	// The file that the set holds outside its map goes, and one of the map's
+	// takes its place.
+	updateDiskCacheIndexLocked(&index, files[0], "a", "b")
+	check("the first file moved", map[string][]*regularFile{"a": {files[1], files[2]}, "b": {files[0]}})
+	updateDiskCacheIndexLocked(&index, files[3], "", "a")
+	updateDiskCacheIndexLocked(&index, files[3], "a", "")
+	check("a file came and went", map[string][]*regularFile{"a": {files[1], files[2]}, "b": {files[0]}})
+	updateDiskCacheIndexLocked(&index, files[1], "a", "")
+	updateDiskCacheIndexLocked(&index, files[2], "a", "")
+	check("the object's files gone", map[string][]*regularFile{"b": {files[0]}})
+	// A file the index does not have under an object is not removed from it.
+	updateDiskCacheIndexLocked(&index, files[3], "b", "")
+	updateDiskCacheIndexLocked(&index, files[3], "c", "")
+	check("a file not there", map[string][]*regularFile{"b": {files[0]}})
+	updateDiskCacheIndexLocked(&index, files[0], "b", "")
+	check("empty", nil)
+}

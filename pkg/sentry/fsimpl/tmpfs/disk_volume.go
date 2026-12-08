@@ -123,27 +123,76 @@ func (fs *filesystem) markDiskForkFile(file *regularFile) {
 	fs.liveForkMu.Unlock()
 }
 
-func updateDiskCacheIndexLocked(index *map[string]map[*regularFile]struct{}, file *regularFile, oldObject, newObject string) {
+// diskObjectFiles are the files whose caches hold one object, in an index of
+// filesystem.diskMmapObjectFiles or filesystem.diskIOObjectFiles: nearly
+// always one file, which needs no map of its own. A map for each object cost
+// 230 bytes of the Sentry's heap for each file a container made.
+type diskObjectFiles struct {
+	// one is a file of the set, nil only if the set is empty.
+	one *regularFile
+	// more are the set's other files.
+	more map[*regularFile]struct{}
+}
+
+// add adds file to s.
+func (s *diskObjectFiles) add(file *regularFile) {
+	switch {
+	case s.one == nil:
+		s.one = file
+	case s.one != file:
+		if s.more == nil {
+			s.more = make(map[*regularFile]struct{})
+		}
+		s.more[file] = struct{}{}
+	}
+}
+
+// remove removes file from s.
+func (s *diskObjectFiles) remove(file *regularFile) {
+	if s.one != file {
+		delete(s.more, file)
+		return
+	}
+	s.one = nil
+	for other := range s.more {
+		s.one = other
+		delete(s.more, other)
+		break
+	}
+}
+
+// each calls fn with each file of s.
+func (s diskObjectFiles) each(fn func(*regularFile)) {
+	if s.one == nil {
+		return
+	}
+	fn(s.one)
+	for file := range s.more {
+		fn(file)
+	}
+}
+
+func updateDiskCacheIndexLocked(index *map[string]diskObjectFiles, file *regularFile, oldObject, newObject string) {
 	if oldObject == newObject {
 		return
 	}
 	if oldObject != "" {
-		files := (*index)[oldObject]
-		delete(files, file)
-		if len(files) == 0 {
-			delete(*index, oldObject)
+		if files, ok := (*index)[oldObject]; ok {
+			files.remove(file)
+			if files.one == nil {
+				delete(*index, oldObject)
+			} else {
+				(*index)[oldObject] = files
+			}
 		}
 	}
 	if newObject != "" {
 		if *index == nil {
-			*index = make(map[string]map[*regularFile]struct{})
+			*index = make(map[string]diskObjectFiles)
 		}
 		files := (*index)[newObject]
-		if files == nil {
-			files = make(map[*regularFile]struct{})
-			(*index)[newObject] = files
-		}
-		files[file] = struct{}{}
+		files.add(file)
+		(*index)[newObject] = files
 	}
 }
 
@@ -219,12 +268,9 @@ func (fs *filesystem) invalidateMaterializedObject(object string) {
 	}
 	fs.liveForkMu.Lock()
 	selected := make(map[*regularFile]struct{})
-	for file := range fs.diskMmapObjectFiles[object] {
-		selected[file] = struct{}{}
-	}
-	for file := range fs.diskIOObjectFiles[object] {
-		selected[file] = struct{}{}
-	}
+	add := func(file *regularFile) { selected[file] = struct{}{} }
+	fs.diskMmapObjectFiles[object].each(add)
+	fs.diskIOObjectFiles[object].each(add)
 	files := make([]*regularFile, 0, len(selected))
 	for file := range selected {
 		files = append(files, file)

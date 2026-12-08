@@ -155,8 +155,8 @@ type filesystem struct {
 	// discover which ones use one object: an unrelated file may be holding
 	// mapsMu while it waits for the same remote transport, creating a lock
 	// cycle. Protected by liveForkMu.
-	diskMmapObjectFiles map[string]map[*regularFile]struct{} `state:"nosave"`
-	diskIOObjectFiles   map[string]map[*regularFile]struct{} `state:"nosave"`
+	diskMmapObjectFiles map[string]diskObjectFiles `state:"nosave"`
+	diskIOObjectFiles   map[string]diskObjectFiles `state:"nosave"`
 
 	nextInoMinusOne atomicbitops.Uint64 // accessed using atomic memory operations
 
