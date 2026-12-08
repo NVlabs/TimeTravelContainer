@@ -310,6 +310,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			// drain all the segments in the queue after restore.
 			e.snd.corkTimer.enable(MinRTO)
 		}
+		e.snd.restoreTimers()
 		e.mu.Unlock()
 		e.requeueOnRestore()
 		e.protocol.restore.connected.Done()

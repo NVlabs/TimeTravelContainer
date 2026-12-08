@@ -26,6 +26,7 @@ import (
 	"time"
 	"unsafe"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -522,6 +523,153 @@ func TestTCPMigration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// restoreConnected saves c's stack, its endpoint connected, and restores it in
+// a new stack on a new link endpoint, whose packets it returns: the restored
+// endpoint's.
+func restoreConnected(t *testing.T, c *testcontext.Context) *channel.Endpoint {
+	t.Helper()
+	c.Stack().SetAllowLiveTCPMigration(true)
+	c.Stack().SetRemoveConf(true)
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, c.Stack()); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	restored := stack.New(stack.Options{
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	t.Cleanup(restored.Destroy)
+	restored.SetAllowLiveTCPMigration(true)
+	if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), restored); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	link := channel.New(1000, e2e.DefaultMTU, "")
+	if err := restored.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := restored.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: testcontext.StackAddrWithPrefix,
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	restored.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+	restored.Restore()
+	return link
+}
+
+// restoredPacket returns the next packet the restored endpoint sends on link,
+// or nil if it sends none within 10 seconds.
+func restoredPacket(link *channel.Endpoint) *buffer.View {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	pkt := link.ReadContext(ctx)
+	if pkt == nil {
+		return nil
+	}
+	defer pkt.DecRef()
+	return pkt.ToView()
+}
+
+// TestTCPRestoreResendsUnacknowledgedData checks that a restored endpoint
+// resends data a checkpoint lost in flight. Its retransmission timer is not
+// saved, and an endpoint restored with it disabled waited for an
+// acknowledgement for good.
+func TestTCPRestoreResendsUnacknowledgedData(t *testing.T) {
+	c := testcontext.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+	data := []byte{1, 2, 3}
+	var r bytes.Reader
+	r.Reset(data)
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	// The segment is lost: the peer never acknowledges it.
+	c.GetPacket().Release()
+
+	b := restoredPacket(restoreConnected(t, c))
+	if b == nil {
+		t.Fatalf("the restored endpoint did not resend its unacknowledged data")
+	}
+	defer b.Release()
+	checker.IPv4(t, b,
+		checker.PayloadLen(len(data)+header.TCPMinimumSize),
+		checker.TCP(
+			checker.DstPort(testcontext.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1))),
+		),
+	)
+}
+
+// TestTCPRestoreProbesZeroWindow checks that a restored endpoint keeps probing
+// a closed send window. Zero window probing is not saved, and an endpoint
+// restored without it waited for a window update for good.
+func TestTCPRestoreProbesZeroWindow(t *testing.T) {
+	c := testcontext.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(testcontext.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
+
+	var r bytes.Reader
+	r.Reset([]byte{1, 2, 3})
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write: %s", err)
+	}
+	// The data waits on the closed window, which the endpoint probes.
+
+	b := restoredPacket(restoreConnected(t, c))
+	if b == nil {
+		t.Fatalf("the restored endpoint did not probe the closed window")
+	}
+	defer b.Release()
+	checker.IPv4(t, b,
+		checker.PayloadLen(header.TCPMinimumSize+1),
+		checker.TCP(
+			checker.DstPort(testcontext.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)),
+			checker.TCPAckNum(uint32(seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1))),
+		),
+	)
+}
+
+// TestTCPRestoreKeepsAlive checks that a restored idle endpoint goes on
+// sending keepalives. Its keepalive timer is not saved, and one restored with
+// it disabled stopped sending them.
+func TestTCPRestoreKeepsAlive(t *testing.T) {
+	c := testcontext.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+	idle := tcpip.KeepaliveIdleOption(100 * time.Millisecond)
+	if err := c.EP.SetSockOpt(&idle); err != nil {
+		t.Fatalf("SetSockOpt(%T): %s", idle, err)
+	}
+	interval := tcpip.KeepaliveIntervalOption(time.Second)
+	if err := c.EP.SetSockOpt(&interval); err != nil {
+		t.Fatalf("SetSockOpt(%T): %s", interval, err)
+	}
+	c.EP.SocketOptions().SetKeepAlive(true)
+	// The endpoint sends a keepalive.
+	c.GetPacket().Release()
+
+	b := restoredPacket(restoreConnected(t, c))
+	if b == nil {
+		t.Fatalf("the restored endpoint sent no keepalive")
+	}
+	defer b.Release()
+	checker.IPv4(t, b,
+		checker.PayloadLen(header.TCPMinimumSize),
+		checker.TCP(
+			checker.DstPort(testcontext.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)),
+			checker.TCPAckNum(uint32(seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1))),
+			checker.TCPFlags(header.TCPFlagAck),
+		),
+	)
 }
 
 // TestRestoreListenWithPreexistingConnection tests that a listening endpoint

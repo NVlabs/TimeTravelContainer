@@ -1106,6 +1106,24 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 	}
 }
 
+// restoreTimers arms, after a restore, the timers the sender's state calls
+// for, as postXmit does after a transmission: the timers and zero window
+// probing are not saved, and Endpoint.Restore initializes the timers disabled.
+// Without them a segment lost in flight at the checkpoint was never resent, nor
+// a closed send window probed, and the connection stalled for good: a socket
+// connected to itself stayed in FIN-WAIT-1 with its reader blocked.
+//
+// +checklocks:s.ep.mu
+func (s *sender) restoreTimers() {
+	if s.writeNext != nil && s.SndWnd == 0 {
+		s.enableZeroWindowProbing()
+	}
+	if s.SndUna != s.SndNxt && !s.resendTimer.enabled() {
+		s.resendTimer.enable(s.RTO)
+	}
+	s.ep.resetKeepaliveTimer(false)
+}
+
 // sendData sends new data segments. It is called when data becomes available or
 // when the send window opens up.
 // +checklocks:s.ep.mu
