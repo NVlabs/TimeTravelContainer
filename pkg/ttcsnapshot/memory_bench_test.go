@@ -97,6 +97,47 @@ func BenchmarkHoldNewMemoryPages(b *testing.B) {
 	}
 }
 
+// BenchmarkHoldMemoryPageRuns holds pages by runs, as a capture's import
+// does: those of 1.5 GiB the graph holds, a run for each table's, and none of
+// 1.5 GiB of new 2 MiB pages, a run for each half.
+func BenchmarkHoldMemoryPageRuns(b *testing.B) {
+	store, _, held, reuse := benchmarkMemoryImage(b, 1550)
+	defer store.Close()
+	for _, benchmark := range []struct {
+		name  string
+		first MemoryPageIdentity
+		huge  bool
+	}{
+		{"held", held[0], false},
+		{"new 2 MiB pages", MemoryPageIdentity{LogicalAllocator: [16]byte{3}, VersionAllocator: [16]byte{4}, References: 1}, true},
+	} {
+		runs := make([]MemoryPageRun, len(held)/PagesPerMemoryTable)
+		for index := range runs {
+			runs[index] = MemoryPageRun{First: benchmark.first, Pages: PagesPerMemoryTable, Huge: benchmark.huge}
+			runs[index].First.LogicalSequence += uint64(index * PagesPerMemoryTable)
+			runs[index].First.VersionSequence += uint64(index * PagesPerMemoryTable)
+		}
+		b.Run(benchmark.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				found := 0
+				pins, err := store.HoldMemoryPageRunsReusing("held", runs, reuse, func(int, int, MemoryPageLocation) { found++ })
+				if err != nil {
+					b.Fatal(err)
+				}
+				if want := map[bool]int{false: len(held), true: 0}[benchmark.huge]; found != want {
+					b.Fatalf("the graph holds %d of the pages, want %d", found, want)
+				}
+				b.StopTimer()
+				if err := store.DeletePins(pins); err != nil {
+					b.Fatal(err)
+				}
+				b.StartTimer()
+			}
+		})
+	}
+}
+
 // BenchmarkCommitSharedMemoryTables maps the tables of 1.5 GiB the graph
 // holds in a tree of their own, sharing every one, as a capture of a branch
 // that has not changed since its last does.
@@ -318,7 +359,7 @@ func BenchmarkCommitHugeMemoryImage(b *testing.B) {
 				for table := range tables {
 					sequence := uint64(table/2) * pagesPerHugePage
 					page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}
-					tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Entries: hugeHalfEntries(page, uint64(table%2), chunks[table])}
+					tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Half: hugeHalfFirst(page, uint64(table%2), chunks[table])}
 				}
 				before := store.JournalBytes()
 				b.StartTimer()

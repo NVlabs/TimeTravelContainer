@@ -98,11 +98,16 @@ type MemoryTableEntry struct {
 
 // NewMemoryTable is a table to map in a memory tree: the tree's root name,
 // the first page index the table describes, a multiple of
-// PagesPerMemoryTable, and its pages in ascending slot order.
+// PagesPerMemoryTable, and its pages in ascending slot order. A table of a
+// half of a 2 MiB page may instead be given by Half, the entry of its first
+// base page, at slot 0, from which those of the others derive: base page i
+// of the half is at slot i, page i of the same chunk, and its logical and
+// version sequences are i more. A table has Entries or Half, not both.
 type NewMemoryTable struct {
 	Root    string
 	Index   uint64
 	Entries []MemoryTableEntry
+	Half    *MemoryTableEntry
 }
 
 // A table's data is a format byte, a bitmap of the slots it maps, and then,
@@ -204,10 +209,7 @@ func (e *memoryTableEncoder) encode(entries []MemoryTableEntry) ([]byte, []Edge,
 // base pages of a half of a 2 MiB page in slot order.
 func (e *memoryTableEncoder) encodeHugeHalf(entries []MemoryTableEntry) ([]byte, []Edge, error) {
 	first := &entries[0]
-	half := first.Identity.LogicalSequence / PagesPerMemoryTable % 2
-	if len(entries) != PagesPerMemoryTable || first.Identity.LogicalSequence%PagesPerMemoryTable != 0 ||
-		first.Identity.VersionSequence%PagesPerMemoryTable != 0 || first.Identity.VersionSequence/PagesPerMemoryTable%2 != half ||
-		first.Location.Chunk.Kind != ObjectKindMemoryChunk || first.Location.Chunk.validate() != nil || !first.Identity.complete() {
+	if len(entries) != PagesPerMemoryTable {
 		return nil, nil, fmt.Errorf("a memory table of %d pages of a 2 MiB page from %+v", len(entries), first.Identity)
 	}
 	// Each entry is compared where it is, field by field: copied, and
@@ -222,6 +224,19 @@ func (e *memoryTableEncoder) encodeHugeHalf(entries []MemoryTableEntry) ([]byte,
 			entry.Identity.LogicalAllocator != first.Identity.LogicalAllocator || entry.Identity.VersionAllocator != first.Identity.VersionAllocator {
 			return nil, nil, fmt.Errorf("memory table slot %d is not page %d of a half of a 2 MiB page: %+v", slot, slot, *entry)
 		}
+	}
+	return e.encodeHalf(first)
+}
+
+// encodeHalf returns the data and children of the table of a half of a 2 MiB
+// page whose first base page is first, as NewMemoryTable.Half gives it.
+func (e *memoryTableEncoder) encodeHalf(first *MemoryTableEntry) ([]byte, []Edge, error) {
+	half := first.Identity.LogicalSequence / PagesPerMemoryTable % 2
+	if first.Slot != 0 || first.Location.Page != 0 || !first.Location.Huge || !first.Huge ||
+		first.Identity.LogicalSequence%PagesPerMemoryTable != 0 || first.Identity.VersionSequence%PagesPerMemoryTable != 0 ||
+		first.Identity.VersionSequence/PagesPerMemoryTable%2 != half ||
+		first.Location.Chunk.Kind != ObjectKindMemoryChunk || first.Location.Chunk.validate() != nil || !first.Identity.complete() {
+		return nil, nil, fmt.Errorf("a memory table of a half of a 2 MiB page from %+v", *first)
 	}
 	data := slices.Grow(e.data[:0], memoryTableHugeHalfSize)
 	data = append(data, memoryTableFormatHugeHalf, byte(half))
@@ -1257,53 +1272,107 @@ func (s *Store) HoldMemoryPagesOfReusing(pinPrefix string, identities []MemoryPa
 	if huge != nil && len(huge) != len(identities) {
 		return nil, nil, fmt.Errorf("%d memory pages, of which %d are marked", len(identities), len(huge))
 	}
-	if err := validateRootName(pinPrefix); err != nil {
-		return nil, nil, err
+	// The pages are looked up as the runs of those that continue the
+	// identity of the page before, alike marked; starts has the index of
+	// each run's first.
+	var runs []MemoryPageRun
+	var starts []int
+	for index := range identities {
+		identity := &identities[index]
+		if !identity.complete() {
+			return nil, nil, fmt.Errorf("memory page %d has an incomplete identity", index)
+		}
+		marked := huge != nil && huge[index]
+		if last := len(runs) - 1; last >= 0 && runs[last].Huge == marked && runs[last].ContinuedBy(identity) {
+			runs[last].Pages++
+			continue
+		}
+		runs = append(runs, MemoryPageRun{First: *identity, Pages: 1, Huge: marked})
+		starts = append(starts, index)
 	}
-	allowed, err := reuse.filter()
+	locations := make([]MemoryPageLocation, len(identities))
+	pins, err := s.HoldMemoryPageRunsReusing(pinPrefix, runs, reuse, func(run, page int, location MemoryPageLocation) {
+		locations[starts[run]+page] = location
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	return locations, pins, nil
+}
+
+// MemoryPageRun is Pages pages whose identities continue First's: the logical
+// and version sequences of each are one more than those of the page before.
+// Huge is true if they are base pages of 2 MiB pages, as
+// HoldMemoryPagesOfReusing marks them.
+type MemoryPageRun struct {
+	First MemoryPageIdentity
+	Pages int
+	Huge  bool
+}
+
+// ContinuedBy reports whether identity is that of the page after run's last.
+func (run *MemoryPageRun) ContinuedBy(identity *MemoryPageIdentity) bool {
+	pages := uint64(run.Pages)
+	return identity.LogicalSequence-run.First.LogicalSequence == pages && identity.VersionSequence-run.First.VersionSequence == pages &&
+		identity.LogicalSequence > run.First.LogicalSequence && identity.VersionSequence > run.First.VersionSequence &&
+		identity.References == run.First.References && identity.LogicalAllocator == run.First.LogicalAllocator &&
+		identity.VersionAllocator == run.First.VersionAllocator
+}
+
+// HoldMemoryPageRunsReusing is HoldMemoryPagesOfReusing for the pages of
+// runs, which it does not return the locations of: it calls found with each
+// page the graph holds, by the index of its run and its own in the run, and
+// where it is, in run and page order. found is called with the graph locked,
+// and must not call it. A capture of 6 GiB of 2 MiB pages has 1.5 million
+// base pages, but 6,144 runs.
+func (s *Store) HoldMemoryPageRunsReusing(pinPrefix string, runs []MemoryPageRun, reuse MemoryReuse, found func(run, page int, location MemoryPageLocation)) ([]string, error) {
+	if err := validateRootName(pinPrefix); err != nil {
+		return nil, err
+	}
+	for index := range runs {
+		run := &runs[index]
+		if run.Pages < 0 || !run.First.complete() ||
+			uint64(run.Pages) > math.MaxUint64-run.First.LogicalSequence || uint64(run.Pages) > math.MaxUint64-run.First.VersionSequence {
+			return nil, fmt.Errorf("memory page run %d of %d pages from %+v", index, run.Pages, run.First)
+		}
+	}
+	allowed, err := reuse.filter()
+	if err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	locations := make([]MemoryPageLocation, len(identities))
 	chunks := make(map[ObjectID]struct{})
 	origins := make(map[SnapshotID]bool)
 	// Most pages are in the chunk of the page before, and in its block of
 	// the page index.
 	var chunk ObjectID
 	var blocks memoryPageBlockCache
-	for index := 0; index < len(identities); index++ {
-		identity := identities[index]
-		if !identity.complete() {
-			return nil, nil, fmt.Errorf("memory page %d has an incomplete identity", index)
-		}
-		marked := huge != nil && huge[index]
-		location, ok := s.memoryPageLocationLocked(identity, marked, allowed, origins, &blocks)
-		if !ok {
-			// The base pages that a half of a 2 MiB page holds continue the
-			// identity of its first: the graph holds none of those that
-			// continue the first of a half that it does not hold, and they
-			// are not looked up. Looked up, the 1.5 million pages of a
-			// capture of 6 GiB of new 2 MiB pages took most of the time it
-			// took to find that the graph holds none.
-			if marked && identity.LogicalSequence%PagesPerMemoryTable == 0 {
-				for k := uint64(1); k < PagesPerMemoryTable && index+1 < len(identities) && huge[index+1]; k++ {
-					next := identity
-					next.LogicalSequence += k
-					next.VersionSequence += k
-					if identities[index+1] != next {
-						break
-					}
-					index++
+	for index := range runs {
+		run := &runs[index]
+		identity := run.First
+		for page := 0; page < run.Pages; page++ {
+			location, ok := s.memoryPageLocationLocked(identity, run.Huge, allowed, origins, &blocks)
+			if ok {
+				found(index, page, location)
+				if location.Chunk != chunk {
+					chunk = location.Chunk
+					chunks[chunk] = struct{}{}
 				}
+			} else if run.Huge && identity.LogicalSequence%PagesPerMemoryTable == 0 {
+				// The base pages that a half of a 2 MiB page holds continue
+				// the identity of its first: the graph holds none of those
+				// of a half whose first it does not hold, and they are not
+				// looked up. Looked up, the 1.5 million pages of a capture
+				// of 6 GiB of new 2 MiB pages took most of the time it took
+				// to find that the graph holds none.
+				skip := min(PagesPerMemoryTable-1, run.Pages-1-page)
+				page += skip
+				identity.LogicalSequence += uint64(skip)
+				identity.VersionSequence += uint64(skip)
 			}
-			continue
-		}
-		locations[index] = location
-		if location.Chunk != chunk {
-			chunk = location.Chunk
-			chunks[chunk] = struct{}{}
+			identity.LogicalSequence++
+			identity.VersionSequence++
 		}
 	}
 	// A pin is named once per chunk, not per page: a chunk holds up to 256
@@ -1313,14 +1382,14 @@ func (s *Store) HoldMemoryPagesOfReusing(pinPrefix string, identities []MemoryPa
 		pins[pinPrefix+"/"+chunk.key()] = chunk
 	}
 	if err := s.addPinsLocked(pins); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	names := make([]string, 0, len(pins))
 	for name := range pins {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return locations, names, nil
+	return names, nil
 }
 
 // CommitMemoryTables is CommitMemoryTablesReusing for the origins whose state
@@ -1372,7 +1441,16 @@ func (s *Store) CommitMemoryTablesReusing(origin SnapshotID, tables []NewMemoryT
 		if table.Index%PagesPerMemoryTable != 0 || table.Index >= uint64(1)<<(8*memoryTreeLevels) {
 			return fmt.Errorf("memory table at page index %#x", table.Index)
 		}
-		data, children, err := encoder.encode(table.Entries)
+		var data []byte
+		var children []Edge
+		switch {
+		case table.Half == nil:
+			data, children, err = encoder.encode(table.Entries)
+		case len(table.Entries) != 0:
+			err = errors.New("a table given both by a half of a 2 MiB page and by entries")
+		default:
+			data, children, err = encoder.encodeHalf(table.Half)
+		}
 		if err != nil {
 			return fmt.Errorf("memory table at page index %#x of %q: %w", table.Index, table.Root, err)
 		}

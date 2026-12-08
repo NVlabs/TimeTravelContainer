@@ -114,7 +114,8 @@ type importedObject struct {
 	// resource is the index of the resource whose pages the object holds.
 	resource int
 	// mapped has the slots the capture maps, and slots the pages in them, in
-	// slot order.
+	// slot order; but a half of a 2 MiB page maps every slot, and slots has
+	// only its first page, whose identity and location the others continue.
 	mapped [slotBitmapBytes]byte
 	slots  []importedSlot
 	// missing has the slots whose pages the graph does not hold yet.
@@ -124,9 +125,29 @@ type importedObject struct {
 	huge bool
 }
 
-// slot returns the page in a slot the capture maps.
+// slot returns the page in a slot the capture maps, of an object that is not
+// a half of a 2 MiB page.
 func (object *importedObject) slot(slot uint8) *importedSlot {
 	return &object.slots[countBitsBelow(&object.mapped, slot)]
+}
+
+// page returns the identity of the page in a slot the capture maps, and where
+// its bytes are to be.
+func (object *importedObject) page(slot uint8) (ttcsnapshot.MemoryPageIdentity, ttcsnapshot.MemoryPageLocation) {
+	if !object.huge {
+		page := object.slot(slot)
+		return page.identity, page.location
+	}
+	// Kept for each of its 256 pages, the pages of 6 GiB of 2 MiB pages took
+	// 126 MB.
+	first := &object.slots[0]
+	identity, location := first.identity, first.location
+	identity.LogicalSequence += uint64(slot)
+	identity.VersionSequence += uint64(slot)
+	if !location.Chunk.IsZero() {
+		location.Page += slot
+	}
+	return identity, location
 }
 
 // importedSlot is the page in one slot of a capture object: its identity and
@@ -142,12 +163,21 @@ func (slot *importedSlot) number() uint8 {
 }
 
 // importedMapping is one place a page is mapped: page index of a resource's
-// tree.
+// tree; or, of a half of a 2 MiB page, the 256 from index, which slot 0 of its
+// object begins.
 type importedMapping struct {
 	resource int
 	index    uint64
 	object   *importedObject
 	slot     uint8
+}
+
+// pages returns how many page indexes mapping maps.
+func (mapping *importedMapping) pages() uint64 {
+	if mapping.object.huge {
+		return PagesPerChunk
+	}
+	return 1
 }
 
 // graphTablesPerTransaction bounds the tables one transaction maps, 128 MiB
@@ -178,7 +208,7 @@ const graphHugeTablesPerTransaction = 4 * graphTablesPerTransactionLimit
 // graphHugeTablesPerTransaction, that map halves of 2 MiB pages.
 func leadingHugeHalfTables(tables []ttcsnapshot.NewMemoryTable) int {
 	n := 0
-	for n < len(tables) && n < graphHugeTablesPerTransaction && len(tables[n].Entries) != 0 && tables[n].Entries[0].Huge {
+	for n < len(tables) && n < graphHugeTablesPerTransaction && tables[n].Half != nil {
 		n++
 	}
 	return n
@@ -441,48 +471,64 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 	}()
 
 	// Find the pages the graph holds already, and hold them until the new
-	// trees refer to them.
-	pages := 0
-	for _, object := range objects {
-		pages += len(object.slots)
+	// trees refer to them: by the runs of each object's pages whose
+	// identities continue the page's before, and a half of a 2 MiB page as
+	// one run. held has, for each run, its object and the index of its first
+	// page among the object's slots, and for a half, how many of its pages
+	// the graph holds in one half of a 2 MiB page, each at its slot.
+	type heldRun struct {
+		object *importedObject
+		first  int
+		whole  int
 	}
-	identities := make([]ttcsnapshot.MemoryPageIdentity, 0, pages)
-	var huge []bool
+	var runs []ttcsnapshot.MemoryPageRun
+	var held []heldRun
 	for _, object := range objects {
-		for index := range object.slots {
-			identities = append(identities, object.slots[index].identity)
-		}
-		if object.huge && huge == nil {
-			huge = make([]bool, len(identities)-len(object.slots), pages)
-		}
-		if huge != nil {
-			for range object.slots {
-				huge = append(huge, object.huge)
-			}
-		}
-	}
-	locations, held, err := graph.HoldMemoryPagesOfReusing(rootPrefix+"/"+heldPinComponent, identities, huge, reuse)
-	if err != nil {
-		return GraphImportResult{}, err
-	}
-	pins = held
-	for _, object := range objects {
-		found := locations[:len(object.slots)]
-		locations = locations[len(object.slots):]
-		if object.huge && !wholeHugeHalf(found) {
-			// A half of a 2 MiB page is shared only whole, from a half of
-			// one, and stored whole otherwise.
-			for index := range object.slots {
-				setBit(&object.missing, object.slots[index].number())
-			}
+		if object.huge {
+			runs = append(runs, ttcsnapshot.MemoryPageRun{First: object.slots[0].identity, Pages: PagesPerChunk, Huge: true})
+			held = append(held, heldRun{object: object})
 			continue
 		}
 		for index := range object.slots {
-			slot := &object.slots[index]
-			if location := found[index]; location.Chunk.IsZero() {
+			if last := len(runs) - 1; index != 0 && runs[last].ContinuedBy(&object.slots[index].identity) {
+				runs[last].Pages++
+				continue
+			}
+			runs = append(runs, ttcsnapshot.MemoryPageRun{First: object.slots[index].identity, Pages: 1})
+			held = append(held, heldRun{object: object, first: index})
+		}
+	}
+	pins, err = graph.HoldMemoryPageRunsReusing(rootPrefix+"/"+heldPinComponent, runs, reuse, func(run, page int, location ttcsnapshot.MemoryPageLocation) {
+		owner := &held[run]
+		if !owner.object.huge {
+			owner.object.slots[owner.first+page].location = location
+			return
+		}
+		first := &owner.object.slots[0].location
+		if page == 0 {
+			*first = location
+		}
+		if location.Huge && int(location.Page) == page && location.Chunk == first.Chunk {
+			owner.whole++
+		}
+	})
+	if err != nil {
+		return GraphImportResult{}, err
+	}
+	for index := range held {
+		object := held[index].object
+		if object.huge {
+			// A half of a 2 MiB page is shared only whole, from a half of
+			// one, and stored whole otherwise.
+			if held[index].whole != PagesPerChunk {
+				object.slots[0].location = ttcsnapshot.MemoryPageLocation{}
+				object.missing = object.mapped
+			}
+			continue
+		}
+		for page := range runs[index].Pages {
+			if slot := &object.slots[held[index].first+page]; slot.location.Chunk.IsZero() {
 				setBit(&object.missing, slot.number())
-			} else {
-				slot.location = location
 			}
 		}
 	}
@@ -535,6 +581,11 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 		}
 		for index, object := range incomplete {
 			position := starts[index]
+			if object.huge {
+				// It begins a chunk, as it fills one.
+				object.slots[0].location = ttcsnapshot.MemoryPageLocation{Chunk: chunks[position/PagesPerChunk], Page: uint8(position % PagesPerChunk), Huge: true}
+				continue
+			}
 			for index := range object.slots {
 				if slot := &object.slots[index]; hasBit(&object.missing, slot.number()) {
 					slot.location = ttcsnapshot.MemoryPageLocation{Chunk: chunks[position/PagesPerChunk], Page: uint8(position % PagesPerChunk), Huge: object.huge}
@@ -606,7 +657,7 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 				return err
 			}
 			for _, page := range pages {
-				location := object.slot(page.Slot).location
+				_, location := object.page(page.Slot)
 				for filled < len(chunks) && location.Chunk != chunks[filled] {
 					if err := install(); err != nil {
 						return err
@@ -674,7 +725,10 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 		}
 	}
 
-	result := GraphImportResult{Snapshot: origin, Chunks: uint64(len(objects)), Pages: uint64(len(mappings))}
+	result := GraphImportResult{Snapshot: origin, Chunks: uint64(len(objects))}
+	for _, mapping := range mappings {
+		result.Pages += mapping.pages()
+	}
 	for _, resource := range resources {
 		root, ok := graph.Root(resource.root)
 		if !ok {
@@ -756,6 +810,11 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 		if !ok {
 			index, ok = objectIndexes[run.Object]
 		}
+		if run.Huge && (run.FirstSlot != 0 || run.Pages != PagesPerChunk || run.OldOffset%SparseHalfBytes != 0 ||
+			run.FirstVersion.Sequence%PagesPerChunk != 0 || run.FirstVersion.Sequence/PagesPerChunk%2 != run.Logical.Sequence%2) {
+			// Its table, which it fills alone, is refused once it is stored.
+			return nil, nil, nil, fmt.Errorf("capture object %s is no half of a 2 MiB page: %+v", run.Object, *run)
+		}
 		if !ok {
 			index = len(objects)
 			objectIndexes[run.Object] = index
@@ -770,6 +829,11 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 			return nil, nil, nil, fmt.Errorf("memory chunk %s spans resources", run.Object)
 		}
 		runObjects[position] = index
+		if run.Huge {
+			capacities[index] = 1
+			pages++
+			continue
+		}
 		capacities[index] = min(capacities[index]+int(run.Pages), PagesPerChunk)
 		pages += int(run.Pages)
 	}
@@ -797,6 +861,21 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 		pageIndex := run.OldOffset / hostarch.PageSize
 		if last := len(mappings) - 1; last >= 0 && (mappings[last].resource > resource || mappings[last].resource == resource && mappings[last].index > pageIndex) {
 			sorted = false
+		}
+		if object.huge {
+			// Its only run.
+			for index := range object.mapped {
+				object.mapped[index] = 0xff
+			}
+			object.slots = append(object.slots, importedSlot{identity: ttcsnapshot.MemoryPageIdentity{
+				LogicalAllocator: [16]byte(run.Logical.Allocator),
+				LogicalSequence:  run.Logical.Sequence * PagesPerChunk,
+				VersionAllocator: [16]byte(run.FirstVersion.Allocator),
+				VersionSequence:  run.FirstVersion.Sequence,
+				References:       run.References,
+			}})
+			mappings = append(mappings, importedMapping{resource: resource, index: pageIndex, object: object})
+			continue
 		}
 		// A run past the slots its object maps yet, as an object's runs are
 		// unless a page is mapped twice, appends its pages' slots to theirs.
@@ -855,8 +934,8 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 	distinct := mappings[:0]
 	for _, mapping := range mappings {
 		if len(distinct) != 0 {
-			if previous := distinct[len(distinct)-1]; previous.resource == mapping.resource && previous.index == mapping.index {
-				if previous.object != mapping.object || previous.slot != mapping.slot {
+			if previous := &distinct[len(distinct)-1]; previous.resource == mapping.resource && previous.index+previous.pages() > mapping.index {
+				if previous.object != mapping.object || previous.slot != mapping.slot || previous.index != mapping.index {
 					return nil, nil, nil, fmt.Errorf("memory resource maps page index %d twice", mapping.index)
 				}
 				continue
@@ -870,33 +949,51 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 // planCaptureTables returns the tables that map the capture's pages, once
 // every page's location is known, in root and index order, and for each the
 // chunks, of the new chunks, that no earlier table refers to. mappings are in
-// resource and page index order.
+// resource and page index order. A half of a 2 MiB page is a table of its own,
+// given by its first page.
 func planCaptureTables(resources []*importedResource, mappings []importedMapping, chunks []ttcsnapshot.ObjectID) ([]ttcsnapshot.NewMemoryTable, [][]ttcsnapshot.ObjectID) {
 	fresh := make(map[ttcsnapshot.ObjectID]bool, len(chunks))
 	for _, chunk := range chunks {
 		fresh[chunk] = true
 	}
-	var tables []ttcsnapshot.NewMemoryTable
-	var newChunks [][]ttcsnapshot.ObjectID
-	entries := make([]ttcsnapshot.MemoryTableEntry, len(mappings))
-	begin, resource, index := 0, -1, uint64(0)
-	for position, mapping := range mappings {
-		if tableIndex := mapping.index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable; mapping.resource != resource || tableIndex != index {
-			if resource >= 0 {
-				tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[resource].root, Index: index, Entries: entries[begin:position:position]})
-			}
-			begin, resource, index = position, mapping.resource, tableIndex
-			newChunks = append(newChunks, nil)
-		}
-		slot := mapping.object.slot(mapping.slot)
-		entries[position] = ttcsnapshot.MemoryTableEntry{Slot: uint8(mapping.index % ttcsnapshot.PagesPerMemoryTable), Location: slot.location, Identity: slot.identity, Huge: mapping.object.huge}
-		if hasBit(&mapping.object.missing, mapping.slot) && fresh[slot.location.Chunk] {
-			newChunks[len(newChunks)-1] = append(newChunks[len(newChunks)-1], slot.location.Chunk)
-			delete(fresh, slot.location.Chunk)
+	halves := 0
+	for index := range mappings {
+		if mappings[index].object.huge {
+			halves++
 		}
 	}
-	if resource >= 0 {
-		tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[resource].root, Index: index, Entries: entries[begin:len(mappings):len(mappings)]})
+	var tables []ttcsnapshot.NewMemoryTable
+	var newChunks [][]ttcsnapshot.ObjectID
+	// The tables refer to entries and firsts, which do not grow.
+	entries := make([]ttcsnapshot.MemoryTableEntry, 0, len(mappings)-halves)
+	firsts := make([]ttcsnapshot.MemoryTableEntry, 0, halves)
+	// open is whether the last table is of base pages, of resource and from
+	// index, which more entries may join; its entries are from begin.
+	open, resource, index, begin := false, -1, uint64(0), 0
+	for position := range mappings {
+		mapping := &mappings[position]
+		object := mapping.object
+		identity, location := object.page(mapping.slot)
+		tableIndex := mapping.index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable
+		switch {
+		case object.huge:
+			firsts = append(firsts, ttcsnapshot.MemoryTableEntry{Location: location, Identity: identity, Huge: true})
+			tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[mapping.resource].root, Index: mapping.index, Half: &firsts[len(firsts)-1]})
+			newChunks = append(newChunks, nil)
+			open = false
+		case !open || mapping.resource != resource || tableIndex != index:
+			tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[mapping.resource].root, Index: tableIndex})
+			newChunks = append(newChunks, nil)
+			open, resource, index, begin = true, mapping.resource, tableIndex, len(entries)
+			fallthrough
+		default:
+			entries = append(entries, ttcsnapshot.MemoryTableEntry{Slot: uint8(mapping.index % ttcsnapshot.PagesPerMemoryTable), Location: location, Identity: identity})
+			tables[len(tables)-1].Entries = entries[begin:len(entries):len(entries)]
+		}
+		if hasBit(&object.missing, mapping.slot) && fresh[location.Chunk] {
+			newChunks[len(newChunks)-1] = append(newChunks[len(newChunks)-1], location.Chunk)
+			delete(fresh, location.Chunk)
+		}
 	}
 	return tables, newChunks
 }
@@ -919,8 +1016,8 @@ func (object *importedObject) missingPages(chunk Chunk, pages []Page) ([]Page, e
 			return nil, fmt.Errorf("memory chunk %s repeats slot %d", object.id, page.Slot)
 		}
 		setBit(&found, page.Slot)
-		planned := object.slot(page.Slot)
-		if [16]byte(page.Version.Allocator) != planned.identity.VersionAllocator || page.Version.Sequence != planned.identity.VersionSequence {
+		planned, _ := object.page(page.Slot)
+		if [16]byte(page.Version.Allocator) != planned.VersionAllocator || page.Version.Sequence != planned.VersionSequence {
 			return nil, fmt.Errorf("memory chunk %s slot %d holds version %+v, manifest references another", object.id, page.Slot, page.Version)
 		}
 		if !page.Zero && len(page.Data) != hostarch.PageSize {
@@ -936,21 +1033,6 @@ func (object *importedObject) missingPages(chunk Chunk, pages []Page) ([]Page, e
 		slices.SortFunc(pages, bySlot)
 	}
 	return pages, nil
-}
-
-// wholeHugeHalf reports whether locations, those the graph holds the pages of
-// a half of a 2 MiB page in, in slot order, are all of one half of a 2 MiB
-// page, each at its slot.
-func wholeHugeHalf(locations []ttcsnapshot.MemoryPageLocation) bool {
-	if len(locations) != PagesPerChunk {
-		return false
-	}
-	for slot, location := range locations {
-		if !location.Huge || location.Chunk != locations[0].Chunk || int(location.Page) != slot {
-			return false
-		}
-	}
-	return true
 }
 
 func countBits(bitmap *[slotBitmapBytes]byte) int {

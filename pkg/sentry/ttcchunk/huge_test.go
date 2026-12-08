@@ -614,3 +614,64 @@ func BenchmarkPlanGraphCaptureOf2MiBPages(b *testing.B) {
 		}
 	})
 }
+
+// A half of a 2 MiB page is planned as its first page, from which the others
+// derive, and one mapping of its 256 page indexes. A run marked as a half
+// that is no whole half at its megabyte of the resource is refused, and so is
+// a base page mapped among a half's pages.
+func TestCaptureImportPlansAHalfAsItsFirstPage(t *testing.T) {
+	page := pgalloc.LogicalPageID{Allocator: testAllocator(7), Sequence: 6 * PagesPerChunk}
+	version := pgalloc.PageVersionID{Allocator: testAllocator(8), Sequence: 10 * PagesPerChunk}
+	lower, upper := graphCaptureObjectID(1), graphCaptureObjectID(2)
+	const old = 4 * hostarch.HugePageSize
+	runs := hugeManifestRuns(old, page, version, lower, upper)
+	objects, _, mappings, err := planCaptureImport(Manifest{Runs: runs}, "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != 2 || len(mappings) != 2 {
+		t.Fatalf("a 2 MiB page is planned as %d objects and %d mappings, want 2 of each", len(objects), len(mappings))
+	}
+	for half, id := range []ID{lower, upper} {
+		mapping := mappings[half]
+		object := mapping.object
+		if object.id != id || !object.huge || len(object.slots) != 1 || mapping.slot != 0 ||
+			mapping.index != old/hostarch.PageSize+uint64(half)*PagesPerChunk || mapping.pages() != PagesPerChunk {
+			t.Fatalf("half %d is planned as %d slots of object %s, huge %t, mapped from page index %d", half, len(object.slots), object.id, object.huge, mapping.index)
+		}
+		for _, slot := range []uint8{0, 1, 255} {
+			identity, _ := object.page(slot)
+			if identity.LogicalSequence != page.Sequence+uint64(half*PagesPerChunk)+uint64(slot) ||
+				identity.VersionSequence != version.Sequence+uint64(half*PagesPerChunk)+uint64(slot) ||
+				identity.LogicalAllocator != [16]byte(page.Allocator) || identity.VersionAllocator != [16]byte(version.Allocator) || identity.References != 1 {
+				t.Fatalf("slot %d of half %d has identity %+v", slot, half, identity)
+			}
+		}
+	}
+
+	for what, corrupt := range map[string]func(run *ManifestRun){
+		"fewer pages":              func(run *ManifestRun) { run.Pages-- },
+		"a page past a megabyte":   func(run *ManifestRun) { run.OldOffset += hostarch.PageSize },
+		"the other half's place":   func(run *ManifestRun) { run.OldOffset += SparseHalfBytes },
+		"the other half's version": func(run *ManifestRun) { run.FirstVersion.Sequence += PagesPerChunk },
+		"a version within a half":  func(run *ManifestRun) { run.FirstVersion.Sequence++ },
+	} {
+		bad := slices.Clone(runs)
+		corrupt(&bad[0])
+		if _, _, _, err := planCaptureImport(Manifest{Runs: bad}, "plan"); err == nil {
+			t.Errorf("a half of a 2 MiB page with %s was planned", what)
+		}
+	}
+	logical := pgalloc.LogicalChunkID{Allocator: testAllocator(9), Sequence: 3}
+	among := ManifestRun{
+		OldOffset: old + 5*hostarch.PageSize, References: 1,
+		FirstPage:    pgalloc.LogicalPageID{Allocator: logical.Allocator, Sequence: logical.Sequence*PagesPerChunk + 5},
+		FirstVersion: pgalloc.PageVersionID{Allocator: testAllocator(10), Sequence: 1},
+		Logical:      logical, FirstSlot: 5, Pages: 1, Object: graphCaptureObjectID(3), ObjectPage: 5,
+	}
+	for _, order := range [][]ManifestRun{{runs[0], among, runs[1]}, {among, runs[0], runs[1]}} {
+		if _, _, _, err := planCaptureImport(Manifest{Runs: order}, "plan"); err == nil {
+			t.Errorf("a base page mapped among the pages of a half of a 2 MiB page was planned")
+		}
+	}
+}

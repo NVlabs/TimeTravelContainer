@@ -116,7 +116,7 @@ func TestNextGraphTableBatch(t *testing.T) {
 // A transaction maps the tables of halves of 2 MiB pages that lead, up to
 // graphHugeTablesPerTransaction of them, which write little shared or not.
 func TestLeadingHugeHalfTables(t *testing.T) {
-	huge := ttcsnapshot.NewMemoryTable{Entries: []ttcsnapshot.MemoryTableEntry{{Huge: true}}}
+	huge := ttcsnapshot.NewMemoryTable{Half: &ttcsnapshot.MemoryTableEntry{Huge: true}}
 	base := ttcsnapshot.NewMemoryTable{Entries: []ttcsnapshot.MemoryTableEntry{{}}}
 	tables := func(kinds ...ttcsnapshot.NewMemoryTable) []ttcsnapshot.NewMemoryTable { return kinds }
 	for _, test := range []struct {
