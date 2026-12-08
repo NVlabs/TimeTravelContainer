@@ -870,7 +870,8 @@ func TestSweepDaemonFilesRemovesWhatServesNoProcess(t *testing.T) {
 	if err := child.Run(); err != nil {
 		t.Fatal(err)
 	}
-	states := map[string]int{"gone": child.Process.Pid, "alive": os.Getpid()}
+	// A bootstrap's Sentry runs, paused for a start no daemon runs any more.
+	states := map[string]int{"gone": child.Process.Pid, "alive": os.Getpid(), bootstrapRuntimePrefix + "1": os.Getpid()}
 	for id, pid := range states {
 		state := fmt.Sprintf(`{"id":%q,"sandbox":{"pid":%d}}`, id, pid)
 		if err := os.WriteFile(filepath.Join(runtimeRoot, id+"_sandbox:"+id+".state"), []byte(state), 0600); err != nil {
@@ -889,25 +890,39 @@ func TestSweepDaemonFilesRemovesWhatServesNoProcess(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	bundles := filepath.Join(runtimeRoot, transientBundleDirName)
+	oldBundle, recentBundle := filepath.Join(bundles, ".branch-start-old"), filepath.Join(bundles, ".branch-start-recent")
+	for _, dir := range []string{oldBundle, recentBundle} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	long := time.Now().Add(-2 * daemonTmpStaleAge)
-	if err := os.Chtimes(old, long, long); err != nil {
-		t.Fatal(err)
+	for _, path := range []string{old, oldBundle} {
+		if err := os.Chtimes(path, long, long); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var deleted []string
 	sweepDaemonFiles(layout, runtimeRoot, func(id string) error {
 		deleted = append(deleted, id)
 		return nil
 	}, nil)
-	if !reflect.DeepEqual(deleted, []string{"gone"}) {
-		t.Errorf("deleted sandboxes %q, want only the one whose Sentry is gone", deleted)
+	if want := []string{"gone", bootstrapRuntimePrefix + "1"}; !reflect.DeepEqual(deleted, want) {
+		t.Errorf("deleted sandboxes %q, want %q: the one whose Sentry is gone and the bootstrap", deleted, want)
 	}
 	for path, want := range map[string]bool{
 		filepath.Join(layout.run, "flive.sock"):                    true,
 		filepath.Join(layout.run, "cdead.sock"):                    false,
 		filepath.Join(runtimeRoot, "alive_sandbox:alive.lock"):     true,
 		filepath.Join(runtimeRoot, "deleted_sandbox:deleted.lock"): false,
-		old:    false,
-		recent: true,
+		old:          false,
+		recent:       true,
+		oldBundle:    false,
+		recentBundle: true,
 	} {
 		if _, err := os.Stat(path); (err == nil) != want {
 			t.Errorf("%s: stat error %v, want kept=%t", path, err, want)

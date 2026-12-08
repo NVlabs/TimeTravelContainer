@@ -178,15 +178,22 @@ func sweepDaemonFiles(layout daemonLayout, runtimeRoot string, deleteSandbox fun
 		}
 		return
 	}
-	if runtimeRoot != "" {
-		sweepRunscRuntime(runtimeRoot, deleteSandbox, warn)
-	}
-	sweepRunSockets(layout.run, warn)
 	cutoff := time.Now().Add(-daemonTmpStaleAge)
-	if err := removeDirectoryEntries(layout.tmp, func(entry os.DirEntry) bool {
+	stale := func(entry os.DirEntry) bool {
 		info, err := entry.Info()
 		return err == nil && info.ModTime().Before(cutoff)
-	}); err != nil {
+	}
+	if runtimeRoot != "" {
+		sweepRunscRuntime(runtimeRoot, deleteSandbox, warn)
+		// A bundle serves only the runtime commands that read it, which
+		// remove it when they are done, as the temporary files are.
+		bundles := filepath.Join(runtimeRoot, transientBundleDirName)
+		if err := removeDirectoryEntries(bundles, stale); err != nil {
+			warn("removing stale bundles from %q: %v", bundles, err)
+		}
+	}
+	sweepRunSockets(layout.run, warn)
+	if err := removeDirectoryEntries(layout.tmp, stale); err != nil {
 		warn("removing stale temporary files from %q: %v", layout.tmp, err)
 	}
 }
@@ -194,6 +201,11 @@ func sweepDaemonFiles(layout daemonLayout, runtimeRoot string, deleteSandbox fun
 // transientBundleDirName is the directory of runsc's root that holds the
 // bundles for starting sandboxes.
 const transientBundleDirName = "ttc-transient-bundles"
+
+// bootstrapRuntimePrefix begins the ID of the sandbox in which a start
+// constructs a branch, paused, to move it into its family's Sentry. The
+// sandbox lives only while the start runs.
+const bootstrapRuntimePrefix = "ttc-bootstrap-"
 
 // runscStateSummary is what the sweep reads of runsc's state of a sandbox.
 type runscStateSummary struct {
@@ -227,8 +239,9 @@ func isRunscRuntimeEntry(entry os.DirEntry) bool {
 	return strings.HasSuffix(name, ".state") || strings.HasSuffix(name, ".lock") || name == transientBundleDirName
 }
 
-// sweepRunscRuntime deletes the sandboxes of runtimeRoot whose Sentry is gone
-// and removes the locks runsc leaves of deleted ones.
+// sweepRunscRuntime deletes the sandboxes of runtimeRoot whose Sentry is gone,
+// and the bootstrap sandboxes of starts, which no daemon runs any more, and
+// removes the locks runsc leaves of deleted ones.
 func sweepRunscRuntime(runtimeRoot string, deleteSandbox func(id string) error, warn func(string, ...any)) {
 	entries, err := os.ReadDir(runtimeRoot)
 	if err != nil {
@@ -243,14 +256,24 @@ func sweepRunscRuntime(runtimeRoot string, deleteSandbox func(id string) error, 
 			continue
 		}
 		state, err := readRunscStateSummary(filepath.Join(runtimeRoot, name))
-		if err != nil || state.id == "" || processutil.IsRunning(state.pid) {
+		if err != nil || state.id == "" {
+			continue
+		}
+		// A bootstrap's Sentry waits, paused, for the start that made it, and
+		// would wait forever.
+		bootstrap := strings.HasPrefix(state.id, bootstrapRuntimePrefix)
+		if !bootstrap && processutil.IsRunning(state.pid) {
 			continue
 		}
 		if deleteSandbox == nil {
 			continue
 		}
 		if err := deleteSandbox(state.id); err != nil {
-			warn("deleting sandbox %q, whose Sentry is gone: %v", state.id, err)
+			if bootstrap {
+				warn("deleting the bootstrap sandbox %q of an interrupted start: %v", state.id, err)
+			} else {
+				warn("deleting sandbox %q, whose Sentry is gone: %v", state.id, err)
+			}
 		}
 	}
 	// runsc removes a sandbox's lock with its state, but recreates it when

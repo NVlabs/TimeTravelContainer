@@ -9151,7 +9151,7 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 	if _, err := rand.Read(random); err != nil {
 		return fmt.Errorf("creating branch bootstrap runtime ID: %w", err)
 	}
-	runtimeID := "ttc-bootstrap-" + hex.EncodeToString(random)
+	runtimeID := bootstrapRuntimePrefix + hex.EncodeToString(random)
 	configured, err := b.configuredRunscArgsForBranch(info, branch)
 	if err != nil {
 		return err
