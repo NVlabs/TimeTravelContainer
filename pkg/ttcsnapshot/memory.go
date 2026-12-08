@@ -893,8 +893,25 @@ func (index *memoryPageIndex) releaseFromBlock(key memoryPageBlockKey, pages []M
 // holdings returns the records of the places the graph holds the page with
 // identity, in order; location gives each place.
 func (index *memoryPageIndex) holdings(identity *MemoryPageIdentity) []memoryPageRecord {
+	return index.holdingsVia(&memoryPageBlockCache{}, identity)
+}
+
+// memoryPageBlockCache is the block of the page index a lookup found last.
+type memoryPageBlockCache struct {
+	key   memoryPageBlockKey
+	block *memoryPageBlock
+	found bool
+}
+
+// holdingsVia is holdings, which looks up the page's block again only if it
+// is not cache's: a capture's pages come a block at a time, and finding the
+// block of each took three tenths of holding them.
+func (index *memoryPageIndex) holdingsVia(cache *memoryPageBlockCache, identity *MemoryPageIdentity) []memoryPageRecord {
 	key, probe := memoryPageProbeOf(identity, MemoryPageLocation{})
-	block := index.blocks[key]
+	if !cache.found || cache.key != key {
+		cache.key, cache.block, cache.found = key, index.blocks[key], true
+	}
+	block := cache.block
 	if block == nil {
 		return nil
 	}
@@ -1018,8 +1035,8 @@ func (s *Store) rebuildMemoryIndexesLocked() {
 // huge is a base page wherever it is, as a table of the first format refers
 // to it, even in a half of a 2 MiB page: the base pages of a 2 MiB page that
 // was split keep its identities.
-func (s *Store) memoryPageLocationLocked(identity MemoryPageIdentity, huge bool, reuse reuseFilter, origins map[SnapshotID]bool) (MemoryPageLocation, bool) {
-	holdings := s.memoryPages.holdings(&identity)
+func (s *Store) memoryPageLocationLocked(identity MemoryPageIdentity, huge bool, reuse reuseFilter, origins map[SnapshotID]bool, blocks *memoryPageBlockCache) (MemoryPageLocation, bool) {
+	holdings := s.memoryPages.holdingsVia(blocks, &identity)
 	for index := range holdings {
 		if huge && !holdings[index].huge {
 			continue
@@ -1160,13 +1177,15 @@ func (s *Store) HoldMemoryPagesOfReusing(pinPrefix string, identities []MemoryPa
 	locations := make([]MemoryPageLocation, len(identities))
 	chunks := make(map[ObjectID]struct{})
 	origins := make(map[SnapshotID]bool)
-	// Most pages are in the chunk of the page before.
+	// Most pages are in the chunk of the page before, and in its block of
+	// the page index.
 	var chunk ObjectID
+	var blocks memoryPageBlockCache
 	for index, identity := range identities {
 		if !identity.complete() {
 			return nil, nil, fmt.Errorf("memory page %d has an incomplete identity", index)
 		}
-		location, ok := s.memoryPageLocationLocked(identity, huge != nil && huge[index], allowed, origins)
+		location, ok := s.memoryPageLocationLocked(identity, huge != nil && huge[index], allowed, origins, &blocks)
 		if !ok {
 			continue
 		}
