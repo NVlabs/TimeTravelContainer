@@ -7557,10 +7557,16 @@ const sharedManifestIdle = 2 * time.Minute
 // its graph several times in a row, and a dehydrated branch's not for hours.
 const cachedGraphStateIdle = 2 * time.Minute
 
+// reclaimRestoredMemoryPasses is how many passes of
+// maintainDistributedGraphReferences, 5 s apart, a cluster node makes between
+// two frees of the restored memory its families no longer use: 30 s, as a
+// standalone daemon's maintenance frees it.
+const reclaimRestoredMemoryPasses = 6
+
 func maintainDistributedGraphReferences(backend *runtimeBackend, stderr io.Writer, done <-chan struct{}, lock func() func()) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	for {
+	for pass := 1; ; pass++ {
 		select {
 		case <-done:
 			return
@@ -7573,6 +7579,11 @@ func maintainDistributedGraphReferences(backend *runtimeBackend, stderr io.Write
 		err := backend.reconcileDistributedGraphReferences(false)
 		backingErr := backend.reconcileConsumedMemoryBacking()
 		unlock()
+		if pass%reclaimRestoredMemoryPasses == 0 {
+			// Without the lock: a Sentry answers once the branch's operation
+			// in progress, as a remote fork, is done, which may need it.
+			backend.reclaimUnusedRestoredMemory()
+		}
 		if backend.snapshotShared != nil && backend.snapshotShared.ExpireManifests(sharedManifestIdle) != 0 {
 			debug.FreeOSMemory()
 		}

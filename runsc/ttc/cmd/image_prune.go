@@ -148,6 +148,38 @@ func (b *runtimeBackend) pruneRetainedImage(containerID string, branch ttcbundle
 	return b.releaseGraphMemoryRoots(branch.MemoryRoots)
 }
 
+// reclaimUnusedRestoredMemory has the Sentry of each family this node runs
+// free the rehydrated chunks of its memory that no branch uses any more, as
+// pruneRetainedImage has a standalone daemon's, but prunes no image, which
+// other nodes may hold. A cluster node freed none: a branch remote-forked to
+// it, whose memory arrives in such chunks, held what it rewrote twice for as
+// long as it ran. It asks through every running or paused branch, as a branch
+// may have a memory file of its own, and passes over one that cannot answer,
+// as one being removed.
+func (b *runtimeBackend) reclaimUnusedRestoredMemory() {
+	var families []Family
+	var err error
+	if embeddedRuntime(b.runsc) {
+		families, err = embeddedRuntimeFamilies(b.root, nil, true /* withoutMetrics */)
+	} else {
+		families, err = b.listRuntimeFamilies()
+	}
+	if err != nil {
+		if b.stderr != nil {
+			fmt.Fprintf(b.stderr, "ttcd: warning: listing the runtimes to free their unused restored memory: %v\n", err)
+		}
+		return
+	}
+	for _, family := range families {
+		for _, branch := range family.Branches {
+			switch normalizeLifecycleState(branch.State) {
+			case "running", "paused":
+				_, _ = b.command("timetravel", family.ID, "reclaim-image-chunks", branch.ID)
+			}
+		}
+	}
+}
+
 // prunedImages has, by branch image, how many freed chunks the Sentry had
 // reported when the image was last walked. It forgets them all when it holds
 // maxPrunedImages, as it holds those of removed branches too: a forgotten

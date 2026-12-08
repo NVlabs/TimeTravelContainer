@@ -9110,6 +9110,51 @@ func TestClusterReleasesOnlyItsParkedRuntimeMemoryBackings(t *testing.T) {
 	}
 }
 
+// A cluster node has the Sentry of each family it runs free the restored
+// memory no branch uses any more, as a standalone daemon does, through every
+// running or paused branch, past one that cannot answer; it prunes no image.
+func TestClusterNodeFreesUnusedRestoredMemory(t *testing.T) {
+	dir := t.TempDir()
+	calls := filepath.Join(dir, "calls")
+	runsc := filepath.Join(dir, "runsc")
+	script := "#!/bin/sh\necho \"$*\" >> " + calls + "\ncase \"$*\" in\n" +
+		"*\" list --format=json --sandbox\") echo '[{\"id\":\"a\",\"pid\":10,\"status\":\"running\"},{\"id\":\"b\",\"pid\":11,\"status\":\"paused\"},{\"id\":\"c\",\"pid\":-1,\"status\":\"stopped\"}]';;\n" +
+		"*\" timetravel a branches\") echo '[{\"ID\":\"f\",\"State\":\"paused\"},{\"ID\":\"g\",\"State\":\"exited\"},{\"ID\":\"gone\",\"State\":\"running\"},{\"ID\":\"main\",\"State\":\"running\"},{\"ID\":\"x\",\"State\":\"dehydrated\"}]';;\n" +
+		"*\" timetravel b branches\") echo '[{\"ID\":\"main\",\"State\":\"paused\"}]';;\n" +
+		"*\" timetravel c branches\") echo 'sandbox is not running' >&2; exit 1;;\n" +
+		"*\" timetravel a reclaim-image-chunks gone\") echo 'branch \"gone\" is destroying' >&2; exit 1;;\n" +
+		"*\" reclaim-image-chunks \"*) echo '[]';;\n" +
+		"*) echo \"unexpected: $*\" >&2; exit 2;;\nesac\n"
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	b := &runtimeBackend{root: filepath.Join(dir, "runtime"), runsc: runsc, nodeID: "n1", stderr: &stderr}
+	b.reclaimUnusedRestoredMemory()
+	output, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reclaimed []string
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		if strings.Contains(line, "reclaim-image-chunks") {
+			reclaimed = append(reclaimed, line[strings.Index(line, "timetravel"):])
+		}
+	}
+	want := []string{
+		"timetravel a reclaim-image-chunks f",
+		"timetravel a reclaim-image-chunks gone",
+		"timetravel a reclaim-image-chunks main",
+		"timetravel b reclaim-image-chunks main",
+	}
+	if !slices.Equal(reclaimed, want) {
+		t.Errorf("reclaimed through %q, want %q", reclaimed, want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("warned %q", stderr.String())
+	}
+}
+
 // The reconciliation of volatile origins runs under the lifecycle lock, so it
 // must not wait for an origin's lock: a publication holds its origin's lock
 // while it waits for the handoff gate, which a capture holds while it waits
