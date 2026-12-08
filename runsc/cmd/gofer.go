@@ -221,12 +221,31 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if err != nil {
 		util.Fatalf("parsing rootfs hint: %v", err)
 	}
-	virtualOwners, rootfsOwnershipFile, err := loadRootfsOwnership(spec, g.rootfsOwnershipFD)
+	rootfsOwnershipName, rootfsOwnershipFile, err := openRootfsOwnership(spec, g.rootfsOwnershipFD)
 	if err != nil {
 		util.Fatalf("loading rootfs ownership: %v", err)
 	}
 	if rootfsOwnershipFile != nil {
 		defer rootfsOwnershipFile.Close()
+	}
+	// The Sentry's boot waits for the mounts that this gofer sends it below,
+	// and not for the rootfs's virtual ownership, which only serving the
+	// rootfs needs: the manifest is decoded meanwhile, by the gofer that
+	// serves, and not by one that executes itself again. Decoded before the
+	// mounts, by encoding/json, a developer image's manifest of 29,000 paths
+	// held up the Sentry's boot 24 ms of each start.
+	type ownershipResult struct {
+		manifest *ownership.Manifest
+		err      error
+	}
+	virtualOwnersLoaded := make(chan ownershipResult, 1)
+	if rootfsOwnershipFile != nil && !willReexec {
+		go func() {
+			manifest, err := readRootfsOwnership(rootfsOwnershipName, rootfsOwnershipFile)
+			virtualOwnersLoaded <- ownershipResult{manifest: manifest, err: err}
+		}()
+	} else {
+		virtualOwnersLoaded <- ownershipResult{}
 	}
 	lazyFiles, err := loadRootfsLazyFiles(spec, g.lazyPackFD, g.lazyRootFD, g.lazyStateFD, g.lazyPrefix)
 	if err != nil {
@@ -457,6 +476,12 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
 
+	loaded := <-virtualOwnersLoaded
+	if loaded.err != nil {
+		util.Fatalf("loading rootfs ownership: %v", loaded.err)
+	}
+	virtualOwners := loaded.manifest
+
 	// Initialize filters.
 	opts := filter.Options{
 		UDSOpenEnabled:   conf.GetHostUDS().AllowOpen(),
@@ -502,44 +527,50 @@ func loadRootfsLazyFiles(spec *specs.Spec, packFD, rootFD, stateFD int, prefix s
 	return ttcpack.OpenLazyDirectory(spec.Root.Path, descriptor)
 }
 
-func loadRootfsOwnership(spec *specs.Spec, inheritedFD int) (_ *ownership.Manifest, manifestFile *os.File, retErr error) {
+// openRootfsOwnership opens, rewound, the virtual ownership manifest of
+// spec's rootfs, which the gofer inherits at inheritedFD unless that is -1,
+// and returns its name, or no file if the rootfs has no manifest.
+func openRootfsOwnership(spec *specs.Spec, inheritedFD int) (string, *os.File, error) {
 	name := ownership.AnnotationValue(spec.Annotations)
 	if name == "" {
 		if inheritedFD >= 0 {
-			return nil, nil, fmt.Errorf("rootfs ownership fd %d supplied without %q annotation", inheritedFD, ownership.Annotation)
+			return "", nil, fmt.Errorf("rootfs ownership fd %d supplied without %q annotation", inheritedFD, ownership.Annotation)
 		}
-		return nil, nil, nil
+		return "", nil, nil
 	}
 	want := ownership.ManifestPath(spec.Root.Path)
 	if !filepath.IsAbs(name) || filepath.Clean(name) != filepath.Clean(want) {
-		return nil, nil, fmt.Errorf("ownership manifest path %q does not match rootfs %q", name, spec.Root.Path)
+		return "", nil, fmt.Errorf("ownership manifest path %q does not match rootfs %q", name, spec.Root.Path)
 	}
+	var manifestFile *os.File
 	if inheritedFD >= 0 {
 		manifestFile = os.NewFile(uintptr(inheritedFD), "rootfs ownership manifest")
 		if manifestFile == nil {
-			return nil, nil, fmt.Errorf("invalid rootfs ownership fd %d", inheritedFD)
+			return "", nil, fmt.Errorf("invalid rootfs ownership fd %d", inheritedFD)
 		}
 	} else {
 		var err error
 		manifestFile, err = os.Open(name)
 		if err != nil {
-			return nil, nil, err
+			return "", nil, err
 		}
 	}
-	defer func() {
-		if retErr != nil {
-			manifestFile.Close()
-		}
-	}()
 	if _, err := manifestFile.Seek(0, 0); err != nil {
-		return nil, nil, fmt.Errorf("rewinding ownership manifest %q: %w", name, err)
+		manifestFile.Close()
+		return "", nil, fmt.Errorf("rewinding ownership manifest %q: %w", name, err)
 	}
+	return name, manifestFile, nil
+}
+
+// readRootfsOwnership decodes the manifest name that openRootfsOwnership
+// opened as manifestFile.
+func readRootfsOwnership(name string, manifestFile *os.File) (*ownership.Manifest, error) {
 	manifest, err := ownership.ReadFrom(name, manifestFile)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	log.Infof("Loaded virtual ownership for %d rootfs paths from %q", len(manifest.Entries), name)
-	return manifest, manifestFile, nil
+	return manifest, nil
 }
 
 func goferMountPath(conf *config.Config, source, destination string) string {

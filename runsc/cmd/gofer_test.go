@@ -50,6 +50,19 @@ func TestLoadRootfsOwnership(t *testing.T) {
 		Root:        &specs.Root{Path: root},
 		Annotations: map[string]string{ownership.Annotation: manifestPath},
 	}
+	// loadRootfsOwnership opens and reads the manifest, as a gofer does.
+	loadRootfsOwnership := func(spec *specs.Spec, inheritedFD int) (*ownership.Manifest, *os.File, error) {
+		name, file, err := openRootfsOwnership(spec, inheritedFD)
+		if err != nil || file == nil {
+			return nil, file, err
+		}
+		manifest, err := readRootfsOwnership(name, file)
+		if err != nil {
+			file.Close()
+			return nil, nil, err
+		}
+		return manifest, file, nil
+	}
 	got, manifestFile, err := loadRootfsOwnership(spec, -1)
 	if err != nil {
 		t.Fatalf("loadRootfsOwnership: %v", err)
