@@ -1254,6 +1254,29 @@ func (store *LocalDataStore) clone(sourceID, destinationID ObjectID, tryReflink,
 // directories precede their parents, so a subsequently synchronized graph can
 // never name an object omitted by a completed durability fence.
 func (store *LocalDataStore) SyncObjects(ids []ObjectID) error {
+	return store.syncObjects(ids, true)
+}
+
+// SyncObjectContents makes the contents of complete object id durable, but
+// not its name: SyncObjectNames makes the names of objects so synced
+// durable, as SyncObjects does theirs with their contents.
+func (store *LocalDataStore) SyncObjectContents(id ObjectID) error {
+	file, err := store.Open(id, -1)
+	if err != nil {
+		return err
+	}
+	return errors.Join(file.Sync(), file.Close())
+}
+
+// SyncObjectNames is SyncObjects for objects whose contents
+// SyncObjectContents made durable after they were last installed.
+func (store *LocalDataStore) SyncObjectNames(ids []ObjectID) error {
+	return store.syncObjects(ids, false)
+}
+
+// syncObjects is SyncObjects, which syncs the objects' contents only if
+// contents is true.
+func (store *LocalDataStore) syncObjects(ids []ObjectID, contents bool) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -1269,20 +1292,18 @@ func (store *LocalDataStore) SyncObjects(ids []ObjectID) error {
 		}
 		directories["."] = struct{}{}
 	}
-	var group errgroup.Group
-	group.SetLimit(syncParallelism)
-	for _, id := range ids {
-		group.Go(func() error {
-			hostthread.SyscallsEnd()
-			file, err := store.Open(id, -1)
-			if err != nil {
-				return err
-			}
-			return errors.Join(file.Sync(), file.Close())
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return err
+	if contents {
+		var group errgroup.Group
+		group.SetLimit(syncParallelism)
+		for _, id := range ids {
+			group.Go(func() error {
+				hostthread.SyscallsEnd()
+				return store.SyncObjectContents(id)
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return err
+		}
 	}
 	if err := store.syncDirectoriesDeepestFirst(directories); err != nil {
 		return err

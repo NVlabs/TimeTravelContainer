@@ -223,6 +223,20 @@ func ReleaseHeldPagePins(graph *ttcsnapshot.Store, pins []string) error {
 // Sentry waited to send more.
 const chunkInstallers = 4
 
+// chunkSyncers is how many chunks an import syncs at once, each once it is
+// written, while the rest stream. Synced after the last was written, 64 at a
+// time, the 6,144 chunks of a 6 GiB branch took 0.43 s on ext4, most of it
+// waiting for journal commits, their data written back already. Synced as
+// they were written, the branch's dehydration took 0.2 s less 4 to 16 at a
+// time, and 0.1 s less 64 at a time, which slowed the writes.
+const chunkSyncers = 8
+
+// chunkTailSyncers is how many chunks an import syncs at once after the last
+// is written, as many as it synced all of them with before it synced each
+// once written: where a sync takes long, the syncs may fall behind the
+// writes, and those left are not synced fewer at a time than then.
+const chunkTailSyncers = 64
+
 // chunkInstaller installs the chunks an import packs, chunkInstallers at a
 // time, each from a buffer of its own, while the import reads the pages of
 // the next.
@@ -232,8 +246,15 @@ type chunkInstaller struct {
 	free chan *packedChunk
 	work chan *packedChunk
 	done sync.WaitGroup
+	// written holds the chunks written and not yet synced, which syncers
+	// make durable: chunkSyncers at a time while chunks are written, and
+	// chunkTailSyncers once the last is. It has room for all of them, so
+	// that no install waits for a sync.
+	written chan ttcsnapshot.ObjectID
+	syncing sync.WaitGroup
 
-	// err is the error of the first install that failed, if one has.
+	// err is the error of the first install or sync that failed, if one
+	// has.
 	mu  sync.Mutex
 	err error
 }
@@ -253,8 +274,9 @@ func newChunkInstaller(data *ttcsnapshot.LocalDataStore, chunks int) *chunkInsta
 	installer := &chunkInstaller{
 		data: data,
 		// One buffer more than are written, for the chunk being packed.
-		free: make(chan *packedChunk, installers+1),
-		work: make(chan *packedChunk, installers),
+		free:    make(chan *packedChunk, installers+1),
+		work:    make(chan *packedChunk, installers),
+		written: make(chan ttcsnapshot.ObjectID, chunks),
 	}
 	if installers == 0 {
 		return installer
@@ -266,6 +288,11 @@ func newChunkInstaller(data *ttcsnapshot.LocalDataStore, chunks int) *chunkInsta
 	for range installers {
 		go installer.run()
 	}
+	syncers := min(chunkSyncers, chunks)
+	installer.syncing.Add(syncers)
+	for range syncers {
+		go installer.sync()
+	}
 	return installer
 }
 
@@ -275,15 +302,36 @@ func (installer *chunkInstaller) run() {
 	for chunk := range installer.work {
 		if installer.error() == nil {
 			if err := installer.data.InstallExtentsDeferred(chunk.id, ttcsnapshot.MemoryChunkBytes, chunk.extents); err != nil {
-				installer.mu.Lock()
-				if installer.err == nil {
-					installer.err = fmt.Errorf("installing graph memory chunk %s: %w", chunk.id, err)
-				}
-				installer.mu.Unlock()
+				installer.fail(fmt.Errorf("installing graph memory chunk %s: %w", chunk.id, err))
+			} else {
+				installer.written <- chunk.id
 			}
 		}
 		chunk.extents = chunk.extents[:0]
 		installer.free <- chunk
+	}
+}
+
+// sync makes the contents of the chunks written durable, each once it is,
+// until the last is.
+func (installer *chunkInstaller) sync() {
+	defer installer.syncing.Done()
+	hostthread.SyscallsEnd()
+	for id := range installer.written {
+		if installer.error() == nil {
+			if err := installer.data.SyncObjectContents(id); err != nil {
+				installer.fail(fmt.Errorf("syncing graph memory chunk %s: %w", id, err))
+			}
+		}
+	}
+}
+
+// fail records err, unless an install or sync failed before.
+func (installer *chunkInstaller) fail(err error) {
+	installer.mu.Lock()
+	defer installer.mu.Unlock()
+	if installer.err == nil {
+		installer.err = err
 	}
 }
 
@@ -317,12 +365,20 @@ func (installer *chunkInstaller) install(chunk *packedChunk) error {
 	return nil
 }
 
-// wait waits for the chunks being written, and returns the error of the first
-// install that failed. It is called once, after the last install, and none
-// runs after it returns.
+// wait waits for the chunks being written and synced, and returns the error
+// of the first install or sync that failed. It is called once, after the last
+// install, and none runs after it returns, nor any sync. Once it returns
+// nil, every chunk given to install is written, and its contents are
+// durable.
 func (installer *chunkInstaller) wait() error {
 	close(installer.work)
 	installer.done.Wait()
+	close(installer.written)
+	for range min(chunkTailSyncers-chunkSyncers, len(installer.written)) {
+		installer.syncing.Add(1)
+		go installer.sync()
+	}
+	installer.syncing.Wait()
 	return installer.error()
 }
 
@@ -563,8 +619,9 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 			return err
 		}
 		// The chunks must be durable before a transaction naming them is.
-		// Their writeback began as each was written, while the rest streamed.
-		if err := data.SyncObjects(chunks); err != nil {
+		// Their contents are, each synced once written, while the rest
+		// streamed; their names are next.
+		if err := data.SyncObjectNames(chunks); err != nil {
 			return fmt.Errorf("syncing graph memory chunks: %w", err)
 		}
 		plan := <-planned

@@ -115,6 +115,65 @@ func TestSyncObjectsForgetsTheNamesItMadeDurable(t *testing.T) {
 	}
 }
 
+// Syncing objects' contents one at a time, then their names, leaves their
+// names to no later fence, as syncing them together does.
+func TestSyncObjectNamesForgetsTheNamesItMadeDurable(t *testing.T) {
+	dir := t.TempDir()
+	graph, err := Open(filepath.Join(dir, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := OpenLocalDataStore(filepath.Join(dir, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := make([]ObjectKind, 10)
+	for i := range kinds {
+		kinds[i] = ObjectKindFile
+	}
+	ids, err := graph.ReserveObjects(origin, kinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range ids {
+		payload := bytes.Repeat([]byte{byte(i)}, i+1)
+		if err := data.InstallDeferred(id, bytes.NewReader(payload), int64(len(payload))); err != nil {
+			t.Fatal(err)
+		}
+		if i < 9 {
+			if err := data.SyncObjectContents(id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := data.SyncObjectNames(ids[:9]); err != nil {
+		t.Fatal(err)
+	}
+	if got := unsyncedNameCount(data); got != 1 {
+		t.Fatalf("syncing the names of 9 of 10 deferred installs left %d names, want 1", got)
+	}
+	for i, id := range ids {
+		file, err := data.Open(id, int64(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(file)
+		file.Close()
+		if err != nil || !bytes.Equal(got, bytes.Repeat([]byte{byte(i)}, i+1)) {
+			t.Fatalf("object %d reads %q (%v)", i, got, err)
+		}
+	}
+	if err := data.SyncObjectContents(ObjectID{}); err == nil {
+		t.Fatal("syncing the contents of an object never installed succeeded")
+	}
+}
+
 // An object installed from extents reads back as them with zeros between,
 // which are holes.
 func TestInstallExtentsLeavesHoles(t *testing.T) {
