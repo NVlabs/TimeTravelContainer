@@ -547,7 +547,15 @@ func (s Store) prepareBranchBundle(name, branchID, filesystemBranch string, dist
 		return "", nil, err
 	}
 	cleanup := func() { _ = os.RemoveAll(temp) }
-	if err := writeJSON(filepath.Join(temp, "config.json"), spec); err != nil {
+	// The bundle lives only as long as the runtime commands that read it, and
+	// a crash leaves it behind whether it was synced or not: syncing it, the
+	// file and its directory, cost each start, restore or remote fork that
+	// boots a sandbox of a branch a few milliseconds.
+	data, err := json.MarshalIndent(spec, "", "  ")
+	if err == nil {
+		err = os.WriteFile(filepath.Join(temp, "config.json"), append(data, '\n'), 0600)
+	}
+	if err != nil {
 		cleanup()
 		return "", nil, err
 	}
