@@ -21,6 +21,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	runsccmd "gvisor.dev/gvisor/runsc/cmd"
@@ -428,6 +429,213 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 		return nil, true, fmt.Errorf("encoding %v: %v", args, err)
 	}
 	return encoded, true, nil
+}
+
+// embeddedFileFlags are the flags of the runtime's timetravel actions that
+// embeddedRuntimeCommandWithFiles answers, each naming a descriptor of the
+// files the command inherits, or a count of them.
+var embeddedFileFlags = map[string]bool{
+	"dehydration-fd":                   true,
+	"dehydration-config-fd":            true,
+	"dehydration-graph-stream-fd":      true,
+	"dehydration-graph-manifest-fd":    true,
+	"dehydration-graph-objects-fd":     true,
+	"dehydration-memory-remote-fd":     true,
+	"dehydration-targets-start-fd":     true,
+	"dehydration-targets-count":        true,
+	"dehydration-filesystems-start-fd": true,
+	"dehydration-filesystems-count":    true,
+}
+
+// embeddedRuntimeCommandWithFiles is embeddedRuntimeCommand for the runtime's
+// timetravel actions that hand a Sentry files, which the command inherits
+// from descriptor 3 on: a branch's dehydration into a metadata file, the
+// export of its memory into a graph stream, and the restore of a dehydrated
+// branch, each one call to the family's Sentry. A copy of ttcd took 7 ms to
+// start for each, and a start beside a family's branches made three. The
+// caller keeps files.
+func embeddedRuntimeCommandWithFiles(root string, files []*os.File, args []string) ([]byte, bool, error) {
+	// timetravel [FLAG...] ID ACTION BRANCH.
+	if len(args) < 4 || args[0] != "timetravel" {
+		return nil, false, nil
+	}
+	fds := make(map[string]int)
+	filtered := false
+	rest := args[1:]
+	for len(rest) != 0 && strings.HasPrefix(rest[0], "--") {
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(rest[0], "--"), "=")
+		switch {
+		case name == "dehydration-graph-stream-filtered" && !hasValue:
+			filtered = true
+		case hasValue && embeddedFileFlags[name]:
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return nil, false, nil
+			}
+			fds[name] = n
+		default:
+			return nil, false, nil
+		}
+		rest = rest[1:]
+	}
+	if len(rest) != 3 {
+		return nil, false, nil
+	}
+	id, action, branch := rest[0], rest[1], rest[2]
+	flag := func(name string, unset int) int {
+		if n, ok := fds[name]; ok {
+			return n
+		}
+		return unset
+	}
+	// only reports whether the command's flags are among names, which are
+	// those of its action: another is left to the runtime.
+	only := func(names ...string) bool {
+		known := 0
+		for _, name := range names {
+			if _, ok := fds[name]; ok {
+				known++
+			}
+		}
+		return known == len(fds)
+	}
+	inherited := func(fd int, what string) (*os.File, error) {
+		if fd < 3 || fd-3 >= len(files) || files[fd-3] == nil {
+			return nil, fmt.Errorf("invalid inherited %s FD %d", what, fd)
+		}
+		return files[fd-3], nil
+	}
+	var call func(*container.Container) (any, error)
+	switch action {
+	case "dehydrate":
+		if filtered || !only("dehydration-fd") {
+			return nil, false, nil
+		}
+		var metadata *os.File
+		if fd := flag("dehydration-fd", -1); fd >= 0 {
+			var err error
+			if metadata, err = inherited(fd, "dehydration metadata"); err != nil {
+				return nil, true, err
+			}
+		}
+		call = func(c *container.Container) (any, error) { return c.Sandbox.DehydrateBranch(branch, metadata) }
+	case "dehydrate-export":
+		if !only("dehydration-fd", "dehydration-graph-stream-fd") {
+			return nil, false, nil
+		}
+		stream, err := inherited(flag("dehydration-graph-stream-fd", -1), "dehydration graph stream")
+		if err != nil {
+			return nil, true, err
+		}
+		exportFiles := []*os.File{stream}
+		// A capture taken without a metadata file gets one when it is made
+		// durable.
+		if fd := flag("dehydration-fd", -1); fd >= 0 {
+			metadata, err := inherited(fd, "dehydration metadata")
+			if err != nil {
+				return nil, true, err
+			}
+			exportFiles = append(exportFiles, metadata)
+		}
+		call = func(c *container.Container) (any, error) {
+			return c.Sandbox.ExportDehydratedBranch(&boot.BranchDehydrationExportArgs{
+				FilePayload: urpc.FilePayload{Files: exportFiles}, ID: branch, FilteredGraphStream: filtered,
+			})
+		}
+	case "dehydrate-restore":
+		if filtered || !only("dehydration-fd", "dehydration-config-fd", "dehydration-graph-manifest-fd", "dehydration-graph-objects-fd",
+			"dehydration-memory-remote-fd", "dehydration-targets-start-fd", "dehydration-targets-count",
+			"dehydration-filesystems-start-fd", "dehydration-filesystems-count") {
+			return nil, false, nil
+		}
+		restoreArgs, err := embeddedRestoreArgs(files, branch, flag, inherited)
+		if err != nil {
+			return nil, true, err
+		}
+		call = func(c *container.Container) (any, error) { return c.Sandbox.RestoreDurableDehydration(restoreArgs) }
+	default:
+		return nil, false, nil
+	}
+	c, err := loadEmbeddedContainer(root, id, container.LoadOpts{SkipCheck: true})
+	if err != nil {
+		return nil, true, fmt.Errorf("loading container: %v", err)
+	}
+	output, err := call(c)
+	if err != nil {
+		return nil, true, fmt.Errorf("timetravel %s failed: %v", action, err)
+	}
+	encoded, err := json.Marshal(output)
+	if err != nil {
+		return nil, true, fmt.Errorf("encoding %v: %v", args, err)
+	}
+	return encoded, true, nil
+}
+
+// embeddedRestoreArgs reads the arguments of a restore of the dehydrated
+// branch from the configuration the command inherits, and gives them the
+// files it inherits, as the runtime's dehydrate-restore does.
+func embeddedRestoreArgs(files []*os.File, branch string, flag func(string, int) int, inherited func(int, string) (*os.File, error)) (*boot.DurableDehydrationRestoreArgs, error) {
+	targets, filesystems := flag("dehydration-targets-count", 0), flag("dehydration-filesystems-count", 0)
+	if flag("dehydration-config-fd", -1) < 0 || flag("dehydration-fd", -1) < 0 || flag("dehydration-graph-manifest-fd", -1) < 0 || flag("dehydration-graph-objects-fd", -1) < 0 ||
+		targets < 0 || (targets != 0 && flag("dehydration-targets-start-fd", -1) < 0) || filesystems < 0 || (filesystems != 0 && flag("dehydration-filesystems-start-fd", -1) < 0) {
+		return nil, errors.New("dehydration restore requires config, metadata, graph manifest, graph objects, and valid target ranges")
+	}
+	config, err := inherited(flag("dehydration-config-fd", -1), "dehydration restore config")
+	if err != nil {
+		return nil, err
+	}
+	decoder := json.NewDecoder(io.LimitReader(config, 1<<20))
+	decoder.DisallowUnknownFields()
+	var args boot.DurableDehydrationRestoreArgs
+	if err := decoder.Decode(&args); err != nil {
+		return nil, fmt.Errorf("decoding dehydration restore config: %v", err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("dehydration restore config contains trailing data")
+	}
+	if args.ID != branch {
+		return nil, errors.New("dehydration restore branch identity mismatch")
+	}
+	add := func(fd int, what string) error {
+		file, err := inherited(fd, what)
+		if err != nil {
+			return err
+		}
+		args.FilePayload.Files = append(args.FilePayload.Files, file)
+		return nil
+	}
+	if err := add(flag("dehydration-fd", -1), "dehydration metadata"); err != nil {
+		return nil, err
+	}
+	if err := add(flag("dehydration-graph-manifest-fd", -1), "dehydration graph manifest"); err != nil {
+		return nil, err
+	}
+	if err := add(flag("dehydration-graph-objects-fd", -1), "dehydration graph objects"); err != nil {
+		return nil, err
+	}
+	if args.GraphRemote {
+		fd := flag("dehydration-memory-remote-fd", -1)
+		if fd < 0 {
+			return nil, errors.New("remote dehydration restore requires a cold memory stream")
+		}
+		if err := add(fd, "cold memory"); err != nil {
+			return nil, err
+		}
+	}
+	for i := 0; i < targets; i++ {
+		if err := add(flag("dehydration-targets-start-fd", -1)+i, "dehydration target"); err != nil {
+			return nil, err
+		}
+	}
+	if args.FilesystemConnections != filesystems {
+		return nil, fmt.Errorf("dehydration restore configuration has %d filesystem streams, command inherited %d", args.FilesystemConnections, filesystems)
+	}
+	for i := 0; i < filesystems; i++ {
+		if err := add(flag("dehydration-filesystems-start-fd", -1)+i, "dehydration filesystem stream"); err != nil {
+			return nil, err
+		}
+	}
+	return &args, nil
 }
 
 // embeddedFork forks the branch source of the family whose sandbox's own

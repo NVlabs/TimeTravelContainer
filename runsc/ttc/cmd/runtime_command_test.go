@@ -5,6 +5,8 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
+	"os"
 	"reflect"
 	"strconv"
 	"testing"
@@ -78,6 +80,135 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 	} {
 		if _, answered, err := embeddedRuntimeCommand(root, args); !answered || err == nil {
 			t.Errorf("embeddedRuntimeCommand(%q) of a missing sandbox: answered %t, err %v; want an error", args, answered, err)
+		}
+	}
+}
+
+func TestEmbeddedRuntimeCommandWithFilesAnswersOnlyWhatItRuns(t *testing.T) {
+	root := t.TempDir()
+	files := make([]*os.File, 4)
+	for i := range files {
+		file, err := os.CreateTemp(t.TempDir(), "inherited")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		files[i] = file
+	}
+	for _, args := range [][]string{
+		{"timetravel", "--dehydration-fd=3", "family", "dehydrate"},
+		{"timetravel", "--dehydration-fd", "3", "family", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-fd=three", "family", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-graph-stream-filtered=true", "family", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-graph-stream-filtered", "--dehydration-fd=3", "family", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-config-fd=3", "family", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-config-fd=3", "family", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-graph-stream-fd=3", "family", "dehydrate-restore", "b1"},
+		{"timetravel", "--image-path=/tmp/image", "family", "checkpoint", "b1"},
+		{"timetravel", "--filesystem-origins-fd=3", "--source", "main", "family", "fork", "b1"},
+		{"timetravel", "--dehydration-fd=3", "family", "fork", "b1"},
+		{"run", "--bundle", "/tmp/bundle", "--exec-fd", "3", "cp"},
+	} {
+		if output, answered, err := embeddedRuntimeCommandWithFiles(root, files, args); answered {
+			t.Errorf("embeddedRuntimeCommandWithFiles(%q) = %q, %v, answered; want it left to the runtime", args, output, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"timetravel", "--dehydration-fd=3", "missing", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-fd=7", "missing", "dehydrate", "b1"},
+		{"timetravel", "--dehydration-graph-stream-fd=3", "--dehydration-graph-stream-filtered", "missing", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-graph-stream-fd=3", "--dehydration-fd=4", "missing", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-fd=4", "missing", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-graph-stream-fd=2", "missing", "dehydrate-export", "b1"},
+		{"timetravel", "--dehydration-fd=3", "missing", "dehydrate-restore", "b1"},
+	} {
+		if _, answered, err := embeddedRuntimeCommandWithFiles(root, files, args); !answered || err == nil {
+			t.Errorf("embeddedRuntimeCommandWithFiles(%q) of a missing sandbox: answered %t, err %v; want an error", args, answered, err)
+		}
+	}
+}
+
+func TestEmbeddedRestoreArgsAreTheRuntimes(t *testing.T) {
+	config := func(t *testing.T, args boot.DurableDehydrationRestoreArgs, trailing string) *os.File {
+		t.Helper()
+		encoded, err := json.Marshal(&args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := newConfigMemFD("restore-config", append(encoded, trailing...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { file.Close() })
+		return file
+	}
+	inheritedFiles := func(t *testing.T, n int) []*os.File {
+		t.Helper()
+		files := make([]*os.File, n)
+		for i := range files {
+			file, err := os.CreateTemp(t.TempDir(), "inherited")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { file.Close() })
+			files[i] = file
+		}
+		return files
+	}
+	parse := func(files []*os.File, branch string, flags map[string]int) (*boot.DurableDehydrationRestoreArgs, error) {
+		flag := func(name string, unset int) int {
+			if n, ok := flags[name]; ok {
+				return n
+			}
+			return unset
+		}
+		inherited := func(fd int, what string) (*os.File, error) {
+			if fd < 3 || fd-3 >= len(files) {
+				return nil, errors.New("invalid " + what)
+			}
+			return files[fd-3], nil
+		}
+		return embeddedRestoreArgs(files, branch, flag, inherited)
+	}
+	// As dehydrate-restore's caller passes them: config, metadata, manifest,
+	// objects, the cold memory stream, targets, filesystem streams.
+	files := inheritedFiles(t, 9)
+	files[0] = config(t, boot.DurableDehydrationRestoreArgs{ID: "b1", GraphRemote: true, FilesystemConnections: 2}, "")
+	flags := map[string]int{
+		"dehydration-config-fd": 3, "dehydration-fd": 4, "dehydration-graph-manifest-fd": 5, "dehydration-graph-objects-fd": 6,
+		"dehydration-memory-remote-fd": 7, "dehydration-targets-start-fd": 8, "dehydration-targets-count": 2,
+		"dehydration-filesystems-start-fd": 10, "dehydration-filesystems-count": 2,
+	}
+	args, err := parse(files, "b1", flags)
+	if err != nil {
+		t.Fatalf("embeddedRestoreArgs: %v", err)
+	}
+	if want := files[1:]; !reflect.DeepEqual(args.FilePayload.Files, want) {
+		t.Errorf("restore files %v, want %v: metadata, manifest, objects, cold memory, targets, filesystems", args.FilePayload.Files, want)
+	}
+	if args.ID != "b1" || !args.GraphRemote || args.FilesystemConnections != 2 {
+		t.Errorf("restore arguments %+v, want those of the configuration", args)
+	}
+	for name, c := range map[string]struct {
+		config *os.File
+		branch string
+		flags  map[string]int
+	}{
+		"another branch's":       {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b2"}, ""), branch: "b1"},
+		"trailing data":          {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b1"}, "{}"), branch: "b1"},
+		"no metadata":            {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b1"}, ""), branch: "b1", flags: map[string]int{"dehydration-fd": -1}},
+		"no cold memory stream":  {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b1", GraphRemote: true}, ""), branch: "b1"},
+		"too few filesystems":    {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b1", FilesystemConnections: 1}, ""), branch: "b1"},
+		"targets past the files": {config: config(t, boot.DurableDehydrationRestoreArgs{ID: "b1"}, ""), branch: "b1", flags: map[string]int{"dehydration-targets-start-fd": 7, "dehydration-targets-count": 3}},
+	} {
+		files := inheritedFiles(t, 6)
+		files[0] = c.config
+		flags := map[string]int{"dehydration-config-fd": 3, "dehydration-fd": 4, "dehydration-graph-manifest-fd": 5, "dehydration-graph-objects-fd": 6}
+		for flag, n := range c.flags {
+			flags[flag] = n
+		}
+		if _, err := parse(files, c.branch, flags); err == nil {
+			t.Errorf("%s: embeddedRestoreArgs succeeded, want an error", name)
 		}
 	}
 }

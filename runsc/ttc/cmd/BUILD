@@ -81,6 +81,7 @@ go_library(
         "//pkg/ttcremote",
         "//pkg/ttcsnapshot",
         "//pkg/ttcvolume",
+        "//pkg/urpc",
         "//runsc/boot",
         "//runsc/boot/sentryapi",
         "//runsc/cmd",

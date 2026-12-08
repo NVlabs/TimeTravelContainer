@@ -13426,8 +13426,14 @@ func (b *runtimeBackend) command(args ...string) ([]byte, error) {
 }
 
 func (b *runtimeBackend) commandWithFiles(files []*os.File, args ...string) ([]byte, error) {
-	if len(files) == 0 && embeddedRuntime(b.runsc) {
-		if output, answered, err := embeddedRuntimeCommand(b.root, args); answered {
+	if embeddedRuntime(b.runsc) {
+		answer := embeddedRuntimeCommand
+		if len(files) != 0 {
+			answer = func(root string, args []string) ([]byte, bool, error) {
+				return embeddedRuntimeCommandWithFiles(root, files, args)
+			}
+		}
+		if output, answered, err := answer(b.root, args); answered {
 			return output, err
 		}
 	}
