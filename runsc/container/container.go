@@ -2786,6 +2786,20 @@ func nvidiaContainerCliConfigureNeedsCudaCompatModeFlag(cliPath string) bool {
 
 // CheckStopped checks if the container is stopped and updates its status.
 func (c *Container) CheckStopped() error {
+	stopped, err := c.IsStopped()
+	if err != nil {
+		return err
+	}
+	if stopped {
+		c.changeStatus(Stopped)
+	}
+	return nil
+}
+
+// IsStopped reports whether the container, which its state says is Created
+// or Running, has stopped, as CheckStopped finds, without changing it: a
+// container that goroutines share may only be read.
+func (c *Container) IsStopped() (bool, error) {
 	// The sandbox of a Created root container may still be booting, and only
 	// answers once it has booted. Such a container is stopped only if its
 	// sandbox exited.
@@ -2794,21 +2808,20 @@ func (c *Container) CheckStopped() error {
 		if err == nil {
 			if state == sentryapi.RuntimeStateStopped {
 				log.Warningf("Container %v is stopped", c.ID)
-				c.changeStatus(Stopped)
+				return true, nil
 			}
-			return nil
+			return false, nil
 		}
 		log.Warningf("Cannot find if container %v exists, checking if sandbox %v is running, err: %v", c.ID, c.Sandbox.ID, err)
 	}
 	running, err := c.IsSandboxRunning()
 	if err != nil {
-		return fmt.Errorf("checking if sandbox %v is running: %w", c.Sandbox.ID, err)
+		return false, fmt.Errorf("checking if sandbox %v is running: %w", c.Sandbox.ID, err)
 	}
 	if !running {
 		log.Warningf("Sandbox isn't running anymore, marking container %v as stopped:", c.ID)
-		c.changeStatus(Stopped)
 	}
-	return nil
+	return !running, nil
 }
 
 // GetNetworkConfig returns the network configuration.

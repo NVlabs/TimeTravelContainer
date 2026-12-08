@@ -384,6 +384,18 @@ func (s *StateFile) Stat() (os.FileInfo, error) {
 	return os.Stat(s.statePath())
 }
 
+// LoadedStat returns what stat(2) returns of the state file that s last
+// loaded or saved, which s holds open. A save replaces the state file with a
+// new one, which cannot take the inode number of one held open: the state
+// file is unchanged since then while Stat returns the same file
+// (os.SameFile).
+func (s *StateFile) LoadedStat() (os.FileInfo, error) {
+	if s.loaded == nil {
+		return nil, os.ErrClosed
+	}
+	return s.loaded.Stat()
+}
+
 func (s *StateFile) load(v any, opts LoadOpts) error {
 	if opts.ReadOnly {
 		return s.loadLocked(v)

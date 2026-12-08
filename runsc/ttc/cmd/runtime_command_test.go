@@ -6,7 +6,9 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/container"
 )
 
 func TestRunscCommandUsesEmbeddedRuntime(t *testing.T) {
@@ -309,5 +312,144 @@ func TestProcessInfosOfIsTheirEncoding(t *testing.T) {
 		if value.Field(i).IsZero() {
 			t.Errorf("ProcessInfo.%s is not listed", value.Type().Field(i).Name)
 		}
+	}
+}
+
+func TestEmbeddedContainersAreCurrent(t *testing.T) {
+	root := t.TempDir()
+	id := container.FullID{SandboxID: "family", ContainerID: "family"}
+	encode := func(status container.Status) []byte {
+		t.Helper()
+		data, err := json.Marshal(map[string]any{
+			"id": id.ContainerID, "spec": map[string]any{}, "status": status,
+			"sandbox": map[string]any{"id": id.SandboxID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	stateFile := &container.StateFile{RootDir: root, ID: id}
+	if err := stateFile.LockForNew(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stateFile.SaveLocked(json.RawMessage(encode(container.Running))); err != nil {
+		t.Fatal(err)
+	}
+	stateFile.UnlockOrDie()
+	paths, err := filepath.Glob(filepath.Join(root, "*.state"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("state files %v, %v; want one", paths, err)
+	}
+	// save replaces the state file, as StateFile.SaveLocked does.
+	save := func(status container.Status) {
+		t.Helper()
+		if err := os.WriteFile(paths[0]+".tmp", encode(status), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(paths[0]+".tmp", paths[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cache := embeddedContainerCache{max: 2}
+	first, err := cache.load(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != container.Running {
+		t.Errorf("loaded %v, want running", first.Status)
+	}
+	if again, err := cache.load(root, id); err != nil || again != first {
+		t.Errorf("loaded again %p, %v; want the same container, %p", again, err, first)
+	}
+	save(container.Paused)
+	saved, err := cache.load(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved == first || saved.Status != container.Paused {
+		t.Errorf("after a save, loaded %p, %v; want a new container, paused", saved, saved.Status)
+	}
+	if first.Status != container.Running {
+		t.Errorf("the container loaded before the save is %v now, want running", first.Status)
+	}
+	// Through loadEmbeddedContainer, only a load without the check is
+	// shared.
+	if c, err := loadEmbeddedContainer(root, id.ContainerID, container.LoadOpts{SkipCheck: true}); err != nil || c == nil || c.Status != container.Paused {
+		t.Errorf("loadEmbeddedContainer: %v, %v; want paused", c, err)
+	} else if other, err := loadEmbeddedContainer(root, id.ContainerID, container.LoadOpts{SkipCheck: true}); err != nil || other != c {
+		t.Errorf("loadEmbeddedContainer again: %p, %v; want %p", other, err, c)
+	}
+	if err := os.Remove(paths[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.load(root, id); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("after the state file went: %v, want not exist", err)
+	}
+	if len(cache.entries) != 0 {
+		t.Errorf("after the state file went, the cache keeps %d", len(cache.entries))
+	}
+	// The cache keeps at most max.
+	for i := 0; i < 3; i++ {
+		other := container.FullID{SandboxID: fmt.Sprintf("other%d", i), ContainerID: fmt.Sprintf("other%d", i)}
+		stateFile := &container.StateFile{RootDir: root, ID: other}
+		if err := stateFile.LockForNew(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(map[string]any{
+			"id": other.ContainerID, "spec": map[string]any{}, "status": container.Running,
+			"sandbox": map[string]any{"id": other.SandboxID},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stateFile.SaveLocked(json.RawMessage(data)); err != nil {
+			t.Fatal(err)
+		}
+		stateFile.UnlockOrDie()
+		if _, err := cache.load(root, other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(cache.entries) != 2 {
+		t.Errorf("the cache keeps %d, want 2", len(cache.entries))
+	}
+}
+
+func TestEmbeddedRuntimeFamiliesLeaveSharedContainers(t *testing.T) {
+	root := t.TempDir()
+	id := container.FullID{SandboxID: "gone", ContainerID: "gone"}
+	stateFile := &container.StateFile{RootDir: root, ID: id}
+	if err := stateFile.LockForNew(); err != nil {
+		t.Fatal(err)
+	}
+	// A running container whose sandbox is gone: its process is none.
+	data, err := json.Marshal(map[string]any{
+		"id": id.ContainerID, "spec": map[string]any{}, "status": container.Running,
+		"sandbox": map[string]any{"id": id.SandboxID, "pid": 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stateFile.SaveLocked(json.RawMessage(data)); err != nil {
+		t.Fatal(err)
+	}
+	stateFile.UnlockOrDie()
+	families, err := embeddedRuntimeFamilies(root, []string{id.ContainerID}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(families) != 1 || families[0].ID != id.ContainerID {
+		t.Fatalf("families %+v, want %s alone", families, id.ContainerID)
+	}
+	if got := normalizeLifecycleState(families[0].State); got != "stopped" && got != "exited" {
+		t.Errorf("%s lists as %q, want it stopped", id.ContainerID, families[0].State)
+	}
+	c, err := embeddedContainers.load(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Status != container.Running {
+		t.Errorf("the shared container is %v after the listing, want running as its state says", c.Status)
 	}
 }

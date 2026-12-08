@@ -43,14 +43,96 @@ func runscCommand(path string, args ...string) *exec.Cmd {
 // own container, as TTC names its families', by that exact ID, and searches
 // the runtime root for an abbreviated ID only if there is none: the search
 // read every name in the root, and every command on a family paid for it.
+// One loaded without the check that it runs, opts SkipCheck alone, is one of
+// embeddedContainers, which its caller must only read.
 func loadEmbeddedContainer(root, id string, opts container.LoadOpts) (*container.Container, error) {
-	exact := opts
-	exact.Exact = true
-	c, err := container.Load(root, container.FullID{SandboxID: id, ContainerID: id}, exact)
+	exactID := container.FullID{SandboxID: id, ContainerID: id}
+	var c *container.Container
+	var err error
+	if opts == (container.LoadOpts{SkipCheck: true}) {
+		c, err = embeddedContainers.load(root, exactID)
+	} else {
+		exact := opts
+		exact.Exact = true
+		c, err = container.Load(root, exactID, exact)
+	}
 	if err == nil || !errors.Is(err, os.ErrNotExist) {
 		return c, err
 	}
 	return container.Load(root, container.FullID{ContainerID: id}, opts)
+}
+
+// embeddedContainers are the containers of the runtime's sandboxes, by
+// runtime root and exact ID, that commands in ttcd's process loaded to call
+// their sandboxes, or to list them, while their state is unchanged: the
+// removal of a branch loaded its family's five times, 0.6 ms of each of 90
+// removed in one command on KVM. Each is shared, and must only be read.
+var embeddedContainers = embeddedContainerCache{max: 256}
+
+// embeddedContainerCache is a bounded cache of containers, each of which
+// holds its state file open.
+type embeddedContainerCache struct {
+	// max is the most containers it keeps.
+	max int
+
+	mu      sync.Mutex
+	entries map[embeddedContainerKey]*embeddedContainer
+}
+
+type embeddedContainerKey struct {
+	root string
+	id   container.FullID
+}
+
+type embeddedContainer struct {
+	c *container.Container
+	// state is the state file c was decoded from, which c holds open. A
+	// save replaces the state file with a new one, which cannot take the
+	// inode number of one held open: c is current while the state file is
+	// this one.
+	state os.FileInfo
+}
+
+// load is container.Load of the container that id names exactly, without
+// the check that it runs, for a caller that only reads it.
+func (cache *embeddedContainerCache) load(root string, id container.FullID) (*container.Container, error) {
+	key := embeddedContainerKey{root: root, id: id}
+	cache.mu.Lock()
+	cached := cache.entries[key]
+	cache.mu.Unlock()
+	if cached != nil {
+		current, err := (&container.StateFile{RootDir: root, ID: id}).Stat()
+		if err == nil && os.SameFile(current, cached.state) {
+			return cached.c, nil
+		}
+	}
+	c, err := container.Load(root, id, container.LoadOpts{Exact: true, SkipCheck: true})
+	if err != nil {
+		cache.mu.Lock()
+		if cached != nil && cache.entries[key] == cached {
+			delete(cache.entries, key)
+		}
+		cache.mu.Unlock()
+		return nil, err
+	}
+	state, err := c.Saver.LoadedStat()
+	if err != nil {
+		return c, nil
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.entries == nil {
+		cache.entries = make(map[embeddedContainerKey]*embeddedContainer)
+	}
+	if _, ok := cache.entries[key]; !ok && len(cache.entries) >= cache.max {
+		// Any other goes: one of a family removed is never asked for again.
+		for other := range cache.entries {
+			delete(cache.entries, other)
+			break
+		}
+	}
+	cache.entries[key] = &embeddedContainer{c: c, state: state}
+	return c, nil
 }
 
 // runtimeListConcurrency bounds the sandboxes a listing asks at once.
@@ -78,13 +160,25 @@ func embeddedRuntimeFamilies(root string, ids []string, withoutMetrics bool) ([]
 	forEachConcurrently(len(sandboxes), runtimeListConcurrency, func(i int) {
 		// Like runsc list, pass over a sandbox that cannot be loaded, as one
 		// being deleted.
-		c, err := container.Load(root, sandboxes[i], container.LoadOpts{Exact: true})
+		c, err := embeddedContainers.load(root, sandboxes[i])
 		if err != nil {
 			return
 		}
 		state := c.State()
 		if state.ID == "" {
 			return
+		}
+		// As Load checks it, without changing the container, which is
+		// shared.
+		if c.Status == container.Created || c.Status == container.Running {
+			stopped, err := c.IsStopped()
+			if err != nil {
+				return
+			}
+			if stopped {
+				// As State of the container that Load left stopped.
+				state.Status, state.Pid = container.Stopped, -1
+			}
 		}
 		listBranches := c.Sandbox.ListBranches
 		if withoutMetrics {
