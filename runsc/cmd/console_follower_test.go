@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,5 +57,46 @@ func TestFamilyFollowerRetiresAtOnce(t *testing.T) {
 	}
 	if _, err := os.Stat(socket); !os.IsNotExist(err) {
 		t.Errorf("the retired follower's socket: %v, want it gone", err)
+	}
+}
+
+// A console's follow that a stop ends records no failure; one the Sentry
+// ends without the console's wait status records why.
+func TestStoppedConsoleFollowRecordsNoFailure(t *testing.T) {
+	for _, stop := range []bool{true, false} {
+		dir := t.TempDir()
+		console := &followedConsole{
+			follow: ttcconsole.Follow{Log: filepath.Join(dir, "log"), LogMaxFiles: 1, Error: filepath.Join(dir, "error")},
+			done:   make(chan struct{}),
+		}
+		input, err := console.open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		copied := make(chan struct{})
+		go func() {
+			copyFollowedConsole(console)
+			close(copied)
+		}()
+		if stop {
+			// As familyFollower.stop does.
+			_ = console.output.Close()
+		} else {
+			// As the Sentry's end of the pipe goes with it.
+			_ = input.Close()
+		}
+		<-copied
+		_ = input.Close()
+		console.close()
+		recorded, err := os.ReadFile(console.follow.Error)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if stop && len(recorded) != 0 {
+			t.Errorf("a stopped follow recorded %q", recorded)
+		}
+		if !stop && !strings.Contains(string(recorded), "stopped pushing") {
+			t.Errorf("a follow the Sentry ended recorded %q, want why", recorded)
+		}
 	}
 }

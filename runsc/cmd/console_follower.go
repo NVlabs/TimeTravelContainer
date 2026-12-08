@@ -250,12 +250,21 @@ func (f *familyFollower) follow(request *ttcconsole.Follow, files []*os.File) er
 		return err
 	}
 	go func() {
-		if err := copyPushedConsole(console); err != nil {
-			recordFollowError(request.Error, err)
-		}
+		copyFollowedConsole(console)
 		f.release(console, true)
 	}()
 	return nil
+}
+
+// copyFollowedConsole copies what the Sentry pushes of console to its log
+// until the push ends, and records why in its error file if it failed. A stop
+// closes the pipe, which ends the copy and is no failure: recorded, the stop a
+// rename makes left a line in the console's diagnostics that each later
+// failure reported, and each removal waited for the follower to write it.
+func copyFollowedConsole(console *followedConsole) {
+	if err := copyPushedConsole(console); err != nil && !errors.Is(err, os.ErrClosed) {
+		recordFollowError(console.follow.Error, err)
+	}
 }
 
 // open opens the console's log, and the pipe the Sentry pushes it through,
