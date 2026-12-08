@@ -351,6 +351,40 @@ func (l *memoryLimiter) total(swap uint64) (uint64, error) {
 	return l.limit.Total, nil
 }
 
+// held returns what counts against the family's limit: what its cgroup holds
+// that counts, as used returns, and what its MemoryFile has allocated but not
+// committed, which the cgroup holds once the family's processes touch it. It
+// also returns the bytes the MemoryFile accounts, from which a commit limit
+// counts, and the most the cgroup can hold; see total.
+//
+// The MemoryFile accounts a page from its allocation, and the cgroup from its
+// commit, which may come much later: under KVM, the application commits the
+// pages a mmap(MAP_POPULATE) allocated as it touches them, with no fault the
+// Sentry sees, and a restore accounts all the memory restored, which the
+// application loads as it touches it. A family that had allocated an 865 MiB
+// populated mapping within its limit of 1 GiB, which its cgroup showed none
+// of, was let allocate as much again by the next check, and the host killed
+// the Sentry.
+func (l *memoryLimiter) held() (used, accounted, total uint64, err error) {
+	// What the MemoryFile has committed is read before what the cgroup
+	// holds, which a commit grows first, and what it accounts after both,
+	// so that a commit or an allocation meanwhile makes the family seem to
+	// hold more, not less.
+	committed, err := l.mf.TotalUsage()
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("reading the memory committed: %w", err)
+	}
+	used, swap, err := l.used()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if total, err = l.total(swap); err != nil {
+		return 0, 0, 0, err
+	}
+	accounted = l.mf.AccountedBytes()
+	return used + accounted - min(committed, accounted), accounted, total, nil
+}
+
 // readMeminfo returns the field of a /proc/meminfo, in bytes.
 func readMeminfo(f *os.File, field string) (uint64, error) {
 	var buf [8 << 10]byte
@@ -393,8 +427,8 @@ func (l *memoryLimiter) check() bool {
 	return within
 }
 
-// checkUsed is check, and also returns what the cgroup holds that counts
-// against its limit, and the limit; see total.
+// checkUsed is check, and also returns what counts against the family's limit,
+// and the limit; see held and total.
 func (l *memoryLimiter) checkUsed() (uint64, uint64, bool) {
 	l.checkMu.Lock()
 	defer l.checkMu.Unlock()
@@ -404,11 +438,7 @@ func (l *memoryLimiter) checkUsed() (uint64, uint64, bool) {
 	if failed {
 		return 0, 0, true
 	}
-	used, swap, err := l.used()
-	var total uint64
-	if err == nil {
-		total, err = l.total(swap)
-	}
+	used, accounted, total, err := l.held()
 	if err != nil {
 		log.Warningf("Leaving the memory limit of %d MiB to the host: %v", l.limit.Memory>>20, err)
 		l.mu.Lock()
@@ -421,7 +451,7 @@ func (l *memoryLimiter) checkUsed() (uint64, uint64, bool) {
 	if used >= threshold {
 		return used, total, false
 	}
-	l.mf.SetCommitLimit(l.mf.AccountedBytes() + threshold - used)
+	l.mf.SetCommitLimit(accounted + threshold - used)
 	l.mu.Lock()
 	l.gaveUp = false
 	l.mu.Unlock()

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -75,23 +76,89 @@ func TestMemoryLimiterCheck(t *testing.T) {
 	if mf.OverCommitLimit() {
 		t.Fatal("a family that has allocated nothing since its check may not allocate")
 	}
-	if _, err := mf.Allocate(50*mib, pgalloc.AllocOpts{Kind: usage.Anonymous}); err != nil {
+	if _, err := mf.Allocate(50*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
 		t.Fatal(err)
 	}
 	if mf.OverCommitLimit() {
 		t.Error("allocating 50 of the 54 MiB its cgroup may still hold has a family checked")
 	}
-	if _, err := mf.Allocate(8*mib, pgalloc.AllocOpts{Kind: usage.Anonymous}); err != nil {
+	if _, err := mf.Allocate(8*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
 		t.Fatal(err)
 	}
 	if !mf.OverCommitLimit() {
 		t.Error("allocating past what its cgroup may still hold does not have a family checked")
 	}
-	// The cgroup now holds 228 MiB, which counts.
+	// The cgroup now holds the 58 MiB committed, 228 MiB that count.
 	setCgroupFile(t, current, fmt.Sprintf("%d\n", 208*mib))
 	if l.check() {
 		t.Error("check() says a family 4 MiB over its limit less the slack is within it")
 	}
+}
+
+// A family holds what its MemoryFile has allocated but not committed, which
+// its cgroup shows only once its processes touch it, as well as what the
+// cgroup holds, and what they touched it holds once.
+func TestMemoryLimiterCountsUncommittedMemory(t *testing.T) {
+	// A memfd, as a MemoryFile's is, whose blocks are its pages alone.
+	fd, err := unix.MemfdCreate("memory-limit-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "memory-limit-test")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	const mib = 1 << 20
+	current, stat := cgroupFile(t), cgroupFile(t)
+	l := &memoryLimiter{
+		mf:      mf,
+		limit:   &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat},
+		slack:   32 * mib,
+		kernels: make(map[*Kernel]struct{}),
+	}
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	checkHeld := func(step string, wantMiB uint64, wantWithin bool, wantRoomMiB uint64) {
+		t.Helper()
+		used, _, within := l.checkUsed()
+		if used != wantMiB*mib || within != wantWithin {
+			t.Fatalf("%s: checkUsed() = %d MiB, within %t; want %d MiB, within %t", step, used/mib, within, wantMiB, wantWithin)
+		}
+		if !within {
+			return
+		}
+		if room, limited := mf.CommitHeadroom(); room != wantRoomMiB*mib || !limited {
+			t.Fatalf("%s: CommitHeadroom() = %d MiB, %t; want %d MiB, true", step, room/mib, limited, wantRoomMiB)
+		}
+	}
+	// The cgroup holds 100 MiB, and the family populates a 100 MiB mapping
+	// its processes have yet to touch: it holds 200 MiB, and may allocate the
+	// 24 MiB left short of its limit less the slack, not 124.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+	fr, err := mf.Allocate(100*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateCallerIndirectCommit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkHeld("populated", 200, true, 24)
+	// Touching the mapping commits it, and the cgroup holds it.
+	if err := unix.Fallocate(int(file.Fd()), 0, int64(fr.Start), int64(fr.Length())); err != nil {
+		t.Skipf("committing the MemoryFile's pages: %v", err)
+	}
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 200*mib))
+	checkHeld("touched", 200, true, 24)
+	// Allocating 30 MiB more, which the cgroup shows none of, takes it over.
+	if _, err := mf.Allocate(30*mib, pgalloc.AllocOpts{Kind: usage.Anonymous}); err != nil {
+		t.Fatal(err)
+	}
+	if !mf.OverCommitLimit() {
+		t.Error("allocating past what its cgroup may still hold does not have a family checked")
+	}
+	checkHeld("allocated past the limit", 230, false, 0)
 }
 
 // A cgroup that may swap holds no more than the swap free on the host lets it:
