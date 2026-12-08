@@ -573,6 +573,8 @@ func (l *lineDiscipline) observation(foregroundPGID int32, haveForeground bool, 
 // termios critical section.
 //
 // Preconditions: l.termiosMu must be held for reading or writing.
+//
+// +checklocksread:l.termiosMu
 func (l *lineDiscipline) observationLocked(sessionLeaderPID int32) kernel.InternalConsoleObservation {
 	// Preserve the documented lock order: termiosMu, inQueue.mu, outQueue.mu.
 	l.inQueue.mu.Lock()

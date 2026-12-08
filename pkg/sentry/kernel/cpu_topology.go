@@ -279,6 +279,8 @@ func (k *Kernel) restoreCPUTopology() {
 // or every one it may use if it has none of them.
 //
 // Preconditions: t.mu is locked.
+//
+// +checklocks:t.mu
 func (t *Task) cpuMaskLocked() sched.CPUSet {
 	ht := t.k.hostTopology
 	if ht == nil {

@@ -748,7 +748,7 @@ func (cs *cloneState) visitStruct(obj reflect.Value) {
 	cr.size = obj.Type().Size()
 	cr.snap = nil
 	if ok {
-		ti.saverLoaderAt(unsafe.Pointer(addr)).StateSave(Sink{internal: objectEncoder{cr: cr}})
+		ti.saverLoaderAt(unsafe.Pointer(obj.UnsafeAddr())).StateSave(Sink{internal: objectEncoder{cr: cr}})
 	} else {
 		// A foreign struct, which the encoder saves as its binary
 		// representation, as the copy loads it.
