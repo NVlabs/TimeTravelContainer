@@ -4799,8 +4799,8 @@ func TestUnsafeNoHostIsolationRequiresExplicitOptIn(t *testing.T) {
 	if size, known := dentryCacheSize(); known {
 		dcache = []string{"--dcache=" + strconv.Itoa(size)}
 	}
-	// On systrap, private pages go in address order, and the Sentry keeps
-	// the family within its memory limit.
+	// On systrap, private pages go in address order; on systrap and KVM,
+	// the Sentry keeps the family within its memory limit.
 	if defaultRuntimePlatform == "systrap" {
 		dcache = append(dcache, "--memory-homes=true", "--sentry-oom-kill=true")
 	}
@@ -4842,13 +4842,16 @@ func TestUnsafeNoHostIsolationRequiresExplicitOptIn(t *testing.T) {
 		}
 	}
 	wantKVM[2] = "--platform=kvm"
-	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "kvm"}).configuredRunscArgs(); !reflect.DeepEqual(got, wantKVM) {
-		t.Errorf("KVM runsc args=%q, want %q", got, wantKVM)
-	}
 	// A cluster whose nodes need no CPUID faulting runs systrap without
 	// syscall patching; KVM has none.
 	wantUnpatched := append(append([]string(nil), wantKVM...), "--memory-homes=true", "--sentry-oom-kill=true", "--systrap-disable-syscall-patching=true")
 	wantUnpatched[2] = "--platform=systrap"
+	// Under KVM, whose private pages have no homes, the Sentry keeps the
+	// family within its memory limit too.
+	wantKVM = append(wantKVM, "--sentry-oom-kill=true")
+	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "kvm"}).configuredRunscArgs(); !reflect.DeepEqual(got, wantKVM) {
+		t.Errorf("KVM runsc args=%q, want %q", got, wantKVM)
+	}
 	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "systrap", disableSyscallPatching: true}).configuredRunscArgs(); !reflect.DeepEqual(got, wantUnpatched) {
 		t.Errorf("unpatched systrap runsc args=%q, want %q", got, wantUnpatched)
 	}

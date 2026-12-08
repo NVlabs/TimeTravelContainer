@@ -99,9 +99,11 @@ var memoryLimits struct {
 // systrap. But killing a stub frees nothing: the process's pages are in the
 // MemoryFile until the Sentry releases them, and meanwhile the cgroup stays
 // full, so that the host went on killing processes, a family's init among
-// them, before the Sentry could free the first's. The Sentry allocates each
-// page an application may use before the application uses it, so it can kill
-// first, and the processes it kills free their memory at once.
+// them, before the Sentry could free the first's. Under KVM, which has no
+// stubs, it kills the Sentry, and every process of the sandbox with it. The
+// Sentry allocates each page an application may use before the application
+// uses it, so it can kill first, and the processes it kills free their memory
+// at once.
 func SetMemoryLimit(limit MemoryLimit) {
 	memoryLimits.mu.Lock()
 	defer memoryLimits.mu.Unlock()

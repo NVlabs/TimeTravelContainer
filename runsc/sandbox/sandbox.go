@@ -1664,7 +1664,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if memLimit < mem {
 			mem = memLimit
 		}
-		if conf.SentryOOMKill && conf.Platform == "systrap" {
+		if conf.SentryOOMKill {
 			if err := donateMemoryCgroupFiles(&donations, s.CgroupJSON.Cgroup.MakePath("memory")); err != nil {
 				log.Warningf("The host will keep sandbox %q within its memory limit, as the Sentry cannot read its cgroup: %v", s.ID, err)
 			}

@@ -12505,9 +12505,13 @@ func (b *runtimeBackend) configuredRunscArgsForNetworkConfig(networkMode string,
 		// Private pages in address order: systrap maps each run with one
 		// host mapping, of which the host allows a process only so many.
 		args = append(args, "--memory-homes=true")
+	}
+	if runtimePlatform == "systrap" || runtimePlatform == "kvm" {
 		// A family that runs out of memory loses the process holding the
-		// most, and goes on: the host would kill that process's stub, which
-		// frees none of its memory, and go on killing others.
+		// most, and goes on. Under systrap the host would kill that
+		// process's stub, which frees none of its memory, and go on killing
+		// others; under KVM it killed the Sentry, and every branch of the
+		// family with it.
 		args = append(args, "--sentry-oom-kill=true")
 	}
 	if b.disableHostGSO {

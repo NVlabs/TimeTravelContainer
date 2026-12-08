@@ -15,7 +15,7 @@ import (
 // the memory and swap limit of the sandbox's cgroup, if Config.SentryOOMKill
 // asks for it and the cgroup has such a limit; see kernel.SetMemoryLimit.
 func limitSandboxMemory(args *Args) {
-	if !args.Conf.SentryOOMKill || args.Conf.Platform != "systrap" {
+	if !args.Conf.SentryOOMKill {
 		return
 	}
 	// Donated descriptors are above stdio's; 0 is an Args that set none.
