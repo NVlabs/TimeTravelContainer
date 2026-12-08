@@ -6,6 +6,7 @@ package cmd
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"sync"
@@ -58,23 +59,17 @@ func (b *runtimeBackend) pruneRetainedImage(containerID string, branch ttcbundle
 	if len(stale) == 0 || !prunedImages.walk(key, len(stale)) {
 		return nil
 	}
-	kept := make([][]ttcsnapshot.MemoryPageEntry, len(branch.MemoryRoots))
-	dropped := false
+	roots := make([]ttcsnapshot.ObjectID, len(branch.MemoryRoots))
 	for i := range branch.MemoryRoots {
 		root, err := ttcsnapshot.ParseObjectID(branch.MemoryRootObjects[i])
 		if err != nil {
 			return err
 		}
-		entries, err := b.snapshotGraph.MemoryPageEntries(root)
-		if err != nil {
-			return err
-		}
-		keep := keptImagePages(entries, stale)
-		dropped = dropped || len(keep) != len(entries)
-		kept[i] = keep
+		roots[i] = root
 	}
-	if !dropped {
-		return nil
+	staleHuge, dropped, err := staleImagePages(b.snapshotGraph, roots, stale)
+	if err != nil || !dropped {
+		return err
 	}
 	origin, sealState, built, err := b.allocateGraphSnapshotOrigin()
 	if err != nil {
@@ -85,23 +80,29 @@ func (b *runtimeBackend) pruneRetainedImage(containerID string, branch ttcbundle
 	// nothing goes.
 	prefix := fmt.Sprintf("memory/%016x", uint64(origin))
 	var names []string
-	var tables []ttcsnapshot.NewMemoryTable
-	for i, entries := range kept {
-		if len(entries) == 0 {
-			continue
-		}
+	states := []ttcsnapshot.SnapshotState{ttcsnapshot.SnapshotWorking, ttcsnapshot.SnapshotSealedLocal}
+	for i, root := range roots {
 		name := prefix + "/" + path.Base(branch.MemoryRoots[i])
-		names = append(names, name)
-		for begin := 0; begin < len(entries); {
-			index := entries[begin].Index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable
-			table := ttcsnapshot.NewMemoryTable{Root: name, Index: index}
-			for ; begin < len(entries) && entries[begin].Index/ttcsnapshot.PagesPerMemoryTable*ttcsnapshot.PagesPerMemoryTable == index; begin++ {
-				entry := entries[begin]
-				table.Entries = append(table.Entries, ttcsnapshot.MemoryTableEntry{
-					Slot: uint8(entry.Index % ttcsnapshot.PagesPerMemoryTable), Location: entry.Location, Identity: entry.Identity, Huge: entry.Huge,
-				})
+		// The tables are made graphTablesPerPruneTransaction at a time, each
+		// batch from where the last stopped: made at once, the pages of an
+		// image of 6 GiB took 282 MB.
+		for from, more := uint64(0), true; more; {
+			var tables []ttcsnapshot.NewMemoryTable
+			tables, from, more, err = keptImageTables(b.snapshotGraph, root, from, name, stale, staleHuge[i])
+			if err != nil {
+				_ = b.releaseGraphMemoryRoots(names)
+				return fmt.Errorf("reading the image to prune: %w", err)
 			}
-			tables = append(tables, table)
+			if len(tables) == 0 {
+				continue
+			}
+			if len(names) == 0 || names[len(names)-1] != name {
+				names = append(names, name)
+			}
+			if err := b.snapshotGraph.CommitMemoryTables(origin, tables, nil, states...); err != nil {
+				_ = b.releaseGraphMemoryRoots(names)
+				return fmt.Errorf("writing the pruned image: %w", err)
+			}
 		}
 	}
 	store := b.containerStore()
@@ -117,14 +118,6 @@ func (b *runtimeBackend) pruneRetainedImage(containerID string, branch ttcbundle
 			return err
 		}
 		return b.releaseGraphMemoryRoots(branch.MemoryRoots)
-	}
-	states := []ttcsnapshot.SnapshotState{ttcsnapshot.SnapshotWorking, ttcsnapshot.SnapshotSealedLocal}
-	for begin := 0; begin < len(tables); begin += graphTablesPerPruneTransaction {
-		end := min(begin+graphTablesPerPruneTransaction, len(tables))
-		if err := b.snapshotGraph.CommitMemoryTables(origin, tables[begin:end], nil, states...); err != nil {
-			_ = b.releaseGraphMemoryRoots(names)
-			return fmt.Errorf("writing the pruned image: %w", err)
-		}
 	}
 	if err := b.snapshotGraph.Seal(origin, sealState); err != nil {
 		_ = b.releaseGraphMemoryRoots(names)
@@ -214,24 +207,78 @@ func (p *prunedImageCounts) forget(key string) {
 	delete(p.counts, key)
 }
 
-// keptImagePages returns, in place, entries, the pages of an image in index
-// order, but those in stale chunks, and the 2 MiB pages a half of which is in
-// one: the Sentry frees a 2 MiB page whole, and a half of one that it does not
-// report is in use still as base pages of another image's.
-func keptImagePages(entries []ttcsnapshot.MemoryPageEntry, stale map[ttcsnapshot.ObjectID]bool) []ttcsnapshot.MemoryPageEntry {
-	staleHuge := make(map[uint64]bool)
-	for _, entry := range entries {
-		if entry.Huge && stale[entry.Location.Chunk] {
-			staleHuge[entry.Index/pagesPerHugePage] = true
+// staleImagePages returns, for each of an image's roots in graph, the 2 MiB
+// pages it maps a half of which is in a stale chunk, by index divided by
+// pagesPerHugePage, and whether the image maps any page in one.
+func staleImagePages(graph *ttcsnapshot.Store, roots []ttcsnapshot.ObjectID, stale map[ttcsnapshot.ObjectID]bool) ([]map[uint64]bool, bool, error) {
+	staleHuge := make([]map[uint64]bool, len(roots))
+	dropped := false
+	for i, root := range roots {
+		staleHuge[i] = make(map[uint64]bool)
+		if err := graph.VisitMemoryPageRuns(root, func(first *ttcsnapshot.MemoryPageEntry, pages int) error {
+			if stale[first.Location.Chunk] {
+				dropped = true
+				if first.Huge {
+					staleHuge[i][first.Index/pagesPerHugePage] = true
+				}
+			}
+			return nil
+		}); err != nil {
+			return nil, false, fmt.Errorf("reading the image to prune: %w", err)
 		}
 	}
-	keep := entries[:0]
-	for _, entry := range entries {
-		if !stale[entry.Location.Chunk] && !(entry.Huge && staleHuge[entry.Index/pagesPerHugePage]) {
-			keep = append(keep, entry)
+	return staleHuge, dropped, nil
+}
+
+// errPruneBatchFull stops a visit of an image's pages once a batch of its
+// tables is made.
+var errPruneBatchFull = errors.New("a batch of the pruned image's tables is made")
+
+// keptImageTables returns the tables, named name, that map the pages the
+// memory tree at root maps from the page index from, up to
+// graphTablesPerPruneTransaction of them, but for the pages in stale chunks
+// and the 2 MiB pages a half of which is in one, staleHuge: the Sentry frees a
+// 2 MiB page whole, and a half of one that it does not report is in use still
+// as base pages of another image's. It returns, if more tables follow, the
+// page index from which they do.
+func keptImageTables(graph *ttcsnapshot.Store, root ttcsnapshot.ObjectID, from uint64, name string, stale map[ttcsnapshot.ObjectID]bool, staleHuge map[uint64]bool) ([]ttcsnapshot.NewMemoryTable, uint64, bool, error) {
+	var tables []ttcsnapshot.NewMemoryTable
+	next, more := uint64(0), false
+	err := graph.VisitMemoryPageRunsFrom(root, from, func(first *ttcsnapshot.MemoryPageEntry, pages int) error {
+		if stale[first.Location.Chunk] || first.Huge && staleHuge[first.Index/pagesPerHugePage] {
+			return nil
 		}
+		index := first.Index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable
+		if first.Index+uint64(pages) > index+ttcsnapshot.PagesPerMemoryTable {
+			return fmt.Errorf("a run of %d pages from page index %#x spans tables", pages, first.Index)
+		}
+		if len(tables) == 0 || tables[len(tables)-1].Index != index {
+			if len(tables) == graphTablesPerPruneTransaction {
+				next, more = index, true
+				return errPruneBatchFull
+			}
+			tables = append(tables, ttcsnapshot.NewMemoryTable{Root: name, Index: index})
+		}
+		table := &tables[len(tables)-1]
+		if first.Huge {
+			// A half of a 2 MiB page, the run of its table's pages, is given
+			// by its first.
+			half := ttcsnapshot.MemoryTableEntry{Location: first.Location, Identity: first.Identity, Huge: true}
+			table.Half = &half
+			return nil
+		}
+		for page := range pages {
+			entry := first.Following(page)
+			table.Entries = append(table.Entries, ttcsnapshot.MemoryTableEntry{
+				Slot: uint8(entry.Index % ttcsnapshot.PagesPerMemoryTable), Location: entry.Location, Identity: entry.Identity,
+			})
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errPruneBatchFull) {
+		return nil, 0, false, err
 	}
-	return keep
+	return tables, next, more, nil
 }
 
 // graphTablesPerPruneTransaction bounds the tables one transaction of a prune

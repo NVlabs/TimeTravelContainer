@@ -845,6 +845,73 @@ func TestVisitMemoryPageRunsGivesAHalfAtOnce(t *testing.T) {
 	}
 }
 
+// A visit from a page index gives the runs a whole visit gives that begin at
+// or after it, passing over a half of a 2 MiB page that begins before it, and
+// the subtrees that map only indexes before it.
+func TestVisitMemoryPageRunsFromAnIndex(t *testing.T) {
+	store := openTestStore(t)
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := store.ReserveObjects(origin, []ObjectKind{ObjectKindMemoryChunk, ObjectKindMemoryChunk, ObjectKindMemoryChunk, ObjectKindMemoryChunk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 3 * pagesPerHugePage, VersionAllocator: [16]byte{2}, VersionSequence: 5 * pagesPerHugePage, References: 1}
+	// A 2 MiB page from index 0, two pages of the table from 512, and a
+	// page under each of two other nodes, of levels 1 and 2.
+	if err := store.CommitMemoryTables(origin, []NewMemoryTable{
+		{Root: "memory/a", Index: 0, Half: hugeHalfFirst(page, 0, chunks[0])},
+		{Root: "memory/a", Index: PagesPerMemoryTable, Half: hugeHalfFirst(page, 1, chunks[1])},
+		{Root: "memory/a", Index: 2 * PagesPerMemoryTable, Entries: []MemoryTableEntry{
+			{Slot: 3, Location: MemoryPageLocation{Chunk: chunks[2], Page: 3}, Identity: testPageIdentity(1003)},
+			{Slot: 9, Location: MemoryPageLocation{Chunk: chunks[2], Page: 9}, Identity: testPageIdentity(1009)},
+		}},
+		{Root: "memory/a", Index: 1 << 16, Entries: []MemoryTableEntry{
+			{Slot: 4, Location: MemoryPageLocation{Chunk: chunks[3], Page: 4}, Identity: testPageIdentity(2004)},
+		}},
+		{Root: "memory/a", Index: 1 << 24, Entries: []MemoryTableEntry{
+			{Slot: 7, Location: MemoryPageLocation{Chunk: chunks[3], Page: 7}, Identity: testPageIdentity(3007)},
+		}},
+	}, chunks); err != nil {
+		t.Fatal(err)
+	}
+	root, ok := store.Root("memory/a")
+	if !ok {
+		t.Fatal("memory/a has no root")
+	}
+	type run struct {
+		first MemoryPageEntry
+		pages int
+	}
+	visit := func(from uint64) []run {
+		var runs []run
+		if err := store.VisitMemoryPageRunsFrom(root, from, func(first *MemoryPageEntry, pages int) error {
+			runs = append(runs, run{first: *first, pages: pages})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return runs
+	}
+	all := visit(0)
+	if len(all) != 6 {
+		t.Fatalf("a whole visit gives %d runs, want 6", len(all))
+	}
+	for _, from := range []uint64{1, 255, 256, 257, 512, 515, 516, 521, 522, 1 << 16, 1<<16 + 4, 1<<16 + 5, 1 << 24, 1<<24 + 7, 1<<24 + 8, 1 << 40, 1<<48 - 1} {
+		var want []run
+		for _, r := range all {
+			if r.first.Index >= from {
+				want = append(want, r)
+			}
+		}
+		if got := visit(from); !reflect.DeepEqual(got, want) {
+			t.Errorf("a visit from %#x gives %+v, want %+v", from, got, want)
+		}
+	}
+}
+
 // Pages whose last has the greatest logical or version sequence are held as
 // a run as they are one at a time; a run past it is refused.
 func TestHoldMemoryPageRunsToTheLastSequence(t *testing.T) {

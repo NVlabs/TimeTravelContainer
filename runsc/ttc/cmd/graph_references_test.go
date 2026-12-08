@@ -1358,33 +1358,122 @@ func TestStaleOriginOrphansReadsBuildingFirst(t *testing.T) {
 
 // A prune drops an image's pages in the chunks the Sentry freed, and a 2 MiB
 // page whole once it freed either half: the other half may be in use still,
-// as base pages of another image's.
+// as base pages of another image's. It makes the tables of the pages it keeps
+// graphTablesPerPruneTransaction at a time, a half of a 2 MiB page given by
+// its first page, and the graph maps those pages from them.
 func TestPruneDropsA2MiBPageWhole(t *testing.T) {
-	chunk := func(ordinal uint64) ttcsnapshot.ObjectID {
-		return ttcsnapshot.ObjectID{Snapshot: 1, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: ordinal}
+	graph, err := ttcsnapshot.Open(filepath.Join(t.TempDir(), "graph"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	entries := []ttcsnapshot.MemoryPageEntry{
-		{Index: 0, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunk(1)}},
-		{Index: 1, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunk(2)}},
+	defer graph.Close()
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
 	}
-	// 2 MiB pages from page indexes 512 and 1024, with halves in chunks 3
-	// and 4, and 5 and 6.
-	for page := uint64(1); page <= 2; page++ {
-		for k := uint64(0); k < pagesPerHugePage; k++ {
-			entries = append(entries, ttcsnapshot.MemoryPageEntry{
-				Index:    page*pagesPerHugePage + k,
-				Location: ttcsnapshot.MemoryPageLocation{Chunk: chunk(2*page + 1 + k/ttcsnapshot.PagesPerMemoryTable), Page: uint8(k % ttcsnapshot.PagesPerMemoryTable), Huge: true},
-				Huge:     true,
-			})
+	kinds := make([]ttcsnapshot.ObjectKind, 8)
+	for i := range kinds {
+		kinds[i] = ttcsnapshot.ObjectKindMemoryChunk
+	}
+	chunks, err := graph.ReserveObjects(origin, kinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := func(sequence uint64) ttcsnapshot.MemoryPageIdentity {
+		return ttcsnapshot.MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}
+	}
+	// half returns the first page of a half of the 2 MiB page from page
+	// index page*pagesPerHugePage, whose sequences are its indexes'.
+	half := func(page, half uint64, chunk ttcsnapshot.ObjectID) *ttcsnapshot.MemoryTableEntry {
+		return &ttcsnapshot.MemoryTableEntry{Location: ttcsnapshot.MemoryPageLocation{Chunk: chunk, Huge: true}, Identity: identity(page*pagesPerHugePage + half*ttcsnapshot.PagesPerMemoryTable), Huge: true}
+	}
+	// Pages 0 and 1, in chunks 0 and 1; 2 MiB pages from page indexes 512
+	// and 1024, with halves in chunks 2 and 3, and 4 and 5; and a page in
+	// each of 300 tables from page index 4096, in chunks 6 and 7.
+	tables := []ttcsnapshot.NewMemoryTable{
+		{Root: "memory/a", Index: 0, Entries: []ttcsnapshot.MemoryTableEntry{
+			{Slot: 0, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunks[0]}, Identity: identity(1)},
+			{Slot: 1, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunks[1]}, Identity: identity(2)},
+		}},
+		{Root: "memory/a", Index: pagesPerHugePage, Half: half(1, 0, chunks[2])},
+		{Root: "memory/a", Index: pagesPerHugePage + ttcsnapshot.PagesPerMemoryTable, Half: half(1, 1, chunks[3])},
+		{Root: "memory/a", Index: 2 * pagesPerHugePage, Half: half(2, 0, chunks[4])},
+		{Root: "memory/a", Index: 2*pagesPerHugePage + ttcsnapshot.PagesPerMemoryTable, Half: half(2, 1, chunks[5])},
+	}
+	for k := range uint64(300) {
+		tables = append(tables, ttcsnapshot.NewMemoryTable{Root: "memory/a", Index: 4096 + k*ttcsnapshot.PagesPerMemoryTable, Entries: []ttcsnapshot.MemoryTableEntry{
+			{Slot: 5, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunks[6+k/256], Page: uint8(k % 256)}, Identity: identity(10000 + k)},
+		}})
+	}
+	if err := graph.CommitMemoryTables(origin, tables, chunks); err != nil {
+		t.Fatal(err)
+	}
+	root, ok := graph.Root("memory/a")
+	if !ok {
+		t.Fatal("memory/a has no root")
+	}
+	entries, err := graph.MemoryPageEntries(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, dropped, err := staleImagePages(graph, []ttcsnapshot.ObjectID{root}, map[ttcsnapshot.ObjectID]bool{{Snapshot: origin + 1, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: 1}: true}); err != nil || dropped {
+		t.Fatalf("an image with no page in a stale chunk loses one: %t, %v", dropped, err)
+	}
+	stale := map[ttcsnapshot.ObjectID]bool{chunks[1]: true, chunks[3]: true}
+	staleHuge, dropped, err := staleImagePages(graph, []ttcsnapshot.ObjectID{root}, stale)
+	if err != nil || !dropped || !reflect.DeepEqual(staleHuge, []map[uint64]bool{{1: true}}) {
+		t.Fatalf("stale 2 MiB pages %v, dropped %t, %v; want the 2 MiB page from 512 and some dropped", staleHuge, dropped, err)
+	}
+	var kept []ttcsnapshot.NewMemoryTable
+	var batches []int
+	for from, more := uint64(0), true; more; {
+		var batch []ttcsnapshot.NewMemoryTable
+		if batch, from, more, err = keptImageTables(graph, root, from, "memory/b", stale, staleHuge[0]); err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, batch...)
+		batches = append(batches, len(batch))
+	}
+	if !reflect.DeepEqual(batches, []int{graphTablesPerPruneTransaction, graphTablesPerPruneTransaction, 303 - 2*graphTablesPerPruneTransaction}) {
+		t.Fatalf("the prune made batches of %v tables, want 303 tables, %d at a time", batches, graphTablesPerPruneTransaction)
+	}
+	want := []ttcsnapshot.NewMemoryTable{
+		{Root: "memory/b", Index: 0, Entries: []ttcsnapshot.MemoryTableEntry{{Slot: 0, Location: ttcsnapshot.MemoryPageLocation{Chunk: chunks[0]}, Identity: identity(1)}}},
+		{Root: "memory/b", Index: 2 * pagesPerHugePage, Half: half(2, 0, chunks[4])},
+		{Root: "memory/b", Index: 2*pagesPerHugePage + ttcsnapshot.PagesPerMemoryTable, Half: half(2, 1, chunks[5])},
+	}
+	for _, table := range tables[5:] {
+		table.Root = "memory/b"
+		want = append(want, table)
+	}
+	if !reflect.DeepEqual(kept, want) {
+		t.Fatalf("the prune kept the tables\n%+v\nwant\n%+v", kept, want)
+	}
+
+	// The graph maps from them the pages the image did, but those dropped.
+	pruned, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CommitMemoryTables(pruned, kept, nil, ttcsnapshot.SnapshotWorking); err != nil {
+		t.Fatal(err)
+	}
+	prunedRoot, ok := graph.Root("memory/b")
+	if !ok {
+		t.Fatal("memory/b has no root")
+	}
+	got, err := graph.MemoryPageEntries(prunedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantEntries []ttcsnapshot.MemoryPageEntry
+	for _, entry := range entries {
+		if entry.Index != 1 && entry.Index/pagesPerHugePage != 1 {
+			wantEntries = append(wantEntries, entry)
 		}
 	}
-	kept := keptImagePages(entries, map[ttcsnapshot.ObjectID]bool{chunk(2): true, chunk(4): true})
-	if len(kept) != 1+pagesPerHugePage || kept[0].Index != 0 {
-		t.Fatalf("the prune kept %d pages from %d, want page 0 and the 2 MiB page from 1024", len(kept), kept[0].Index)
-	}
-	for k, entry := range kept[1:] {
-		if entry.Index != 2*pagesPerHugePage+uint64(k) {
-			t.Fatalf("the prune kept page %d of the 2 MiB pages, want those from 1024", entry.Index)
-		}
+	if len(got) != 1+pagesPerHugePage+300 || !reflect.DeepEqual(got, wantEntries) {
+		t.Fatalf("the pruned image maps %d pages, want %d: those of the image but page 1 and the 2 MiB page from 512", len(got), len(wantEntries))
 	}
 }

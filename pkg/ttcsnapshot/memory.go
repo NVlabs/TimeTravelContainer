@@ -423,6 +423,12 @@ func (first *MemoryPageEntry) Following(pages int) MemoryPageEntry {
 // other page a run of its own. Every chunk it names is a whole memory chunk.
 // The entry is visit's only for the call.
 func visitMemoryPageRuns(root ObjectID, lookup func(ObjectID) (Object, bool), visit func(first *MemoryPageEntry, pages int) error) error {
+	return visitMemoryPageRunsFrom(root, 0, lookup, visit)
+}
+
+// visitMemoryPageRunsFrom is visitMemoryPageRuns, but passes over the runs that
+// begin before the page index from, and the objects that map only those.
+func visitMemoryPageRunsFrom(root ObjectID, from uint64, lookup func(ObjectID) (Object, bool), visit func(first *MemoryPageEntry, pages int) error) error {
 	chunks := make(map[ObjectID]struct{})
 	// Most pages are in the chunk of the page before.
 	var checked ObjectID
@@ -446,12 +452,20 @@ func visitMemoryPageRuns(root ObjectID, lookup func(ObjectID) (Object, bool), vi
 	)
 	var visitNode func(ObjectID, int, uint64) error
 	visitNode = func(id ObjectID, level int, prefix uint64) error {
+		// A node maps page indexes from prefix, as many as 256 to the power
+		// of one more than its level.
+		if prefix|(uint64(1)<<(8*(level+1))-1) < from {
+			return nil
+		}
 		object, ok := lookup(id)
 		if !ok {
 			return fmt.Errorf("memory tree object %s does not exist", id.key())
 		}
 		if level == 0 && object.ID.Kind == ObjectKindMemoryTable {
 			if len(object.Data) != 0 && object.Data[0] == memoryTableFormatHugeHalf {
+				if prefix < from {
+					return nil
+				}
 				// The half's pages follow its first: visited one at a time,
 				// the 1.5 million pages of a 6 GiB branch of 2 MiB pages took
 				// most of the 100 ms its rehydration's manifest took.
@@ -473,6 +487,9 @@ func visitMemoryPageRuns(root ObjectID, lookup func(ObjectID) (Object, bool), vi
 			}
 			for i := range table {
 				page := &table[i]
+				if prefix|uint64(page.Slot) < from {
+					continue
+				}
 				if err := checkChunk(page.Location.Chunk); err != nil {
 					return err
 				}
@@ -495,6 +512,9 @@ func visitMemoryPageRuns(root ObjectID, lookup func(ObjectID) (Object, bool), vi
 				if err := visitNode(edge.Child, level-1, child); err != nil {
 					return err
 				}
+				continue
+			}
+			if child < from {
 				continue
 			}
 			page, ok := lookup(edge.Child)
@@ -533,6 +553,15 @@ func (s *Store) VisitMemoryPageRuns(root ObjectID, visit func(first *MemoryPageE
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return visitMemoryPageRuns(root, s.lookupObjectLocked, visit)
+}
+
+// VisitMemoryPageRunsFrom is VisitMemoryPageRuns, but passes over the runs
+// that begin before the page index from: a visit that stopped before a run
+// resumes from its first page. visit must not call s.
+func (s *Store) VisitMemoryPageRunsFrom(root ObjectID, from uint64, visit func(first *MemoryPageEntry, pages int) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return visitMemoryPageRunsFrom(root, from, s.lookupObjectLocked, visit)
 }
 
 // lookupObjectLocked returns the object id names.
