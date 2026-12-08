@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,6 +60,8 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 		{"timetravel", "family", "filesystem-publish"},
 		{"timetravel", "family", "page-load-status"},
 		{"timetravel", "--signal", "15", "family", "distributed-status", "tx1"},
+		{"timetravel", "--versions", "family", "stats", "main"},
+		{"timetravel", "family", "size", "main", "extra"},
 	} {
 		if output, answered, err := embeddedRuntimeCommand(root, args); answered {
 			t.Errorf("embeddedRuntimeCommand(%q) = %q, %v, answered; want it left to the runtime", args, output, err)
@@ -86,9 +89,23 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 		{"timetravel", "missing", "distributed-dependency", "main"},
 		{"timetravel", "missing", "distributed-filesystem-drain-status", "main"},
 		{"timetravel", "missing", "distributed-status", "tx1"},
+		{"timetravel", "missing", "distributed-complete", "tx1"},
+		{"timetravel", "missing", "distributed-cancel", "tx1"},
+		{"timetravel", "missing", "distributed-drain", "main"},
+		{"timetravel", "missing", "distributed-filesystem-drain", "main"},
+		{"timetravel", "missing", "filesystem-reclaim", "main"},
+		{"timetravel", "missing", "size", "main"},
+		{"timetravel", "missing", "stats", "main"},
 	} {
-		if _, answered, err := embeddedRuntimeCommand(root, args); !answered || err == nil {
+		_, answered, err := embeddedRuntimeCommand(root, args)
+		if !answered || err == nil {
 			t.Errorf("embeddedRuntimeCommand(%q) of a missing sandbox: answered %t, err %v; want an error", args, answered, err)
+		}
+		// A source's drain of a remote fork whose target is gone stops
+		// waiting for it on the target node's answer, as it did on the
+		// runtime's.
+		if len(args) == 4 && strings.HasPrefix(args[2], "distributed-") && strings.HasSuffix(args[2], "drain") && !distributedTargetGone(err) {
+			t.Errorf("embeddedRuntimeCommand(%q) of a missing sandbox: %v, which distributedTargetGone does not take for a target gone", args, err)
 		}
 	}
 }

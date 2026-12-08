@@ -365,6 +365,31 @@ var embeddedBranchActions = map[string]func(c *container.Container, branch strin
 	"distributed-status": func(c *container.Container, transaction string) (any, error) {
 		return c.Sandbox.DistributedForkSessionStatus(transaction)
 	},
+	// The ends of a remote fork's session and the drains that make its
+	// target independent, a process each otherwise.
+	"distributed-complete": func(c *container.Container, transaction string) (any, error) {
+		return nil, c.Sandbox.CompleteDistributedForkSession(transaction)
+	},
+	"distributed-cancel": func(c *container.Container, transaction string) (any, error) {
+		return nil, c.Sandbox.CancelDistributedForkSession(transaction)
+	},
+	"distributed-drain": func(c *container.Container, branch string) (any, error) {
+		return nil, c.Sandbox.DrainDistributedForkMemory(branch)
+	},
+	"distributed-filesystem-drain": func(c *container.Container, branch string) (any, error) {
+		return nil, c.Sandbox.DrainDistributedForkFilesystems(branch)
+	},
+	"filesystem-reclaim": func(c *container.Container, branch string) (any, error) {
+		return nil, c.Sandbox.ReclaimStoppedBranchFilesystem(branch)
+	},
+	// `ps --size` sized each branch, and `stats` read each family's
+	// resident memory, in a process of its own.
+	"size": func(c *container.Container, branch string) (any, error) {
+		return c.Sandbox.BranchRootfsSize(branch, c.ID)
+	},
+	"stats": func(c *container.Container, _ string) (any, error) {
+		return c.Sandbox.FamilyResidentMemory(false)
+	},
 }
 
 // embeddedRuntimeCommand runs, in ttcd's own process, the runtime commands
