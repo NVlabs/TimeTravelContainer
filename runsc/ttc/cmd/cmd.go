@@ -8951,12 +8951,10 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 		if err != nil {
 			return 1, err
 		}
+		// The start records the branch running as it activates it, in its
+		// Sentry; recording that again cost each start a synced write.
 		if err := b.startFreshBranchBesidePeers(info, target, branch); err != nil {
 			return 1, err
-		}
-		if err := b.containerStore().RecordBranchStart(target.container, target.branch, b.nodeID); err != nil {
-			_, _ = b.command("timetravel", target.container, "destroy", target.branch)
-			return 1, fmt.Errorf("recording fresh start for %s: %w", target, err)
 		}
 		return b.finishPreservedPeerStart(info, target, detach, interactive)
 	}
