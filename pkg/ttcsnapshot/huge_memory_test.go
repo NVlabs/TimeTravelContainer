@@ -4,6 +4,7 @@
 package ttcsnapshot
 
 import (
+	"errors"
 	"reflect"
 	"slices"
 	"testing"
@@ -756,5 +757,89 @@ func TestHoldFindsAHalfWholeAsItsPages(t *testing.T) {
 		if got[0] != (MemoryPageLocation{Chunk: wantChunk, Huge: true}) || got[PagesPerMemoryTable-1] != (MemoryPageLocation{Chunk: wantChunk, Page: PagesPerMemoryTable - 1, Huge: true}) {
 			t.Fatalf("with reuse %+v, the lower half is held at %+v to %+v", reuse, got[0], got[PagesPerMemoryTable-1])
 		}
+	}
+}
+
+// A visit of a memory tree's runs gives a half of a 2 MiB page at once, as
+// its first page that the half's others follow, and any other page alone, in
+// index order, from the graph and from an immutable catalog of it alike; and
+// MemoryPageEntries gives each page the runs give.
+func TestVisitMemoryPageRunsGivesAHalfAtOnce(t *testing.T) {
+	store := openTestStore(t)
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := store.ReserveObjects(origin, []ObjectKind{ObjectKindMemoryChunk, ObjectKindMemoryChunk, ObjectKindMemoryChunk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 3 * pagesPerHugePage, VersionAllocator: [16]byte{2}, VersionSequence: 5 * pagesPerHugePage, References: 1}
+	upper := hugeHalfEntries(page, 1, chunks[1])
+	// After the 2 MiB page, two base pages of its upper half, split, and one
+	// of a chunk of its own.
+	base := []MemoryTableEntry{
+		{Slot: 0, Location: MemoryPageLocation{Chunk: chunks[1], Page: 0}, Identity: upper[0].Identity},
+		{Slot: 1, Location: MemoryPageLocation{Chunk: chunks[1], Page: 1}, Identity: upper[1].Identity},
+		{Slot: 9, Location: MemoryPageLocation{Chunk: chunks[2], Page: 4}, Identity: testPageIdentity(77)},
+	}
+	if err := store.CommitMemoryTables(origin, []NewMemoryTable{
+		{Root: "memory/a", Index: 0, Half: hugeHalfFirst(page, 0, chunks[0])},
+		{Root: "memory/a", Index: PagesPerMemoryTable, Half: hugeHalfFirst(page, 1, chunks[1])},
+		{Root: "memory/a", Index: 2 * PagesPerMemoryTable, Entries: base},
+	}, chunks); err != nil {
+		t.Fatal(err)
+	}
+	var want []MemoryPageEntry
+	for half := uint64(0); half < 2; half++ {
+		for _, entry := range hugeHalfEntries(page, half, chunks[half]) {
+			want = append(want, MemoryPageEntry{Index: half*PagesPerMemoryTable + uint64(entry.Slot), Location: entry.Location, Identity: entry.Identity, Huge: true})
+		}
+	}
+	for _, entry := range base {
+		want = append(want, MemoryPageEntry{Index: 2*PagesPerMemoryTable + uint64(entry.Slot), Location: entry.Location, Identity: entry.Identity})
+	}
+	root, ok := store.Root("memory/a")
+	if !ok {
+		t.Fatal("memory/a has no root")
+	}
+	objects, err := store.SnapshotObjects(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := NewImmutableCatalog(objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, graph := range map[string]MemoryCatalog{"the graph": store, "an immutable catalog": catalog} {
+		var runs []int
+		var got []MemoryPageEntry
+		if err := graph.VisitMemoryPageRuns(root, func(first *MemoryPageEntry, pages int) error {
+			runs = append(runs, pages)
+			for page := range pages {
+				got = append(got, first.Following(page))
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(runs, []int{PagesPerMemoryTable, PagesPerMemoryTable, 1, 1, 1}) {
+			t.Errorf("%s visits runs of %v pages", name, runs)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s visits the pages %+v, want %+v", name, got, want)
+		}
+	}
+	if entries, err := store.MemoryPageEntries(root); err != nil || !slices.Equal(entries, want) {
+		t.Errorf("the graph enumerates the pages %+v (%v), want %+v", entries, err, want)
+	}
+	// A visit that fails stops.
+	stop := errors.New("stop")
+	visits := 0
+	if err := store.VisitMemoryPageRuns(root, func(*MemoryPageEntry, int) error {
+		visits++
+		return stop
+	}); err != stop || visits != 1 {
+		t.Errorf("a visit that failed returned %v after %d visits", err, visits)
 	}
 }

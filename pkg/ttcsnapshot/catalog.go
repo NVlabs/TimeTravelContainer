@@ -16,10 +16,13 @@ import (
 // local state; ImmutableCatalog implements it for shared or peer metadata
 // without creating a second reference-count authority.
 type MemoryCatalog interface {
-	// VisitMemoryPages calls visit with each page the memory tree at root
-	// maps, in ascending index order, until visit fails. The entry is
-	// visit's only for the call.
-	VisitMemoryPages(root ObjectID, visit func(*MemoryPageEntry) error) error
+	// VisitMemoryPageRuns calls visit with each run of pages the memory tree
+	// at root maps, in ascending index order, until visit fails: first, the
+	// run's first page, and pages, how many it has, each of which follows
+	// the one before (MemoryPageEntry.Following) in the run's chunk. A half
+	// of a 2 MiB page is a run; any other page is a run of its own. The entry
+	// is visit's only for the call.
+	VisitMemoryPageRuns(root ObjectID, visit func(first *MemoryPageEntry, pages int) error) error
 }
 
 // FilesystemCatalog is the immutable read surface needed by a graph-backed
@@ -168,8 +171,8 @@ func (catalog *LazyImmutableCatalog) MemoryPageEntries(root ObjectID) ([]MemoryP
 	return immutable.MemoryPageEntries(root)
 }
 
-// VisitMemoryPages is MemoryPageEntries, a page at a time.
-func (catalog *LazyImmutableCatalog) VisitMemoryPages(root ObjectID, visit func(*MemoryPageEntry) error) error {
+// VisitMemoryPageRuns is MemoryPageEntries, a run of pages at a time.
+func (catalog *LazyImmutableCatalog) VisitMemoryPageRuns(root ObjectID, visit func(first *MemoryPageEntry, pages int) error) error {
 	objects, err := ReachableObjects(catalog, []ObjectID{root})
 	if err != nil {
 		return catalog.operationError(err)
@@ -178,7 +181,7 @@ func (catalog *LazyImmutableCatalog) VisitMemoryPages(root ObjectID, visit func(
 	if err != nil {
 		return err
 	}
-	return immutable.VisitMemoryPages(root, visit)
+	return immutable.VisitMemoryPageRuns(root, visit)
 }
 
 func osErrNotExist(id ObjectID) error {
@@ -302,12 +305,12 @@ func (catalog *ImmutableCatalog) MemoryPageEntries(root ObjectID) ([]MemoryPageE
 	return memoryPageEntries(root, catalog.lookupObject)
 }
 
-// VisitMemoryPages is MemoryPageEntries, a page at a time.
-func (catalog *ImmutableCatalog) VisitMemoryPages(root ObjectID, visit func(*MemoryPageEntry) error) error {
+// VisitMemoryPageRuns is MemoryPageEntries, a run of pages at a time.
+func (catalog *ImmutableCatalog) VisitMemoryPageRuns(root ObjectID, visit func(first *MemoryPageEntry, pages int) error) error {
 	if catalog == nil {
 		return fmt.Errorf("nil immutable TTC catalog")
 	}
-	return visitMemoryPages(root, catalog.lookupObject, visit)
+	return visitMemoryPageRuns(root, catalog.lookupObject, visit)
 }
 
 func (catalog *ImmutableCatalog) lookupObject(id ObjectID) (Object, bool) {

@@ -842,7 +842,7 @@ func compactedGraphManifest(t *testing.T, graph *ttcsnapshot.Store, roots []Grap
 					Version: pgalloc.PageVersionID{Allocator: pgalloc.LogicalAllocatorID(entry.Identity.VersionAllocator), Sequence: entry.Identity.VersionSequence},
 					Chunk:   chunk, Slot: slot,
 				},
-				Object: graphChunkResidencyID(entry.Location.Chunk), ObjectPage: entry.Location.Page,
+				Object: graphChunkResidencyID(entry.Location.Chunk), ObjectPage: entry.Location.Page, Huge: entry.Huge,
 			})
 		}
 	}

@@ -586,6 +586,158 @@ func TestPlanGraphCaptureOf2MiBPagesWhole(t *testing.T) {
 	}
 }
 
+// hugeManifestGraph commits to a new graph the tables of tree, by the index
+// of its first page: a 2 MiB page's half (its first page's identity, Huge)
+// or base pages, each in the chunk of its Location.Chunk.Snapshot (a number
+// among chunks), which it returns in place. It returns the graph and the
+// roots of tree's memory trees, by name.
+func hugeManifestGraph(t testing.TB, tree map[string][]ttcsnapshot.NewMemoryTable, chunks int) (*ttcsnapshot.Store, map[string]ttcsnapshot.ObjectID) {
+	t.Helper()
+	graph, err := ttcsnapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { graph.Close() })
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, err := graph.ReserveObjects(origin, slices.Repeat([]ttcsnapshot.ObjectKind{ttcsnapshot.ObjectKindMemoryChunk}, chunks))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tables []ttcsnapshot.NewMemoryTable
+	for name, list := range tree {
+		for _, table := range list {
+			table.Root = name
+			if table.Half != nil {
+				half := *table.Half
+				half.Location.Chunk = ids[half.Location.Chunk.Snapshot]
+				table.Half = &half
+			}
+			table.Entries = slices.Clone(table.Entries)
+			for i := range table.Entries {
+				table.Entries[i].Location.Chunk = ids[table.Entries[i].Location.Chunk.Snapshot]
+			}
+			tables = append(tables, table)
+		}
+	}
+	if err := graph.CommitMemoryTables(origin, tables, ids); err != nil {
+		t.Fatal(err)
+	}
+	roots := make(map[string]ttcsnapshot.ObjectID)
+	for name := range tree {
+		root, ok := graph.Root(name)
+		if !ok {
+			t.Fatalf("no root %s", name)
+		}
+		roots[name] = root
+	}
+	return graph, roots
+}
+
+// hugeManifestPage is the identity of the page of logical sequence sequence:
+// a 2 MiB page's pages keep the halves their logical pages are in.
+func hugeManifestPage(sequence uint64) ttcsnapshot.MemoryPageIdentity {
+	return ttcsnapshot.MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: 1<<20 + sequence, References: 1}
+}
+
+// hugeManifestHalf is the table, at index, of the half of a 2 MiB page whose
+// first page has logical sequence first, in chunk number chunk.
+func hugeManifestHalf(index, first uint64, chunk int) ttcsnapshot.NewMemoryTable {
+	return ttcsnapshot.NewMemoryTable{Index: index, Half: &ttcsnapshot.MemoryTableEntry{
+		Location: ttcsnapshot.MemoryPageLocation{Chunk: ttcsnapshot.ObjectID{Snapshot: ttcsnapshot.SnapshotID(chunk)}, Huge: true},
+		Identity: hugeManifestPage(first), Huge: true,
+	}}
+}
+
+// hugeManifestBase is the table, at index, of base pages of logical
+// sequences first + each of slots, at their slots, in chunk number chunk from
+// its page page.
+func hugeManifestBase(index, first uint64, chunk int, page uint8, slots ...uint8) ttcsnapshot.NewMemoryTable {
+	table := ttcsnapshot.NewMemoryTable{Index: index}
+	for i, slot := range slots {
+		table.Entries = append(table.Entries, ttcsnapshot.MemoryTableEntry{
+			Slot:     slot,
+			Location: ttcsnapshot.MemoryPageLocation{Chunk: ttcsnapshot.ObjectID{Snapshot: ttcsnapshot.SnapshotID(chunk)}, Page: page + uint8(i)},
+			Identity: hugeManifestPage(first + uint64(slot)),
+		})
+	}
+	return table
+}
+
+// A rehydration's manifest has the runs CompactBindings makes of the pages
+// its roots map, though a half of a 2 MiB page is enumerated at once: each
+// half is a run of its own, and the base pages about it, in chunks of their
+// own or in a half's, as a 2 MiB page's that was split, run as they did.
+func TestBuildGraphManifestOfHalvesAndBasePages(t *testing.T) {
+	tree := map[string][]ttcsnapshot.NewMemoryTable{
+		"a/memory": {
+			// A 2 MiB page, then base pages of a 2 MiB page split from the
+			// chunk of its second half, and base pages of a chunk of their
+			// own, two runs of it.
+			hugeManifestHalf(0, 0, 0),
+			hugeManifestHalf(256, 256, 1),
+			hugeManifestBase(512, 256, 1, 0, 0, 1, 2, 3),
+			hugeManifestBase(768, 4096, 2, 0, 0, 1, 2, 7, 8),
+			// Another 2 MiB page.
+			hugeManifestHalf(1024, 1536, 3),
+			hugeManifestHalf(1280, 1792, 4),
+		},
+		"b/memory": {
+			hugeManifestBase(0, 8192, 5, 10, 250, 251),
+			hugeManifestHalf(512, 2048, 6),
+			hugeManifestHalf(768, 2304, 7),
+		},
+	}
+	graph, named := hugeManifestGraph(t, tree, 8)
+	roots := []GraphMemoryRoot{
+		{ResourceID: checkpoint.ResourceID{Path: "/a"}, Name: "a/memory", Root: named["a/memory"]},
+		{ResourceID: checkpoint.ResourceID{Path: "/b"}, Name: "b/memory", Root: named["b/memory"]},
+	}
+	want := compactedGraphManifest(t, graph, roots)
+	halves := 0
+	for _, run := range want.Runs {
+		if run.Huge {
+			halves++
+		}
+	}
+	if halves != 6 || len(want.Runs) != 10 {
+		t.Fatalf("the pages compact to %d runs, %d halves, want 10 runs and 6 halves: %+v", len(want.Runs), halves, want.Runs)
+	}
+	for _, order := range [][]GraphMemoryRoot{roots, {roots[1], roots[0]}} {
+		built, err := BuildGraphManifest(graph, order)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(built.Manifest, want) {
+			t.Fatalf("built manifest %+v, want %+v", built.Manifest, want)
+		}
+	}
+}
+
+// BenchmarkBuildGraphManifestOf2MiBPages builds the manifest a rehydration
+// of a 6 GiB branch of 2 MiB pages restores its memory from.
+func BenchmarkBuildGraphManifestOf2MiBPages(b *testing.B) {
+	const halves = 6144
+	tables := make([]ttcsnapshot.NewMemoryTable, halves)
+	for half := range tables {
+		tables[half] = hugeManifestHalf(uint64(half)*PagesPerChunk, uint64(half)*PagesPerChunk, half)
+	}
+	graph, named := hugeManifestGraph(b, map[string][]ttcsnapshot.NewMemoryTable{"image/memory": tables}, halves)
+	roots := []GraphMemoryRoot{{ResourceID: checkpoint.ResourceID{Path: "/memory"}, Name: "image/memory", Root: named["image/memory"]}}
+	b.ReportAllocs()
+	for b.Loop() {
+		built, err := BuildGraphManifest(graph, roots)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(built.Manifest.Runs) != halves {
+			b.Fatalf("the manifest has %d runs, want %d", len(built.Manifest.Runs), halves)
+		}
+	}
+}
+
 // BenchmarkPlanGraphCaptureOf2MiBPages plans the capture of 6 GiB of 2 MiB
 // pages, whole and as base pages.
 func BenchmarkPlanGraphCaptureOf2MiBPages(b *testing.B) {

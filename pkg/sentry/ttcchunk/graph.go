@@ -1104,9 +1104,10 @@ func GraphChunkObjects(manifest Manifest) (map[ID]ttcsnapshot.ObjectID, error) {
 }
 
 // BuildGraphManifest enumerates graph roots for rehydration. Enumeration is
-// intentionally an O(mapped pages) rehydrate operation; fork and lookup share
-// roots directly and never call it. Its manifest is the one CompactBindings
-// makes of the roots' pages, built as they are enumerated.
+// intentionally an O(mapped pages) rehydrate operation, but for the halves of
+// 2 MiB pages, each enumerated at once; fork and lookup share roots directly
+// and never call it. Its manifest is the one CompactBindings makes of the
+// roots' pages, built as they are enumerated.
 func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot) (GraphManifestResult, error) {
 	if graph == nil || len(roots) == 0 {
 		return GraphManifestResult{}, errors.New("memory graph roots are unavailable")
@@ -1133,7 +1134,7 @@ func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot
 		}
 		// A run of the root's resource extends only a run of the same.
 		rootRuns := len(runs)
-		if err := graph.VisitMemoryPages(root.Root, func(entry *ttcsnapshot.MemoryPageEntry) error {
+		if err := graph.VisitMemoryPageRuns(root.Root, func(entry *ttcsnapshot.MemoryPageEntry, pages int) error {
 			identity := &entry.Identity
 			page := pgalloc.LogicalPageID{Allocator: pgalloc.LogicalAllocatorID(identity.LogicalAllocator), Sequence: identity.LogicalSequence}
 			version := pgalloc.PageVersionID{Allocator: pgalloc.LogicalAllocatorID(identity.VersionAllocator), Sequence: identity.VersionSequence}
@@ -1146,12 +1147,12 @@ func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot
 			if len(runs) > rootRuns && chunk == runChunk {
 				run := &runs[len(runs)-1]
 				delta := uint64(run.Pages)
-				if run.Pages != PagesPerChunk && run.References == identity.References && run.Logical == logical && run.Huge == entry.Huge &&
+				if int(run.Pages)+pages <= PagesPerChunk && run.References == identity.References && run.Logical == logical && run.Huge == entry.Huge &&
 					oldOffset == run.OldOffset+delta*hostarch.PageSize &&
 					page.Allocator == run.FirstPage.Allocator && page.Sequence == run.FirstPage.Sequence+delta &&
 					version.Allocator == run.FirstVersion.Allocator && version.Sequence == run.FirstVersion.Sequence+delta &&
 					uint16(slot) == uint16(run.FirstSlot)+run.Pages && uint16(entry.Location.Page) == uint16(run.ObjectPage)+run.Pages {
-					run.Pages++
+					run.Pages += uint16(pages)
 					return nil
 				}
 			}
@@ -1163,7 +1164,7 @@ func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot
 			result.Chunks[residency] = chunk
 			runs = append(runs, ManifestRun{
 				ResourceID: root.ResourceID, OldOffset: oldOffset, References: identity.References,
-				FirstPage: page, FirstVersion: version, Logical: logical, FirstSlot: slot, Pages: 1,
+				FirstPage: page, FirstVersion: version, Logical: logical, FirstSlot: slot, Pages: uint16(pages),
 				Object: residency, ObjectPage: entry.Location.Page, Huge: entry.Huge,
 			})
 			runChunk = chunk

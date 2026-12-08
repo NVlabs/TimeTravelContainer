@@ -388,8 +388,10 @@ func validateMemoryNode(object Object, level int) error {
 // names is a whole memory chunk.
 func memoryPageEntries(root ObjectID, lookup func(ObjectID) (Object, bool)) ([]MemoryPageEntry, error) {
 	var entries []MemoryPageEntry
-	if err := visitMemoryPages(root, lookup, func(entry *MemoryPageEntry) error {
-		entries = append(entries, *entry)
+	if err := visitMemoryPageRuns(root, lookup, func(first *MemoryPageEntry, pages int) error {
+		for page := range pages {
+			entries = append(entries, first.Following(page))
+		}
 		return nil
 	}); err != nil {
 		return nil, err
@@ -397,11 +399,26 @@ func memoryPageEntries(root ObjectID, lookup func(ObjectID) (Object, bool)) ([]M
 	return entries, nil
 }
 
-// visitMemoryPages calls visit with each page the memory tree at root maps,
-// in ascending index order, reading its objects with lookup, until visit
-// fails. Every chunk it names is a whole memory chunk. The entry is visit's
-// only for the call.
-func visitMemoryPages(root ObjectID, lookup func(ObjectID) (Object, bool), visit func(*MemoryPageEntry) error) error {
+// Following returns the page pages after first in a run of pages, as a visit
+// of a memory tree's runs gives them (MemoryCatalog.VisitMemoryPageRuns): at
+// the index pages after first's, in the page pages after first's of its chunk,
+// with the sequences pages after first's of its identity's allocators.
+func (first *MemoryPageEntry) Following(pages int) MemoryPageEntry {
+	entry := *first
+	entry.Index += uint64(pages)
+	entry.Location.Page += uint8(pages)
+	entry.Identity.LogicalSequence += uint64(pages)
+	entry.Identity.VersionSequence += uint64(pages)
+	return entry
+}
+
+// visitMemoryPageRuns calls visit with each run of pages the memory tree at
+// root maps, in ascending index order, reading its objects with lookup, until
+// visit fails: first, the run's first page, and pages, how many it has (see
+// MemoryCatalog.VisitMemoryPageRuns). A half of a 2 MiB page is a run, and any
+// other page a run of its own. Every chunk it names is a whole memory chunk.
+// The entry is visit's only for the call.
+func visitMemoryPageRuns(root ObjectID, lookup func(ObjectID) (Object, bool), visit func(first *MemoryPageEntry, pages int) error) error {
 	chunks := make(map[ObjectID]struct{})
 	// Most pages are in the chunk of the page before.
 	var checked ObjectID
@@ -430,6 +447,22 @@ func visitMemoryPages(root ObjectID, lookup func(ObjectID) (Object, bool), visit
 			return fmt.Errorf("memory tree object %s does not exist", id.key())
 		}
 		if level == 0 && object.ID.Kind == ObjectKindMemoryTable {
+			if len(object.Data) != 0 && object.Data[0] == memoryTableFormatHugeHalf {
+				// The half's pages follow its first: visited one at a time,
+				// the 1.5 million pages of a 6 GiB branch of 2 MiB pages took
+				// most of the 100 ms its rehydration's manifest took.
+				page, half, chunk, err := decodeHugeHalfTable(object)
+				if err != nil {
+					return err
+				}
+				if err := checkChunk(chunk); err != nil {
+					return err
+				}
+				page.LogicalSequence += half * PagesPerMemoryTable
+				page.VersionSequence += half * PagesPerMemoryTable
+				entry = MemoryPageEntry{Index: prefix, Location: MemoryPageLocation{Chunk: chunk, Huge: true}, Identity: page, Huge: true}
+				return visit(&entry, PagesPerMemoryTable)
+			}
 			var err error
 			if table, err = appendMemoryTable(table[:0], object); err != nil {
 				return err
@@ -440,7 +473,7 @@ func visitMemoryPages(root ObjectID, lookup func(ObjectID) (Object, bool), visit
 					return err
 				}
 				entry = MemoryPageEntry{Index: prefix | uint64(page.Slot), Location: page.Location, Identity: page.Identity, Huge: page.Huge}
-				if err := visit(&entry); err != nil {
+				if err := visit(&entry, 1); err != nil {
 					return err
 				}
 			}
@@ -472,7 +505,7 @@ func visitMemoryPages(root ObjectID, lookup func(ObjectID) (Object, bool), visit
 				return err
 			}
 			entry = MemoryPageEntry{Index: child, Location: location, Identity: identity}
-			if err := visit(&entry); err != nil {
+			if err := visit(&entry, 1); err != nil {
 				return err
 			}
 		}
@@ -490,13 +523,12 @@ func (s *Store) MemoryPageEntries(root ObjectID) ([]MemoryPageEntry, error) {
 	return memoryPageEntries(root, s.lookupObjectLocked)
 }
 
-// VisitMemoryPages calls visit with each page the memory tree at root maps,
-// in ascending index order, until visit fails. The entry is visit's only for
-// the call, and visit must not call s.
-func (s *Store) VisitMemoryPages(root ObjectID, visit func(*MemoryPageEntry) error) error {
+// VisitMemoryPageRuns implements MemoryCatalog.VisitMemoryPageRuns. visit
+// must not call s.
+func (s *Store) VisitMemoryPageRuns(root ObjectID, visit func(first *MemoryPageEntry, pages int) error) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return visitMemoryPages(root, s.lookupObjectLocked, visit)
+	return visitMemoryPageRuns(root, s.lookupObjectLocked, visit)
 }
 
 // lookupObjectLocked returns the object id names.
