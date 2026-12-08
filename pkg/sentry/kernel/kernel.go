@@ -1942,6 +1942,11 @@ func (k *Kernel) pauseTimeLocked(ctx context.Context) {
 	// can't hold the TaskSet mutex when pausing thread group timers because
 	// thread group timers call ThreadGroup.SendSignal, which takes the TaskSet
 	// mutex, while holding the Timer mutex.)
+	//
+	// A table that several tasks share, as a process's threads do, is gone
+	// through once, not once by task: a fork of a process of hundreds of
+	// threads and thousands of files went through millions of files.
+	tables := make(map[*FDTable]struct{})
 	for t := range k.tasks.Root.tids {
 		if t == t.tg.leader {
 			t.tg.itimerRealTimer.Pause()
@@ -1949,9 +1954,11 @@ func (k *Kernel) pauseTimeLocked(ctx context.Context) {
 				it.PauseTimer()
 			}
 		}
-		// This means we'll iterate FDTables shared by multiple tasks repeatedly,
-		// but ktime.Timer.Pause is idempotent so this is harmless.
 		if t.fdTable != nil {
+			if _, ok := tables[t.fdTable]; ok {
+				continue
+			}
+			tables[t.fdTable] = struct{}{}
 			t.fdTable.forEach(ctx, func(_ int32, fd *vfs.FileDescription, _ FDFlags) bool { // +checklocksignore
 				if tfd, ok := fd.Impl().(*timerfd.TimerFileDescription); ok {
 					tfd.PauseTimer()
@@ -1975,6 +1982,8 @@ func (k *Kernel) resumeTimeLocked(ctx context.Context) {
 	// execution.
 
 	k.timekeeper.Resume(k.vdsoParams)
+	// Each table once, as pauseTimeLocked goes through them.
+	tables := make(map[*FDTable]struct{})
 	for t := range k.tasks.Root.tids {
 		if t == t.tg.leader {
 			t.tg.itimerRealTimer.Resume()
@@ -1983,6 +1992,10 @@ func (k *Kernel) resumeTimeLocked(ctx context.Context) {
 			}
 		}
 		if t.fdTable != nil {
+			if _, ok := tables[t.fdTable]; ok {
+				continue
+			}
+			tables[t.fdTable] = struct{}{}
 			t.fdTable.forEach(ctx, func(_ int32, fd *vfs.FileDescription, _ FDFlags) bool { // +checklocksignore
 				if tfd, ok := fd.Impl().(*timerfd.TimerFileDescription); ok {
 					tfd.ResumeTimer()
