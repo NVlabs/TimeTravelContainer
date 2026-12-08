@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package lock is the API for POSIX-style advisory regional file locks and
 // BSD-style full file locks.
 //
@@ -135,25 +138,59 @@ type Locks struct {
 
 	// blockedQueue is the queue of waiters that are waiting on a lock.
 	blockedQueue waiter.Queue
+
+	// waiters are the sleeping requests on these locks that deadlock
+	// detection takes into account (LockRegionDetectDeadlock). A request
+	// leaves before it returns, so none is left when tasks stop, for a
+	// checkpoint or a fork.
+	//
+	// +checklocks:mu
+	waiters []*lockWaiter `state:"nosave"`
 }
 
 // LockRegion attempts to acquire a typed lock for the uid on a region of a
 // file. Returns nil if successful in locking the region, otherwise an
 // appropriate error is returned.
 func (l *Locks) LockRegion(ctx context.Context, uid UniqueID, ownerPID int32, t LockType, r LockRange, ofd bool, block bool) error {
+	return l.lockRegion(ctx, uid, ownerPID, t, r, ofd, block, false /* detectDeadlock */)
+}
+
+// LockRegionDetectDeadlock is LockRegion for a lock that a process owns, a
+// POSIX record lock that is not an OFD lock, whose uid is the process's file
+// table: a blocking request fails with EDEADLK, rather than sleep, when the
+// owners of the locks that it would wait on wait, directly or through others,
+// on its owner, as Linux's fs/locks.c:posix_locks_deadlock does.
+func (l *Locks) LockRegionDetectDeadlock(ctx context.Context, uid UniqueID, ownerPID int32, t LockType, r LockRange, block bool) error {
+	return l.lockRegion(ctx, uid, ownerPID, t, r, false /* ofd */, block, block /* detectDeadlock */)
+}
+
+func (l *Locks) lockRegion(ctx context.Context, uid UniqueID, ownerPID int32, t LockType, r LockRange, ofd, block, detectDeadlock bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Like Linux's fs/locks.c:locks_get_lock_context, allocate only for a lock request.
 	if l.locks == nil {
 		l.locks = new(LockSet)
 	}
+	var w *lockWaiter
 	for {
+		// A read lock over the owner's own write lock turns it into a
+		// read lock, which can let waiters through, as an unlock can.
+		downgrade := t == ReadLock && !l.blockedQueue.IsEmpty() && l.locks.holdsWrite(uid, r)
 
 		// Blocking locks must run in a loop because we'll be woken up whenever an unlock event
 		// happens for this lock. We will then attempt to take the lock again and if it fails
 		// continue blocking.
 		err := l.locks.lock(uid, ownerPID, t, r, ofd)
 		if err == linuxerr.ErrWouldBlock && block {
+			if detectDeadlock {
+				if w == nil {
+					w = l.addWaiterLocked(uid)
+				}
+				if !w.sleep(l.locks.blockers(uid, t, r)) {
+					l.removeWaiterLocked(w)
+					return linuxerr.EDEADLK
+				}
+			}
 			// Note: we release the lock in EventRegister below, in
 			// order to avoid a possible race.
 			ok := ctx.BlockOn(l, waiter.EventIn)
@@ -162,9 +199,17 @@ func (l *Locks) LockRegion(ctx context.Context, uid UniqueID, ownerPID int32, t 
 				continue // Try again now that someone has unlocked.
 			}
 			// Must be interrupted.
+			if w != nil {
+				l.removeWaiterLocked(w)
+			}
 			return linuxerr.ErrInterrupted
 		}
-
+		if w != nil {
+			l.removeWaiterLocked(w)
+		}
+		if err == nil && downgrade {
+			l.wakeLocked()
+		}
 		return err
 	}
 }
@@ -197,7 +242,136 @@ func (l *Locks) UnlockRegion(uid UniqueID, r LockRange) {
 	// Now that we've released the lock, we need to wake up any waiters.
 	// We track how many notifications have happened since the last attempt
 	// to acquire the lock, in order to ensure that we avoid races.
+	l.wakeLocked()
+}
+
+// wakeLocked wakes the requests that sleep on l, since a lock that they wait
+// on may be gone. Their edges in the waits-for graph go with it, until they
+// sleep again.
+//
+// +checklocks:l.mu
+func (l *Locks) wakeLocked() {
+	if len(l.waiters) > 0 {
+		waitGraph.mu.Lock()
+		for _, w := range l.waiters {
+			w.blockers = nil
+		}
+		waitGraph.mu.Unlock()
+	}
 	l.blockedQueue.Notify(waiter.EventIn)
+}
+
+// A lockWaiter is a blocking request for a process's lock that sleeps (see
+// LockRegionDetectDeadlock), a node of the waits-for graph that deadlock
+// detection walks.
+type lockWaiter struct {
+	// owner is the requester, the process's lock owner. Immutable.
+	owner UniqueID
+
+	// blockers are the owners of the locks that kept the request from
+	// being granted when it last went to sleep, the graph's edges from
+	// owner. They are nil from the time that a change to the locks wakes the
+	// request until it sleeps again. Protected by waitGraph.mu.
+	blockers []UniqueID
+}
+
+// waitGraph is the waits-for graph of the sleeping requests for processes'
+// locks, across files, as Linux's fs/locks.c:blocked_hash is.
+//
+// Lock order: Locks.mu, then waitGraph.mu.
+var waitGraph struct {
+	mu sync.Mutex
+
+	// waiters maps an owner to its sleeping requests: each of a process's
+	// threads may sleep on one.
+	waiters map[UniqueID][]*lockWaiter
+}
+
+// maxDeadlockDepth bounds the walk of the waits-for graph as Linux's
+// MAX_DEADLK_ITERATIONS does: deadlock detection finds cycles of up to 12
+// owners.
+const maxDeadlockDepth = 11
+
+// addWaiterLocked adds a request of owner, which does not sleep yet, to l
+// and the waits-for graph.
+//
+// +checklocks:l.mu
+func (l *Locks) addWaiterLocked(owner UniqueID) *lockWaiter {
+	w := &lockWaiter{owner: owner}
+	l.waiters = append(l.waiters, w)
+	waitGraph.mu.Lock()
+	if waitGraph.waiters == nil {
+		waitGraph.waiters = make(map[UniqueID][]*lockWaiter)
+	}
+	waitGraph.waiters[owner] = append(waitGraph.waiters[owner], w)
+	waitGraph.mu.Unlock()
+	return w
+}
+
+// removeWaiterLocked removes w, added by addWaiterLocked, from l and the
+// waits-for graph.
+//
+// +checklocks:l.mu
+func (l *Locks) removeWaiterLocked(w *lockWaiter) {
+	l.waiters = removeWaiter(l.waiters, w)
+	waitGraph.mu.Lock()
+	if ws := removeWaiter(waitGraph.waiters[w.owner], w); len(ws) > 0 {
+		waitGraph.waiters[w.owner] = ws
+	} else {
+		delete(waitGraph.waiters, w.owner)
+	}
+	w.blockers = nil
+	waitGraph.mu.Unlock()
+}
+
+func removeWaiter(ws []*lockWaiter, w *lockWaiter) []*lockWaiter {
+	for i, x := range ws {
+		if x == w {
+			last := len(ws) - 1
+			ws[i] = ws[last]
+			ws[last] = nil
+			return ws[:last]
+		}
+	}
+	return ws
+}
+
+// sleep records that w is about to sleep on blockers, the owners of the locks
+// that keep it from being granted, unless they wait, directly or through
+// others, on w's owner: then it returns false, and the request must fail with
+// EDEADLK rather than sleep.
+func (w *lockWaiter) sleep(blockers []UniqueID) bool {
+	waitGraph.mu.Lock()
+	defer waitGraph.mu.Unlock()
+	// Walk the graph breadth first from blockers, which never hold owner,
+	// whose locks never conflict with its own requests.
+	var seen map[UniqueID]struct{}
+	frontier := blockers
+	for depth := 0; len(frontier) > 0 && depth <= maxDeadlockDepth; depth++ {
+		var next []UniqueID
+		for _, b := range frontier {
+			if b == w.owner {
+				return false
+			}
+			ws := waitGraph.waiters[b]
+			if len(ws) == 0 {
+				continue
+			}
+			if seen == nil {
+				seen = make(map[UniqueID]struct{})
+			}
+			if _, ok := seen[b]; ok {
+				continue
+			}
+			seen[b] = struct{}{}
+			for _, bw := range ws {
+				next = append(next, bw.blockers...)
+			}
+		}
+		frontier = next
+	}
+	w.blockers = blockers
+	return true
 }
 
 // makeLock returns a new typed Lock that has either uid as its only reader
@@ -384,6 +558,46 @@ func (l *LockSet) lock(uid UniqueID, ownerPID int32, t LockType, r LockRange, of
 	}
 
 	return nil
+}
+
+// blockers returns the owners of the processes' locks in r that keep uid from
+// a lock of type t, what a request for it that sleeps waits on. The owners of
+// OFD locks, open files, never sleep on a request in the waits-for graph,
+// so they are left out.
+func (l *LockSet) blockers(uid UniqueID, t LockType, r LockRange) []UniqueID {
+	var owners []UniqueID
+	add := func(owner UniqueID, info OwnerInfo) {
+		if owner == uid || info.OFD {
+			return
+		}
+		for _, o := range owners {
+			if o == owner {
+				return
+			}
+		}
+		owners = append(owners, owner)
+	}
+	for seg := l.LowerBoundSegment(r.Start); seg.Ok() && seg.Start() < r.End; seg = seg.NextSegment() {
+		value := seg.ValuePtr()
+		if value.Writer != nil {
+			add(value.Writer, value.WriterInfo)
+		} else if t == WriteLock {
+			for owner, info := range value.Readers {
+				add(owner, info)
+			}
+		}
+	}
+	return owners
+}
+
+// holdsWrite reports whether uid holds a write lock in r.
+func (l *LockSet) holdsWrite(uid UniqueID, r LockRange) bool {
+	for seg := l.LowerBoundSegment(r.Start); seg.Ok() && seg.Start() < r.End; seg = seg.NextSegment() {
+		if seg.ValuePtr().Writer == uid {
+			return true
+		}
+	}
+	return false
 }
 
 // lowerBoundSegment returns a terminal iterator if there is no lock tree.

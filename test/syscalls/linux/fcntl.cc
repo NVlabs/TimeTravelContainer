@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
@@ -1081,6 +1084,113 @@ TEST_F(FcntlLockTest, SetReadLockThenBlockingReadLock) {
   // blocking for any period of time.
   int status = 0;
   ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0), SyscallSucceeds());
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "Exited with code: " << status;
+}
+
+// WaitForSleeping waits for process pid to sleep, as one that waits on a lock
+// does.
+PosixError WaitForSleeping(pid_t pid) {
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (absl::Now() < deadline) {
+    ASSIGN_OR_RETURN_ERRNO(std::string stat,
+                           GetContents(absl::StrCat("/proc/", pid, "/stat")));
+    // The state follows the command, in parentheses.
+    const size_t paren = stat.rfind(')');
+    if (paren != std::string::npos && paren + 2 < stat.size() &&
+        stat[paren + 2] == 'S') {
+      return NoError();
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  return PosixError(ETIMEDOUT, absl::StrCat("process ", pid, " never slept"));
+}
+
+// A blocking request whose owner would wait on a process that waits on it
+// fails with EDEADLK, rather than sleep forever.
+TEST_F(FcntlLockTest, SetLockDeadlock) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR, 0666));
+
+  struct flock fl = {};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 1;
+  ASSERT_THAT(fcntl(fd.get(), F_SETLK, &fl), SyscallSucceeds());
+
+  // The child locks byte 1, then waits on the parent's byte 0.
+  const pid_t child_pid = fork();
+  if (child_pid == 0) {
+    struct flock cfl = {};
+    cfl.l_type = F_WRLCK;
+    cfl.l_whence = SEEK_SET;
+    cfl.l_start = 1;
+    cfl.l_len = 1;
+    TEST_PCHECK(fcntl(fd.get(), F_SETLK, &cfl) == 0);
+    char c = 0;
+    TEST_PCHECK(WriteFd(fds_[1], &c, sizeof(c)) == 1);
+    cfl.l_start = 0;
+    int ret;
+    do {
+      ret = fcntl(fd.get(), F_SETLKW, &cfl);
+    } while (ret == -1 && errno == EINTR);
+    TEST_PCHECK(ret == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  char c;
+  ASSERT_THAT(ReadFd(fds_[0], &c, sizeof(c)),
+              SyscallSucceedsWithValue(sizeof(c)));
+  ASSERT_NO_ERRNO(WaitForSleeping(child_pid));
+
+  // Waiting on the child's byte 1 would be waiting on itself.
+  fl.l_start = 1;
+  EXPECT_THAT(fcntl(fd.get(), F_SETLKW, &fl), SyscallFailsWithErrno(EDEADLK));
+
+  // Letting byte 0 go lets the child through.
+  fl.l_type = F_UNLCK;
+  fl.l_start = 0;
+  ASSERT_THAT(fcntl(fd.get(), F_SETLK, &fl), SyscallSucceeds());
+  int status = 0;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "Exited with code: " << status;
+}
+
+// A write lock that becomes a read lock lets a process that waits to read
+// through, as an unlock would.
+TEST_F(FcntlLockTest, SetLockDowngradeWakesReader) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR, 0666));
+
+  struct flock fl = {};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 0;
+  ASSERT_THAT(fcntl(fd.get(), F_SETLK, &fl), SyscallSucceeds());
+
+  pid_t child_pid = 0;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(SubprocessLock(
+      file.path(), false /* read lock */, true /* Blocking Lock */,
+      true /* Retry on EINTR */, fds_, fl.l_start, fl.l_len, &child_pid));
+  ASSERT_NO_ERRNO(WaitForSleeping(child_pid));
+
+  // The child gets its read lock while the parent holds its own.
+  fl.l_type = F_RDLCK;
+  ASSERT_THAT(fcntl(fd.get(), F_SETLK, &fl), SyscallSucceeds());
+  int status = 0;
+  pid_t ret = 0;
+  for (const absl::Time deadline = absl::Now() + absl::Seconds(10);
+       ret == 0 && absl::Now() < deadline;
+       absl::SleepFor(absl::Milliseconds(10))) {
+    ASSERT_THAT(ret = waitpid(child_pid, &status, WNOHANG), SyscallSucceeds());
+  }
+  ASSERT_EQ(ret, child_pid) << "the child still waits";
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "Exited with code: " << status;
 }

@@ -97,7 +97,14 @@ func (fl *FileLocks) UnlockBSD(uid fslock.UniqueID) {
 // LockPOSIX tries to acquire a POSIX-style lock on a file region.
 func (fl *FileLocks) LockPOSIX(ctx context.Context, uid fslock.UniqueID, ownerPID int32, t fslock.LockType, r fslock.LockRange, block bool) error {
 	_, ofd := uid.(*FileDescription)
-	if err := fl.get().posix.LockRegion(ctx, uid, ownerPID, t, r, ofd, block); err == nil || err == linuxerr.ErrWouldBlock {
+	var err error
+	if ofd {
+		err = fl.get().posix.LockRegion(ctx, uid, ownerPID, t, r, ofd, block)
+	} else {
+		// A process's lock, which its file table owns.
+		err = fl.get().posix.LockRegionDetectDeadlock(ctx, uid, ownerPID, t, r, block)
+	}
+	if err == nil || err == linuxerr.ErrWouldBlock || err == linuxerr.EDEADLK {
 		return err
 	}
 	return linuxerr.ERESTARTSYS

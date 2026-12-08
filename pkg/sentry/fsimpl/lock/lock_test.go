@@ -18,12 +18,15 @@
 package lock
 
 import (
+	gocontext "context"
 	"reflect"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/log"
 )
 
 type entry struct {
@@ -1079,4 +1082,213 @@ func TestUnlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+// blockingContext is a context whose lock requests can sleep. Each goroutine
+// that sleeps needs its own.
+type blockingContext struct {
+	context.NoTask
+	log.Logger
+	gocontext.Context
+}
+
+func newBlockingContext() *blockingContext {
+	return &blockingContext{Logger: log.Log(), Context: gocontext.Background()}
+}
+
+// lockAsync requests a blocking lock with deadlock detection in a goroutine,
+// whose result the returned channel gives.
+func lockAsync(l *Locks, uid UniqueID, t LockType, r LockRange) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		done <- l.LockRegionDetectDeadlock(newBlockingContext(), uid, 0 /* ownerPID */, t, r, true /* block */)
+	}()
+	return done
+}
+
+// waitSleeping waits until a request of owner sleeps on l in the waits-for
+// graph.
+func waitSleeping(t *testing.T, l *Locks, owner UniqueID) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		l.mu.Lock()
+		waitGraph.mu.Lock()
+		sleeping := false
+		for _, w := range l.waiters {
+			if w.owner == owner && w.blockers != nil {
+				sleeping = true
+			}
+		}
+		waitGraph.mu.Unlock()
+		l.mu.Unlock()
+		if sleeping {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("owner %v's request never slept", owner)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// wantDone waits for the result of a request that lockAsync started.
+func wantDone(t *testing.T, done <-chan error, want error) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if err != want {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("request still sleeps, want %v", want)
+	}
+}
+
+// wantGraphEmpty checks that no request is left in the waits-for graph.
+func wantGraphEmpty(t *testing.T, ls ...*Locks) {
+	t.Helper()
+	waitGraph.mu.Lock()
+	n := len(waitGraph.waiters)
+	waitGraph.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d owners left in the waits-for graph", n)
+	}
+	for _, l := range ls {
+		l.mu.Lock()
+		if len(l.waiters) != 0 {
+			t.Errorf("%d requests left on locks", len(l.waiters))
+		}
+		l.mu.Unlock()
+	}
+}
+
+func mustLock(t *testing.T, l *Locks, uid UniqueID, lt LockType, r LockRange) {
+	t.Helper()
+	if err := l.LockRegionDetectDeadlock(newBlockingContext(), uid, 0 /* ownerPID */, lt, r, false /* block */); err != nil {
+		t.Fatalf("owner %v's lock of %v: %v", uid, r, err)
+	}
+}
+
+func TestDeadlockTwoOwners(t *testing.T) {
+	r1, r2 := LockRange{0, 8}, LockRange{8, 16}
+	for _, sameFile := range []bool{true, false} {
+		var a, b Locks
+		lb := &b
+		if sameFile {
+			lb = &a
+		}
+		mustLock(t, &a, 1, WriteLock, r1)
+		mustLock(t, lb, 2, WriteLock, r2)
+		done := lockAsync(lb, 1, WriteLock, r2)
+		waitSleeping(t, lb, 1)
+		// Owner 2 would wait on owner 1, which waits on owner 2.
+		if err := a.LockRegionDetectDeadlock(newBlockingContext(), 2, 0, WriteLock, r1, true); err != linuxerr.EDEADLK {
+			t.Fatalf("sameFile=%t: got %v, want EDEADLK", sameFile, err)
+		}
+		lb.UnlockRegion(2, r2)
+		wantDone(t, done, nil)
+		a.UnlockRegion(1, r1)
+		lb.UnlockRegion(1, r2)
+		wantGraphEmpty(t, &a, lb)
+	}
+}
+
+func TestDeadlockChain(t *testing.T) {
+	var l Locks
+	r := []LockRange{{0, 1}, {1, 2}, {2, 3}}
+	for i := range r {
+		mustLock(t, &l, i, WriteLock, r[i])
+	}
+	// Owner 0 waits on owner 1, which waits on owner 2.
+	done0 := lockAsync(&l, 0, WriteLock, r[1])
+	waitSleeping(t, &l, 0)
+	done1 := lockAsync(&l, 1, WriteLock, r[2])
+	waitSleeping(t, &l, 1)
+	if err := l.LockRegionDetectDeadlock(newBlockingContext(), 2, 0, WriteLock, r[0], true); err != linuxerr.EDEADLK {
+		t.Fatalf("got %v, want EDEADLK", err)
+	}
+	// Owner 2 lets owner 1 through, which lets owner 0 through.
+	l.UnlockRegion(2, r[2])
+	wantDone(t, done1, nil)
+	l.UnlockRegion(1, LockRange{0, LockEOF})
+	wantDone(t, done0, nil)
+	l.UnlockRegion(0, LockRange{0, LockEOF})
+	wantGraphEmpty(t, &l)
+}
+
+func TestDeadlockUpgrade(t *testing.T) {
+	var l Locks
+	r := LockRange{0, 8}
+	mustLock(t, &l, 1, ReadLock, r)
+	mustLock(t, &l, 2, ReadLock, r)
+	// Each reader waits on the other to write.
+	done := lockAsync(&l, 1, WriteLock, r)
+	waitSleeping(t, &l, 1)
+	if err := l.LockRegionDetectDeadlock(newBlockingContext(), 2, 0, WriteLock, r, true); err != linuxerr.EDEADLK {
+		t.Fatalf("got %v, want EDEADLK", err)
+	}
+	l.UnlockRegion(2, r)
+	wantDone(t, done, nil)
+	l.UnlockRegion(1, r)
+	wantGraphEmpty(t, &l)
+}
+
+func TestNoDeadlock(t *testing.T) {
+	var l Locks
+	r1, r2 := LockRange{0, 8}, LockRange{8, 16}
+	mustLock(t, &l, 1, WriteLock, r1)
+	mustLock(t, &l, 2, WriteLock, r2)
+	// Owner 1 waits on owner 2, which waits on nothing: owner 3 waits on
+	// owner 1 without a cycle.
+	done1 := lockAsync(&l, 1, WriteLock, r2)
+	waitSleeping(t, &l, 1)
+	done3 := lockAsync(&l, 3, WriteLock, r1)
+	waitSleeping(t, &l, 3)
+	l.UnlockRegion(2, r2)
+	wantDone(t, done1, nil)
+	l.UnlockRegion(1, LockRange{0, LockEOF})
+	wantDone(t, done3, nil)
+	l.UnlockRegion(3, r1)
+	wantGraphEmpty(t, &l)
+}
+
+func TestDeadlockOnlyDetected(t *testing.T) {
+	// A request without deadlock detection, as an OFD lock's or a BSD
+	// lock's, is no part of the waits-for graph.
+	var l Locks
+	r1, r2 := LockRange{0, 8}, LockRange{8, 16}
+	mustLock(t, &l, 1, WriteLock, r1)
+	mustLock(t, &l, 2, WriteLock, r2)
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- l.LockRegion(newBlockingContext(), 2, 0, WriteLock, r1, false /* ofd */, true /* block */)
+	}()
+	for deadline := time.Now().Add(10 * time.Second); l.blockedQueue.IsEmpty(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("owner 2's request never slept")
+		}
+	}
+	done1 := lockAsync(&l, 1, WriteLock, r2)
+	waitSleeping(t, &l, 1)
+	// Owner 1's lock goes, as another of its threads could let it go.
+	l.UnlockRegion(1, r1)
+	wantDone(t, done2, nil)
+	l.UnlockRegion(2, LockRange{0, LockEOF})
+	wantDone(t, done1, nil)
+	l.UnlockRegion(1, r2)
+	wantGraphEmpty(t, &l)
+}
+
+func TestDowngradeWakesWaiters(t *testing.T) {
+	var l Locks
+	r := LockRange{0, 8}
+	mustLock(t, &l, 1, WriteLock, r)
+	done := lockAsync(&l, 2, ReadLock, r)
+	waitSleeping(t, &l, 2)
+	// Owner 1's write lock becomes a read lock, which owner 2 can share.
+	mustLock(t, &l, 1, ReadLock, r)
+	wantDone(t, done, nil)
+	l.UnlockRegion(1, r)
+	l.UnlockRegion(2, r)
+	wantGraphEmpty(t, &l)
 }
