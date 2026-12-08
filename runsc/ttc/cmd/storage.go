@@ -2790,15 +2790,13 @@ func (b *runtimeBackend) filesystemRestoreIDs(container string) (map[string]stri
 		if repository.RestoreID == "" {
 			continue
 		}
-		opened, err := ttcvolume.OpenRepository(repository.Path, ttcvolume.CopyMode(repository.CopyMode))
+		// Only the repository's identity is needed, which opening the
+		// repository read after loading its whole graph, on each restore.
+		info, err := ttcvolume.ReadRepositoryInfo(repository.Path)
 		if err != nil {
-			return nil, fmt.Errorf("opening active repository %q: %w", repository.Source, err)
+			return nil, fmt.Errorf("reading active repository %q: %w", repository.Source, err)
 		}
-		current := opened.Info().ID
-		if err := opened.Close(); err != nil {
-			return nil, fmt.Errorf("closing active repository %q: %w", repository.Source, err)
-		}
-		ids[current] = repository.RestoreID
+		ids[info.ID] = repository.RestoreID
 	}
 	return ids, nil
 }
