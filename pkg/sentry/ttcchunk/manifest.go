@@ -227,57 +227,23 @@ func appendUint64(dst []byte, value uint64) []byte {
 	return append(dst, encoded[:]...)
 }
 
-func appendString(dst []byte, value string) ([]byte, error) {
-	if len(value) > maxManifestStringBytes {
-		return nil, fmt.Errorf("manifest string has %d bytes", len(value))
-	}
-	dst = appendUint32(dst, uint32(len(value)))
-	return append(dst, value...), nil
-}
-
 // EncodeManifest validates and deterministically encodes manifest.
 func EncodeManifest(manifest Manifest) ([]byte, error) {
-	if uint64(len(manifest.Runs)) > maxManifestRuns {
-		return nil, fmt.Errorf("memory manifest has %d runs", len(manifest.Runs))
-	}
-	// A manifest is written in the oldest version that says what it holds:
-	// one whose pages are all at their slots as version 1, which daemons
-	// predating packed chunks read too, and one with no 2 MiB page as
-	// version 2.
-	version := uint32(manifestVersionSlotted)
-	for _, run := range manifest.Runs {
-		if run.Huge {
-			version = manifestVersion
-			break
-		}
-		if run.ObjectPage != run.FirstSlot {
-			version = manifestVersionPacked
-		}
-	}
-	if err := validateHugeRuns(manifest.Runs); err != nil {
+	version, size, err := checkManifest(manifest)
+	if err != nil {
 		return nil, err
 	}
-	data := append([]byte(nil), manifestMagic[:]...)
+	data := make([]byte, 0, size)
+	data = append(data, manifestMagic[:]...)
 	data = appendUint32(data, version)
 	data = appendUint32(data, uint32(hostarch.PageSize))
 	data = appendUint64(data, uint64(len(manifest.Runs)))
-	for i, run := range manifest.Runs {
-		if run.Pages == 0 || uint16(run.FirstSlot)+run.Pages > PagesPerChunk || uint16(run.ObjectPage)+run.Pages > PagesPerChunk || run.References == 0 || run.Object == (ID{}) || !hostarch.IsPageAligned(run.OldOffset) {
-			return nil, fmt.Errorf("invalid memory manifest run %d: %+v", i, run)
-		}
-		chunk, slot := run.FirstPage.Chunk()
-		if chunk != run.Logical || slot != run.FirstSlot || run.FirstVersion.Allocator == (pgalloc.LogicalAllocatorID{}) {
-			return nil, fmt.Errorf("inconsistent memory manifest run %d: %+v", i, run)
-		}
-		var err error
-		data, err = appendString(data, run.ResourceID.ContainerName)
-		if err != nil {
-			return nil, err
-		}
-		data, err = appendString(data, run.ResourceID.Path)
-		if err != nil {
-			return nil, err
-		}
+	for i := range manifest.Runs {
+		run := &manifest.Runs[i]
+		data = appendUint32(data, uint32(len(run.ResourceID.ContainerName)))
+		data = append(data, run.ResourceID.ContainerName...)
+		data = appendUint32(data, uint32(len(run.ResourceID.Path)))
+		data = append(data, run.ResourceID.Path...)
 		data = appendUint64(data, run.OldOffset)
 		data = appendUint64(data, run.References)
 		data = append(data, run.FirstPage.Allocator[:]...)
@@ -300,7 +266,69 @@ func EncodeManifest(manifest Manifest) ([]byte, error) {
 			data = append(data, flags)
 		}
 	}
+	if len(data) != size {
+		return nil, fmt.Errorf("memory manifest encoded to %d bytes, not %d", len(data), size)
+	}
 	return data, nil
+}
+
+// manifestRunBytes is how many bytes a run of a manifest of version takes
+// besides its resource's container name and path.
+func manifestRunBytes(version uint32) int {
+	size := 4 + 4 + 8 + 8 + 16 + 8 + 16 + 8 + 16 + 8 + 1 + 4 + len(ID{})
+	if version >= manifestVersionPacked {
+		size++
+	}
+	if version >= manifestVersion {
+		size++
+	}
+	return size
+}
+
+// checkManifest validates manifest, and returns the version it is encoded in
+// and how many bytes its encoding takes. Checked by encoding it, a decoded
+// manifest of 64Ki runs took 52 MB more, which the encoding grew through.
+func checkManifest(manifest Manifest) (version uint32, size int, err error) {
+	if uint64(len(manifest.Runs)) > maxManifestRuns {
+		return 0, 0, fmt.Errorf("memory manifest has %d runs", len(manifest.Runs))
+	}
+	// A manifest is written in the oldest version that says what it holds:
+	// one whose pages are all at their slots as version 1, which daemons
+	// predating packed chunks read too, and one with no 2 MiB page as
+	// version 2.
+	version = uint32(manifestVersionSlotted)
+	for i := range manifest.Runs {
+		run := &manifest.Runs[i]
+		if run.Huge {
+			version = manifestVersion
+			break
+		}
+		if run.ObjectPage != run.FirstSlot {
+			version = manifestVersionPacked
+		}
+	}
+	if err := validateHugeRuns(manifest.Runs); err != nil {
+		return 0, 0, err
+	}
+	size = len(manifestMagic) + 4 + 4 + 8
+	runBytes := manifestRunBytes(version)
+	for i := range manifest.Runs {
+		run := &manifest.Runs[i]
+		if run.Pages == 0 || uint16(run.FirstSlot)+run.Pages > PagesPerChunk || uint16(run.ObjectPage)+run.Pages > PagesPerChunk || run.References == 0 || run.Object == (ID{}) || !hostarch.IsPageAligned(run.OldOffset) {
+			return 0, 0, fmt.Errorf("invalid memory manifest run %d: %+v", i, *run)
+		}
+		chunk, slot := run.FirstPage.Chunk()
+		if chunk != run.Logical || slot != run.FirstSlot || run.FirstVersion.Allocator == (pgalloc.LogicalAllocatorID{}) {
+			return 0, 0, fmt.Errorf("inconsistent memory manifest run %d: %+v", i, *run)
+		}
+		for _, value := range [...]string{run.ResourceID.ContainerName, run.ResourceID.Path} {
+			if len(value) > maxManifestStringBytes {
+				return 0, 0, fmt.Errorf("manifest string has %d bytes", len(value))
+			}
+		}
+		size += runBytes + len(run.ResourceID.ContainerName) + len(run.ResourceID.Path)
+	}
+	return version, size, nil
 }
 
 // validateHugeRuns checks that each run of runs that is half of a 2 MiB page
@@ -371,7 +399,9 @@ func (r *manifestReader) uint64() (uint64, error) {
 	return binary.LittleEndian.Uint64(data), nil
 }
 
-func (r *manifestReader) string() (string, error) {
+// string reads a string, which is previous, not another copy of it, if they
+// are equal.
+func (r *manifestReader) string(previous string) (string, error) {
 	length, err := r.uint32()
 	if err != nil {
 		return "", err
@@ -380,7 +410,13 @@ func (r *manifestReader) string() (string, error) {
 		return "", fmt.Errorf("manifest string has %d bytes", length)
 	}
 	data, err := r.take(int(length))
-	return string(data), err
+	if err != nil {
+		return "", err
+	}
+	if string(data) == previous {
+		return previous, nil
+	}
+	return string(data), nil
 }
 
 // DecodeManifest verifies and decodes one manifest.
@@ -403,14 +439,18 @@ func DecodeManifest(data []byte) (Manifest, error) {
 		return Manifest{}, errors.New("invalid memory manifest run count")
 	}
 	manifest := Manifest{Runs: make([]ManifestRun, int(runCount))}
+	// The runs of a resource name it alike, with one copy of its names: a
+	// copy for each run of a capture of 64Ki runs was 65,536 allocations.
+	var container, path string
 	for i := range manifest.Runs {
 		run := &manifest.Runs[i]
-		if run.ResourceID.ContainerName, err = r.string(); err != nil {
+		if container, err = r.string(container); err != nil {
 			return Manifest{}, err
 		}
-		if run.ResourceID.Path, err = r.string(); err != nil {
+		if path, err = r.string(path); err != nil {
 			return Manifest{}, err
 		}
+		run.ResourceID.ContainerName, run.ResourceID.Path = container, path
 		if run.OldOffset, err = r.uint64(); err != nil {
 			return Manifest{}, err
 		}
@@ -478,8 +518,8 @@ func DecodeManifest(data []byte) (Manifest, error) {
 	if r.off != len(data) {
 		return Manifest{}, errors.New("memory manifest has trailing bytes")
 	}
-	// Reuse the encoder's complete structural validation.
-	if _, err := EncodeManifest(manifest); err != nil {
+	// The encoder's validation is complete.
+	if _, _, err := checkManifest(manifest); err != nil {
 		return Manifest{}, err
 	}
 	return manifest, nil
