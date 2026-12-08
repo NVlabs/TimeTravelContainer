@@ -73,6 +73,30 @@ func BenchmarkHoldMemoryPages(b *testing.B) {
 	}
 }
 
+// BenchmarkHoldNewMemoryPages finds that the graph holds none of the pages of
+// 1.5 GiB of 2 MiB pages, as a capture of a branch's new memory does, with
+// the pages of another 1.5 GiB in the graph.
+func BenchmarkHoldNewMemoryPages(b *testing.B) {
+	store, _, held, reuse := benchmarkMemoryImage(b, 1550)
+	defer store.Close()
+	identities := make([]MemoryPageIdentity, len(held))
+	huge := make([]bool, len(held))
+	for index := range identities {
+		identities[index] = MemoryPageIdentity{LogicalAllocator: [16]byte{3}, LogicalSequence: uint64(index), VersionAllocator: [16]byte{4}, VersionSequence: uint64(index), References: 1}
+		huge[index] = true
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		locations, pins, err := store.HoldMemoryPagesOfReusing("held", identities, huge, reuse)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(pins) != 0 || !locations[len(locations)-1].Chunk.IsZero() {
+			b.Fatalf("the graph holds new pages, in %d chunks", len(pins))
+		}
+	}
+}
+
 // BenchmarkCommitSharedMemoryTables maps the tables of 1.5 GiB the graph
 // holds in a tree of their own, sharing every one, as a capture of a branch
 // that has not changed since its last does.

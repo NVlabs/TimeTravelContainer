@@ -1209,12 +1209,31 @@ func (s *Store) HoldMemoryPagesOfReusing(pinPrefix string, identities []MemoryPa
 	// the page index.
 	var chunk ObjectID
 	var blocks memoryPageBlockCache
-	for index, identity := range identities {
+	for index := 0; index < len(identities); index++ {
+		identity := identities[index]
 		if !identity.complete() {
 			return nil, nil, fmt.Errorf("memory page %d has an incomplete identity", index)
 		}
-		location, ok := s.memoryPageLocationLocked(identity, huge != nil && huge[index], allowed, origins, &blocks)
+		marked := huge != nil && huge[index]
+		location, ok := s.memoryPageLocationLocked(identity, marked, allowed, origins, &blocks)
 		if !ok {
+			// The base pages that a half of a 2 MiB page holds continue the
+			// identity of its first: the graph holds none of those that
+			// continue the first of a half that it does not hold, and they
+			// are not looked up. Looked up, the 1.5 million pages of a
+			// capture of 6 GiB of new 2 MiB pages took most of the time it
+			// took to find that the graph holds none.
+			if marked && identity.LogicalSequence%PagesPerMemoryTable == 0 {
+				for k := uint64(1); k < PagesPerMemoryTable && index+1 < len(identities) && huge[index+1]; k++ {
+					next := identity
+					next.LogicalSequence += k
+					next.VersionSequence += k
+					if identities[index+1] != next {
+						break
+					}
+					index++
+				}
+			}
 			continue
 		}
 		locations[index] = location

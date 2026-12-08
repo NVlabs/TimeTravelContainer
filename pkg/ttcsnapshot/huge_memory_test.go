@@ -193,3 +193,90 @@ func TestHugePageTablesMapA2MiBPage(t *testing.T) {
 	check(store)
 	checkSplit(store)
 }
+
+// A capture's pages that the graph holds are found, whatever pages that it
+// does not hold come before them: of a half of a 2 MiB page whose first page
+// it does not hold, of the half before, or of a half that the next pages do
+// not continue; or one of a 2 MiB page before a base page.
+func TestHoldFindsTheHalvesAfterOnesTheGraphLacks(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks, err := store.ReserveObjects(origin, []ObjectKind{ObjectKindMemoryChunk, ObjectKindMemoryChunk, ObjectKindMemoryChunk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: 3 * pagesPerHugePage, VersionAllocator: [16]byte{2}, VersionSequence: 5 * pagesPerHugePage, References: 1}
+	// And base pages of another, in a table of the first format.
+	base := page
+	base.LogicalAllocator[0] = 9
+	baseEntries := make([]MemoryTableEntry, PagesPerMemoryTable)
+	for slot := range baseEntries {
+		identity := base
+		identity.LogicalSequence += uint64(slot)
+		identity.VersionSequence += uint64(slot)
+		baseEntries[slot] = MemoryTableEntry{Slot: uint8(slot), Location: MemoryPageLocation{Chunk: chunks[2], Page: uint8(slot)}, Identity: identity}
+	}
+	if err := store.CommitMemoryTables(origin, []NewMemoryTable{
+		{Root: "memory/a", Index: 0, Entries: hugeHalfEntries(page, 0, chunks[0])},
+		{Root: "memory/a", Index: PagesPerMemoryTable, Entries: hugeHalfEntries(page, 1, chunks[1])},
+		{Root: "memory/b", Index: 0, Entries: baseEntries},
+	}, chunks); err != nil {
+		t.Fatal(err)
+	}
+	// The page before the one the graph holds, and one whose upper half
+	// is its version's, but not its lower.
+	before := page
+	before.LogicalSequence -= pagesPerHugePage
+	before.VersionSequence -= pagesPerHugePage
+	other := page
+	other.VersionSequence += pagesPerHugePage
+	var identities []MemoryPageIdentity
+	var want []MemoryPageLocation
+	add := func(page MemoryPageIdentity, half uint64, pages int, held bool) {
+		for _, entry := range hugeHalfEntries(page, half, chunks[half])[:pages] {
+			identities = append(identities, entry.Identity)
+			if held {
+				want = append(want, entry.Location)
+			} else {
+				want = append(want, MemoryPageLocation{})
+			}
+		}
+	}
+	add(before, 1, PagesPerMemoryTable, false)
+	add(page, 0, PagesPerMemoryTable, true)
+	add(other, 0, 3, false)
+	add(page, 1, PagesPerMemoryTable, true)
+	add(before, 0, 1, false)
+	add(page, 0, 1, true)
+	huge := make([]bool, len(identities), len(identities)+2)
+	for i := range huge {
+		huge[i] = true
+	}
+	// A base page of a 2 MiB page finds no base page, but the base page
+	// that follows, not of one, does.
+	identities = append(identities, baseEntries[0].Identity, baseEntries[1].Identity)
+	want = append(want, MemoryPageLocation{}, baseEntries[1].Location)
+	huge = append(huge, true, false)
+	locations, pins, err := store.HoldMemoryPagesOfReusing("pins/held", identities, huge, MemoryReuse{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range want {
+		if locations[i] != want[i] {
+			t.Fatalf("page %d, %+v, is held at %+v, want %+v", i, identities[i], locations[i], want[i])
+		}
+	}
+	if len(pins) != 3 {
+		t.Errorf("the capture's pages are pinned in %d chunks, want 3", len(pins))
+	}
+	if err := store.DeletePins(pins); err != nil {
+		t.Fatal(err)
+	}
+}
