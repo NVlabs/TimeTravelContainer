@@ -4516,6 +4516,49 @@ func TestCommitActiveRepositoryRestoreIDsAdvancesOneShotAlias(t *testing.T) {
 	}
 }
 
+// TestWriteActiveRepositoryMapLeavesTheSameMap: a repository map the same as
+// the one written is not written again, and a different one is.
+func TestWriteActiveRepositoryMapLeavesTheSameMap(t *testing.T) {
+	store := Store{Root: t.TempDir(), ActiveRoot: t.TempDir()}
+	id := strings.Repeat("e", 64)
+	if err := os.MkdirAll(store.activeContainerDir(id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(store.activeContainerDir(id), "repository-map.json")
+	// Each write replaces the map with a file of its own.
+	inode := func() uint64 {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Sys().(*syscall.Stat_t).Ino
+	}
+	repositories := []specutils.TTCVolumeRepository{{
+		Source: specutils.TTCRootfsUpperSource, Path: "/node/rootfs-upper", RestoreID: strings.Repeat("d", 32),
+	}}
+	if err := store.WriteActiveRepositoryMapOf(id, repositories); err != nil {
+		t.Fatal(err)
+	}
+	written := inode()
+	if err := store.WriteActiveRepositoryMapOf(id, repositories); err != nil {
+		t.Fatal(err)
+	}
+	if inode() != written {
+		t.Errorf("the same repository map was written again")
+	}
+	repositories[0].RestoreID = strings.Repeat("f", 32)
+	if err := store.WriteActiveRepositoryMapOf(id, repositories); err != nil {
+		t.Fatal(err)
+	}
+	if inode() == written {
+		t.Errorf("a changed repository map was not written")
+	}
+	mappings, err := store.activeRepositoryMappings(id)
+	if err != nil || mappings[specutils.TTCRootfsUpperSource].RestoreID != repositories[0].RestoreID {
+		t.Errorf("repository map %+v, %v, want restore ID %q", mappings, err, repositories[0].RestoreID)
+	}
+}
+
 // A memory limit brings Docker's swap limit with it: twice the memory unless
 // --memory-swap says otherwise, -1 for unlimited swap, never less than the
 // memory, and never without a memory limit.

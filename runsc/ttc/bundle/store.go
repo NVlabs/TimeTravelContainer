@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -3970,6 +3971,13 @@ func (s Store) WriteActiveRepositoryMapOf(id string, repositories []specutils.TT
 	mappings := make(map[string]activeRepositoryMapping, len(repositories))
 	for _, repository := range repositories {
 		mappings[repository.Source] = activeRepositoryMapping{Path: repository.Path, RestoreID: repository.RestoreID, CopyMode: repository.CopyMode}
+	}
+	// Each restore commits the map, which names, but for a branch's first
+	// restore on this node, the repositories it names already. The map was
+	// synced as it was written: writing it again was a synced write of each
+	// start of a branch beside its peers.
+	if current, err := s.activeRepositoryMappings(id); err == nil && current != nil && maps.Equal(current, mappings) {
+		return nil
 	}
 	return writeJSON(filepath.Join(s.activeContainerDir(id), "repository-map.json"), mappings)
 }
