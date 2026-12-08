@@ -306,6 +306,58 @@ func BenchmarkCommitMemoryImage(b *testing.B) {
 	}
 }
 
+// BenchmarkReleaseHugeMemoryImage releases and collects the image of a 6 GiB
+// branch of 2 MiB pages, as a dehydration releases the image it supersedes.
+func BenchmarkReleaseHugeMemoryImage(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		store, err := Open(b.TempDir())
+		if err != nil {
+			b.Fatal(err)
+		}
+		origin, err := store.AllocateWorking()
+		if err != nil {
+			b.Fatal(err)
+		}
+		kinds := make([]ObjectKind, 6144)
+		for i := range kinds {
+			kinds[i] = ObjectKindMemoryChunk
+		}
+		chunks, err := store.ReserveObjects(origin, kinds)
+		if err != nil {
+			b.Fatal(err)
+		}
+		tables := make([]NewMemoryTable, len(kinds))
+		for table := range tables {
+			sequence := uint64(table/2) * pagesPerHugePage
+			page := MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}
+			tables[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Half: hugeHalfFirst(page, uint64(table%2), chunks[table])}
+		}
+		for begin := 0; begin < len(tables); begin += 1024 {
+			end := min(begin+1024, len(tables))
+			if err := store.CommitMemoryTables(origin, tables[begin:end], chunks[begin:end]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StartTimer()
+		if err := store.ReleaseRoots([]string{"image/memory"}); err != nil {
+			b.Fatal(err)
+		}
+		for {
+			collected, err := store.Collect(4096)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if collected == 0 {
+				break
+			}
+		}
+		b.StopTimer()
+		store.Close()
+		b.StartTimer()
+	}
+}
+
 // BenchmarkOpenMemoryImage opens a graph that holds the image of a 6 GiB
 // branch, as a daemon that starts does, which indexes the image's pages.
 func BenchmarkOpenMemoryImage(b *testing.B) {

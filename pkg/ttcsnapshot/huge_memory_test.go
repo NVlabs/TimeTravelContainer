@@ -391,18 +391,30 @@ func TestHugeHalvesAreIndexedAsTheirPages(t *testing.T) {
 	// The same table, shared.
 	commit("memory/e", []NewMemoryTable{{Index: index, Entries: hugeHalfEntries(page, 0, chunks[0])}}, nil)
 	check("once a half is shared")
-	if err := store.ReleaseRoots([]string{"memory/a", "memory/b", "memory/c", "memory/d", "memory/e"}); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		collected, err := store.Collect(4096)
-		if err != nil {
+	release := func(roots ...string) {
+		t.Helper()
+		if err := store.ReleaseRoots(roots); err != nil {
 			t.Fatal(err)
 		}
-		if collected == 0 {
-			break
+		for {
+			collected, err := store.Collect(4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if collected == 0 {
+				break
+			}
 		}
 	}
+	// A half that shares its block with another place of its pages, and
+	// one that shares it with other pages, and then a half alone in its
+	// block, which the shared table still maps, and then the halves the
+	// others left alone in their blocks.
+	release("memory/b", "memory/d")
+	check("once halves that shared their blocks are released")
+	release("memory/a")
+	check("once a half's table is released by one of its roots")
+	release("memory/c", "memory/e")
 	check("once all are released")
 	store.mu.RLock()
 	defer store.mu.RUnlock()

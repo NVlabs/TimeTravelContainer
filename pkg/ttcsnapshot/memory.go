@@ -627,10 +627,16 @@ func memoryInternFor[T comparable](t *memoryInterned[T], value T, records uint32
 
 // memoryRelease records that one fewer record names the value of index in t.
 func memoryRelease[T comparable](t *memoryInterned[T], index uint32) {
+	memoryReleaseFor(t, index, 1)
+}
+
+// memoryReleaseFor records that records fewer records name the value of index
+// in t.
+func memoryReleaseFor[T comparable](t *memoryInterned[T], index uint32, records uint32) {
 	if index == 0 {
 		return
 	}
-	if t.uses[index]--; t.uses[index] == 0 {
+	if t.uses[index] -= records; t.uses[index] == 0 {
 		var zero T
 		delete(t.indexes, t.values[index])
 		t.values[index] = zero
@@ -933,6 +939,39 @@ func (index *memoryPageIndex) release(identity *MemoryPageIdentity, location Mem
 	index.releaseAll([]MemoryTableEntry{{Identity: *identity, Location: location}})
 }
 
+// releaseHugeHalf releases the pages of half of the 2 MiB page with identity
+// page, whose bytes chunk holds, as releaseAll would those of its table, if
+// they are all its block holds, each held once, as when no other table maps
+// the block's pages; it reports whether it did. Released one at a time, the
+// pages of the halves of a 6 GiB branch, each first decoded from its table,
+// took most of the time its image was collected in.
+func (index *memoryPageIndex) releaseHugeHalf(page *MemoryPageIdentity, half uint64, chunk ObjectID) bool {
+	first := page.LogicalSequence + half*PagesPerMemoryTable
+	key := memoryPageBlockKey{allocator: page.LogicalAllocator, block: first / memoryPageBlockPages}
+	block := index.blocks[key]
+	if block == nil || len(block.records) != PagesPerMemoryTable {
+		return false
+	}
+	records := block.records
+	allocator, interned := records[0].allocator, records[0].chunk
+	if index.allocators.values[allocator] != page.VersionAllocator || index.chunks.values[interned] != chunk {
+		return false
+	}
+	version := page.VersionSequence + half*PagesPerMemoryTable
+	for slot := range records {
+		if record := &records[slot]; record.slot != uint8(slot) || record.page != uint8(slot) || !record.huge || record.allocator != allocator ||
+			record.chunk != interned || record.holders != 1 || record.versionSequence != version+uint64(slot) || record.references != page.References {
+			return false
+		}
+	}
+	memoryReleaseFor(&index.allocators, allocator, PagesPerMemoryTable)
+	memoryReleaseFor(&index.chunks, interned, PagesPerMemoryTable)
+	delete(index.blocks, key)
+	index.released++
+	index.compact()
+	return true
+}
+
 // releaseAll releases each of pages, as release does one after another. The
 // pages of a block that follow one another, as a table lists them, share one
 // lookup of the block, and the records they leave held by none go from it
@@ -1112,11 +1151,21 @@ func (s *Store) unindexMemoryObjectLocked(object Object) {
 	if !memoryObjectIndexable(object) {
 		return
 	}
-	pages, err := s.memoryObjectPagesLocked(object)
-	if err != nil {
-		return
+	released := false
+	if object.ID.Kind == ObjectKindMemoryTable && len(object.Data) != 0 && object.Data[0] == memoryTableFormatHugeHalf {
+		page, half, chunk, err := decodeHugeHalfTable(object)
+		if err != nil {
+			return
+		}
+		released = s.memoryPages.releaseHugeHalf(&page, half, chunk)
 	}
-	s.memoryPages.releaseAll(pages)
+	if !released {
+		pages, err := s.memoryObjectPagesLocked(object)
+		if err != nil {
+			return
+		}
+		s.memoryPages.releaseAll(pages)
+	}
 	if object.ID.Kind == ObjectKindMemoryTable {
 		key := s.memoryTableKey(object.Data, object.Children)
 		tables := slices.DeleteFunc(s.memoryTables[key], func(id ObjectID) bool { return id == object.ID })
