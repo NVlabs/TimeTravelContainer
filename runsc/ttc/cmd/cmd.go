@@ -9308,22 +9308,31 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID string, expo
 			_ = metadata.Close()
 		}
 	}()
+	// The origin the memory is imported into is allocated while the Sentry
+	// captures the branch: its allocation, a synced commit of the graph,
+	// after the capture took each start 3 ms more.
+	type originAllocation struct {
+		origin ttcsnapshot.SnapshotID
+		state  ttcsnapshot.SnapshotState
+		built  func()
+		err    error
+	}
+	allocated := make(chan originAllocation, 1)
+	go func() {
+		var allocation originAllocation
+		allocation.origin, allocation.state, allocation.built, allocation.err = b.allocateGraphSnapshotOrigin()
+		allocated <- allocation
+	}()
 	output, err := b.commandWithFiles([]*os.File{metadata}, "timetravel", "--dehydration-fd=3", runtimeID, "dehydrate", branchID)
-	if err != nil {
-		return boot.BranchDehydrateInfo{}, nil, err
+	allocation := <-allocated
+	if allocation.err != nil {
+		if err != nil {
+			return boot.BranchDehydrateInfo{}, nil, err
+		}
+		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("allocating bootstrap snapshot origin: %w", allocation.err)
 	}
-	var capture boot.BranchDehydrateInfo
-	if err := json.Unmarshal(output, &capture); err != nil {
-		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("decoding bootstrap capture: %w", err)
-	}
-	if len(capture.Memories) == 0 {
-		return boot.BranchDehydrateInfo{}, nil, errors.New("bootstrap capture contains no memory images")
-	}
-	origin, sealState, built, err := b.allocateGraphSnapshotOrigin()
-	if err != nil {
-		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("allocating bootstrap snapshot origin: %w", err)
-	}
-	defer built()
+	origin, sealState := allocation.origin, allocation.state
+	defer allocation.built()
 	var roots []string
 	defer func() {
 		if retErr == nil {
@@ -9336,6 +9345,16 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID string, expo
 			_ = b.discardFailedGraphSnapshot(origin)
 		}
 	}()
+	if err != nil {
+		return boot.BranchDehydrateInfo{}, nil, err
+	}
+	var capture boot.BranchDehydrateInfo
+	if err := json.Unmarshal(output, &capture); err != nil {
+		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("decoding bootstrap capture: %w", err)
+	}
+	if len(capture.Memories) == 0 {
+		return boot.BranchDehydrateInfo{}, nil, errors.New("bootstrap capture contains no memory images")
+	}
 	reader, writer, err := graphCaptureStream()
 	if err != nil {
 		return boot.BranchDehydrateInfo{}, nil, err
