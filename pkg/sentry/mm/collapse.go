@@ -27,6 +27,8 @@ import (
 // fills their slots.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) noteCollapsibleLocked(ar hostarch.AddrRange, fr memmap.FileRange) {
 	if !mm.mf.MayCollapse() {
 		return
@@ -55,6 +57,8 @@ func (mm *MemoryManager) noteCollapsibleLocked(ar hostarch.AddrRange, fr memmap.
 // for collapse.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) noteCollapseLocked(start hostarch.Addr) {
 	if mm.fold.collapse == nil {
 		mm.fold.collapse = make(map[hostarch.Addr]collapseCandidate)
@@ -67,7 +71,11 @@ func (mm *MemoryManager) noteCollapseLocked(start hostarch.Addr) {
 // noteCollapsibleBlockLocked records the aligned 2 MiB ranges of block that
 // mm's private pages fill as candidates for collapse.
 //
-// Preconditions: mm.activeMu must be locked for writing.
+// Preconditions: mm.mappingMu must be locked; mm.activeMu must be locked for
+// writing.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) noteCollapsibleBlockLocked(block hostarch.AddrRange) {
 	if !mm.mf.MayCollapse() {
 		return
@@ -100,6 +108,9 @@ func (mm *MemoryManager) noteCollapsibleBlockLocked(block hostarch.AddrRange) {
 // to come) and contiguous at aligned slots: what a 2 MiB page's would be.
 //
 // Preconditions: mm.mappingMu and mm.activeMu must be locked.
+//
+// +checklocksread:mm.mappingMu
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) collapsibleLocked(ar hostarch.AddrRange) (memmap.FileRange, bool) {
 	vseg := mm.vmas.FindSegment(ar.Start)
 	if !vseg.Ok() || !vseg.Range().IsSupersetOf(ar) {
@@ -170,6 +181,9 @@ type collapseCandidate struct {
 //
 // Preconditions: mm.mappingMu and mm.activeMu must be locked; activeMu for
 // writing.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) collapseLocked(ar hostarch.AddrRange) (collapsed, wait bool) {
 	fr, ok := mm.collapsibleLocked(ar)
 	if !ok || !mm.mf.Movable(fr) {
@@ -204,6 +218,8 @@ func (mm *MemoryManager) collapseLocked(ar hostarch.AddrRange) (collapsed, wait 
 // them again.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) noteDecommittedLocked(ar hostarch.AddrRange) {
 	if mm.homeOwner == 0 || !mm.mf.MayCollapse() {
 		return

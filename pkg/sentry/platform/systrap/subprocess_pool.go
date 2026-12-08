@@ -66,7 +66,7 @@ func (p *subprocessPool) shrink(n int) int {
 	if !p.mu.TryLock() {
 		return 0
 	}
-	n = min(n, len(p.available))
+	n = min(n, len(p.available)) // +checklocksforce: TryLock locked p.mu.
 	victims := make([]*subprocess, n)
 	copy(victims, p.available)
 	kept := copy(p.available, p.available[n:])

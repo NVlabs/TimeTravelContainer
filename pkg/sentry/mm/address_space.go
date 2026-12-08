@@ -68,6 +68,8 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 // neighbors that are mapped already (see mapASWindowLocked).
 //
 // Preconditions: as for mapASLocked.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapASExactLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) error {
 	var window hostarch.AddrRange
 	if mm.homeOwner != 0 {
@@ -90,6 +92,8 @@ func (mm *MemoryManager) mapASExactLocked(ctx context.Context, pseg pmaIterator,
 // with every other mapping it makes, such as populating a small mmap.
 //
 // Preconditions: as for mapASLocked; window, if not empty, contains ar.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapASWindowLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect, window hostarch.AddrRange) error {
 	if platformEffect == memmap.PlatformEffectCommit && ar.Length() > (1<<30) {
 		// FIXME(b/445932215, b/445939339): Don't precommit very large ranges
@@ -200,6 +204,8 @@ func (mm *MemoryManager) mapASWindowLocked(ctx context.Context, pseg pmaIterator
 // failing its next fault with SIGSEGV.
 //
 // Preconditions: mm.activeMu must be locked.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) mapFileLocked(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	err := mm.as.MapFile(addr, f, fr, at, precommit)
 	if errors.Is(err, unix.ENOMEM) {

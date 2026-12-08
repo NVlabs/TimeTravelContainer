@@ -390,7 +390,10 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			return linuxerr.EFBIG
 		}
 		mr = memmap.MappableRange{Start: hostarch.PageRoundDown(offset), End: end}
-		if err := fd.writebackRange(ctx, mr, i.size.Load()); err != nil {
+		i.attrMu.Lock()
+		size := i.size.Load()
+		i.attrMu.Unlock()
+		if err := fd.writebackRange(ctx, mr, size); err != nil {
 			return err
 		}
 	}

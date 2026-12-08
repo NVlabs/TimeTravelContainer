@@ -38,6 +38,8 @@ func TestTaskLimitReached(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ts := TaskSet{maxLiveTasks: test.max, liveTasks: uint32(test.live)}
+			ts.mu.Lock()
+			defer ts.mu.Unlock()
 			if got := ts.taskLimitReachedLocked(); got != test.want {
 				t.Errorf("taskLimitReachedLocked()=%t, want %t", got, test.want)
 			}

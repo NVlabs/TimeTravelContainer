@@ -1873,6 +1873,8 @@ func (k *Kernel) StartPaused() error {
 // hold an external stop that will be released by a later call to Unpause.
 //
 // Preconditions: k.extMu must be locked.
+//
+// +checklocks:k.extMu
 func (k *Kernel) startLocked(resumeTime bool) error {
 	if k.started {
 		return fmt.Errorf("kernel already started")
@@ -2865,7 +2867,7 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 
 // stopCPUClockTicker stops and joins the per-Kernel CPU ticker.
 func (k *Kernel) stopCPUClockTicker() {
-	if !k.started {
+	if !k.started { // +checklocksforce: Release calls it once nothing starts k any more.
 		return
 	}
 	close(k.cpuClockTickerStopCh)

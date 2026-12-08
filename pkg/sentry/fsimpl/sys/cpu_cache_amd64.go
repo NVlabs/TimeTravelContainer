@@ -80,11 +80,11 @@ func amdCaches(fs cpuid.FeatureSet) []cacheLevel {
 			size:       uint64(sizeKB) << 10,
 		}
 		lines := uint32(c.size / uint64(lineSize))
-		switch {
-		case ways == 0xff || ways == 0xffff:
+		switch ways {
+		case 0xff, 0xffff:
 			// Fully associative: one set of every line.
 			c.ways, c.sets = lines, 1
-		case ways == 0:
+		case 0:
 			// Unknown, as when the leaf defers to 0x8000001d, which the
 			// sandbox's CPUID does not pass on.
 			c.ways = 16

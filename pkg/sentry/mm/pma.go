@@ -167,6 +167,11 @@ func (remap *faultRemap) release() {
 
 // getPMAsRemappingLocked is getPMAsLocked for a caller that maps remap.ar into
 // the AddressSpace as soon as it returns. See faultRemap.
+//
+// Preconditions: As for getPMAsLocked.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) getPMAsRemappingLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, callerIndirectCommit, forPin bool, remap *faultRemap) (pmaIterator, pmaGapIterator, error) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 {
@@ -806,6 +811,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 //   - mm.mappingMu must be locked.
 //   - mm.activeMu must be locked for writing.
 //   - ar is the page that faulted, and vseg.Range().Contains(ar.Start).
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.AddrRange) hostarch.AddrRange {
 	vma := vseg.ValuePtr()
 	if !vma.private || vma.effectivePerms.Execute || vma.growsDown || vma.isStack {
@@ -844,6 +852,8 @@ func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.Add
 //   - mm.activeMu must be locked.
 //   - pseg.Range().Contains(ar.Start), and pmas exist for all of ar.
 //   - fr.Length() == ar.Length().
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) adoptCOWIdentitiesLocked(pseg pmaIterator, ar hostarch.AddrRange, fr memmap.FileRange) error {
 	for ; pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
 		sourceMF, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile)
@@ -872,6 +882,8 @@ func (mm *MemoryManager) adoptCOWIdentitiesLocked(pseg pmaIterator, ar hostarch.
 // Preconditions:
 //   - mm.activeMu must be locked.
 //   - pseg.Range().Contains(addr).
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) hugePageBlockLocked(pseg pmaIterator, addr hostarch.Addr) (hostarch.AddrRange, memmap.FileRange, bool) {
 	p := pseg.ValuePtr()
 	file, ok := p.file.(*pgalloc.MemoryFile)
@@ -916,6 +928,9 @@ func (mm *MemoryManager) hugePageBlockLocked(pseg pmaIterator, addr hostarch.Add
 //   - block.Contains(addr).
 //   - The caller unmaps *unmapAR from the AddressSpace and then releases
 //     *pfdrs.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hostarch.AddrRange, page memmap.FileRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
 	first := mm.pmas.FindSegment(block.Start)
 	file := first.ValuePtr().file
@@ -1031,6 +1046,8 @@ const densifyMinPMAs = 17
 // spends up to 2 MiB of memory to save those mappings.
 //
 // Preconditions: mm.activeMu must be locked.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) densifyBlockLocked(addr hostarch.Addr) (hostarch.AddrRange, bool) {
 	if mp, ok := mm.as.(platform.MappingPressure); !ok || !mp.MappingPressure() {
 		return hostarch.AddrRange{}, false
@@ -1070,6 +1087,9 @@ func (mm *MemoryManager) densifyBlockLocked(addr hostarch.Addr) (hostarch.AddrRa
 //   - block.Contains(addr).
 //   - The caller unmaps *unmapAR from the AddressSpace and then releases
 //     *pfdrs.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostarch.AddrRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
 	first := mm.pmas.FindSegment(block.Start)
 	for seg := first; seg.Ok() && seg.Start() < block.End; seg = seg.NextSegment() {
@@ -1140,6 +1160,8 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 // Preconditions:
 //   - mm.activeMu must be locked.
 //   - pseg.ValuePtr().private.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) ownedRangeLocked(pseg pmaIterator) memmap.FileRange {
 	fr := pseg.fileRange()
 	if !hostarch.IsHugePageAligned(fr.Start) {

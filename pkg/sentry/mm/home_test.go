@@ -65,6 +65,8 @@ func checkAddressOrdered(t *testing.T, memMgr *MemoryManager, addr hostarch.Addr
 
 // countPMAs returns how many pmas map ar.
 func countPMAs(memMgr *MemoryManager, ar hostarch.AddrRange) int {
+	memMgr.activeMu.RLock()
+	defer memMgr.activeMu.RUnlock()
 	n := 0
 	for pseg := memMgr.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
 		n++

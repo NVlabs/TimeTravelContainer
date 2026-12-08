@@ -37,6 +37,8 @@ func (mm *MemoryManager) initHomes() {
 //   - mm.activeMu must be locked for writing.
 //   - ar is page-aligned. Only a range in one block of homeBlockSize is
 //     placed in a home.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) allocatePrivateLocked(ar hostarch.AddrRange, opts pgalloc.AllocOpts) (memmap.FileRange, error) {
 	// A range across blocks has no home that holds it all: place it as if
 	// mm had none, rather than fail the precondition of
@@ -91,6 +93,8 @@ func homeBlockEnd(addr hostarch.Addr) hostarch.Addr {
 // home is spared for another address space once no page of it is left.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) disownHomesLocked() {
 	for _, homes := range mm.homes {
 		for _, home := range homes {

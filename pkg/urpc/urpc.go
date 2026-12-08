@@ -365,7 +365,7 @@ func (s *Server) handleOne(client *unet.Socket) error {
 	// it declares otherwise with hostthread.SyscallsEnd.
 	previous := hostthread.SetSyscallsEnd(false)
 	rValues := rm.fn.Call([]reflect.Value{rm.rcvr, na, re})
-	hostthread.SetSyscallsEnd(previous)
+	_ = hostthread.SetSyscallsEnd(previous) // A no-op but on darwin.
 	if errVal := rValues[0].Interface(); errVal != nil {
 		result.Err = errVal.(error).Error()
 		return marshal(client, &result, nil)

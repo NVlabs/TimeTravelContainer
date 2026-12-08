@@ -195,6 +195,8 @@ func (mm *MemoryManager) prepareLiveFork(key uint64) (*LiveForkPMASnapshot, erro
 // pages pinned for DMA. The children share the copy, copy-on-write.
 //
 // Preconditions: mm.activeMu is locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) copyForLiveForkLocked(pseg pmaIterator) (liveForkPMAEntry, error) {
 	if err := pseg.ensureInternalMappingsLocked(); err != nil {
 		return liveForkPMAEntry{}, err
@@ -244,6 +246,8 @@ func (mm *MemoryManager) copyForLiveForkLocked(pseg pmaIterator) (liveForkPMAEnt
 // snapshot holds on its copies.
 //
 // Preconditions: mm.activeMu is locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) releaseLiveForkCopiesLocked() {
 	for _, fr := range mm.liveForkCopies {
 		mm.mf.DecRef(fr)

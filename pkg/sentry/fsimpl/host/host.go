@@ -356,9 +356,11 @@ func NewFD(ctx context.Context, mnt *vfs.Mount, hostFD int, opts *NewFDOptions) 
 	}
 	if opts.VirtualOwner {
 		i.virtualOwner.enabled = true
-		i.virtualOwner.uid = atomicbitops.FromUint32(uint32(opts.UID))
-		i.virtualOwner.gid = atomicbitops.FromUint32(uint32(opts.GID))
-		i.virtualOwner.mode = atomicbitops.FromUint32(uint32(stat.Mode))
+		i.virtualOwner.mu.Lock()
+		i.virtualOwner.uid.Store(uint32(opts.UID))
+		i.virtualOwner.gid.Store(uint32(opts.GID))
+		i.virtualOwner.mode.Store(uint32(stat.Mode))
+		i.virtualOwner.mu.Unlock()
 	}
 	i.restorable = opts.Restorable
 

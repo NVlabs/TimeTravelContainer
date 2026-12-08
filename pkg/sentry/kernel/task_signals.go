@@ -563,6 +563,8 @@ func (tg *ThreadGroup) sendExternalSignal(info *linux.SignalInfo) error {
 // for it, and the stop escalates to SIGKILL once its timeout expires.
 //
 // Preconditions: The TaskSet mutex and the signal mutex must be locked.
+//
+// +checklocks:tg.signalHandlers.mu
 func (tg *ThreadGroup) externalSignalIgnoredLocked(sig linux.Signal) bool {
 	if !sig.IsValid() || sig == linux.SIGKILL || sig == linux.SIGSTOP || !tg.isInitInLocked(tg.pidns) {
 		return false

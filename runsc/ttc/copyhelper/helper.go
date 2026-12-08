@@ -199,11 +199,13 @@ func WriteArchive(source string, followLink bool, output io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("reading xattrs for %q: %w", hostPath, err)
 		}
-		header.Xattrs = xattrs
+		if header.PAXRecords == nil && (len(xattrs) != 0 || (root && contents)) {
+			header.PAXRecords = make(map[string]string, len(xattrs)+1)
+		}
+		for name, value := range xattrs {
+			header.PAXRecords[xattrPAXPrefix+name] = value
+		}
 		if root && contents {
-			if header.PAXRecords == nil {
-				header.PAXRecords = make(map[string]string)
-			}
 			header.PAXRecords[sourceContentsPAXKey] = "1"
 		}
 		if err := writer.WriteHeader(header); err != nil {
@@ -447,8 +449,16 @@ func removeDestination(target string, wantDirectory bool) error {
 	return os.Remove(target)
 }
 
+// xattrPAXPrefix prefixes the PAX record of each extended attribute of a
+// file, as archive/tar's deprecated Header.Xattrs did.
+const xattrPAXPrefix = "SCHILY.xattr."
+
 func applyXattrs(target string, header *tar.Header) error {
-	for name, value := range header.Xattrs {
+	for key, value := range header.PAXRecords {
+		name, ok := strings.CutPrefix(key, xattrPAXPrefix)
+		if !ok {
+			continue
+		}
 		if err := unix.Lsetxattr(target, name, []byte(value), 0); err != nil {
 			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
 				continue
@@ -511,7 +521,7 @@ func (p *extractionPlan) extractEntry(reader *tar.Reader, header *tar.Header, fi
 		}
 		p.directoryQueue = append(p.directoryQueue, directoryMetadata{path: target, header: *header})
 		return nil
-	case tar.TypeReg, tar.TypeRegA:
+	case tar.TypeReg:
 		if err := removeDestination(target, false); err != nil {
 			return err
 		}

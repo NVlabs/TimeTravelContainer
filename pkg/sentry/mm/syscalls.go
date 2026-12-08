@@ -1444,6 +1444,8 @@ func (mm *MemoryManager) RemoveFileData(ctx context.Context, addr hostarch.Addr,
 // candidate for collapse once they are written again.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) decommitInPlaceLocked(pseg pmaIterator, ar hostarch.AddrRange) {
 	mm.mf.Decommit(pseg.fileRangeOf(ar))
 	mm.noteDecommittedLocked(ar)

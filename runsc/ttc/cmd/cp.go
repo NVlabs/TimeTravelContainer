@@ -837,11 +837,15 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("reading xattrs for %q: %w", hostPath, err)
 		}
-		header.Xattrs = xattrs
+		if header.PAXRecords == nil && (len(xattrs) != 0 || (root && contents)) {
+			header.PAXRecords = make(map[string]string, len(xattrs)+1)
+		}
+		// Each extended attribute in a PAX record of its own, as archive/tar's
+		// deprecated Header.Xattrs wrote them, and copyhelper reads them.
+		for name, value := range xattrs {
+			header.PAXRecords["SCHILY.xattr."+name] = value
+		}
 		if root && contents {
-			if header.PAXRecords == nil {
-				header.PAXRecords = make(map[string]string)
-			}
 			header.PAXRecords[copyContentsPAXKey] = "1"
 		}
 		if err := writer.WriteHeader(header); err != nil {
@@ -1099,7 +1103,11 @@ func removeCopyDestination(target string, wantDirectory bool) error {
 }
 
 func applyCopyXattrs(target string, header *tar.Header) error {
-	for name, value := range header.Xattrs {
+	for key, value := range header.PAXRecords {
+		name, ok := strings.CutPrefix(key, "SCHILY.xattr.")
+		if !ok {
+			continue
+		}
 		if err := unix.Lsetxattr(target, name, []byte(value), 0); err != nil {
 			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
 				continue
@@ -1162,7 +1170,7 @@ func (p *copyExtractionPlan) extractEntry(reader *tar.Reader, header *tar.Header
 		}
 		p.directoryQueue = append(p.directoryQueue, copyDirectoryMetadata{path: target, header: *header})
 		return nil
-	case tar.TypeReg, tar.TypeRegA:
+	case tar.TypeReg:
 		if err := removeCopyDestination(target, false); err != nil {
 			return err
 		}

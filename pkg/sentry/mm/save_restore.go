@@ -201,6 +201,10 @@ func (mappables UnsavableMappables) Invalidate(ctx context.Context) error {
 }
 
 // afterLoad is invoked by stateify.
+//
+// +checklocksignore: mm is saved only while its kernel is quiesced (see
+// kernel.Kernel.quiescePausedAnd): its tasks stopped, its folds held. It is
+// loaded before anything else uses it.
 func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 	if p := ctx.Value(platform.CtxPlatform); p != nil {
 		mm.p = p.(platform.Platform)
@@ -286,6 +290,10 @@ func (mm *MemoryManager) afterLoad(ctx goContext.Context) {
 // generic wire encoder. Durable checkpoints retain the normal representation,
 // but for PMAs of devices' memory, which what loads them does not map (see
 // memmap.LiveForkUnsharedFile).
+//
+// +checklocksignore: mm is saved only while its kernel is quiesced (see
+// kernel.Kernel.quiescePausedAnd): its tasks stopped, its folds held. It is
+// loaded before anything else uses it.
 func (mm *MemoryManager) savePmas() []pmaFlatSegment {
 	if mm.liveForkPMAKey != 0 {
 		return nil
@@ -353,6 +361,10 @@ func (mm *MemoryManager) CaptureMemoryFileRanges(capture *pgalloc.MemoryRangeCap
 }
 
 // loadPmas is invoked by stateify.
+//
+// +checklocksignore: mm is saved only while its kernel is quiesced (see
+// kernel.Kernel.quiescePausedAnd): its tasks stopped, its folds held. It is
+// loaded before anything else uses it.
 func (mm *MemoryManager) loadPmas(ctx goContext.Context, saved []pmaFlatSegment) {
 	if mm.liveForkPMAKey == 0 {
 		if err := mm.pmas.ImportSlice(saved); err != nil {

@@ -94,6 +94,8 @@ func (t *SampledTimer) StateSave(s state.Sink) {
 
 // StateLoad implements state.SaverLoader.StateLoad. A restored SampledTimer
 // has no host timer resources until Resume lazily calls init.
+//
+// +checklocksignore: nothing else uses t while it is loaded.
 func (t *SampledTimer) StateLoad(_ context.Context, s state.Source) {
 	s.Load(0, &t.clock)
 	s.Load(1, &t.listener)

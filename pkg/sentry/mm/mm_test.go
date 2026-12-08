@@ -203,7 +203,10 @@ func TestCaptureMemoryFileRangesIncludesUnfaultedAliasedMappableOwnerOnce(t *tes
 			t.Fatalf("MMap alias %d: %v", i, err)
 		}
 	}
-	if !mm.pmas.IsEmpty() {
+	mm.activeMu.RLock()
+	noPMAs := mm.pmas.IsEmpty()
+	mm.activeMu.RUnlock()
+	if !noPMAs {
 		t.Fatal("unfaulted special mappings unexpectedly have PMAs")
 	}
 	capture := pgalloc.NewMemoryRangeCapture()
@@ -413,6 +416,7 @@ func TestSpecialMappableSparseRestoreLinearizesDiscontiguousRanges(t *testing.T)
 	}
 }
 
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkRemoteMemoryClone(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -520,6 +524,7 @@ func TestLiveForkRemoteMemoryClone(t *testing.T) {
 	}
 }
 
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestDistributedForkRemoteMemoryClone(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -540,7 +545,10 @@ func TestDistributedForkRemoteMemoryClone(t *testing.T) {
 		t.Fatalf("distributed PMA key is %d, want 0", parent.liveForkPMAKey)
 	}
 	savedPMAs := parent.savePmas()
-	if parent.pmas.IsEmpty() || len(savedPMAs) == 0 {
+	parent.activeMu.RLock()
+	noPMAs := parent.pmas.IsEmpty()
+	parent.activeMu.RUnlock()
+	if noPMAs || len(savedPMAs) == 0 {
 		t.Fatal("distributed source has no serializable PMAs")
 	}
 	capture := pgalloc.NewMemoryRangeCapture()
@@ -604,6 +612,7 @@ func TestDistributedForkRemoteMemoryClone(t *testing.T) {
 	}
 }
 
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkSourceCOWEmitsRemotePushHint(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -646,6 +655,7 @@ func TestLiveForkSourceCOWEmitsRemotePushHint(t *testing.T) {
 	}
 }
 
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkPrivateAnonymousMemoryCOW(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -746,6 +756,8 @@ func populatedPrivateMapping(ctx context.Context, t testing.TB, memMgr *MemoryMa
 
 // sharesPage reports whether a and b hold the same version of the page at
 // addr, which is to say that neither has copied it since they forked.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func sharesPage(t testing.TB, a, b *MemoryManager, addr hostarch.Addr) bool {
 	t.Helper()
 	version := func(memMgr *MemoryManager) pgalloc.PageVersionID {
@@ -768,6 +780,8 @@ func sharesPage(t testing.TB, a, b *MemoryManager, addr hostarch.Addr) bool {
 // byte duplicated 2 MiB and gave all 512 pages new content versions: the
 // branches diverged 512 times faster than either wrote, and every later
 // capture or transfer saw 512 changed pages where one had changed.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkCopyOnWriteCopiesOnlyTheWrittenPage(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -885,6 +899,8 @@ func hugePageFork(t *testing.T) (ctx context.Context, parent, child *MemoryManag
 const hugePagePages = hostarch.HugePageSize / hostarch.PageSize
 
 // fileOffsetAt returns the offset of the page that memMgr maps at addr.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func fileOffsetAt(t testing.TB, memMgr *MemoryManager, addr hostarch.Addr) uint64 {
 	t.Helper()
 	pseg := memMgr.pmas.FindSegment(addr)
@@ -921,6 +937,8 @@ func checkHugePageContents(ctx context.Context, t testing.TB, memMgr *MemoryMana
 // page, which keeps its identity and takes one new version; the original
 // stays one page. The page it then holds alone, its other holder takes over
 // whole, writing it in place under one new version.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkCopiesA2MiBPageWhole(t *testing.T) {
 	ctx, parent, child, base := hugePageFork(t)
 	block := hostarch.AddrRange{Start: base, End: base + hostarch.HugePageSize}
@@ -1018,6 +1036,8 @@ func TestFaultMapsWhenTheHostRunsOutOfMappings(t *testing.T) {
 // A remote fork's target installs a 2 MiB page whole, in an aligned 2 MiB
 // page that it maps with one huge pma and reads in one piece of the stream,
 // and a write to it there copies it whole.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestRelocatedDistributedForkKeeps2MiBPages(t *testing.T) {
 	ctx, parent, base := hugePageParent(t)
 	block := hostarch.AddrRange{Start: base, End: base + hostarch.HugePageSize}
@@ -1111,6 +1131,8 @@ func TestRelocatedDistributedForkKeeps2MiBPages(t *testing.T) {
 // A 2 MiB page that mprotect has split between pmas is still one page: a
 // write to either part copies it whole, and the copy keeps each part's
 // permissions.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkCopiesA2MiBPageMappedInPiecesWhole(t *testing.T) {
 	ctx, parent, child, base := hugePageFork(t)
 	half := base + hostarch.HugePageSize/2
@@ -1144,6 +1166,8 @@ func TestLiveForkCopiesA2MiBPageMappedInPiecesWhole(t *testing.T) {
 // only the page written, as Linux copies a base page of a huge page that a
 // process maps in part; the original stays one page for those that hold all
 // of it, and splits once part of it is freed.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkCopiesBasePagesOfA2MiBPageMappedInPart(t *testing.T) {
 	ctx, parent, child, base := hugePageFork(t)
 	parentOffset := fileOffsetAt(t, parent, base)
@@ -1188,6 +1212,8 @@ func TestLiveForkCopiesBasePagesOfA2MiBPageMappedInPart(t *testing.T) {
 // that faulted made a sweep over such memory take six times as long as it had
 // with huge-page copies, and copying each piece separately still took half as
 // long again.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkCopyOnWriteRunCrossesSplitPMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -1283,6 +1309,7 @@ func TestLiveForkPrivateAnonymousMemoryApplicationWriteFault(t *testing.T) {
 	}
 }
 
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkPrivateAnonymousMemoryRepeatedRelease(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent := testMemoryManager(ctx, t)
@@ -1723,6 +1750,8 @@ func TestGetAllocationDirection(t *testing.T) {
 // and AddressSpace bookkeeping — per page written, for a front-to-back sweep, for
 // writes scattered one per huge page, and for a sweep over memory that an
 // earlier fork generation's scattered writes split into small pmas.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func BenchmarkLiveForkWriteFault(b *testing.B) {
 	sequential := func(i int) int { return i }
 	for _, pattern := range []struct {
@@ -1821,6 +1850,8 @@ func (f *liveForkTestFile) LiveForkShared() bool {
 // TestLiveForkChildSharesImmutableFilePMAs checks that a live fork's child
 // takes its parent's translations of a file's immutable pages, with
 // references of its own, and refuses translations of mutable ones.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestLiveForkChildSharesImmutableFilePMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
 	for _, shared := range []bool{true, false} {
@@ -1998,6 +2029,8 @@ func TestPinUnsharesCopyOnWritePages(t *testing.T) {
 
 // TestUnpinnedPagesCopyOnWriteAfterFork tests that pages that were pinned but
 // have been unpinned are once again made copy-on-write by Fork.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestUnpinnedPagesCopyOnWriteAfterFork(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
@@ -2091,6 +2124,8 @@ func TestMRemapMappableOffsetOverflow(t *testing.T) {
 // stays one vma, as Linux's vma_expand() extends it: a MADV_DONTFORK mapping
 // grown in place was two vmas, the new one copied on fork, and a move of all
 // of it failed with EFAULT.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestMRemapGrowInPlaceKeepsAttributes(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
@@ -2147,6 +2182,8 @@ func TestMRemapGrowInPlaceKeepsAttributes(t *testing.T) {
 
 // pmaAt returns the offset into the backing file for the page at addr that is in mm,
 // and whether the pma mapping is COW.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func pmaAt(t *testing.T, mm *MemoryManager, addr hostarch.Addr) (uint64, bool) {
 	t.Helper()
 	mm.activeMu.RLock()
@@ -2483,6 +2520,8 @@ func wantError(t *testing.T, want *errors.Error, op string, err error) {
 // TestSealedMapping tests that application operations that would
 // modify a sealed vma fail with EPERM, without modifying other vmas in the
 // same range.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestSealedMapping(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
@@ -2604,6 +2643,8 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 
 // TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
 // being loaded asynchronously does not wait for the rest of the pma to load.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
 func TestIODuringAsyncPageLoad(t *testing.T) {
 	const (
 		size  = 2 * asyncLoadMapUnit

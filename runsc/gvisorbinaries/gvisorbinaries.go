@@ -291,7 +291,7 @@ func Dir() (string, error) {
 	return dirPath, dirErr
 }
 
-// Provider, if set, provides the binaries that are not on disk: a binary
+// Provider provides, if set, the binaries that are not on disk: a binary
 // that carries its sidecars, as TimeTravelContainer's ttcd does, returns the
 // path of a usable copy of the one named, or false if it carries none.
 var Provider func(name string) (string, bool)

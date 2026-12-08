@@ -69,7 +69,7 @@ func (c *recordCache) decode(r containerRecord) (ContainerInfo, error) {
 	entry := c.entries[r.dir]
 	c.mu.Unlock()
 	var info ContainerInfo
-	snapshot := r.snapshot
+	var snapshot []byte
 	applied := 0
 	if entry != nil && bytes.Equal(entry.snapshot, r.snapshot) && bytes.HasPrefix(journal, entry.journal) {
 		info = deepCopy(entry.info)

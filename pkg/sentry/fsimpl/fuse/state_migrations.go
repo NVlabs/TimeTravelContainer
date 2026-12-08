@@ -29,7 +29,7 @@ func init() {
 		FixAfterLoad: func(obj any, old map[string]any) {
 			conn := obj.(*connection)
 			queued := make(map[linux.FUSEOpID]bool)
-			for r := conn.queue.Front(); r != nil; r = r.Next() {
+			for r := conn.queue.Front(); r != nil; r = r.Next() { // +checklocksforce: nothing else uses conn while it is loaded.
 				queued[r.hdr.Unique] = true
 			}
 			for unique, fut := range conn.completions {

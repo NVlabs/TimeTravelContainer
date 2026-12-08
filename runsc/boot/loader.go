@@ -1380,6 +1380,7 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	return l.configureNetwork(l.k, s)
 }
 
+// +checklocks:l.mu
 func (l *Loader) configureNetwork(k *kernel.Kernel, s inet.Stack) error {
 	if h, ok := s.(*hostinet.Stack); ok {
 		if l.hostinetPortRange != nil {
@@ -2758,7 +2759,7 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		// Standard OCI exec/wait uses Loader.processes. Stable TTC sessions are
 		// branch-owned, including when their selected branch is main.
 		eid := execID{cid: args.ContainerID, pid: tgid}
-		l.processes[eid] = &execProcess{
+		l.processes[eid] = &execProcess{ // +checklocksforce: l.mu is held throughout an exec of no managed session (see above).
 			tg:  newTG,
 			tty: ttyFile,
 		}

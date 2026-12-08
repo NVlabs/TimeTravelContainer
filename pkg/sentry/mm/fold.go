@@ -141,6 +141,8 @@ type foldState struct {
 // markFoldableLocked notes that mm may have private pages to fold.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) markFoldableLocked() {
 	mm.fold.foldable = true
 }
@@ -249,6 +251,8 @@ func (mm *MemoryManager) FoldDeferred() bool {
 // at from on, in which mm has private pages.
 //
 // Preconditions: mm.activeMu must be locked.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) nextFoldBlockLocked(from hostarch.Addr) (hostarch.AddrRange, bool) {
 	for pseg := mm.pmas.LowerBoundSegment(from); pseg.Ok(); pseg = pseg.NextSegment() {
 		if p := pseg.ValuePtr(); !p.private || p.file != mm.mf {
@@ -273,6 +277,8 @@ type homePlace struct {
 // if no one does, and lists the pages elsewhere to move into it.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) planFoldLocked(block hostarch.AddrRange) {
 	fs := &mm.fold
 	fs.block, fs.target, fs.pieces = block, memmap.FileRange{}, nil
@@ -347,6 +353,8 @@ func (mm *MemoryManager) planFoldLocked(block hostarch.AddrRange) {
 // maps it to, in order.
 //
 // Preconditions: mm.activeMu must be locked.
+//
+// +checklocksread:mm.activeMu
 func (mm *MemoryManager) forEachPrivatePieceLocked(ar hostarch.AddrRange, fn func(hostarch.AddrRange, memmap.FileRange)) {
 	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
 		if p := pseg.ValuePtr(); !p.private || p.file != mm.mf {
@@ -371,6 +379,8 @@ func (mm *MemoryManager) forEachPrivatePieceLocked(ar hostarch.AddrRange, fn fun
 // lives, most of its pieces are such.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) foldPiecesLocked(limit uint64) uint64 {
 	fs := &mm.fold
 	var done uint64
@@ -412,6 +422,8 @@ func (mm *MemoryManager) foldPiecesLocked(limit uint64) uint64 {
 // still does and holds them alone, to dst, and returns true if it did.
 //
 // Preconditions: mm.activeMu must be locked for writing.
+//
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) movePrivateLocked(ar hostarch.AddrRange, src, dst memmap.FileRange) bool {
 	pseg := mm.pmas.FindSegment(ar.Start)
 	if !pseg.Ok() || !pseg.Range().IsSupersetOf(ar) {
@@ -449,7 +461,11 @@ func (mm *MemoryManager) movePrivateLocked(ar hostarch.AddrRange, src, dst memma
 // fold's moves made adjacent, and gives up mm's other homes in the block that
 // no longer hold any of mm's pages.
 //
-// Preconditions: mm.activeMu must be locked for writing.
+// Preconditions: mm.mappingMu must be locked; mm.activeMu must be locked for
+// writing.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
 func (mm *MemoryManager) finishFoldLocked() {
 	fs := &mm.fold
 	block := fs.block

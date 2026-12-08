@@ -152,7 +152,7 @@ func TestApplyLayerRestoresNoModeThroughSymlinks(t *testing.T) {
 				t.Fatal(err)
 			}
 			for path, want := range map[string]os.FileMode{
-				filepath.Join(outside, "target"):            0755,
+				filepath.Join(outside, "target"):           0755,
 				filepath.Join(root, "elsewhere", "target"): 0751,
 			} {
 				if info, err := os.Stat(path); err != nil {

@@ -145,6 +145,9 @@ type TaskConfig struct {
 	cloneIntoCgroup bool
 }
 
+// taskLimitReachedLocked returns true if ts may start no more tasks.
+//
+// +checklocks:ts.mu
 func (ts *TaskSet) taskLimitReachedLocked() bool {
 	return ts.maxLiveTasks != 0 && uint64(ts.liveTasks) >= ts.maxLiveTasks
 }

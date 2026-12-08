@@ -537,7 +537,7 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 			if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, os.ErrExist) {
 				return nil, err
 			}
-		case tar.TypeReg, tar.TypeRegA:
+		case tar.TypeReg:
 			if slices.Contains(leave, header.Name) {
 				// tar reads no further than a header: the member's content
 				// begins where the archive is read to.
