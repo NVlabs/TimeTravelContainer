@@ -84,6 +84,7 @@ go_test(
     name = "sandbox_test",
     size = "small",
     srcs = [
+        "branches_test.go",
         "metrics_test.go",
         "network_test.go",
         "process_state_test.go",
@@ -94,6 +95,7 @@ go_test(
         "//pkg/control/server",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
+        "//runsc/boot",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
         "//runsc/config",

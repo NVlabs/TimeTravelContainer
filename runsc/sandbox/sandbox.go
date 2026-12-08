@@ -3194,6 +3194,44 @@ func (s *Sandbox) BranchProcesses(branchID, cid string) ([]*controlapi.Process, 
 	return processes, nil
 }
 
+// BranchesProcesses is BranchProcesses of each of branchIDs, in one call: the
+// processes of each, or, in errs, why they could not be listed. err is the
+// call's own failure. A Sentry of a build without the call, which a newer
+// ttcd may run beside, lists them one by one, over one connection.
+func (s *Sandbox) BranchesProcesses(branchIDs []string, cid string) (processes [][]*controlapi.Process, errs []error, err error) {
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conn.Close()
+	processes = make([][]*controlapi.Process, len(branchIDs))
+	errs = make([]error, len(branchIDs))
+	var results []boot.BranchProcessesResult
+	err = conn.Call(boot.ContMgrBranchesProcesses, &boot.BranchesProcessesArgs{BranchIDs: branchIDs, CID: cid}, &results)
+	if remote := (urpc.RemoteError{}); errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error() {
+		for i, id := range branchIDs {
+			if err := conn.Call(boot.ContMgrBranchProcesses, &boot.BranchProcessesArgs{BranchID: id, CID: cid}, &processes[i]); err != nil {
+				errs[i] = fmt.Errorf("listing processes in live branch %q: %w", id, err)
+			}
+		}
+		return processes, errs, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing processes in live branches: %w", err)
+	}
+	if len(results) != len(branchIDs) {
+		return nil, nil, fmt.Errorf("listing processes in %d live branches listed %d", len(branchIDs), len(results))
+	}
+	for i, result := range results {
+		if result.Error != "" {
+			errs[i] = fmt.Errorf("listing processes in live branch %q: %w", branchIDs[i], urpc.RemoteError{Message: result.Error})
+			continue
+		}
+		processes[i] = result.Processes
+	}
+	return processes, errs, nil
+}
+
 // BranchRootfsSize gets logical writable rootfs usage in one branch.
 func (s *Sandbox) BranchRootfsSize(branchID, cid string) (controlapi.RootfsSize, error) {
 	args := &boot.BranchRootfsSizeArgs{BranchID: branchID, CID: cid}

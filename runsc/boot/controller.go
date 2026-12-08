@@ -191,6 +191,10 @@ const (
 	// ContMgrBranchProcesses lists processes in one in-memory branch.
 	ContMgrBranchProcesses = "containerManager.BranchProcesses"
 
+	// ContMgrBranchesProcesses is ContMgrBranchProcesses of several branches
+	// at once.
+	ContMgrBranchesProcesses = "containerManager.BranchesProcesses"
+
 	// ContMgrBranchRootfsSize gets writable rootfs usage in one branch.
 	ContMgrBranchRootfsSize = "containerManager.BranchRootfsSize"
 	// ContMgrFamilyResidentMemory accounts mapped resident memory across all
@@ -1467,6 +1471,23 @@ func (cm *containerManager) PrepareStopBranch(args *BranchArgs, _ *struct{}) err
 // BranchProcesses returns processes from one branch.
 func (cm *containerManager) BranchProcesses(args *BranchProcessesArgs, out *[]*controlapi.Process) error {
 	return cm.l.family.Processes(args.BranchID, args.CID, out)
+}
+
+// BranchesProcesses returns the processes of each of args.BranchIDs, in
+// order, or why they could not be listed: what `ttc inspect` asks of all of a
+// family's running branches.
+func (cm *containerManager) BranchesProcesses(args *BranchesProcessesArgs, out *[]BranchProcessesResult) error {
+	if args == nil {
+		return errors.New("missing branch processes arguments")
+	}
+	results := make([]BranchProcessesResult, len(args.BranchIDs))
+	for i, id := range args.BranchIDs {
+		if err := cm.l.family.Processes(id, args.CID, &results[i].Processes); err != nil {
+			results[i] = BranchProcessesResult{Error: err.Error()}
+		}
+	}
+	*out = results
+	return nil
 }
 
 // BranchRootfsSize returns writable rootfs usage from one branch.

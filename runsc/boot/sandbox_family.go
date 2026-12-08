@@ -360,6 +360,20 @@ type BranchProcessesArgs struct {
 	CID      string
 }
 
+// BranchesProcessesArgs selects a container inside each of several live
+// branches.
+type BranchesProcessesArgs struct {
+	BranchIDs []string
+	CID       string
+}
+
+// BranchProcessesResult is the processes of one branch of a
+// BranchesProcessesArgs, or, if they could not be listed, why.
+type BranchProcessesResult struct {
+	Processes []*controlapi.Process
+	Error     string
+}
+
 // BranchRootfsSizeArgs selects a container rootfs inside one live branch.
 type BranchRootfsSizeArgs struct {
 	BranchID string

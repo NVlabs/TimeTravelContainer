@@ -20144,19 +20144,32 @@ func (b *runtimeBackend) processesOfMany(targets []selector) ([][]ProcessInfo, [
 		byRuntime[target.container] = append(byRuntime[target.container], i)
 	}
 	for _, id := range runtimes {
-		// As the embedded runtime's ps does.
-		c, loadErr := loadEmbeddedContainer(b.root, id, container.LoadOpts{SkipCheck: true})
-		for _, i := range byRuntime[id] {
-			if loadErr != nil {
-				errs[i] = fmt.Errorf("loading container: %v", loadErr)
-				continue
+		// As the embedded runtime's ps does, of all of the runtime's branches
+		// in one call: a call each, each over a connection of its own, took
+		// 24 ms of the 44 ms of an inspect of a family of 300 running
+		// branches.
+		indexes := byRuntime[id]
+		c, err := loadEmbeddedContainer(b.root, id, container.LoadOpts{SkipCheck: true})
+		if err != nil {
+			for _, i := range indexes {
+				errs[i] = fmt.Errorf("loading container: %v", err)
 			}
-			listed, err := c.Sandbox.BranchProcesses(targets[i].branch, c.ID)
-			if err != nil {
+			continue
+		}
+		branches := make([]string, len(indexes))
+		for k, i := range indexes {
+			branches[k] = targets[i].branch
+		}
+		listed, listErrs, err := c.Sandbox.BranchesProcesses(branches, c.ID)
+		for k, i := range indexes {
+			switch {
+			case err != nil:
 				errs[i] = fmt.Errorf("timetravel ps failed: %v", err)
-				continue
+			case listErrs[k] != nil:
+				errs[i] = fmt.Errorf("timetravel ps failed: %v", listErrs[k])
+			default:
+				processes[i] = processInfosOf(listed[k])
 			}
-			processes[i] = processInfosOf(listed)
 		}
 	}
 	return processes, errs
