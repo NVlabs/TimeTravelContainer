@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -3712,6 +3713,124 @@ func TestReclaimCollectedRemovesWhatCollectionFreed(t *testing.T) {
 			t.Fatalf("the whole reading removed %d, %v, stray %t; want the stray gone", removed, err, exists(stray))
 		}
 		data.Close()
+	}
+}
+
+// removeFiles removes every name, many at once, and counts those it removed,
+// not those already gone; a removal that fails fails it, with its error.
+func TestRemoveFiles(t *testing.T) {
+	directory := t.TempDir()
+	var names []string
+	for i := range 3*removeParallelism + 1 {
+		name := filepath.Join(directory, fmt.Sprintf("file-%d", i))
+		if err := os.WriteFile(name, []byte("bytes"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	removed, err := removeFiles(append(names, filepath.Join(directory, "gone")), os.Remove)
+	if err != nil || removed != len(names) {
+		t.Fatalf("removed %d, %v; want %d", removed, err, len(names))
+	}
+	if entries, err := os.ReadDir(directory); err != nil || len(entries) != 0 {
+		t.Fatalf("left %d files, %v", len(entries), err)
+	}
+	failure := errors.New("cannot remove")
+	var calls atomic.Int64
+	removed, err = removeFiles(names, func(name string) error {
+		calls.Add(1)
+		if name == names[1] {
+			return failure
+		}
+		return nil
+	})
+	if !errors.Is(err, failure) || int64(removed) != calls.Load()-1 {
+		t.Fatalf("removed %d of %d removals, %v; want all but the one that failed with %v", removed, calls.Load(), err, failure)
+	}
+}
+
+// A sweep of more objects than it removes at once removes them all, and
+// then the directories they leave empty, whether the store has its directory
+// by name or by descriptor; so does a removal of what collection freed.
+func TestSweepsRemoveManyObjects(t *testing.T) {
+	for _, collected := range []bool{false, true} {
+		for _, byDescriptor := range []bool{false, true} {
+			graph := openTestStore(t)
+			graph.RecordCollectedBulk()
+			root := filepath.Join(t.TempDir(), "objects")
+			data, err := OpenLocalDataStore(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if byDescriptor {
+				directory, err := os.Open(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err = OpenLocalDataStoreFD(directory)
+				directory.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			var pins []string
+			var ids []ObjectID
+			for range 2 {
+				origin, err := graph.AllocateWorking()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range 2 * removeParallelism {
+					pin := fmt.Sprintf("root/%d/%d", origin, i)
+					id, err := graph.CreateObject(origin, pin, ObjectKindFile, nil, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := data.InstallDeferred(id, strings.NewReader("bytes"), 5); err != nil {
+						t.Fatal(err)
+					}
+					pins = append(pins, pin)
+					ids = append(ids, id)
+				}
+			}
+			if err := graph.DeletePins(pins); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				n, err := graph.Collect(1024)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n == 0 {
+					break
+				}
+			}
+			freed := graph.TakeCollectedBulk()
+			var removed int
+			if collected {
+				removed, err = data.ReclaimCollected(graph, freed)
+			} else {
+				removed, _, err = data.ReclaimUnreferenced(graph)
+			}
+			if err != nil || removed != len(ids) {
+				t.Fatalf("collected %t, by descriptor %t: removed %d, %v; want %d", collected, byDescriptor, removed, err, len(ids))
+			}
+			for _, id := range ids {
+				relative, err := objectRelativePath(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Join(root, relative)); !os.IsNotExist(err) {
+					t.Fatalf("collected %t, by descriptor %t: %s is still there: %v", collected, byDescriptor, id, err)
+				}
+			}
+			if !collected {
+				if _, err := os.Stat(filepath.Join(root, "files")); !os.IsNotExist(err) {
+					t.Fatalf("by descriptor %t: the emptied object directory is still there: %v", byDescriptor, err)
+				}
+			}
+			data.Close()
+		}
 	}
 }
 

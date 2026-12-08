@@ -33,6 +33,61 @@ import (
 // and 0.45 s 256 at a time.
 const syncParallelism = 64
 
+// removeParallelism bounds the files one sweep removes at once. One at a time,
+// the 6,144 chunk files of a 6 GiB branch's image took 0.32 s to remove from
+// ext4 on NVMe; 8 at a time 0.06 s, and 16 at a time 0.04 s.
+const removeParallelism = 16
+
+// removeFiles removes each of names with remove, removeParallelism at a time,
+// and returns how many it removed: one already gone is no error, and is not
+// counted. Once a removal fails it begins no other, and it returns the first
+// error when those it began are done.
+func removeFiles(names []string, remove func(string) error) (int, error) {
+	workers := min(removeParallelism, len(names))
+	var (
+		next, removed atomic.Int64
+		failed        atomic.Bool
+		mu            sync.Mutex
+		firstErr      error
+		wait          sync.WaitGroup
+	)
+	work := func() {
+		for !failed.Load() {
+			index := next.Add(1) - 1
+			if index >= int64(len(names)) {
+				return
+			}
+			if err := remove(names[index]); err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				failed.Store(true)
+				return
+			}
+			removed.Add(1)
+		}
+	}
+	if workers <= 1 {
+		work()
+		return int(removed.Load()), firstErr
+	}
+	wait.Add(workers)
+	for range workers {
+		go func() {
+			defer wait.Done()
+			hostthread.SyscallsEnd()
+			work()
+		}()
+	}
+	wait.Wait()
+	return int(removed.Load()), firstErr
+}
+
 // LocalDataStore stores authoritative standalone whole-file objects. Reflink
 // is opportunistic; correctness always falls back to a complete copy.
 type LocalDataStore struct {
@@ -1503,49 +1558,45 @@ func (store *LocalDataStore) quarantineRelative(relative string) error {
 
 // reclaimRelative walks one known bulk-data subtree using only the donated
 // repository descriptor. It intentionally never follows symlinks. Unknown
-// non-directory entries are quarantined just like the path-backed collector,
-// while empty implementation-owned shard directories are removed bottom-up.
-func (store *LocalDataStore) reclaimRelative(graph *Store, relative string, cache *[]cachedChunk) (removed, quarantined int, err error) {
+// non-directory entries are quarantined just like the path-backed collector.
+// It adds the files to remove to files, and the subtree's directories, which
+// are removed bottom-up once empty, to directories, each after those within
+// it.
+func (store *LocalDataStore) reclaimRelative(graph *Store, relative string, cache *[]cachedChunk, files, directories *[]string) (quarantined int, err error) {
 	directory, err := store.openRelative(relative, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if errors.Is(err, unix.ENOENT) {
-		return 0, 0, nil
+		return 0, nil
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
 	entries, readErr := directory.ReadDir(-1)
 	closeErr := directory.Close()
 	if readErr != nil || closeErr != nil {
-		return 0, 0, errors.Join(readErr, closeErr)
+		return 0, errors.Join(readErr, closeErr)
 	}
 	// The directory's entries carry their types: a file is looked at only if
 	// it is kept, and stating each one took as long as removing it.
 	for _, entry := range entries {
 		child := filepath.Join(relative, entry.Name())
 		if entry.IsDir() {
-			r, q, err := store.reclaimRelative(graph, child, cache)
-			removed += r
+			q, err := store.reclaimRelative(graph, child, cache, files, directories)
 			quarantined += q
 			if err != nil {
-				return removed, quarantined, err
+				return quarantined, err
 			}
-			if err := unix.Unlinkat(int(store.rootFD.Fd()), child, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTEMPTY) {
-				return removed, quarantined, err
-			}
+			*directories = append(*directories, child)
 			continue
 		}
 		if strings.HasPrefix(entry.Name(), ".object-") || strings.HasPrefix(entry.Name(), ".clone-") || strings.HasPrefix(entry.Name(), ".replace-") {
-			if err := unix.Unlinkat(int(store.rootFD.Fd()), child, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-				return removed, quarantined, err
-			}
-			removed++
+			*files = append(*files, child)
 			continue
 		}
 		name := strings.TrimSuffix(entry.Name(), ".data")
 		id, parseErr := ParseObjectID(name)
 		if parseErr != nil || name == entry.Name() || !entry.Type().IsRegular() {
 			if err := store.quarantineRelative(child); err != nil {
-				return removed, quarantined, err
+				return quarantined, err
 			}
 			quarantined++
 			continue
@@ -1559,18 +1610,15 @@ func (store *LocalDataStore) reclaimRelative(graph *Store, relative string, cach
 				if errors.Is(err, unix.ENOENT) {
 					continue
 				}
-				return removed, quarantined, err
+				return quarantined, err
 			}
 			*cache = append(*cache, cachedChunk{id: id, name: child, modified: stat.Mtim.Nano(), bytes: stat.Blocks * 512})
 			continue
 		}
 		store.forgetUnsyncedName(id)
-		if err := unix.Unlinkat(int(store.rootFD.Fd()), child, 0); err != nil && !errors.Is(err, unix.ENOENT) {
-			return removed, quarantined, err
-		}
-		removed++
+		*files = append(*files, child)
 	}
-	return removed, quarantined, nil
+	return quarantined, nil
 }
 
 // ReclaimCollected removes the data of objects graph's collection deleted,
@@ -1589,29 +1637,32 @@ func (store *LocalDataStore) ReclaimCollected(graph *Store, ids []ObjectID) (rem
 		return 0, err
 	}
 	defer syscall.Flock(int(store.gcLock.Fd()), syscall.LOCK_UN)
+	names := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if _, ok := graph.Object(id); ok || store.keepsAsCache(graph, id) {
 			continue
 		}
 		relative, err := objectRelativePath(id)
 		if err != nil {
-			return removed, err
+			return 0, err
 		}
 		store.forgetUnsyncedName(id)
-		if store.rootFD != nil {
-			err = unix.Unlinkat(int(store.rootFD.Fd()), relative, 0)
-		} else {
-			err = os.Remove(filepath.Join(store.root, relative))
-		}
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return removed, err
-		}
-		removed++
+		names = append(names, relative)
 	}
-	return removed, nil
+	return store.removeRelativeFiles(names)
+}
+
+// removeRelativeFiles removes the store's files relative, as removeFiles does.
+func (store *LocalDataStore) removeRelativeFiles(relative []string) (int, error) {
+	if store.rootFD != nil {
+		root := int(store.rootFD.Fd())
+		return removeFiles(relative, func(name string) error {
+			return unix.Unlinkat(root, name, 0)
+		})
+	}
+	return removeFiles(relative, func(name string) error {
+		return os.Remove(filepath.Join(store.root, name))
+	})
 }
 
 // EvictDeadCachedChunks removes the cached chunks of the origins the cache's
@@ -1753,15 +1804,24 @@ func (store *LocalDataStore) ReclaimUnreferenced(graph *Store) (removed, quarant
 	}
 	defer syscall.Flock(int(store.gcLock.Fd()), syscall.LOCK_UN)
 	var cache []cachedChunk
+	// The files to remove are found first, and removed together, and then
+	// the directories left empty.
+	var files, directories []string
 	if store.rootFD != nil {
 		for _, kind := range []string{"pages", "memory-chunks", "files"} {
-			r, q, reclaimErr := store.reclaimRelative(graph, kind, &cache)
-			removed += r
+			q, reclaimErr := store.reclaimRelative(graph, kind, &cache, &files, &directories)
 			quarantined += q
 			if reclaimErr != nil {
 				return removed, quarantined, reclaimErr
 			}
-			if err := unix.Unlinkat(int(store.rootFD.Fd()), kind, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTEMPTY) {
+			directories = append(directories, kind)
+		}
+		removed, err = store.removeRelativeFiles(files)
+		if err != nil {
+			return removed, quarantined, err
+		}
+		for _, directory := range directories {
+			if err := unix.Unlinkat(int(store.rootFD.Fd()), directory, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ENOTEMPTY) {
 				return removed, quarantined, err
 			}
 		}
@@ -1773,7 +1833,7 @@ func (store *LocalDataStore) ReclaimUnreferenced(graph *Store) (removed, quarant
 	quarantine := filepath.Join(store.root, "quarantine")
 	for _, kind := range []string{"pages", "memory-chunks", "files"} {
 		base := filepath.Join(store.root, kind)
-		var directories []string
+		var kindDirectories []string
 		walkErr := filepath.WalkDir(base, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, fs.ErrNotExist) {
@@ -1783,7 +1843,7 @@ func (store *LocalDataStore) ReclaimUnreferenced(graph *Store) (removed, quarant
 			}
 			if entry.IsDir() {
 				if path != base {
-					directories = append(directories, path)
+					kindDirectories = append(kindDirectories, path)
 				}
 				return nil
 			}
@@ -1792,13 +1852,7 @@ func (store *LocalDataStore) ReclaimUnreferenced(graph *Store) (removed, quarant
 				// file is complete and durable. A named temporary is therefore
 				// never authoritative and is safe to remove while reconciliation
 				// excludes active graph/data transactions.
-				if err := os.Remove(path); err != nil {
-					if errors.Is(err, fs.ErrNotExist) {
-						return nil
-					}
-					return err
-				}
-				removed++
+				files = append(files, path)
 				return nil
 			}
 			name := strings.TrimSuffix(entry.Name(), ".data")
@@ -1824,28 +1878,25 @@ func (store *LocalDataStore) ReclaimUnreferenced(graph *Store) (removed, quarant
 				}
 			}
 			store.forgetUnsyncedName(id)
-			if err := os.Remove(path); err != nil {
-				// A second LocalDataStore handle may have completed the same
-				// idempotent sweep after WalkDir observed the entry. The graph
-				// record is already absent, so ENOENT is the committed outcome.
-				if errors.Is(err, fs.ErrNotExist) {
-					return nil
-				}
-				return err
-			}
-			removed++
+			// It may be gone when it is removed: a second LocalDataStore
+			// handle may complete the same idempotent sweep after WalkDir
+			// observed the entry. The graph record is already absent, so
+			// ENOENT is the committed outcome.
+			files = append(files, path)
 			return nil
 		})
 		if walkErr != nil {
 			return removed, quarantined, walkErr
 		}
-		sort.Slice(directories, func(i, j int) bool { return len(directories[i]) > len(directories[j]) })
-		for _, directory := range directories {
-			if err := os.Remove(directory); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, unix.ENOTEMPTY) {
-				return removed, quarantined, err
-			}
-		}
-		if err := os.Remove(base); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, unix.ENOTEMPTY) {
+		sort.Slice(kindDirectories, func(i, j int) bool { return len(kindDirectories[i]) > len(kindDirectories[j]) })
+		directories = append(append(directories, kindDirectories...), base)
+	}
+	removed, err = removeFiles(files, os.Remove)
+	if err != nil {
+		return removed, quarantined, err
+	}
+	for _, directory := range directories {
+		if err := os.Remove(directory); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, unix.ENOTEMPTY) {
 			return removed, quarantined, err
 		}
 	}
