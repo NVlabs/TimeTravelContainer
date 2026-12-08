@@ -1638,7 +1638,7 @@ type testCapture struct {
 // every third page zero and the others of bytes their own, in a MemoryFile,
 // each page bound at its own offset; and the stream WriteGraphCapture makes of
 // it, its objects encoded one after the other.
-func capturedChunks(t *testing.T, chunks, pages int) (*testCapture, []byte) {
+func capturedChunks(t testing.TB, chunks, pages int) (*testCapture, []byte) {
 	t.Helper()
 	file, err := os.CreateTemp("", "ttc-capture-memory-")
 	if err != nil {
@@ -1740,6 +1740,19 @@ func TestGraphCaptureWritesObjectsInOrder(t *testing.T) {
 	}
 	if !bytes.Equal(stream.Bytes(), expected) {
 		t.Fatalf("the capture wrote %d bytes that differ from the %d its chunks encode to", stream.Len(), len(expected))
+	}
+}
+
+// BenchmarkWriteGraphCapture writes a capture of 256 objects of 128 pages,
+// a third of them zero, as a Sentry streams one to its daemon.
+func BenchmarkWriteGraphCapture(b *testing.B) {
+	capture, expected := capturedChunks(b, 256, 128)
+	b.SetBytes(int64(len(expected)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := WriteGraphCapture(io.Discard, capture.snapshot, capture.bindings); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

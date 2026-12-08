@@ -97,13 +97,13 @@ const captureReadAhead = 2
 func writeGraphCaptureObjects(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, groups []graphCaptureGroup, answer []byte) error {
 	type readObject struct {
 		object capturedObject
-		buffer *[]byte
+		room   *captureRoom
 		err    error
 	}
-	// One buffer more than objects may be read ahead, for the one written.
-	free := make(chan *[]byte, captureReadAhead+1)
+	// One room more than objects may be read ahead, for the one written.
+	free := make(chan *captureRoom, captureReadAhead+1)
 	for range captureReadAhead + 1 {
-		free <- new([]byte)
+		free <- new(captureRoom)
 	}
 	objects := make(chan readObject, captureReadAhead)
 	stop := make(chan struct{})
@@ -119,15 +119,15 @@ func writeGraphCaptureObjects(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bin
 					continue
 				}
 			}
-			var buffer *[]byte
+			var room *captureRoom
 			select {
-			case buffer = <-free:
+			case room = <-free:
 			case <-stop:
 				return
 			}
-			object, err := readGraphCaptureGroup(snapshot, bindings, &groups[index], need, buffer)
+			object, err := readGraphCaptureGroup(snapshot, bindings, &groups[index], need, room)
 			select {
-			case objects <- readObject{object: object, buffer: buffer, err: err}:
+			case objects <- readObject{object: object, room: room, err: err}:
 			case <-stop:
 				return
 			}
@@ -148,7 +148,7 @@ func writeGraphCaptureObjects(w io.Writer, snapshot *pgalloc.RemoteSnapshot, bin
 		if err := read.object.writeTo(w); err != nil {
 			return err
 		}
-		free <- read.buffer
+		free <- read.room
 	}
 	return nil
 }
@@ -165,23 +165,35 @@ type capturedObject struct {
 	pages []Page
 }
 
+// captureRoom is where the objects of a capture are read and encoded, one
+// after another: their pages' data, the list of their pages, and their
+// prefixes. Made anew for each object, the list and the prefix, with what
+// encoding it took, were 31 KB of garbage per MiB the Sentry streamed.
+type captureRoom struct {
+	data    []byte
+	pages   []Page
+	prefix  []byte
+	indexes []int32
+}
+
 // readGraphCaptureGroup reads the pages of group, of the capture's bindings,
-// or only those in need if it is set, into buffer, grown as needed, and
-// returns the object they are written as.
-func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte, buffer *[]byte) (capturedObject, error) {
+// or only those in need if it is set, into room, and returns the object they
+// are written as, which refers to room until room is read into again.
+func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.CapturedPageBinding, group *graphCaptureGroup, need *[slotBitmapBytes]byte, room *captureRoom) (capturedObject, error) {
 	indexes := group.bindings
 	if need != nil {
-		indexes = make([]int32, 0, countBits(need))
+		indexes = room.indexes[:0]
 		for _, index := range group.bindings {
 			if hasBit(need, bindings[index].Slot) {
 				indexes = append(indexes, index)
 			}
 		}
+		room.indexes = indexes
 	}
-	if cap(*buffer) < len(indexes)*hostarch.PageSize {
-		*buffer = make([]byte, PagesPerChunk*hostarch.PageSize)
+	if cap(room.data) < len(indexes)*hostarch.PageSize {
+		room.data = make([]byte, PagesPerChunk*hostarch.PageSize)
 	}
-	data := (*buffer)[:len(indexes)*hostarch.PageSize]
+	data := room.data[:len(indexes)*hostarch.PageSize]
 	// Pages the capture stream holds one after another are read with one copy.
 	for begin := 0; begin < len(indexes); {
 		first := &bindings[indexes[begin]]
@@ -199,7 +211,7 @@ func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.
 		}
 		begin = end
 	}
-	chunk := Chunk{Logical: group.logical, Pages: make([]Page, 0, len(indexes))}
+	chunk := Chunk{Logical: group.logical, Pages: room.pages[:0]}
 	payloadPages := 0
 	for position, index := range indexes {
 		binding := &bindings[index]
@@ -213,18 +225,18 @@ func readGraphCaptureGroup(snapshot *pgalloc.RemoteSnapshot, bindings []pgalloc.
 		}
 		chunk.Pages = append(chunk.Pages, entry)
 	}
-	header, _, err := encodeHeader(chunk, 0)
-	if err != nil {
-		return capturedObject{}, err
-	}
-	length := len(header) + payloadPages*hostarch.PageSize
+	room.pages = chunk.Pages
+	length := headerBytes + len(chunk.Pages)*entryBytes + payloadPages*hostarch.PageSize
 	if length > maxGraphCaptureObjectBytes {
 		return capturedObject{}, fmt.Errorf("graph memory object %s has invalid size %d", group.id, length)
 	}
-	prefix := make([]byte, 0, len(group.id)+8+len(header))
-	prefix = append(prefix, group.id[:]...)
+	prefix := append(room.prefix[:0], group.id[:]...)
 	prefix = binary.LittleEndian.AppendUint64(prefix, uint64(length))
-	prefix = append(prefix, header...)
+	prefix, err := appendHeader(prefix, chunk)
+	if err != nil {
+		return capturedObject{}, err
+	}
+	room.prefix = prefix
 	return capturedObject{prefix: prefix, data: data, pages: chunk.Pages}, nil
 }
 

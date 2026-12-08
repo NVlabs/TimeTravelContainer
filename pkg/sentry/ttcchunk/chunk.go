@@ -85,54 +85,12 @@ func payloadPagesOf(chunk Chunk) int {
 // with room for payloadPages pages more, and the data of each page that is
 // not zero, in slot order, which follows it in the encoding.
 func encodeHeader(chunk Chunk, payloadPages int) ([]byte, [][]byte, error) {
-	if chunk.Logical.Allocator == (pgalloc.LogicalAllocatorID{}) {
-		return nil, nil, errors.New("memory chunk has zero logical allocator ID")
+	var pages [PagesPerChunk]*Page
+	valid, zero, err := slotPages(chunk, &pages)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(chunk.Pages) == 0 || len(chunk.Pages) > PagesPerChunk {
-		return nil, nil, fmt.Errorf("memory chunk has %d pages", len(chunk.Pages))
-	}
-	pages := make([]*Page, PagesPerChunk)
-	var valid, zero [32]byte
-	for i := range chunk.Pages {
-		page := &chunk.Pages[i]
-		if pages[page.Slot] != nil {
-			return nil, nil, fmt.Errorf("memory chunk repeats slot %d", page.Slot)
-		}
-		if page.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
-			return nil, nil, fmt.Errorf("memory chunk slot %d has zero version allocator ID", page.Slot)
-		}
-		if page.Zero {
-			if len(page.Data) != 0 {
-				return nil, nil, fmt.Errorf("zero memory chunk slot %d has payload", page.Slot)
-			}
-			setBit(&zero, page.Slot)
-		} else if len(page.Data) != hostarch.PageSize {
-			return nil, nil, fmt.Errorf("memory chunk slot %d has %d payload bytes, want %d", page.Slot, len(page.Data), hostarch.PageSize)
-		}
-		setBit(&valid, page.Slot)
-		pages[page.Slot] = page
-	}
-
-	encoded := make([]byte, 0, headerBytes+len(chunk.Pages)*entryBytes+payloadPages*hostarch.PageSize)
-	encoded = append(encoded, formatMagic[:]...)
-	var number [8]byte
-	binary.LittleEndian.PutUint32(number[0:4], formatVersion)
-	binary.LittleEndian.PutUint32(number[4:8], uint32(hostarch.PageSize))
-	encoded = append(encoded, number[:]...)
-	encoded = append(encoded, chunk.Logical.Allocator[:]...)
-	binary.LittleEndian.PutUint64(number[:], chunk.Logical.Sequence)
-	encoded = append(encoded, number[:]...)
-	encoded = append(encoded, valid[:]...)
-	encoded = append(encoded, zero[:]...)
-	for slot, page := range pages {
-		if page == nil {
-			continue
-		}
-		encoded = append(encoded, byte(slot))
-		encoded = append(encoded, page.Version.Allocator[:]...)
-		binary.LittleEndian.PutUint64(number[:], page.Version.Sequence)
-		encoded = append(encoded, number[:]...)
-	}
+	encoded := appendSlotHeader(make([]byte, 0, headerBytes+len(chunk.Pages)*entryBytes+payloadPages*hostarch.PageSize), chunk.Logical, &pages, &valid, &zero)
 	payload := make([][]byte, 0, payloadPages)
 	for _, page := range pages {
 		if page != nil && !page.Zero {
@@ -140,6 +98,70 @@ func encodeHeader(chunk Chunk, payloadPages int) ([]byte, [][]byte, error) {
 		}
 	}
 	return encoded, payload, nil
+}
+
+// appendHeader appends chunk's encoding but for its pages' data, of
+// headerBytes+len(chunk.Pages)*entryBytes bytes, to dst.
+func appendHeader(dst []byte, chunk Chunk) ([]byte, error) {
+	var pages [PagesPerChunk]*Page
+	valid, zero, err := slotPages(chunk, &pages)
+	if err != nil {
+		return nil, err
+	}
+	return appendSlotHeader(dst, chunk.Logical, &pages, &valid, &zero), nil
+}
+
+// slotPages checks chunk's pages, and sets pages to each by its slot, and
+// returns the bitmaps of the slots they are in and of those that are zero.
+func slotPages(chunk Chunk, pages *[PagesPerChunk]*Page) (valid, zero [slotBitmapBytes]byte, err error) {
+	if chunk.Logical.Allocator == (pgalloc.LogicalAllocatorID{}) {
+		return valid, zero, errors.New("memory chunk has zero logical allocator ID")
+	}
+	if len(chunk.Pages) == 0 || len(chunk.Pages) > PagesPerChunk {
+		return valid, zero, fmt.Errorf("memory chunk has %d pages", len(chunk.Pages))
+	}
+	for i := range chunk.Pages {
+		page := &chunk.Pages[i]
+		if pages[page.Slot] != nil {
+			return valid, zero, fmt.Errorf("memory chunk repeats slot %d", page.Slot)
+		}
+		if page.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
+			return valid, zero, fmt.Errorf("memory chunk slot %d has zero version allocator ID", page.Slot)
+		}
+		if page.Zero {
+			if len(page.Data) != 0 {
+				return valid, zero, fmt.Errorf("zero memory chunk slot %d has payload", page.Slot)
+			}
+			setBit(&zero, page.Slot)
+		} else if len(page.Data) != hostarch.PageSize {
+			return valid, zero, fmt.Errorf("memory chunk slot %d has %d payload bytes, want %d", page.Slot, len(page.Data), hostarch.PageSize)
+		}
+		setBit(&valid, page.Slot)
+		pages[page.Slot] = page
+	}
+	return valid, zero, nil
+}
+
+// appendSlotHeader appends to dst the header of the chunk of logical whose
+// pages, by slot, are pages, in the slots of valid, of which those of zero
+// are zero.
+func appendSlotHeader(dst []byte, logical pgalloc.LogicalChunkID, pages *[PagesPerChunk]*Page, valid, zero *[slotBitmapBytes]byte) []byte {
+	dst = append(dst, formatMagic[:]...)
+	dst = binary.LittleEndian.AppendUint32(dst, formatVersion)
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(hostarch.PageSize))
+	dst = append(dst, logical.Allocator[:]...)
+	dst = binary.LittleEndian.AppendUint64(dst, logical.Sequence)
+	dst = append(dst, valid[:]...)
+	dst = append(dst, zero[:]...)
+	for slot, page := range pages {
+		if page == nil {
+			continue
+		}
+		dst = append(dst, byte(slot))
+		dst = append(dst, page.Version.Allocator[:]...)
+		dst = binary.LittleEndian.AppendUint64(dst, page.Version.Sequence)
+	}
+	return dst
 }
 
 // Decode validates capture-stream chunk data.
