@@ -4392,13 +4392,26 @@ func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 	}
 	locations := make([]MemoryPageLocation, 12)
 	for i := range locations {
-		locations[i] = MemoryPageLocation{Chunk: ObjectID{Snapshot: SnapshotID(1 + rng.Intn(3)), Kind: ObjectKindMemoryChunk, Ordinal: uint64(1 + rng.Intn(4))}, Page: uint8(rng.Intn(3))}
+		locations[i] = MemoryPageLocation{Chunk: ObjectID{Snapshot: SnapshotID(1 + rng.Intn(3)), Kind: ObjectKindMemoryChunk, Ordinal: uint64(1 + rng.Intn(4))}, Page: uint8(rng.Intn(3)), Huge: rng.Intn(4) == 0}
 	}
 	// The place with no chunk, which a page may have too.
 	locations[0] = MemoryPageLocation{}
 	index := newMemoryPageIndex()
 	model := make(map[key]uint32)
 	check := func(step int) {
+		// Each block's records are in order, each place of a page once.
+		for _, block := range index.blocks {
+			for r := 1; r < len(block.records); r++ {
+				record := &block.records[r]
+				probe := memoryPageProbe{
+					slot: record.slot, versionAllocator: index.allocators.values[record.allocator],
+					versionSequence: record.versionSequence, references: record.references, location: index.location(record),
+				}
+				if index.compare(&block.records[r-1], &probe) >= 0 {
+					t.Fatalf("step %d: a block's record %d is not after the one before it", step, r)
+				}
+			}
+		}
 		for i := range identities {
 			var want []held
 			for k, holders := range model {
@@ -4427,7 +4440,7 @@ func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 	}
 	for step := 0; step < 30000; step++ {
 		k := key{identities[rng.Intn(len(identities))], locations[rng.Intn(len(locations))]}
-		switch rng.Intn(3) {
+		switch rng.Intn(4) {
 		case 0:
 			index.hold(&k.identity, k.location)
 			model[k]++
@@ -4466,6 +4479,29 @@ func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 					}
 				}
 			}
+		case 3:
+			// Several pages held together, as a table's are: some more than
+			// once, of blocks in a row or not, in order or not.
+			batch := make([]MemoryTableEntry, 1+rng.Intn(8))
+			for i := range batch {
+				k := key{identities[rng.Intn(len(identities))], locations[rng.Intn(len(locations))]}
+				if i != 0 && rng.Intn(4) == 0 {
+					k = key{batch[i-1].Identity, batch[i-1].Location}
+				}
+				batch[i] = MemoryTableEntry{Identity: k.identity, Location: k.location}
+			}
+			if rng.Intn(2) == 0 {
+				sort.Slice(batch, func(a, b int) bool {
+					if c := bytes.Compare(batch[a].Identity.LogicalAllocator[:], batch[b].Identity.LogicalAllocator[:]); c != 0 {
+						return c < 0
+					}
+					return batch[a].Identity.LogicalSequence < batch[b].Identity.LogicalSequence
+				})
+			}
+			index.holdAll(batch)
+			for _, entry := range batch {
+				model[key{entry.Identity, entry.Location}]++
+			}
 		}
 		if step%97 == 0 {
 			check(step)
@@ -4479,6 +4515,74 @@ func TestMemoryPageIndexMatchesAMap(t *testing.T) {
 	}
 	if len(index.blocks) != 0 || len(index.allocators.indexes) != 0 || len(index.chunks.indexes) != 0 {
 		t.Fatalf("emptied, the index holds %d blocks, %d allocators and %d chunks", len(index.blocks), len(index.allocators.indexes), len(index.chunks.indexes))
+	}
+}
+
+// A table's pages held at once go into the page index as held one at a
+// time do: those of a whole block, and of a block that holds other versions
+// of them, in order or not, some listed twice.
+func TestMemoryPageIndexHoldsTablesAtOnce(t *testing.T) {
+	table := func(version uint64, chunk ObjectID, twice, reverse bool) []MemoryTableEntry {
+		entries := make([]MemoryTableEntry, 0, PagesPerMemoryTable+PagesPerMemoryTable/3)
+		for slot := 0; slot < PagesPerMemoryTable; slot++ {
+			// The table spans two blocks: its pages are of 128 to 383.
+			sequence := uint64(128 + slot)
+			entry := MemoryTableEntry{
+				Slot:     uint8(slot),
+				Identity: MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: version<<32 | sequence, References: 1},
+				Location: MemoryPageLocation{Chunk: chunk, Page: uint8(slot)},
+			}
+			entries = append(entries, entry)
+			if twice && slot%3 == 0 {
+				entries = append(entries, entry)
+			}
+		}
+		if reverse {
+			slices.Reverse(entries)
+		}
+		return entries
+	}
+	chunk := func(ordinal uint64) ObjectID {
+		return ObjectID{Snapshot: 1, Kind: ObjectKindMemoryChunk, Ordinal: ordinal}
+	}
+	tables := [][]MemoryTableEntry{
+		table(1, chunk(1), false, false),
+		table(2, chunk(2), false, false), // Every page rewritten.
+		table(1, chunk(1), false, false), // Shared whole.
+		table(2, chunk(3), true, false),  // Elsewhere, some twice.
+		table(3, chunk(4), true, true),   // Rewritten again, backwards.
+		table(1, chunk(1), false, true),
+	}
+	batched, single := newMemoryPageIndex(), newMemoryPageIndex()
+	type record struct {
+		slot            uint8
+		versionSequence uint64
+		location        MemoryPageLocation
+		holders         uint32
+	}
+	records := func(index *memoryPageIndex) map[memoryPageBlockKey][]record {
+		blocks := make(map[memoryPageBlockKey][]record)
+		for key, block := range index.blocks {
+			for r := range block.records {
+				blocks[key] = append(blocks[key], record{block.records[r].slot, block.records[r].versionSequence, index.location(&block.records[r]), block.records[r].holders})
+			}
+		}
+		return blocks
+	}
+	for i, entries := range tables {
+		batched.holdAll(entries)
+		for _, entry := range entries {
+			single.hold(&entry.Identity, entry.Location)
+		}
+		if got, want := records(batched), records(single); !reflect.DeepEqual(got, want) {
+			t.Fatalf("after table %d, the index holds %+v, want %+v", i, got, want)
+		}
+	}
+	for _, entries := range tables {
+		batched.releaseAll(entries)
+	}
+	if len(batched.blocks) != 0 || len(batched.allocators.indexes) != 0 || len(batched.chunks.indexes) != 0 {
+		t.Fatalf("emptied, the index holds %d blocks, %d allocators and %d chunks", len(batched.blocks), len(batched.allocators.indexes), len(batched.chunks.indexes))
 	}
 }
 

@@ -498,6 +498,8 @@ type memoryPageIndex struct {
 	released   int
 	allocators memoryInterned[[16]byte]
 	chunks     memoryInterned[ObjectID]
+	// lacking is room holdAll reuses: see holdInBlock.
+	lacking []memoryPageHold
 }
 
 // memoryPageBlockKey names a block: its allocator and the sequence of its
@@ -703,22 +705,129 @@ func (index *memoryPageIndex) search(block *memoryPageBlock, probe *memoryPagePr
 // hold records that one more live table or page maps the page with identity
 // at location.
 func (index *memoryPageIndex) hold(identity *MemoryPageIdentity, location MemoryPageLocation) {
-	key, probe := memoryPageProbeOf(identity, location)
+	index.holdAll([]MemoryTableEntry{{Identity: *identity, Location: location}})
+}
+
+// holdAll holds each of pages, as hold does one after another. The pages of
+// a block that follow one another, as a table lists them, share one lookup
+// of the block, and those it has no record of go into it together, in one
+// pass over its records. Inserted one at a time, each moved the records
+// after it: the image of a 6 GiB branch whose every page was rewritten
+// since its last, which the graph still held, took a quarter longer to
+// commit than its first, and more the more images held the pages.
+func (index *memoryPageIndex) holdAll(pages []MemoryTableEntry) {
+	for begin := 0; begin < len(pages); {
+		key, _ := memoryPageProbeOf(&pages[begin].Identity, pages[begin].Location)
+		end := begin + 1
+		for end < len(pages) && pages[end].Identity.LogicalAllocator == key.allocator && pages[end].Identity.LogicalSequence/memoryPageBlockPages == key.block {
+			end++
+		}
+		index.lacking = index.holdInBlock(key, pages[begin:end], index.lacking[:0])
+		begin = end
+	}
+}
+
+// memoryPageHold is a page that a block has no record of, and how many of
+// the pages held at once are it.
+type memoryPageHold struct {
+	probe   memoryPageProbe
+	holders uint32
+}
+
+// compareProbes orders probes as compare orders a record against a probe.
+func compareProbes(left, right *memoryPageProbe) int {
+	if c := cmp.Compare(left.slot, right.slot); c != 0 {
+		return c
+	}
+	if left.versionAllocator != right.versionAllocator {
+		return bytes.Compare(left.versionAllocator[:], right.versionAllocator[:])
+	}
+	if c := cmp.Compare(left.versionSequence, right.versionSequence); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.references, right.references); c != 0 {
+		return c
+	}
+	if c := compareObjectIDs(left.location.Chunk, right.location.Chunk); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.location.Page, right.location.Page); c != 0 {
+		return c
+	}
+	if left.location.Huge != right.location.Huge {
+		if left.location.Huge {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+// holdInBlock holds pages, all of the block key, and returns lacking, room
+// it used for those the block has no record of, for the next block's: made
+// for each table, it was 123 MB of garbage for each 6 GiB image committed.
+func (index *memoryPageIndex) holdInBlock(key memoryPageBlockKey, pages []MemoryTableEntry, lacking []memoryPageHold) []memoryPageHold {
 	block := index.blocks[key]
 	if block == nil {
 		block = &memoryPageBlock{}
 		index.blocks[key] = block
 	}
-	at, found := index.search(block, &probe)
-	if found {
-		block.records[at].holders++
-		return
+	// The block's records stay as they are until all of pages are looked
+	// for in them.
+	for i := range pages {
+		_, probe := memoryPageProbeOf(&pages[i].Identity, pages[i].Location)
+		if len(block.records) != 0 {
+			if at, found := index.search(block, &probe); found {
+				block.records[at].holders++
+				continue
+			}
+		}
+		lacking = append(lacking, memoryPageHold{probe: probe, holders: 1})
 	}
-	block.records = slices.Insert(block.records, at, memoryPageRecord{
-		slot: probe.slot, page: location.Page, huge: location.Huge,
-		allocator: memoryIntern(&index.allocators, probe.versionAllocator), chunk: memoryIntern(&index.chunks, location.Chunk),
-		holders: 1, versionSequence: probe.versionSequence, references: probe.references,
-	})
+	if len(lacking) == 0 {
+		return lacking
+	}
+	// Tables list most pages in order, and each once.
+	ordered := true
+	for i := 1; i < len(lacking) && ordered; i++ {
+		ordered = compareProbes(&lacking[i-1].probe, &lacking[i].probe) < 0
+	}
+	if !ordered {
+		// A page listed more than once is held as often, by one record.
+		slices.SortFunc(lacking, func(left, right memoryPageHold) int { return compareProbes(&left.probe, &right.probe) })
+		distinct := 1
+		for i := 1; i < len(lacking); i++ {
+			if compareProbes(&lacking[distinct-1].probe, &lacking[i].probe) == 0 {
+				lacking[distinct-1].holders += lacking[i].holders
+				continue
+			}
+			lacking[distinct] = lacking[i]
+			distinct++
+		}
+		lacking = lacking[:distinct]
+	}
+	// The block's records and the new ones merge from the back, each record
+	// moved once.
+	records := block.records
+	n := len(records)
+	records = slices.Grow(records, len(lacking))[:n+len(lacking)]
+	at, next := n-1, len(records)-1
+	for i := len(lacking) - 1; i >= 0; next-- {
+		if at >= 0 && index.compare(&records[at], &lacking[i].probe) > 0 {
+			records[next] = records[at]
+			at--
+			continue
+		}
+		hold := &lacking[i]
+		records[next] = memoryPageRecord{
+			slot: hold.probe.slot, page: hold.probe.location.Page, huge: hold.probe.location.Huge,
+			allocator: memoryIntern(&index.allocators, hold.probe.versionAllocator), chunk: memoryIntern(&index.chunks, hold.probe.location.Chunk),
+			holders: hold.holders, versionSequence: hold.probe.versionSequence, references: hold.probe.references,
+		}
+		i--
+	}
+	block.records = records
+	return lacking
 }
 
 // release records that one fewer live table or page maps the page with
@@ -868,9 +977,7 @@ func (s *Store) indexMemoryObjectLocked(object Object) {
 	if err != nil {
 		return
 	}
-	for index := range pages {
-		s.memoryPages.hold(&pages[index].Identity, pages[index].Location)
-	}
+	s.memoryPages.holdAll(pages)
 	if object.ID.Kind == ObjectKindMemoryTable {
 		key := s.memoryTableKey(object.Data, object.Children)
 		s.memoryTables[key] = append(s.memoryTables[key], object.ID)

@@ -5,6 +5,7 @@ package ttcsnapshot
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 )
 
@@ -135,6 +136,132 @@ func BenchmarkReleaseMemoryImage(b *testing.B) {
 		}
 		b.StopTimer()
 		store.Close()
+		b.StartTimer()
+	}
+}
+
+// benchmarkRewrittenImage returns the tables of an image of the pages of
+// image rewritten, in chunks of their own of origin, as a dehydration after
+// a rehydration and a rewrite of all of a branch's memory has, and the
+// chunks.
+func benchmarkRewrittenImage(b *testing.B, store *Store, origin SnapshotID, image []NewMemoryTable, root string) ([]NewMemoryTable, []ObjectID) {
+	b.Helper()
+	kinds := make([]ObjectKind, len(image))
+	for i := range kinds {
+		kinds[i] = ObjectKindMemoryChunk
+	}
+	chunks, err := store.ReserveObjects(origin, kinds)
+	if err != nil {
+		b.Fatal(err)
+	}
+	tables := make([]NewMemoryTable, len(image))
+	for index, table := range image {
+		entries := slices.Clone(table.Entries)
+		for slot := range entries {
+			entries[slot].Identity.VersionSequence += 1 << 32
+			entries[slot].Location = MemoryPageLocation{Chunk: chunks[index], Page: uint8(slot)}
+		}
+		tables[index] = NewMemoryTable{Root: root, Index: table.Index, Entries: entries}
+	}
+	return tables, chunks
+}
+
+// BenchmarkCommitRewrittenMemoryImage commits the image of a 6 GiB branch
+// whose every page was rewritten since its last image, which the graph still
+// holds, as a dehydration after a rehydration and a rewrite does.
+func BenchmarkCommitRewrittenMemoryImage(b *testing.B) {
+	store, image, _, reuse := benchmarkMemoryImage(b, 6144)
+	defer store.Close()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		origin, err := store.AllocateWorking()
+		if err != nil {
+			b.Fatal(err)
+		}
+		root := fmt.Sprintf("rewritten-%d/memory", i)
+		tables, chunks := benchmarkRewrittenImage(b, store, origin, image, root)
+		b.StartTimer()
+		for begin := 0; begin < len(tables); begin += 128 {
+			end := min(begin+128, len(tables))
+			if err := store.CommitMemoryTablesReusing(origin, tables[begin:end], chunks[begin:end], reuse); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		if err := store.ReleaseRoots([]string{root}); err != nil {
+			b.Fatal(err)
+		}
+		for {
+			collected, err := store.Collect(4096)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if collected == 0 {
+				break
+			}
+		}
+		b.StartTimer()
+	}
+}
+
+// BenchmarkCommitMemoryImage commits the image of a 6 GiB branch to a graph
+// that holds none of its pages, as a branch's first dehydration does.
+func BenchmarkCommitMemoryImage(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		store, err := Open(b.TempDir())
+		if err != nil {
+			b.Fatal(err)
+		}
+		origin, err := store.AllocateWorking()
+		if err != nil {
+			b.Fatal(err)
+		}
+		image := make([]NewMemoryTable, 6144)
+		for table := range image {
+			entries := make([]MemoryTableEntry, PagesPerMemoryTable)
+			for slot := range entries {
+				sequence := uint64(table*PagesPerMemoryTable + slot)
+				entries[slot] = MemoryTableEntry{Slot: uint8(slot), Identity: MemoryPageIdentity{LogicalAllocator: [16]byte{1}, LogicalSequence: sequence, VersionAllocator: [16]byte{2}, VersionSequence: sequence, References: 1}}
+			}
+			image[table] = NewMemoryTable{Root: "image/memory", Index: uint64(table * PagesPerMemoryTable), Entries: entries}
+		}
+		tables, chunks := benchmarkRewrittenImage(b, store, origin, image, "image/memory")
+		b.StartTimer()
+		for begin := 0; begin < len(tables); begin += 128 {
+			end := min(begin+128, len(tables))
+			if err := store.CommitMemoryTables(origin, tables[begin:end], chunks[begin:end]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		store.Close()
+		b.StartTimer()
+	}
+}
+
+// BenchmarkOpenMemoryImage opens a graph that holds the image of a 6 GiB
+// branch, as a daemon that starts does, which indexes the image's pages.
+func BenchmarkOpenMemoryImage(b *testing.B) {
+	store, _, _, _ := benchmarkMemoryImage(b, 6144)
+	dir := store.dir
+	if err := store.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		ExpireGraphStates(-1)
+		b.StartTimer()
+		reopened, err := Open(dir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.StopTimer()
+		if err := reopened.Close(); err != nil {
+			b.Fatal(err)
+		}
 		b.StartTimer()
 	}
 }
