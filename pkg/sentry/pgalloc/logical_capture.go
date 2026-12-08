@@ -398,18 +398,15 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 			pages += referenced.range_.Length() / hostarch.PageSize
 		}
 	}
-	result = make([]CapturedPageBinding, 0, pages)
-	for _, mf := range c.files {
-		// The stream ranges of mf are sorted and disjoint, and its referenced
-		// ranges are visited in ascending order, so the stream range of each
-		// page is at or after the previous page's.
-		ranges := streamRanges[mf]
-		index := 0
-		// The 2 MiB pages that the recorded ranges hold whole, in order, and
-		// the index in result of the binding of each that has one yet.
-		var hugePages []memmap.FileRange
-		if huge {
-			for _, captured := range ranges {
+	// The 2 MiB pages that the recorded ranges of each file hold whole, in
+	// order, if huge: each is bound once, and made room for once. Made room
+	// for a binding of each base page, a 6 GiB branch's 3,072 bindings took
+	// 200 MB, which the Sentry's collector scanned.
+	hugePagesOf := make(map[*MemoryFile][]memmap.FileRange)
+	if huge {
+		for _, mf := range c.files {
+			var hugePages []memmap.FileRange
+			for _, captured := range streamRanges[mf] {
 				for _, run := range mf.LogicalPageRanges(captured.range_) {
 					if !run.Huge {
 						continue
@@ -419,7 +416,22 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 					}
 				}
 			}
+			hugePagesOf[mf] = hugePages
+			if bound := uint64(len(hugePages)) * (pagesPerHugePage() - 1); bound < pages {
+				pages -= bound
+			}
 		}
+	}
+	result = make([]CapturedPageBinding, 0, pages)
+	for _, mf := range c.files {
+		// The stream ranges of mf are sorted and disjoint, and its referenced
+		// ranges are visited in ascending order, so the stream range of each
+		// page is at or after the previous page's.
+		ranges := streamRanges[mf]
+		index := 0
+		// The index in result of the binding of each 2 MiB page that has one
+		// yet.
+		hugePages := hugePagesOf[mf]
 		hugeBindings := make(map[uint64]int)
 		hugeIndex := 0
 		for _, referenced := range referencedCapturedRanges(c.ranges[mf]) {

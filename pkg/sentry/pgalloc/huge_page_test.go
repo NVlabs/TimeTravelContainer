@@ -319,6 +319,11 @@ func TestHugePageSnapshotLayoutBinds2MiBPagesWhole(t *testing.T) {
 	if len(huge) != 1 || len(layout.Bindings) != 3 {
 		t.Fatalf("bindings %+v, want one of the 2 MiB page and two of base pages", layout.Bindings)
 	}
+	// Room is made for the bindings as they are, not for a binding of each
+	// base page.
+	if cap(layout.Bindings) != len(layout.Bindings) {
+		t.Fatalf("the capture made room for %d bindings, for %d", cap(layout.Bindings), len(layout.Bindings))
+	}
 	if b := huge[0]; b.OldOffset != hp.Start || b.Page != ids[0] || b.Version != versions[0] || b.References != 2 || b.Length() != hugepage || !ValidHugePageBinding(&b) {
 		t.Fatalf("2 MiB page binding %+v, want offset %#x, page %+v, version %+v and 2 references", b, hp.Start, ids[0], versions[0])
 	}
