@@ -21,8 +21,10 @@ package cgroup
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -508,6 +510,159 @@ func TestCreateCgroupPathsInDelegatedSubtree(t *testing.T) {
 	got, err = os.ReadFile(filepath.Join(dir, "user.slice", "app.slice", "ttc", subtreeControl))
 	if err == nil && strings.Contains(string(got), "io") {
 		t.Errorf("a controller withheld above the delegation was requested below it: %q", got)
+	}
+}
+
+// fakeCgroupfs has createCgroupPaths give a new directory under it the control
+// files cgroupfs gives a new cgroup: the controllers its parent passes down
+// available, none passed on. It returns the root, which passes down
+// controllers.
+func fakeCgroupfs(t *testing.T, controllers string) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "cgroup")
+	if err != nil {
+		t.Fatalf("error creating temporary directory: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	for name, value := range map[string]string{controllersFile: controllers, subtreeControl: controllers} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(value), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	saved := mkdirCgroup
+	t.Cleanup(func() { mkdirCgroup = saved })
+	mkdirCgroup = func(path string) error {
+		if err := os.Mkdir(path, 0o755); err != nil {
+			return err
+		}
+		passed, err := os.ReadFile(filepath.Join(filepath.Dir(path), subtreeControl))
+		if err != nil {
+			return err
+		}
+		available := strings.ReplaceAll(string(passed), "+", "")
+		for name, value := range map[string]string{controllersFile: available, subtreeControl: ""} {
+			if err := os.WriteFile(filepath.Join(path, name), []byte(value), 0o644); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return dir
+}
+
+// A relative cgroups path of a runtime in a top-level cgroup, such as a
+// container's /init, resolves to one whose first level is new, which must be
+// created and pass down the controllers as any other.
+func TestCreateCgroupPathsCreatesFirstLevel(t *testing.T) {
+	dir := fakeCgroupfs(t, "cpu memory pids")
+	cg := &cgroupV2{
+		Mountpoint:  dir,
+		Path:        "ttc/container",
+		Controllers: []string{"cpu", "memory", "pids"},
+	}
+	created, err := cg.createCgroupPaths()
+	if err != nil {
+		t.Fatalf("createCgroupPaths: %v", err)
+	}
+	if !created {
+		t.Fatal("createCgroupPaths created nothing")
+	}
+	want := []string{filepath.Join(dir, "ttc"), filepath.Join(dir, "ttc", "container")}
+	if !slices.Equal(cg.Own, want) {
+		t.Errorf("Own = %q, want %q", cg.Own, want)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "ttc", subtreeControl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "+cpu +memory +pids" {
+		t.Errorf("the new first level passes down %q, want +cpu +memory +pids", got)
+	}
+}
+
+// An ancestor another runtime created goes when it finds the ancestor empty at
+// its removal, which can be after the walk found it and before the walk
+// creates the cgroup in it: the walk creates it anew.
+func TestCreateCgroupPathsAfterAncestorWent(t *testing.T) {
+	dir := fakeCgroupfs(t, "cpu memory pids")
+	shared := filepath.Join(dir, "ttc")
+	if err := mkdirCgroup(shared); err != nil {
+		t.Fatal(err)
+	}
+	leaf := filepath.Join(shared, "container")
+	fake := mkdirCgroup
+	went := false
+	mkdirCgroup = func(path string) error {
+		if path == leaf && !went {
+			went = true
+			if err := os.RemoveAll(shared); err != nil {
+				return err
+			}
+		}
+		return fake(path)
+	}
+	cg := &cgroupV2{
+		Mountpoint:  dir,
+		Path:        "ttc/container",
+		Controllers: []string{"cpu", "memory", "pids"},
+	}
+	created, err := cg.createCgroupPaths()
+	if err != nil {
+		t.Fatalf("createCgroupPaths after the ancestor went: %v", err)
+	}
+	if !went || !created {
+		t.Fatalf("went %v, created %v, want both", went, created)
+	}
+	if want := []string{shared, leaf}; !slices.Equal(cg.Own, want) {
+		t.Errorf("Own = %q, want %q: the ancestor created anew is this cgroup's", cg.Own, want)
+	}
+}
+
+// An ancestor a cgroup's creation created, which other cgroups were created in
+// since, is left to them at once when the cgroup is removed; one it finds
+// empty goes with it.
+func TestUninstallLeavesSharedAncestor(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "cgroup")
+	if err != nil {
+		t.Fatalf("error creating temporary directory: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	shared := filepath.Join(dir, "ttc")
+	for _, name := range []string{"first", "second"} {
+		if err := os.MkdirAll(filepath.Join(shared, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := &cgroupV2{Mountpoint: dir, Path: "ttc/first", Own: []string{shared, filepath.Join(shared, "first")}}
+	start := time.Now()
+	if err := first.Uninstall(); err != nil {
+		t.Fatalf("removing the cgroup that created the shared ancestor: %v", err)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("the removal took %v, waiting for the other cgroups", took)
+	}
+	if _, err := os.Stat(filepath.Join(shared, "first")); !os.IsNotExist(err) {
+		t.Errorf("the removed cgroup stays: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(shared, "second")); err != nil {
+		t.Errorf("the other cgroup went: %v", err)
+	}
+	second := &cgroupV2{Mountpoint: dir, Path: "ttc/second", Own: []string{filepath.Join(shared, "second")}}
+	if err := second.Uninstall(); err != nil {
+		t.Fatalf("removing the other cgroup: %v", err)
+	}
+	if _, err := os.Stat(shared); err != nil {
+		t.Errorf("the shared ancestor went with a cgroup that did not create it: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(shared, "third"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	third := &cgroupV2{Mountpoint: dir, Path: "ttc/third", Own: []string{shared, filepath.Join(shared, "third")}}
+	if err := third.Uninstall(); err != nil {
+		t.Fatalf("removing the last cgroup: %v", err)
+	}
+	if _, err := os.Stat(shared); !os.IsNotExist(err) {
+		t.Errorf("the empty ancestor stays after the cgroup that created it: %v", err)
 	}
 }
 

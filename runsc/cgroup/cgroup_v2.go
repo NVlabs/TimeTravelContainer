@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -99,7 +100,33 @@ func newCgroupV2(mountpoint, group string, useSystemd bool) (Cgroup, error) {
 	return cg, err
 }
 
+// createCgroupAttempts bounds how often createCgroupPaths starts again after
+// an ancestor it found went before it created a cgroup in it.
+const createCgroupAttempts = 5
+
+// mkdirCgroup creates the cgroup at path. Tests replace it to give a new
+// directory the control files cgroupfs gives a new cgroup.
+var mkdirCgroup = func(path string) error { return os.Mkdir(path, 0o755) }
+
+// createCgroupPaths creates the cgroup and those of its ancestors that do not
+// exist, and has each level above it pass down the controllers it needs. It
+// reports whether it created the cgroup.
 func (c *cgroupV2) createCgroupPaths() (bool, error) {
+	// An ancestor that another runtime created goes when that runtime removes
+	// its own cgroup and finds the ancestor empty (see Uninstall). That can be
+	// between this walk's finding the ancestor and its creating a cgroup in
+	// it, which then fails as the ancestor is gone: the walk starts again and
+	// creates the ancestor anew.
+	for attempt := 1; ; attempt++ {
+		created, err := c.createCgroupPathsOnce()
+		if err == nil || !errors.Is(err, os.ErrNotExist) || attempt == createCgroupAttempts {
+			return created, err
+		}
+		log.Debugf("Creating cgroup %q again, as an ancestor went: %v", c.MakePath(""), err)
+	}
+}
+
+func (c *cgroupV2) createCgroupPathsOnce() (bool, error) {
 	// setup all known controllers for the current subtree
 	// For example, given path /foo/bar and mount /sys/fs/cgroup, we need to write
 	// the controllers to:
@@ -112,21 +139,36 @@ func (c *cgroupV2) createCgroupPaths() (bool, error) {
 	// down what was delegated, and nothing else can reach the new cgroup
 	// anyway. A requested limit whose controller is thus unavailable still
 	// fails, when it is set.
+	path := c.Path
+	// A relative path is resolved against the parent of the runtime's own
+	// cgroup, and its first level is the runtime cgroup's top-level ancestor,
+	// which exists, unless the runtime's cgroup is top-level itself (or the
+	// root). The first level may be new then, and is created as for an
+	// absolute path, the mountpoint passing down the controllers: TTC's
+	// ttc/<id>, of a daemon in a container's /init, failed for want of
+	// /sys/fs/cgroup/ttc.
+	if first, _, _ := strings.Cut(path, "/"); first != "" {
+		if _, err := os.Stat(filepath.Join(c.Mountpoint, first)); os.IsNotExist(err) {
+			path = "/" + path
+		}
+	}
 	wanted := c.Controllers
-	elements := strings.Split(c.Path, "/")
+	elements := strings.Split(path, "/")
 	current := c.Mountpoint
 	created := false
 
 	for i, e := range elements {
 		current = filepath.Join(current, e)
 		if i > 0 {
-			if err := os.Mkdir(current, 0o755); err != nil {
+			if err := mkdirCgroup(current); err != nil {
 				if !os.IsExist(err) {
 					return false, err
 				}
 			} else {
 				created = true
-				c.Own = append(c.Own, current)
+				if !slices.Contains(c.Own, current) {
+					c.Own = append(c.Own, current)
+				}
 			}
 		}
 		if i == len(elements)-1 {
@@ -279,10 +321,26 @@ func (c *cgroupV2) Uninstall() error {
 	b := backoff.WithContext(backoff.NewConstantBackOff(100*time.Millisecond), ctx)
 
 	// Deletion must occur reverse order, because they may contain ancestors.
+	leaf := c.MakePath("")
 	for i := len(c.Own) - 1; i >= 0; i-- {
 		current := c.Own[i]
 		log.Debugf("Removing cgroup for path=%q", current)
 
+		if current != leaf {
+			// An ancestor this cgroup's creation created holds the cgroups
+			// other runtimes created in it since, as TTC's families share
+			// ttc/: it goes only if empty now. Waiting for them, the removal
+			// of the first of two families with memory limits failed after
+			// 4955 ms, and left the family behind, exited.
+			if err := unix.Rmdir(current); err != nil && !errors.Is(err, unix.ENOENT) {
+				if errors.Is(err, unix.EBUSY) || errors.Is(err, unix.ENOTEMPTY) {
+					log.Debugf("Leaving cgroup %q to the cgroups in it", current)
+					break
+				}
+				return fmt.Errorf("removing cgroup path %q: %w", current, err)
+			}
+			continue
+		}
 		fn := func() error {
 			err := unix.Rmdir(current)
 			if os.IsNotExist(err) {
