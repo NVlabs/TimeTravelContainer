@@ -371,10 +371,8 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 		if err != nil {
 			return nil, true, fmt.Errorf("loading container: %v", err)
 		}
-		for _, branch := range args[3:] {
-			if err := c.Sandbox.PublishBranchFilesystemMetadata(branch); err != nil {
-				return nil, true, fmt.Errorf("timetravel filesystem-publish failed: %v", err)
-			}
+		if err := c.Sandbox.PublishBranchesFilesystemMetadata(args[3:]); err != nil {
+			return nil, true, fmt.Errorf("timetravel filesystem-publish failed: %v", err)
 		}
 	case len(args) >= 3 && args[0] == "timetravel":
 		// timetravel ID ACTION [BRANCH], or timetravel --signal N [--all] ID

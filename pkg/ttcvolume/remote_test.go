@@ -1597,6 +1597,43 @@ func TestEmptyDeferredFileNeedsNoSource(t *testing.T) {
 	}
 }
 
+func TestResolveBranchesMetadata(t *testing.T) {
+	manager := openTestManager(t)
+	repo, err := manager.Create("resolve-many")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branches := []string{MainBranch}
+	for i := range 3 {
+		branch := fmt.Sprintf("b%d", i)
+		if err := repo.Fork(MainBranch, branch); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := repo.WriteAt(branch, ino, []byte(branch), 0); err != nil {
+			t.Fatal(err)
+		}
+		branches = append(branches, branch)
+	}
+	if err := repo.ResolveBranchesMetadata(branches); err != nil {
+		t.Fatalf("ResolveBranchesMetadata(%q): %v", branches, err)
+	}
+	// Again, as the next stats does, with a branch named twice.
+	if err := repo.ResolveBranchesMetadata(append(branches, "b1")); err != nil {
+		t.Fatalf("ResolveBranchesMetadata again: %v", err)
+	}
+	if err := repo.ResolveBranchesMetadata([]string{"b0", "missing"}); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), `"missing"`) {
+		t.Fatalf("ResolveBranchesMetadata of a missing branch: %v, want its error, naming it", err)
+	}
+	if err := repo.ResolveBranchMetadata("b2"); err != nil {
+		t.Fatalf("ResolveBranchMetadata(b2): %v", err)
+	}
+}
+
 func TestRemoteDescriptorPreservesDiffBase(t *testing.T) {
 	sourceManager := openTestManager(t)
 	source, err := sourceManager.Create("source-diff")

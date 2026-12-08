@@ -297,6 +297,11 @@ type BranchArgs struct {
 	ID string
 }
 
+// BranchesArgs selects existing branches.
+type BranchesArgs struct {
+	IDs []string
+}
+
 // BranchRenameArgs names a branch and the name it should answer to instead.
 type BranchRenameArgs struct {
 	ID    string

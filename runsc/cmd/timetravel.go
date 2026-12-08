@@ -551,11 +551,7 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 			ChildWorking:  childWorking,
 		})
 	case "filesystem-publish":
-		for _, branch := range f.Args()[2:] {
-			if err = cont.Sandbox.PublishBranchFilesystemMetadata(branch); err != nil {
-				break
-			}
-		}
+		err = cont.Sandbox.PublishBranchesFilesystemMetadata(f.Args()[2:])
 	case "filesystem-gc":
 		err = cont.Sandbox.CollectFilesystemGarbage()
 	case "filesystem-reclaim":

@@ -3094,6 +3094,31 @@ func (s *Sandbox) PublishBranchFilesystemMetadata(id string) error {
 	return nil
 }
 
+// PublishBranchesFilesystemMetadata is PublishBranchFilesystemMetadata of each
+// of ids, in one call. A Sentry of a build without the call, which a newer
+// ttcd may run beside, publishes them one by one, over one connection.
+func (s *Sandbox) PublishBranchesFilesystemMetadata(ids []string) error {
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	err = conn.Call(boot.ContMgrPublishBranchesFilesystemMetadata, &boot.BranchesArgs{IDs: ids}, nil)
+	var remote urpc.RemoteError
+	if !errors.As(err, &remote) || remote.Message != urpc.ErrUnknownMethod.Error() {
+		if err != nil {
+			return fmt.Errorf("publishing filesystem metadata for branches %q: %w", ids, err)
+		}
+		return nil
+	}
+	for _, id := range ids {
+		if err := conn.Call(boot.ContMgrPublishBranchFilesystemMetadata, &boot.BranchArgs{ID: id}, nil); err != nil {
+			return fmt.Errorf("publishing filesystem metadata for branch %q: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // SetBranchQuarantine changes one branch's external-connectivity bit.
 func (s *Sandbox) SetBranchQuarantine(id string, enabled bool) error {
 	args := boot.BranchQuarantineArgs{ID: id, Enabled: enabled}

@@ -160,6 +160,10 @@ const (
 	// TTC filesystem mutations for manager-side observation.
 	ContMgrPublishBranchFilesystemMetadata = "containerManager.PublishBranchFilesystemMetadata"
 
+	// ContMgrPublishBranchesFilesystemMetadata is
+	// ContMgrPublishBranchFilesystemMetadata of several branches at once.
+	ContMgrPublishBranchesFilesystemMetadata = "containerManager.PublishBranchesFilesystemMetadata"
+
 	// ContMgrSetBranchQuarantine changes one branch's external-connectivity bit.
 	ContMgrSetBranchQuarantine = "containerManager.SetBranchQuarantine"
 
@@ -1338,19 +1342,48 @@ func (cm *containerManager) PublishBranchFilesystemMetadata(args *BranchArgs, _ 
 	if err != nil {
 		return err
 	}
-	// A remotely restored branch may still have graph metadata that is lazy
-	// behind the Sentry's peer connection. Manager-side observers reopen the
-	// repository and cannot use that process-local connection. Resolve both the
-	// current namespace and its immutable diff base here, but leave bulk file
-	// contents lazy.
+	return cm.resolveVolumeBranchMetadata([]string{args.ID}, []string{branchID})
+}
+
+// PublishBranchesFilesystemMetadata is PublishBranchFilesystemMetadata of each
+// of args.IDs: what `ttc stats` asks of all of a family's live branches.
+func (cm *containerManager) PublishBranchesFilesystemMetadata(args *BranchesArgs, _ *struct{}) error {
+	if args == nil || len(args.IDs) == 0 {
+		return errors.New("missing branch filesystem metadata arguments")
+	}
+	branchIDs := make([]string, len(args.IDs))
+	for i, id := range args.IDs {
+		if id == "" {
+			return errors.New("missing branch filesystem metadata arguments")
+		}
+		var err error
+		if branchIDs[i], err = cm.l.family.PublishFilesystemMetadata(id); err != nil {
+			return err
+		}
+	}
+	return cm.resolveVolumeBranchMetadata(args.IDs, branchIDs)
+}
+
+// resolveVolumeBranchMetadata resolves the metadata of the filesystem branches
+// branchIDs, of the family's branches ids, in each of the family's volumes.
+//
+// A remotely restored branch may still have graph metadata that is lazy behind
+// the Sentry's peer connection. Manager-side observers reopen the repository
+// and cannot use that process-local connection. Resolve both the current
+// namespace and its immutable diff base here, but leave bulk file contents
+// lazy.
+func (cm *containerManager) resolveVolumeBranchMetadata(ids, branchIDs []string) error {
 	seen := make(map[*ttcvolume.Repository]struct{}, len(cm.l.ttcVolumeRepositories))
 	for source, volume := range cm.l.ttcVolumeRepositories {
 		if _, duplicate := seen[volume.repository]; duplicate {
 			continue
 		}
 		seen[volume.repository] = struct{}{}
-		if err := volume.repository.ResolveBranchMetadata(branchID); err != nil {
-			return fmt.Errorf("publishing TTC volume %q metadata for branch %q: %w", source, args.ID, err)
+		if err := volume.repository.ResolveBranchesMetadata(branchIDs); err != nil {
+			if len(ids) == 1 {
+				return fmt.Errorf("publishing TTC volume %q metadata for branch %q: %w", source, ids[0], err)
+			}
+			return fmt.Errorf("publishing TTC volume %q metadata for branches %q: %w", source, ids, err)
 		}
 	}
 	return nil

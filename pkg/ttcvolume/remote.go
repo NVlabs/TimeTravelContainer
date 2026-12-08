@@ -848,23 +848,37 @@ func (r *Repository) BranchObjects(branchID string) (map[string]int64, error) {
 // Resolved objects become ordinary persistent graph objects, so a manager
 // process can subsequently reopen the repository and perform the observation
 // without owning the Sentry's process-local peer connection.
-func (r *Repository) ResolveBranchMetadata(branchID string) (resultErr error) {
-	branch, err := r.Branch(branchID)
-	if err != nil {
-		return err
-	}
-	names := []string{graphRootName(branchID)}
-	if branch.BaseRoot != "" {
-		names = append(names, graphBaseRootName(branchID))
+func (r *Repository) ResolveBranchMetadata(branchID string) error {
+	return r.ResolveBranchesMetadata([]string{branchID})
+}
+
+// ResolveBranchesMetadata is ResolveBranchMetadata of each of branchIDs, with
+// the roots of them all pinned while it reads them. Pinned and released branch
+// by branch, they took two commits of the snapshot ledger a branch: of a
+// family of 300 branches, whose stats resolves them all, 600.
+func (r *Repository) ResolveBranchesMetadata(branchIDs []string) (resultErr error) {
+	var names, owners []string
+	for _, branchID := range branchIDs {
+		branch, err := r.Branch(branchID)
+		if err != nil {
+			// Of several, which.
+			return fmt.Errorf("branch %q: %w", branchID, err)
+		}
+		names = append(names, graphRootName(branchID))
+		owners = append(owners, branchID)
+		if branch.BaseRoot != "" {
+			names = append(names, graphBaseRootName(branchID))
+			owners = append(owners, branchID)
+		}
 	}
 	roots, pins, err := r.pinGraphRoots(names)
 	if err != nil {
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, r.releaseGraphObservation(pins)) }()
-	for _, name := range names {
+	for i, name := range names {
 		if _, _, err := r.graph.FilesystemRecords(roots[name]); err != nil {
-			return fmt.Errorf("resolving branch %q filesystem metadata root %q: %w", branchID, name, err)
+			return fmt.Errorf("resolving branch %q filesystem metadata root %q: %w", owners[i], name, err)
 		}
 	}
 	return nil
