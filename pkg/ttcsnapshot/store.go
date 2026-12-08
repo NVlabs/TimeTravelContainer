@@ -273,6 +273,9 @@ type journalOp struct {
 	BeginHandoff     *SnapshotLedgerHandoff
 	AppendHandoff    *SnapshotReferenceMutation
 	ApplyFilesystem  *filesystemJournalMutation
+	// owned is set on a PutObject whose data and edges no one else refers
+	// to: the graph keeps them as they are, rather than a copy.
+	owned bool
 }
 
 // object returns the object op puts or deletes, if any.
@@ -1861,7 +1864,11 @@ func applyJournalRecord(state *graphState, record journalRecord) error {
 			if err := validateObject(*op.PutObject); err != nil {
 				return err
 			}
-			state.putObject(cloneObject(*op.PutObject))
+			object := *op.PutObject
+			if !op.owned {
+				object = cloneObject(object)
+			}
+			state.putObject(object)
 		case !op.DeleteObject.IsZero():
 			if err := op.DeleteObject.validate(); err != nil {
 				return err
@@ -2411,12 +2418,12 @@ func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Ob
 			}
 		}
 	}
-	data, err := encodeJournalRecord(&record)
+	frame, err := encodeFramedJournalRecord(&record)
 	if err != nil {
 		return err
 	}
-	if len(data) == 0 || len(data) > maxJournalRecordSize {
-		return fmt.Errorf("TTC snapshot graph transaction is %d bytes, limit is %d", len(data), maxJournalRecordSize)
+	if size := len(frame) - journalFrameBytes; size == 0 || size > maxJournalRecordSize {
+		return fmt.Errorf("TTC snapshot graph transaction is %d bytes, limit is %d", size, maxJournalRecordSize)
 	}
 	start := s.journalEnd
 	size, err := s.journalSize()
@@ -2433,7 +2440,6 @@ func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Ob
 		}
 		return cause
 	}
-	frame := frameJournalRecord(data)
 	if err := writeFullAt(s.journal, frame, start); err != nil {
 		return rollback(err)
 	}

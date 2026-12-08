@@ -1220,6 +1220,10 @@ func (s *Store) CommitMemoryTablesReusing(origin SnapshotID, tables []NewMemoryT
 	if err != nil {
 		return err
 	}
+	// Its tables are copied from the encoder's room, and its nodes made
+	// anew: copying them again, as the graph took them, took a tenth of
+	// committing the image of a 6 GiB branch.
+	mutation.owned = true
 	for _, chunk := range chunks {
 		if chunk.Kind != ObjectKindMemoryChunk {
 			return fmt.Errorf("object %s is not a memory chunk", chunk.key())

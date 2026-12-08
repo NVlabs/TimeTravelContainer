@@ -177,6 +177,10 @@ type graphMutation struct {
 	// expanded is set once the mutation has expanded a deferred object of
 	// the graph: see ApplyFilesystemAndReleasePinsReclaimed.
 	expanded bool
+	// owned is set if the data and edges of each object the mutation puts
+	// are its own, which no one else refers to: its commit hands them to
+	// the graph, uncopied.
+	owned bool
 }
 
 func newGraphMutation(store *Store, origin SnapshotID) (*graphMutation, error) {
@@ -348,7 +352,7 @@ func (mutation *graphMutation) commitRoots(roots map[string]ObjectID) error {
 			}
 			continue
 		}
-		ops = append(ops, journalOp{PutObject: &object})
+		ops = append(ops, journalOp{PutObject: &object, owned: mutation.owned})
 	}
 	ops = append(ops, journalOp{PutSnapshot: &mutation.snapshot})
 	for _, name := range sortedRootNames(roots) {

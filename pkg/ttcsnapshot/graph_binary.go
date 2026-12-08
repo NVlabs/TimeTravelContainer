@@ -349,9 +349,12 @@ func (e *graphEncoder) op(op *journalOp) error {
 	return nil
 }
 
-// encodeJournalRecord encodes record as a journal holds it, without its frame.
-func encodeJournalRecord(record *journalRecord) ([]byte, error) {
-	size := 16 + 32*len(record.References)
+// encodeFramedJournalRecord encodes record framed as a journal holds it: its
+// length and CRC-32C, then its encoding, encoded in place. Copying the
+// records of the image of a 6 GiB branch into their frames took a twelfth of
+// committing it.
+func encodeFramedJournalRecord(record *journalRecord) ([]byte, error) {
+	size := journalFrameBytes + 16 + 32*len(record.References)
 	for index := range record.Ops {
 		size += 32
 		if object := record.Ops[index].PutObject; object != nil {
@@ -361,7 +364,7 @@ func encodeJournalRecord(record *journalRecord) ([]byte, error) {
 			size += 128 * len(mutation.Operations)
 		}
 	}
-	e := graphEncoder{out: make([]byte, 0, size)}
+	e := graphEncoder{out: make([]byte, journalFrameBytes, size)}
 	e.uvarint(record.Sequence)
 	e.uvarint(uint64(len(record.Ops)))
 	for index := range record.Ops {
@@ -375,17 +378,10 @@ func encodeJournalRecord(record *journalRecord) ([]byte, error) {
 		e.uvarint(reference.Refs)
 		e.flag(reference.State == ObjectReclaiming)
 	}
-	return e.out, nil
-}
-
-// frameJournalRecord returns data framed as a journal holds a record: its
-// length and CRC-32C, then data.
-func frameJournalRecord(data []byte) []byte {
-	frame := make([]byte, journalFrameBytes+len(data))
+	frame, data := e.out, e.out[journalFrameBytes:]
 	binary.BigEndian.PutUint32(frame[0:4], uint32(len(data)))
 	binary.BigEndian.PutUint32(frame[4:8], crc32.Checksum(data, castagnoli))
-	copy(frame[journalFrameBytes:], data)
-	return frame
+	return frame, nil
 }
 
 // journalFrameBytes is the size of a journal record's frame: its length and

@@ -177,6 +177,13 @@ func TestJournalRecordRoundTrip(t *testing.T) {
 		if !reflect.DeepEqual(got, record) {
 			t.Fatalf("round %d decodes otherwise than encoded:\n%+v\nwant\n%+v", round, got, record)
 		}
+		frame, err := encodeFramedJournalRecord(&record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if framed, length, complete, err := nextJournalRecord(frame); err != nil || !complete || length != len(frame) || !bytes.Equal(framed, data) {
+			t.Fatalf("round %d: its frame of %d bytes reads as %d bytes of %d (complete %t, %v)", round, len(frame), len(framed), length, complete, err)
+		}
 		for length := 0; length < len(data); length++ {
 			if _, err := decodeJournalRecord(data[:length]); err == nil {
 				t.Fatalf("round %d: a record of %d bytes of %d was taken", round, length, len(data))
@@ -186,6 +193,25 @@ func TestJournalRecordRoundTrip(t *testing.T) {
 	if _, err := encodeJournalRecord(&journalRecord{Sequence: 1, Ops: []journalOp{{}}}); err == nil {
 		t.Fatal("an empty operation was encoded")
 	}
+}
+
+// encodeJournalRecord encodes record as a journal holds it, without its frame.
+func encodeJournalRecord(record *journalRecord) ([]byte, error) {
+	frame, err := encodeFramedJournalRecord(record)
+	if err != nil {
+		return nil, err
+	}
+	return frame[journalFrameBytes:], nil
+}
+
+// frameJournalRecord returns data framed as a journal holds a record: its
+// length and CRC-32C, then data.
+func frameJournalRecord(data []byte) []byte {
+	frame := make([]byte, journalFrameBytes+len(data))
+	binary.BigEndian.PutUint32(frame[0:4], uint32(len(data)))
+	binary.BigEndian.PutUint32(frame[4:8], crc32.Checksum(data, castagnoli))
+	copy(frame[journalFrameBytes:], data)
+	return frame
 }
 
 // A journal ending within a record, or in a last record that fails its
