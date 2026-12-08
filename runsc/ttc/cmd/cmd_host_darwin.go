@@ -400,6 +400,20 @@ func runnableExecutable(name string, content []byte, dir string) (string, error)
 	return writeContainerFile(dir, name, content, 0555)
 }
 
+// transientFile returns a new file, named name, that is gone once no
+// descriptor of it is open: one among the daemon's temporary files, unlinked.
+func transientFile(name string) (*os.File, error) {
+	f, err := os.CreateTemp("", name+"-*")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // cloexecStreamSocketpair creates a close-on-exec AF_UNIX stream pair. Darwin
 // has no SOCK_CLOEXEC; ForkLock keeps a concurrent exec from inheriting the
 // descriptors before they are marked, as os.Pipe does here.

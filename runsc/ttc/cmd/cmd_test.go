@@ -4952,7 +4952,7 @@ func TestRemoveConsumedRehydrationPageSource(t *testing.T) {
 		transient bool
 	}{
 		{name: "durable dehydration image", branch: "main"},
-		{name: "transient peer bootstrap", branch: "fresh", transient: true},
+		{name: "named capture directory", branch: "fresh", transient: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			dataRoot := t.TempDir()
@@ -4961,7 +4961,7 @@ func TestRemoveConsumedRehydrationPageSource(t *testing.T) {
 			encodedBranch := hex.EncodeToString([]byte(test.branch))
 			sourceDir := filepath.Join(memoryRoot, "dehydrated", encodedBranch)
 			if test.transient {
-				sourceDir = filepath.Join(memoryRoot, ".fresh-start-test")
+				sourceDir = filepath.Join(memoryRoot, ".capture-test")
 			}
 			if err := os.MkdirAll(sourceDir, 0700); err != nil {
 				t.Fatal(err)

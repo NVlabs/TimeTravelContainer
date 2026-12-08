@@ -647,6 +647,16 @@ func memoryExecutable(name string, content []byte) (string, error) {
 	return path, nil
 }
 
+// transientFile returns a new file, named name, that is in memory only, for as
+// long as a descriptor of it is open: syncing it costs nothing.
+func transientFile(name string) (*os.File, error) {
+	fd, err := unix.MemfdCreate(name, unix.MFD_CLOEXEC)
+	if err != nil {
+		return nil, fmt.Errorf("creating a memory file for %s: %w", name, err)
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
 // cloexecStreamSocketpair creates a close-on-exec AF_UNIX stream pair.
 func cloexecStreamSocketpair() ([2]int, error) {
 	return unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)

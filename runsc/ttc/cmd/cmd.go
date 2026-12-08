@@ -9131,15 +9131,6 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 			filesystemBranch = ttcvolume.ScopedBranchID(info.ID, target.branch)
 		}
 	}
-	memoryRoot := filepath.Join(b.activeDataRoot(), "containers", info.ID, "memory")
-	if err := os.MkdirAll(memoryRoot, 0700); err != nil {
-		return fmt.Errorf("creating branch bootstrap memory root: %w", err)
-	}
-	stagingDir, err := os.MkdirTemp(memoryRoot, ".fresh-start-")
-	if err != nil {
-		return fmt.Errorf("creating branch bootstrap directory: %w", err)
-	}
-	defer os.RemoveAll(stagingDir)
 	bundleDir, cleanupBundle, err := b.containerStore().PrepareTransientBranchStartBundle(info.ID, target.branch, filesystemBranch)
 	if err != nil {
 		return err
@@ -9189,7 +9180,7 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 	// The bootstrap is deleted once its Sentry has sent the memory it
 	// captured, while the capture makes the memory durable: deleting it
 	// after the capture took each start 10 ms more.
-	capture, metadata, err := b.captureTransientBranch(runtimeID, target.branch, stagingDir, func() {
+	capture, metadata, err := b.captureTransientBranch(runtimeID, target.branch, func() {
 		deleted = make(chan error, 1)
 		go func() {
 			_, err := b.command("delete", "--force", runtimeID)
@@ -9264,7 +9255,7 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 	if err != nil {
 		return err
 	}
-	if err := b.rehydrateColdPeer(target, info, branch, capture, stagingDir, metadata, nil, restoreIDs); err != nil {
+	if err := b.rehydrateColdPeer(target, info, branch, capture, "", metadata, nil, restoreIDs); err != nil {
 		return fmt.Errorf("installing fresh branch %s beside active peers: %w", target, err)
 	}
 	graphRecorded = true
@@ -9300,21 +9291,24 @@ func (b *runtimeBackend) waitForPausedBootstrap(runtimeID, branchID string, time
 	}
 }
 
-// captureTransientBranch exports one already-paused bootstrap branch into
-// short-lived files suitable for peer import. The caller owns the returned
-// open files and directory. exported is called once the bootstrap's Sentry
-// has sent all the memory it captured, which the capture then imports: the
-// bootstrap has no more to do.
-func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID, stagingDir string, exported func()) (_ boot.BranchDehydrateInfo, _ *os.File, retErr error) {
-	metadataPath := filepath.Join(stagingDir, "metadata.state")
-	metadata, err := os.OpenFile(metadataPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+// captureTransientBranch exports one already-paused bootstrap branch for
+// peer import, with its metadata in a file in memory, which the caller owns.
+// exported is called once the bootstrap's Sentry has sent all the memory it
+// captured, which the capture then imports: the bootstrap has no more to do.
+func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID string, exported func()) (_ boot.BranchDehydrateInfo, _ *os.File, retErr error) {
+	// The metadata is read only by the family's Sentry, which restores the
+	// branch from it: on disk, the bootstrap's Sentry synced it, 5 ms of
+	// each start.
+	metadata, err := transientFile("ttc-bootstrap-metadata")
 	if err != nil {
 		return boot.BranchDehydrateInfo{}, nil, err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = metadata.Close()
+		}
+	}()
 	output, err := b.commandWithFiles([]*os.File{metadata}, "timetravel", "--dehydration-fd=3", runtimeID, "dehydrate", branchID)
-	if closeErr := metadata.Close(); err == nil && closeErr != nil {
-		err = closeErr
-	}
 	if err != nil {
 		return boot.BranchDehydrateInfo{}, nil, err
 	}
@@ -9381,10 +9375,6 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID, stagingDir 
 		return boot.BranchDehydrateInfo{}, nil, fmt.Errorf("sealing bootstrap snapshot origin %d: %w", origin, err)
 	}
 	capture.SnapshotID = uint64(origin)
-	metadata, err = os.Open(metadataPath)
-	if err != nil {
-		return boot.BranchDehydrateInfo{}, nil, err
-	}
 	return capture, metadata, nil
 }
 func (b *runtimeBackend) finishPreservedPeerStart(info ttcbundle.ContainerInfo, target selector, detach, interactive bool) (int, error) {
@@ -19593,6 +19583,10 @@ func (b *runtimeBackend) openGraphMemoryRestore(capture boot.BranchDehydrateInfo
 	return restore, nil
 }
 
+// rehydrateColdPeer restores capture, whose metadata is metadata, as the
+// branch target beside its live peers, and removes sourceDir, the directory
+// of the capture, once the branch runs. A capture with no directory, a fresh
+// start's, has sourceDir "".
 func (b *runtimeBackend) rehydrateColdPeer(target selector, info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, capture boot.BranchDehydrateInfo, sourceDir string, metadata *os.File, relays *coldFilesystemRelays, restoreIDs map[string]string) error {
 	var err error
 	targets := make([]*os.File, 0, len(capture.Memories))
@@ -19696,7 +19690,9 @@ func (b *runtimeBackend) rehydrateColdPeer(target selector, info ttcbundle.Conta
 	// Persistent state now names the live peer. Keep its on-demand snapshot
 	// readers reachable and do not roll the peer back for artifact bookkeeping.
 	b.releaseConsumedStandaloneMemoryBacking(target, branch)
-	b.retainRehydrationPageSource(info.ID, branch, sourceDir)
+	if sourceDir != "" {
+		b.retainRehydrationPageSource(info.ID, branch, sourceDir)
+	}
 	// The console follows the incarnation activated now. In info, read
 	// before, a branch that a start runs again beside its peers is exited,
 	// as its last incarnation left it: its drain installed that exit's
