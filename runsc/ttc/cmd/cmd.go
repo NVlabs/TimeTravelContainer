@@ -9212,11 +9212,7 @@ func (b *runtimeBackend) startFreshBranchBesidePeers(info ttcbundle.ContainerInf
 	// An exited incarnation may still have a branch record in the live Sentry.
 	// Remove only that dead Kernel; its persistent filesystem branch is owned by
 	// ttcd and remains available to the imported replacement.
-	if output, err := b.command("timetravel", info.ID, "branches"); err == nil {
-		var runtimeBranches []runscBranchInfo
-		if err := json.Unmarshal(output, &runtimeBranches); err != nil {
-			return fmt.Errorf("decoding active branches before starting %s: %w", target, err)
-		}
+	if runtimeBranches, err := b.runtimeBranches(info.ID); err == nil {
 		for _, runtimeBranch := range runtimeBranches {
 			if runtimeBranch.ID == target.branch {
 				if _, err := b.command("timetravel", info.ID, "destroy", target.branch); err != nil {
@@ -15412,11 +15408,7 @@ func (b *runtimeBackend) setQuarantine(target selector, enabled bool) error {
 		// that owns live siblings. Keep that cache coherent when it exists; an
 		// entirely cold family has no control server and needs only the durable
 		// update below.
-		if output, listErr := b.command("timetravel", info.ID, "branches"); listErr == nil {
-			var runtimeBranches []runscBranchInfo
-			if err := json.Unmarshal(output, &runtimeBranches); err != nil {
-				return fmt.Errorf("decoding runtime branches before changing quarantine: %w", err)
-			}
+		if runtimeBranches, listErr := b.runtimeBranches(info.ID); listErr == nil {
 			for _, runtimeBranch := range runtimeBranches {
 				if runtimeBranch.ID == target.branch {
 					runtimeMutable = true
@@ -15582,12 +15574,8 @@ func (b *runtimeBackend) renameBranch(target selector, name string) error {
 	// peer retained inside a Sentry that still runs other branches. Only the
 	// latter has an in-memory branch map to rename.
 	if state == "dehydrated" {
-		output, branchesErr := b.command("timetravel", target.container, "branches")
+		runtimeBranches, branchesErr := b.runtimeBranches(target.container)
 		if branchesErr == nil {
-			var runtimeBranches []runscBranchInfo
-			if err := json.Unmarshal(output, &runtimeBranches); err != nil {
-				return fmt.Errorf("decoding runtime branches before rename: %w", err)
-			}
 			for _, branch := range runtimeBranches {
 				if branch.ID == target.branch {
 					live = true
@@ -18687,11 +18675,7 @@ func (b *runtimeBackend) republishAbandonedDehydration(target selector, snapshot
 	if branch.State != "dehydrating" || branch.PublicationID != "" || branch.SnapshotID != snapshot {
 		return nil
 	}
-	if output, err := b.command("timetravel", info.ID, "branches"); err == nil {
-		var runtimeBranches []runscBranchInfo
-		if err := json.Unmarshal(output, &runtimeBranches); err != nil {
-			return fmt.Errorf("decoding runtime branches: %w", err)
-		}
+	if runtimeBranches, err := b.runtimeBranches(info.ID); err == nil {
 		for _, runtimeBranch := range runtimeBranches {
 			if runtimeBranch.ID == target.branch && (runtimeBranch.State == "running" || runtimeBranch.State == "paused") {
 				return nil
@@ -18800,7 +18784,7 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 			}
 			return rehydrateCold(false)
 		}
-		output, branchesErr := b.command("timetravel", info.ID, "branches")
+		runtimeBranches, branchesErr := b.runtimeBranches(info.ID)
 		if branchesErr != nil {
 			if ttcbundle.ResidentDehydration(*persistentBranch) {
 				return b.lostResidentDehydration(target, info)
@@ -18819,13 +18803,9 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 			if !live {
 				return rehydrateCold(false)
 			}
-			if output, branchesErr = b.command("timetravel", info.ID, "branches"); branchesErr != nil {
+			if runtimeBranches, branchesErr = b.runtimeBranches(info.ID); branchesErr != nil {
 				return branchesErr
 			}
-		}
-		var runtimeBranches []runscBranchInfo
-		if err := json.Unmarshal(output, &runtimeBranches); err != nil {
-			return fmt.Errorf("decoding runtime branches: %w", err)
 		}
 		present, activePeer := false, false
 		for _, runtimeBranch := range runtimeBranches {

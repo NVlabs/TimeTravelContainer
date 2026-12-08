@@ -4165,7 +4165,13 @@ func (b *runtimeBackend) runtimeBranchLifecycle(containerID, branchID string) (s
 	return "", fmt.Errorf("branch %q disappeared from runtime state", branchID)
 }
 
+// runtimeBranches returns the branches the runtime of the family whose sandbox's
+// own container is containerID runs, as `runsc timetravel ID branches` lists
+// them.
 func (b *runtimeBackend) runtimeBranches(containerID string) ([]runscBranchInfo, error) {
+	if embeddedRuntime(b.runsc) {
+		return embeddedRuntimeBranches(b.root, containerID)
+	}
 	output, err := b.command("timetravel", containerID, "branches")
 	if err != nil {
 		return nil, err

@@ -106,6 +106,25 @@ func embeddedRuntimeFamilies(root string, ids []string) ([]Family, error) {
 	return listed, nil
 }
 
+// embeddedRuntimeBranches is runtimeBranches with the runtime embedded: of a
+// family of 300 branches, encoding and decoding the listing took 3 ms of what
+// each command that lists them spends.
+func embeddedRuntimeBranches(root, id string) ([]runscBranchInfo, error) {
+	c, err := loadEmbeddedContainer(root, id, container.LoadOpts{SkipCheck: true})
+	if err != nil {
+		return nil, fmt.Errorf("loading container: %v", err)
+	}
+	listed, err := c.Sandbox.ListBranches()
+	if err != nil {
+		return nil, fmt.Errorf("timetravel branches failed: %v", err)
+	}
+	branches := make([]runscBranchInfo, len(listed))
+	for i, branch := range listed {
+		branches[i] = runscBranchInfoOf(branch)
+	}
+	return branches, nil
+}
+
 // runscBranchInfoOf returns branch as runsc's branch listing does, without
 // encoding and decoding it: of a family of 300 branches, which most commands
 // on the family list, a listing spent 3 ms on that.

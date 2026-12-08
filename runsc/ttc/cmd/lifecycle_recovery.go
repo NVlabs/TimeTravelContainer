@@ -4,7 +4,6 @@
 package cmd
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -143,13 +142,9 @@ func (b *runtimeBackend) reconcileInterruptedStandaloneLifecycles() (bool, error
 }
 
 func (b *runtimeBackend) runtimeBranchState(target selector) (string, error) {
-	output, err := b.command("timetravel", target.container, "branches")
+	branches, err := b.runtimeBranches(target.container)
 	if err != nil {
 		return "", err
-	}
-	var branches []runscBranchInfo
-	if err := json.Unmarshal(output, &branches); err != nil {
-		return "", fmt.Errorf("decoding runtime branches: %w", err)
 	}
 	for _, branch := range branches {
 		if branch.ID == target.branch {
