@@ -12,12 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kvm
 
 import (
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -141,6 +147,38 @@ func (as *addressSpace) mapLocked(addr hostarch.Addr, m hostMapEntry, at hostarc
 	return inv
 }
 
+// hostPopulates is true if the host has madvise(MADV_POPULATE_READ), as Linux
+// has from 5.14: the advice, for no range, succeeds on a host that has it.
+var hostPopulates = func() bool {
+	_, _, errno := unix.Syscall(unix.SYS_MADVISE, 0, 0, unix.MADV_POPULATE_READ)
+	return errno == 0
+}()
+
+// commitInternal commits the pages of bs, the Sentry's mappings of memory of
+// type mt, as reading each would, if the host can and mt is ordinary memory,
+// which a read changes nothing of.
+//
+// The guest commits the pages of its mappings as it first touches them,
+// through faults on its second-stage page tables that its host handles
+// without the Sentry, which then cost what committing them does. A loop that
+// read each page used to commit them here, but the compiler dropped its
+// reads, whose values nothing used, and a mmap(MAP_POPULATE) committed
+// nothing.
+func commitInternal(bs safemem.BlockSeq, mt hostarch.MemoryType) {
+	if !hostPopulates || mt != hostarch.MemoryTypeWriteBack {
+		return
+	}
+	for ; !bs.IsEmpty(); bs = bs.Tail() {
+		b := bs.Head()
+		// Committing is advisory; see platform.AddressSpace.MapFile. A read
+		// past the end of a file mapped would fail.
+		if _, _, errno := unix.Syscall(unix.SYS_MADVISE, b.Addr(), uintptr(b.Len()), unix.MADV_POPULATE_READ); errno != 0 {
+			log.Debugf("madvise(%#x, %d, MADV_POPULATE_READ) failed: %v", b.Addr(), b.Len(), errno)
+			return
+		}
+	}
+}
+
 // MapFile implements platform.AddressSpace.MapFile.
 func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	as.mu.Lock()
@@ -150,8 +188,8 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	// valid as long as a reference is held on the mapped pages (which is in
 	// turn required by AddressSpace.MapFile precondition).
 	//
-	// If precommit is true, we will touch mappings to commit them, so ensure
-	// that mappings are readable from sentry context.
+	// If precommit is true, we will populate mappings to commit them, so
+	// ensure that mappings are readable from sentry context.
 	//
 	// We don't execute from application file-mapped memory, and guest page
 	// tables don't care if we have execute permission (but they do need pages
@@ -164,6 +202,10 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		return err
 	}
 	mt := f.MemoryType()
+	if precommit {
+		// Before taking a vCPU, which a long population would hold.
+		commitInternal(bs, mt)
+	}
 
 	// See block in mapLocked.
 	as.pageTables.Allocator.(*allocator).cpu = as.machine.Get()
@@ -177,13 +219,7 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		bs = bs.Tail()
 		// Since fr was page-aligned, b should also be page-aligned. We do the
 		// lookup in our host page tables for this translation.
-		if precommit {
-			s := b.ToSlice()
-			for i := 0; i < len(s); i += hostarch.PageSize {
-				_ = s[i] // Touch to commit.
-			}
-		}
-
+		//
 		// See bluepill_allocator.go.
 		bluepill(as.pageTables.Allocator.(*allocator).cpu)
 

@@ -109,6 +109,7 @@ go_library(
         "//pkg/pinring",
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
+        "//pkg/safemem",
         "//pkg/seccomp",
         "//pkg/seccomp/precompiledseccomp",
         "//pkg/sentry/arch",
@@ -183,6 +184,21 @@ go_test(
     nogo = False,
     pure = True,
     tags = ["nogotsan"],
+)
+
+# Committing a precommitted mapping needs no KVM either.
+go_test(
+    name = "commit_test",
+    srcs = ["commit_test.go"],
+    embed = [":kvm"],
+    nogo = False,
+    pure = True,
+    tags = ["nogotsan"],
+    deps = [
+        "//pkg/hostarch",
+        "//pkg/safemem",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
 
 go_test(
