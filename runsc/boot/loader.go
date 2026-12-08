@@ -25,6 +25,7 @@ import (
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	gtime "time"
@@ -314,6 +315,9 @@ type Loader struct {
 
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
+
+	// heapReleasesStarted starts Loader.releaseHeapWhenIdle once.
+	heapReleasesStarted sync.Once
 
 	// saveMu serializes save operations. Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
@@ -1862,6 +1866,7 @@ const startupHeapReleaseIdleDelay = 250 * gtime.Millisecond
 // when the application is next idle for startupHeapReleaseIdleDelay. If a
 // release is already pending, it does nothing.
 func (l *Loader) releaseStartupHeapWhenIdle() {
+	l.heapReleasesStarted.Do(func() { go l.releaseHeapWhenIdle() })
 	if !l.startupHeapReleasePending.CompareAndSwap(false, true) {
 		return
 	}
@@ -1871,6 +1876,68 @@ func (l *Loader) releaseStartupHeapWhenIdle() {
 		l.startupHeapReleasePending.Store(false)
 		l.freeOSMemory()
 	}()
+}
+
+// heapReleaseMinimum is the heap memory that a release must return to the
+// host to be worth its collection.
+const heapReleaseMinimum = 64 << 20
+
+var (
+	// heapReleaseCheckInterval is how often the Sentry estimates the heap
+	// memory that it could return to the host. A variable for tests.
+	heapReleaseCheckInterval = 10 * gtime.Second
+	// heapReleaseMinimumInterval separates two releases at least. A
+	// variable for tests.
+	heapReleaseMinimumInterval = gtime.Minute
+)
+
+// releasableHeapBytes estimates the Sentry heap memory that a collection and
+// a release would return to the host: the free memory that the Go runtime
+// keeps, and the objects that its last collection did not find live.
+func releasableHeapBytes() uint64 {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/heap/free:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/heap/live:bytes"},
+	}
+	metrics.Read(samples)
+	for _, sample := range samples {
+		if sample.Value.Kind() != metrics.KindUint64 {
+			return 0
+		}
+	}
+	free, objects, live := samples[0].Value.Uint64(), samples[1].Value.Uint64(), samples[2].Value.Uint64()
+	if objects > live {
+		free += objects - live
+	}
+	return free
+}
+
+// releaseHeapWhenIdle returns the free Sentry heap memory to the host when the
+// application is next idle, each time that a release would return at least
+// heapReleaseMinimum, at most once in heapReleaseMinimumInterval. It runs as
+// long as the Sentry does. The Go runtime returns free memory by itself only
+// above the goal of its next collection, twice the live heap: once a container
+// had made 100,000 files, its Sentry kept 500 MB, 150 MB of them free or dead,
+// and in 330 s idle returned 80 MB.
+func (l *Loader) releaseHeapWhenIdle() {
+	ticker := gtime.NewTicker(heapReleaseCheckInterval)
+	defer ticker.Stop()
+	var last gtime.Time
+	for range ticker.C {
+		if gtime.Since(last) < heapReleaseMinimumInterval || releasableHeapBytes() < heapReleaseMinimum {
+			continue
+		}
+		l.mu.Lock()
+		k := l.k
+		l.mu.Unlock()
+		if k == nil {
+			continue
+		}
+		k.WaitForIdle(startupHeapReleaseIdleDelay)
+		l.freeOSMemory()
+		last = gtime.Now()
+	}
 }
 
 // +checklocksexclude:l.mu

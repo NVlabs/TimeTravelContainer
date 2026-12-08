@@ -3006,6 +3006,60 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	expectOneStartupHeapRelease(t, released)
 }
 
+// TestHeapReleaseWhenIdle checks that, after the startup release, the Sentry
+// returns its heap memory to the host again once enough of it is free.
+func TestHeapReleaseWhenIdle(t *testing.T) {
+	defer func(check, minimum time.Duration) {
+		heapReleaseCheckInterval, heapReleaseMinimumInterval = check, minimum
+	}(heapReleaseCheckInterval, heapReleaseMinimumInterval)
+	heapReleaseCheckInterval, heapReleaseMinimumInterval = 10*time.Millisecond, 0
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	released := watchStartupHeapReleases(l)
+
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatalf("error running container: %v", err)
+	}
+	if status := l.WaitExit(); !status.Exited() || status.ExitStatus() != 0 {
+		t.Errorf("application exited with %s, want exit status 0", status)
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("startup heap was not released")
+	}
+	// Free memory that the runtime keeps without returning it: it returns by
+	// itself only what exceeds the goal of its next collection, twice the
+	// live heap.
+	alloc := func(mib int) [][]byte {
+		blocks := make([][]byte, mib)
+		for i := range blocks {
+			blocks[i] = make([]byte, 1<<20)
+			blocks[i][0] = 1
+		}
+		return blocks
+	}
+	live := alloc(160)
+	garbage := alloc(96)
+	garbage = nil
+	runtime.GC()
+	if free := releasableHeapBytes(); free < heapReleaseMinimum {
+		t.Skipf("the runtime returned the memory by itself: %d bytes free", free)
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%d bytes of free heap memory were not released", releasableHeapBytes())
+	}
+	runtime.KeepAlive(live)
+	runtime.KeepAlive(garbage)
+}
+
 // Test that network=host with raw sockets enabled requires CAP_NET_RAW on the
 // host.
 func TestHostnetWithRawSockets(t *testing.T) {
