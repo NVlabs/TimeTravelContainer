@@ -442,8 +442,9 @@ type cloneObject struct {
 	// snapshot is a copy of an object that holds no structs, as it was when
 	// the clone recorded it.
 	snapshot reflect.Value
-	// keys and values are a map's entries, addressable copies.
-	keys, values []reflect.Value
+	// keys and values are slices of a map's keys and values, entry i's
+	// key and value at index i: addressable copies.
+	keys, values reflect.Value
 }
 
 // copyRun is a copy of a recording.
@@ -625,12 +626,20 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 	oes.clone = cl
 	obj := oes.obj
 	if oes.how == encodeMapAsValue {
+		// Copies of all of the entries in two slices, not each in its own
+		// allocation: a map, as of a large FD table, can hold many.
+		typ := obj.Type()
+		n := obj.Len()
+		cl.keys = reflect.MakeSlice(reflect.SliceOf(typ.Key()), n, n)
+		cl.values = reflect.MakeSlice(reflect.SliceOf(typ.Elem()), n, n)
 		iter := obj.MapRange()
-		for iter.Next() {
-			k := addressable(iter.Key())
-			v := addressable(iter.Value())
-			cl.keys = append(cl.keys, k)
-			cl.values = append(cl.values, v)
+		for i := 0; iter.Next(); i++ {
+			if i == n {
+				Failf("map %v changed as it was recorded", typ)
+			}
+			k, v := cl.keys.Index(i), cl.values.Index(i)
+			k.SetIterKey(iter)
+			v.SetIterValue(iter)
 			cs.visit(k)
 			cs.visit(v)
 		}
@@ -880,7 +889,7 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			co.clone = dst
 			co.base = unsafe.Pointer(dst.UnsafeAddr())
 		case oes.how == encodeMapAsValue:
-			co.clone = reflect.MakeMapWithSize(oes.obj.Type(), len(rec.keys))
+			co.clone = reflect.MakeMapWithSize(oes.obj.Type(), rec.keys.Len())
 		case r.adopt && rec.snapshot.IsValid() && !cs.typeInfo(oes.obj.Type()).refs:
 			// The snapshot, which refers to nothing, is the copy.
 			co.clone = rec.snapshot
@@ -894,12 +903,16 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 		rec, co := oes.clone, r.object(oes)
 		switch {
 		case oes.how == encodeMapAsValue:
+			// The map holds copies of what it is given: the entries' copies
+			// are made in two slices, as they were recorded.
 			typ := oes.obj.Type()
-			for i := range rec.keys {
-				k := reflect.New(typ.Key()).Elem()
-				v := reflect.New(typ.Elem()).Elem()
-				r.copyValue(oes, k, rec.keys[i], nil, true, nil)
-				r.copyValue(oes, v, rec.values[i], nil, true, nil)
+			n := rec.keys.Len()
+			keys := reflect.MakeSlice(reflect.SliceOf(typ.Key()), n, n)
+			values := reflect.MakeSlice(reflect.SliceOf(typ.Elem()), n, n)
+			for i := 0; i < n; i++ {
+				k, v := keys.Index(i), values.Index(i)
+				r.copyValue(oes, k, rec.keys.Index(i), nil, true, nil)
+				r.copyValue(oes, v, rec.values.Index(i), nil, true, nil)
 				co.clone.SetMapIndex(k, v)
 			}
 		case rec.snapshot.IsValid():

@@ -80,6 +80,36 @@ type cloneRich struct {
 	iface   any
 }
 
+// cloneDescriptor is an entry of a cloneFDTable, as a kernel's FD table's
+// descriptors are.
+//
+// +stateify savable
+type cloneDescriptor struct {
+	file  *cloneRich
+	flags uint32
+}
+
+// cloneFDTable holds a map of many entries, as a kernel's FD table saves its
+// descriptors.
+//
+// +stateify savable
+type cloneFDTable struct {
+	files       []*cloneRich
+	descriptors map[int32]cloneDescriptor
+}
+
+// newCloneFDTable returns a table of fds descriptors of files files.
+func newCloneFDTable(files, fds int) *cloneFDTable {
+	t := &cloneFDTable{descriptors: make(map[int32]cloneDescriptor, fds)}
+	for i := 0; i < files; i++ {
+		t.files = append(t.files, &cloneRich{a: int64(i), name: "file"})
+	}
+	for fd := 0; fd < fds; fd++ {
+		t.descriptors[int32(fd)] = cloneDescriptor{file: t.files[fd%files], flags: uint32(fd % 3)}
+	}
+	return t
+}
+
 // cloneRegistry is what cloneRegistrants register with as they are saved, as
 // the endpoints of a network stack do.
 //

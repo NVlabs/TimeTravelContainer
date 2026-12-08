@@ -299,6 +299,61 @@ func BenchmarkRich(b *testing.B) {
 	})
 }
 
+// A clone of a map of structs that refer to objects holds the entries, which
+// refer to the copies of the objects.
+func TestCloneMapOfStructs(t *testing.T) {
+	const files, fds = 7, 1000
+	src := newCloneFDTable(files, fds)
+	var c cloneFDTable
+	if _, err := state.Clone(context.Background(), context.Background(), src, &c, state.SaveOptions{}); err != nil {
+		t.Fatalf("Clone: %v", err)
+	}
+	if len(c.files) != files || len(c.descriptors) != fds {
+		t.Fatalf("clone has %d files, %d descriptors; want %d, %d", len(c.files), len(c.descriptors), files, fds)
+	}
+	for fd := int32(0); fd < fds; fd++ {
+		d, ok := c.descriptors[fd]
+		if !ok {
+			t.Fatalf("clone has no descriptor %d", fd)
+		}
+		if want := c.files[int(fd)%files]; d.file != want {
+			t.Fatalf("descriptor %d refers to %p, want the copy %p", fd, d.file, want)
+		}
+		if d.file == src.files[int(fd)%files] {
+			t.Fatalf("descriptor %d refers to the source's file", fd)
+		}
+		if want := uint32(fd % 3); d.flags != want {
+			t.Fatalf("descriptor %d has flags %d, want %d", fd, d.flags, want)
+		}
+	}
+}
+
+// BenchmarkCloneMap clones a map of many entries, as a fork of a branch of a
+// process of many files clones its FD table.
+func BenchmarkCloneMap(b *testing.B) {
+	src := newCloneFDTable(1000, 150000)
+	b.ReportAllocs()
+	for b.Loop() {
+		var c cloneFDTable
+		if _, err := state.Clone(context.Background(), context.Background(), src, &c, state.SaveOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkCloneLarge clones a ring of cloneRich too large for the CPU's
+// caches, as a fork of a branch of many objects clones its kernel.
+func BenchmarkCloneLarge(b *testing.B) {
+	v := buildRich(200000)
+	b.ReportAllocs()
+	for b.Loop() {
+		dst := reflect.New(reflect.TypeOf(v).Elem())
+		if _, err := state.Clone(context.Background(), context.Background(), v, dst.Interface(), state.SaveOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // TestCloneTakesValuesWhenSaved checks that a clone takes what a struct's
 // StateSave method saved as it was then, as the encoder does, though what
 // another object's StateSave method does later changes it.
