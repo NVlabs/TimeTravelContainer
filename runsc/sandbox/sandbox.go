@@ -3035,6 +3035,17 @@ func (s *Sandbox) ListBranches() ([]boot.BranchInfo, error) {
 	return branches, nil
 }
 
+// ListBranchesWithoutMetrics is ListBranches without what forks of the
+// branches measured, which most of a listing is, unless the Sentry is of a
+// build that gives it still.
+func (s *Sandbox) ListBranchesWithoutMetrics() ([]boot.BranchInfo, error) {
+	var branches []boot.BranchInfo
+	if err := s.call(boot.ContMgrListBranches, &boot.ListBranchesArgs{WithoutMetrics: true}, &branches); err != nil {
+		return nil, fmt.Errorf("listing live branches: %w", err)
+	}
+	return branches, nil
+}
+
 // PauseBranch pauses one in-memory branch.
 func (s *Sandbox) PauseBranch(id string) error {
 	if err := s.call(boot.ContMgrPauseBranch, &boot.BranchArgs{ID: id}, nil); err != nil {

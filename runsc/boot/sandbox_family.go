@@ -93,8 +93,16 @@ type BranchInfo struct {
 	InitState        string
 	SharesMemory     bool
 	Quarantined      bool
-	// ForkMetrics is populated for branches created by Fork.
-	ForkMetrics SandboxForkMetrics
+	// ForkMetrics is populated for branches created by Fork. Zero, as a
+	// listing without metrics leaves it, it is left out of the encoding.
+	ForkMetrics SandboxForkMetrics `json:",omitzero"`
+}
+
+// ListBranchesArgs says what a listing of branches gives of each. A Sentry of
+// a build before it gives everything.
+type ListBranchesArgs struct {
+	// WithoutMetrics leaves out each branch's ForkMetrics.
+	WithoutMetrics bool
 }
 
 // SandboxForkMetrics breaks total API latency into family and Kernel work.

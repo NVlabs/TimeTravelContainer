@@ -60,8 +60,9 @@ const runtimeListConcurrency = 8
 // it reads each sandbox's state once, by its exact ID, and asks the sandboxes
 // for their branches at once. Through runsc's commands a listing read each
 // state twice, the second time searching the runtime root for it, and asked
-// one sandbox after another: `ps -a` took 37 ms with 40 families.
-func embeddedRuntimeFamilies(root string, ids []string) ([]Family, error) {
+// one sandbox after another: `ps -a` took 37 ms with 40 families. With
+// withoutMetrics, it leaves out what forks of the branches measured.
+func embeddedRuntimeFamilies(root string, ids []string, withoutMetrics bool) ([]Family, error) {
 	var sandboxes []container.FullID
 	if len(ids) == 0 {
 		var err error
@@ -85,7 +86,11 @@ func embeddedRuntimeFamilies(root string, ids []string) ([]Family, error) {
 		if state.ID == "" {
 			return
 		}
-		listed, err := c.Sandbox.ListBranches()
+		listBranches := c.Sandbox.ListBranches
+		if withoutMetrics {
+			listBranches = c.Sandbox.ListBranchesWithoutMetrics
+		}
+		listed, err := listBranches()
 		var branches []runscBranchInfo
 		if err != nil {
 			err = fmt.Errorf("timetravel branches failed: %v", err)

@@ -5,6 +5,7 @@ package boot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -249,6 +250,36 @@ var _ sentryplatform.MemoryCompactor = (*testMemoryCompactingPlatform)(nil)
 func (p *testMemoryCompactingPlatform) CompactMemory(gcontext.Context) (sentryplatform.MemoryCompaction, error) {
 	p.compactCalls++
 	return sentryplatform.MemoryCompaction{}, nil
+}
+
+func TestListBranchesWithoutMetrics(t *testing.T) {
+	family := NewSandboxFamily(&kernel.Kernel{}, SandboxFamilyOptions{LiveForkEligible: true})
+	family.branches[DefaultBranchID].metrics = SandboxForkMetrics{Total: 5 * time.Millisecond}
+	cm := &containerManager{l: &Loader{family: family}}
+	for _, test := range []struct {
+		args *ListBranchesArgs
+		want time.Duration
+	}{
+		// As a ttcd of a build before ListBranchesArgs asks.
+		{args: nil, want: 5 * time.Millisecond},
+		{args: &ListBranchesArgs{}, want: 5 * time.Millisecond},
+		{args: &ListBranchesArgs{WithoutMetrics: true}},
+	} {
+		var listed []BranchInfo
+		if err := cm.ListBranches(test.args, &listed); err != nil {
+			t.Fatalf("ListBranches(%+v): %v", test.args, err)
+		}
+		if len(listed) != 1 || listed[0].ID != DefaultBranchID || listed[0].ForkMetrics.Total != test.want {
+			t.Fatalf("ListBranches(%+v) = %+v, want %s's with total %s", test.args, listed, DefaultBranchID, test.want)
+		}
+		encoded, err := json.Marshal(listed[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(encoded), `"ForkMetrics"`); got != (test.want != 0) {
+			t.Errorf("ListBranches(%+v) encodes as %s", test.args, encoded)
+		}
+	}
 }
 
 func TestSandboxFamilyWaivedLiveForkIsSystematicallyRejected(t *testing.T) {

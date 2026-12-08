@@ -14263,7 +14263,7 @@ func (b *runtimeBackend) listRuntimeFamilies() ([]Family, error) {
 // about itself.
 func (b *runtimeBackend) listRuntimeFamiliesOf(ids ...string) ([]Family, error) {
 	if embeddedRuntime(b.runsc) {
-		return embeddedRuntimeFamilies(b.root, ids)
+		return embeddedRuntimeFamilies(b.root, ids, false)
 	}
 	var states []runtimeSandboxState
 	var err error
@@ -14284,6 +14284,19 @@ func (b *runtimeBackend) listRuntimeFamiliesOf(ids ...string) ([]Family, error) 
 		families = append(families, runtimeFamily(state, output, err))
 	}
 	return families, nil
+}
+
+// listRuntimeFamilyStatesOf is listRuntimeFamiliesOf of the runtime with this
+// ID, for what needs only which branches it runs, and their states: with the
+// runtime embedded, it leaves out what forks of the branches measured, most
+// of a listing. A removal of a branch lists its runtime's twice: with the
+// metrics, a removal of 90 of a family's 91 branches in one command took
+// 494 ms on KVM, which it takes 452.
+func (b *runtimeBackend) listRuntimeFamilyStatesOf(id string) ([]Family, error) {
+	if embeddedRuntime(b.runsc) {
+		return embeddedRuntimeFamilies(b.root, []string{id}, true)
+	}
+	return b.listRuntimeFamiliesOf(id)
 }
 
 // branchesUnknown reports whether f is the family of a live runtime that
@@ -17044,7 +17057,7 @@ func (b *runtimeBackend) deleteRuntimeIfProcessFree(info ttcbundle.ContainerInfo
 		return nil
 	}
 	return b.releaseRuntime(info.ID, func() error {
-		families, err := b.listRuntimeFamiliesOf(info.ID)
+		families, err := b.listRuntimeFamilyStatesOf(info.ID)
 		if err != nil {
 			return fmt.Errorf("checking process-free runtime %q: %w", info.Name, err)
 		}
@@ -17764,7 +17777,7 @@ func (b *runtimeBackend) dehydrate(target selector) error {
 // other than branchID, or may have: a live Sentry that cannot list its branches
 // may have any.
 func (b *runtimeBackend) runtimeHasOtherBranches(id, branchID string) bool {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return true
 	}
@@ -17787,7 +17800,7 @@ func (b *runtimeBackend) runtimeHasOtherBranches(id, branchID string) bool {
 // branch, and a dehydration of the Sentry's last live branch that took the
 // record's word deleted the Sentry under the import.
 func (b *runtimeBackend) runtimeRunsNoBranch(id string) bool {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return false
 	}
@@ -17817,7 +17830,7 @@ func (b *runtimeBackend) releaseRuntime(id string, release func() error, own ...
 // runtimeRunsLiveBranch reports whether the runtime with this ID lists a
 // branch that may run, its Sentry able to say.
 func (b *runtimeBackend) runtimeRunsLiveBranch(id string) bool {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return false
 	}
@@ -17964,7 +17977,7 @@ const (
 // runtimeDispositionForImport says what the runtime with this ID is to an
 // import, under the lifecycle lock.
 func (b *runtimeBackend) runtimeDispositionForImport(id string) (runtimeDisposition, error) {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return runtimeGone, err
 	}
@@ -18031,7 +18044,7 @@ func (b *runtimeBackend) deleteFinalRuntimeBranch(target selector) (bool, error)
 	own := b.making.of(target.container)
 final:
 	for {
-		families, listErr := b.listRuntimeFamiliesOf(target.container)
+		families, listErr := b.listRuntimeFamilyStatesOf(target.container)
 		if listErr != nil {
 			return false, nil
 		}
@@ -18114,7 +18127,7 @@ func (b *runtimeBackend) beginMaking(runtime string, branches ...string) func() 
 }
 
 func (b *runtimeBackend) runtimeListsOnly(id string, seen []Branch) bool {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return false
 	}
@@ -18610,7 +18623,7 @@ func (b *runtimeBackend) drainDistributedTarget(info ttcbundle.ContainerInfo, br
 // runtimeGone reports whether the runtime with this ID is gone, or is a shell
 // whose Sentry has exited.
 func (b *runtimeBackend) runtimeGone(id string) bool {
-	families, err := b.listRuntimeFamiliesOf(id)
+	families, err := b.listRuntimeFamilyStatesOf(id)
 	if err != nil {
 		return false
 	}
@@ -19988,7 +20001,7 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 	// keeps others.
 	var runtimeFamily *Family
 	runtimeBranchState := ""
-	if families, listErr := b.listRuntimeFamiliesOf(target.container); listErr == nil {
+	if families, listErr := b.listRuntimeFamilyStatesOf(target.container); listErr == nil {
 		runtimeFamily = &Family{}
 		for _, family := range families {
 			if family.ID != target.container {
@@ -20073,7 +20086,7 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 			return nil
 		} else {
 			destroyErr := err
-			families, listErr := b.listRuntimeFamiliesOf(target.container)
+			families, listErr := b.listRuntimeFamilyStatesOf(target.container)
 			if listErr != nil {
 				return destroyErr
 			}

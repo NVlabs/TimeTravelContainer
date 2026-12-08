@@ -1272,9 +1272,16 @@ func (cm *containerManager) CompleteDistributedForkSession(args *DistributedFork
 	return cm.l.family.CompleteDistributedForkSession(args.SessionID)
 }
 
-// ListBranches returns the sandbox branch family.
-func (cm *containerManager) ListBranches(_ *struct{}, out *[]BranchInfo) error {
-	*out = cm.l.family.List()
+// ListBranches returns the sandbox branch family: without what forks of the
+// branches measured, which is most of a listing, if args asks.
+func (cm *containerManager) ListBranches(args *ListBranchesArgs, out *[]BranchInfo) error {
+	branches := cm.l.family.List()
+	if args != nil && args.WithoutMetrics {
+		for i := range branches {
+			branches[i].ForkMetrics = SandboxForkMetrics{}
+		}
+	}
+	*out = branches
 	return nil
 }
 
