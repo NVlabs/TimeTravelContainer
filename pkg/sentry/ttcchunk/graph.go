@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"math/bits"
 	"os"
 	"path"
@@ -597,15 +598,27 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 	// The tables are planned while the pages stream, as the source waits to
 	// send them meanwhile: planning those of a 6 GiB branch took 100 ms. The
 	// stream reads the objects and their slots, as planning does, and
-	// changes neither.
-	type plannedTables struct {
-		tables    []ttcsnapshot.NewMemoryTable
-		newChunks [][]ttcsnapshot.ObjectID
-	}
-	planned := make(chan plannedTables, 1)
+	// changes neither. They are planned a part at a time, a few parts ahead
+	// of the transactions that map them: planned whole, their entries took
+	// 104 bytes for each 4 KiB page mapped, 78 MB of the 250 MB an import of
+	// 3 GiB held at once.
+	parts := make(chan plannedTables, plannedTablePartsAhead)
+	stopPlanning := make(chan struct{})
+	defer close(stopPlanning)
 	go func() {
-		tables, newChunks := planCaptureTables(resources, mappings, chunks)
-		planned <- plannedTables{tables: tables, newChunks: newChunks}
+		defer close(parts)
+		planner := newCaptureTablePlanner(resources, mappings, chunks)
+		for {
+			part, ok := planner.next(plannedTablePartEntries)
+			if !ok {
+				return
+			}
+			select {
+			case parts <- part:
+			case <-stopPlanning:
+				return
+			}
+		}
 	}()
 
 	// Collection must not see an installed chunk before a transaction naming
@@ -692,25 +705,60 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 		if err := data.SyncObjectNames(chunks); err != nil {
 			return fmt.Errorf("syncing graph memory chunks: %w", err)
 		}
-		plan := <-planned
-		tables, newChunks := plan.tables, plan.newChunks
-		batch := max(graphTablesPerTransaction, leadingHugeHalfTables(tables))
-		for begin := 0; begin < len(tables); {
-			end := min(begin+batch, len(tables))
+		// tables are the tables planned and not yet mapped, and newChunks
+		// the new chunks each refers to first.
+		var tables []ttcsnapshot.NewMemoryTable
+		var newChunks [][]ttcsnapshot.ObjectID
+		// take plans tables until there are n, unless fewer are left.
+		take := func(n int) {
+			for len(tables) < n {
+				part, ok := <-parts
+				if !ok {
+					return
+				}
+				tables = append(tables, part.tables...)
+				newChunks = append(newChunks, part.newChunks...)
+			}
+		}
+		// leadingHalves is leadingHugeHalfTables of the tables left, which
+		// it plans as far as it has to.
+		leadingHalves := func() int {
+			for {
+				n := leadingHugeHalfTables(tables)
+				if n < len(tables) || n == graphHugeTablesPerTransaction {
+					return n
+				}
+				planned := len(tables)
+				if take(planned + 1); len(tables) == planned {
+					return n
+				}
+			}
+		}
+		batch := max(graphTablesPerTransaction, leadingHalves())
+		for {
+			if take(batch); len(tables) == 0 {
+				break
+			}
+			end := min(batch, len(tables))
 			var chunks []ttcsnapshot.ObjectID
-			for _, table := range newChunks[begin:end] {
+			for _, table := range newChunks[:end] {
 				chunks = append(chunks, table...)
 			}
 			before := graph.JournalBytes()
-			if err := graph.CommitMemoryTablesReusing(origin, tables[begin:end], chunks, reuse); err != nil {
+			if err := graph.CommitMemoryTablesReusing(origin, tables[:end], chunks, reuse); err != nil {
 				return fmt.Errorf("committing graph memory tables: %w", err)
 			}
+			written := graph.JournalBytes() - before
+			// The tables mapped are let go, and so their part's entries once
+			// all its tables are.
+			clear(tables[:end])
+			clear(newChunks[:end])
+			tables, newChunks = tables[end:], newChunks[end:]
 			// Tables the graph shares write little: more go in the next
 			// transaction, as do tables of halves of 2 MiB pages, which
 			// write little either way. A checkpoint meanwhile leaves the
 			// journal shorter.
-			batch = max(nextGraphTableBatch(graph.JournalBytes()-before, int64(end-begin), int64(len(tables)-end)), leadingHugeHalfTables(tables[end:]))
-			begin = end
+			batch = max(nextGraphTableBatch(written, int64(end), math.MaxInt64), leadingHalves())
 			if err := checkpointGraphImportIfNeeded(graph, graphImportCheckpointBytes); err != nil {
 				return err
 			}
@@ -946,56 +994,128 @@ func planCaptureImport(manifest Manifest, rootPrefix string) ([]*importedObject,
 	return objects, resources, distinct, nil
 }
 
-// planCaptureTables returns the tables that map the capture's pages, once
-// every page's location is known, in root and index order, and for each the
-// chunks, of the new chunks, that no earlier table refers to. mappings are in
-// resource and page index order. A half of a 2 MiB page is a table of its own,
-// given by its first page.
-func planCaptureTables(resources []*importedResource, mappings []importedMapping, chunks []ttcsnapshot.ObjectID) ([]ttcsnapshot.NewMemoryTable, [][]ttcsnapshot.ObjectID) {
+// plannedTablePartEntries bounds the entries of the tables planned at a time
+// for an import, but for a table that has more: 64 tables of base pages, of
+// 256 pages each, take 1.7 MB.
+const plannedTablePartEntries = 64 * ttcsnapshot.PagesPerMemoryTable
+
+// plannedTablePartsAhead is how many parts of an import's tables are planned
+// ahead of the transactions that map them, beside those that a transaction
+// maps, as many as one of graphTablesPerTransactionLimit tables of base pages
+// takes.
+const plannedTablePartsAhead = graphTablesPerTransactionLimit * ttcsnapshot.PagesPerMemoryTable / plannedTablePartEntries
+
+// plannedTables is a part of the tables that map a capture's pages, in root
+// and index order, and for each table the chunks, of the new chunks, that no
+// earlier table refers to.
+type plannedTables struct {
+	tables    []ttcsnapshot.NewMemoryTable
+	newChunks [][]ttcsnapshot.ObjectID
+}
+
+// captureTablePlanner plans the tables that map a capture's pages, once every
+// page's location is known, a part at a time. A half of a 2 MiB page is a
+// table of its own, given by its first page.
+type captureTablePlanner struct {
+	resources []*importedResource
+	// mappings are in resource and page index order; those from position on
+	// are left to plan.
+	mappings []importedMapping
+	position int
+	// fresh has the new chunks that no table planned refers to yet.
+	fresh map[ttcsnapshot.ObjectID]bool
+}
+
+func newCaptureTablePlanner(resources []*importedResource, mappings []importedMapping, chunks []ttcsnapshot.ObjectID) *captureTablePlanner {
 	fresh := make(map[ttcsnapshot.ObjectID]bool, len(chunks))
 	for _, chunk := range chunks {
 		fresh[chunk] = true
 	}
-	halves := 0
-	for index := range mappings {
-		if mappings[index].object.huge {
+	return &captureTablePlanner{resources: resources, mappings: mappings, fresh: fresh}
+}
+
+// tableEnd returns where the mappings of the table whose first is at position
+// end: those of a table of base pages are of one resource and one table's
+// page indexes.
+func (planner *captureTablePlanner) tableEnd(position int) int {
+	first := &planner.mappings[position]
+	if first.object.huge {
+		return position + 1
+	}
+	table := first.index / ttcsnapshot.PagesPerMemoryTable
+	end := position + 1
+	for end < len(planner.mappings) {
+		mapping := &planner.mappings[end]
+		if mapping.object.huge || mapping.resource != first.resource || mapping.index/ttcsnapshot.PagesPerMemoryTable != table {
+			break
+		}
+		end++
+	}
+	return end
+}
+
+// next plans the tables after those planned, as many whole tables as have at
+// most entries entries, but at least one; it reports false once every table
+// is planned.
+func (planner *captureTablePlanner) next(entries int) (plannedTables, bool) {
+	if planner.position == len(planner.mappings) {
+		return plannedTables{}, false
+	}
+	// The part's tables are counted first, so that their entries, which they
+	// refer to, are allocated at once.
+	end, tables, pages, halves := planner.position, 0, 0, 0
+	for end < len(planner.mappings) {
+		tableEnd := planner.tableEnd(end)
+		if tables != 0 && pages+halves+tableEnd-end > entries {
+			break
+		}
+		if planner.mappings[end].object.huge {
 			halves++
+		} else {
+			pages += tableEnd - end
 		}
+		tables++
+		end = tableEnd
 	}
-	var tables []ttcsnapshot.NewMemoryTable
-	var newChunks [][]ttcsnapshot.ObjectID
-	// The tables refer to entries and firsts, which do not grow.
-	entries := make([]ttcsnapshot.MemoryTableEntry, 0, len(mappings)-halves)
+	part := plannedTables{
+		tables:    make([]ttcsnapshot.NewMemoryTable, 0, tables),
+		newChunks: make([][]ttcsnapshot.ObjectID, 0, tables),
+	}
+	pageEntries := make([]ttcsnapshot.MemoryTableEntry, 0, pages)
 	firsts := make([]ttcsnapshot.MemoryTableEntry, 0, halves)
-	// open is whether the last table is of base pages, of resource and from
-	// index, which more entries may join; its entries are from begin.
-	open, resource, index, begin := false, -1, uint64(0), 0
-	for position := range mappings {
-		mapping := &mappings[position]
-		object := mapping.object
-		identity, location := object.page(mapping.slot)
-		tableIndex := mapping.index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable
-		switch {
-		case object.huge:
-			firsts = append(firsts, ttcsnapshot.MemoryTableEntry{Location: location, Identity: identity, Huge: true})
-			tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[mapping.resource].root, Index: mapping.index, Half: &firsts[len(firsts)-1]})
-			newChunks = append(newChunks, nil)
-			open = false
-		case !open || mapping.resource != resource || tableIndex != index:
-			tables = append(tables, ttcsnapshot.NewMemoryTable{Root: resources[mapping.resource].root, Index: tableIndex})
-			newChunks = append(newChunks, nil)
-			open, resource, index, begin = true, mapping.resource, tableIndex, len(entries)
-			fallthrough
-		default:
-			entries = append(entries, ttcsnapshot.MemoryTableEntry{Slot: uint8(mapping.index % ttcsnapshot.PagesPerMemoryTable), Location: location, Identity: identity})
-			tables[len(tables)-1].Entries = entries[begin:len(entries):len(entries)]
+	for position := planner.position; position < end; {
+		tableEnd := planner.tableEnd(position)
+		first := &planner.mappings[position]
+		var newChunks []ttcsnapshot.ObjectID
+		for index := position; index < tableEnd; index++ {
+			mapping := &planner.mappings[index]
+			identity, location := mapping.object.page(mapping.slot)
+			if mapping.object.huge {
+				firsts = append(firsts, ttcsnapshot.MemoryTableEntry{Location: location, Identity: identity, Huge: true})
+			} else {
+				pageEntries = append(pageEntries, ttcsnapshot.MemoryTableEntry{Slot: uint8(mapping.index % ttcsnapshot.PagesPerMemoryTable), Location: location, Identity: identity})
+			}
+			if hasBit(&mapping.object.missing, mapping.slot) && planner.fresh[location.Chunk] {
+				newChunks = append(newChunks, location.Chunk)
+				delete(planner.fresh, location.Chunk)
+			}
 		}
-		if hasBit(&object.missing, mapping.slot) && fresh[location.Chunk] {
-			newChunks[len(newChunks)-1] = append(newChunks[len(newChunks)-1], location.Chunk)
-			delete(fresh, location.Chunk)
+		root := planner.resources[first.resource].root
+		if first.object.huge {
+			part.tables = append(part.tables, ttcsnapshot.NewMemoryTable{Root: root, Index: first.index, Half: &firsts[len(firsts)-1]})
+		} else {
+			begin := len(pageEntries) - (tableEnd - position)
+			part.tables = append(part.tables, ttcsnapshot.NewMemoryTable{
+				Root:    root,
+				Index:   first.index / ttcsnapshot.PagesPerMemoryTable * ttcsnapshot.PagesPerMemoryTable,
+				Entries: pageEntries[begin:len(pageEntries):len(pageEntries)],
+			})
 		}
+		part.newChunks = append(part.newChunks, newChunks)
+		position = tableEnd
 	}
-	return tables, newChunks
+	planner.position = end
+	return part, true
 }
 
 // missingPages checks chunk against the manifest and returns the pages of it

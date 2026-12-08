@@ -134,12 +134,18 @@ func TestGraphCaptureStoresA2MiBPageWhole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := ImportGraphCapture(bytes.NewReader(captureHugePage(t, source, fr, true)), graph, data, origin, "first/memory")
+	basePages := []uint64(nil)
+	result, err := ImportGraphCaptureReporting(bytes.NewReader(captureHugePage(t, source, fr, true)), graph, data, origin, "first/memory", ttcsnapshot.MemoryReuse{}, func(pages uint64) {
+		basePages = append(basePages, pages)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(result.Roots) != 1 {
 		t.Fatalf("import %+v, want one root", result)
+	}
+	if len(basePages) != 1 || basePages[0] != 0 {
+		t.Fatalf("the import of a 2 MiB page reported %v base pages, want 0 once", basePages)
 	}
 	entries, err := graph.MemoryPageEntries(result.Roots[0].Root)
 	if err != nil {

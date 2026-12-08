@@ -162,12 +162,18 @@ func TestGraphCaptureStreamImportsWithoutRepository(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := ImportGraphCapture(bytes.NewReader(stream.Bytes()), graph, data, origin, "stream/main/memory")
+	basePages := []uint64(nil)
+	result, err := ImportGraphCaptureReporting(bytes.NewReader(stream.Bytes()), graph, data, origin, "stream/main/memory", ttcsnapshot.MemoryReuse{}, func(pages uint64) {
+		basePages = append(basePages, pages)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Chunks != 1 || result.Pages != 2 || len(result.Roots) != 1 {
 		t.Fatalf("graph stream import=%+v, want one chunk, two mappings, and one root", result)
+	}
+	if len(basePages) != 1 || basePages[0] != 2 {
+		t.Fatalf("the import reported %v base pages, want 2 once", basePages)
 	}
 	locations := memoryLocations(t, graph, result.Roots[0].Root)
 	if len(locations) != 2 || locations[1] != locations[0] {

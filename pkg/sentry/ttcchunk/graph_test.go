@@ -5,6 +5,7 @@ package ttcchunk
 
 import (
 	"bytes"
+	"math"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -278,5 +279,177 @@ func BenchmarkPlanCaptureImport(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// plannedCapture plans the import of a capture of two resources: of
+// application memory, three 2 MiB pages and then base pages, of every table
+// some, a table's worth and the next half full in a row; and of a shared
+// memory file, a few base pages. Every page is new, each object's in a chunk
+// of its own, and chunks the chunks.
+func plannedCapture(t *testing.T) ([]*importedResource, []importedMapping, []ttcsnapshot.ObjectID) {
+	t.Helper()
+	var runs []ManifestRun
+	next := uint64(1)
+	for i := range 3 {
+		page := pgalloc.LogicalPageID{Allocator: testAllocator(7), Sequence: uint64(i) * 2 * PagesPerChunk}
+		version := pgalloc.PageVersionID{Allocator: testAllocator(8), Sequence: uint64(i) * 2 * PagesPerChunk}
+		runs = append(runs, hugeManifestRuns(uint64(i)*hostarch.HugePageSize, page, version, graphCaptureObjectID(next), graphCaptureObjectID(next+1))...)
+		next += 2
+	}
+	base := func(resource checkpoint.ResourceID, index uint64, pages uint16) {
+		logical := pgalloc.LogicalChunkID{Allocator: testAllocator(9), Sequence: 100 + next}
+		runs = append(runs, ManifestRun{
+			ResourceID: resource, OldOffset: index * hostarch.PageSize, References: 1,
+			FirstPage:    pgalloc.LogicalPageID{Allocator: logical.Allocator, Sequence: logical.Sequence * PagesPerChunk},
+			FirstVersion: pgalloc.PageVersionID{Allocator: testAllocator(10), Sequence: next * PagesPerChunk},
+			Logical:      logical, Pages: pages, Object: graphCaptureObjectID(next),
+		})
+		next++
+	}
+	// From the fourth megabyte of page indexes, as the 2 MiB pages fill
+	// the first three.
+	index := uint64(3 * hostarch.HugePageSize / hostarch.PageSize)
+	for table := range uint64(40) {
+		base(checkpoint.ResourceID{}, index+table*PagesPerChunk+table%7, uint16(1+table%5))
+	}
+	index += 40 * PagesPerChunk
+	base(checkpoint.ResourceID{}, index, PagesPerChunk)
+	base(checkpoint.ResourceID{}, index+PagesPerChunk, PagesPerChunk/2)
+	shm := checkpoint.ResourceID{ContainerName: "c", Path: "/dev/shm"}
+	for page := range uint64(3) {
+		base(shm, 5+2*page, 1)
+	}
+	objects, resources, mappings, err := planCaptureImport(Manifest{Runs: runs}, "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks := make([]ttcsnapshot.ObjectID, len(objects))
+	for k, object := range objects {
+		chunks[k] = ttcsnapshot.ObjectID{Snapshot: 1, Ordinal: uint64(k + 1), Kind: ttcsnapshot.ObjectKindMemoryChunk}
+		object.missing = object.mapped
+		for index := range object.slots {
+			object.slots[index].location = ttcsnapshot.MemoryPageLocation{Chunk: chunks[k], Page: object.slots[index].number(), Huge: object.huge}
+		}
+	}
+	return resources, mappings, chunks
+}
+
+// The tables an import maps are planned a part at a time, each part as many
+// whole tables as have at most so many entries but at least one, and are the
+// tables planned whole: every page in its table, in root and index order,
+// and every new chunk named by the first table that refers to it.
+func TestCaptureTablesPlannedInPartsAreThoseOfTheWhole(t *testing.T) {
+	resources, mappings, chunks := plannedCapture(t)
+	planner := newCaptureTablePlanner(resources, mappings, chunks)
+	whole, ok := planner.next(math.MaxInt)
+	if !ok {
+		t.Fatal("no tables planned")
+	}
+	if _, more := planner.next(math.MaxInt); more {
+		t.Fatal("tables planned after all were")
+	}
+	// 6 halves of 2 MiB pages, 40 tables of a few pages, a full table and a
+	// half full one, and the shared memory file's.
+	if len(whole.tables) != 6+40+2+1 {
+		t.Fatalf("planned %d tables", len(whole.tables))
+	}
+	seen := make(map[ttcsnapshot.ObjectID]bool)
+	for _, table := range whole.newChunks {
+		for _, chunk := range table {
+			if seen[chunk] {
+				t.Fatalf("chunk %s is new to two tables", chunk.String())
+			}
+			seen[chunk] = true
+		}
+	}
+	if len(seen) != len(chunks) {
+		t.Fatalf("%d of %d chunks are new to a table", len(seen), len(chunks))
+	}
+	for _, entries := range []int{1, 2, 3, 6, 128, 255, 256, 257, 300, plannedTablePartEntries} {
+		planner := newCaptureTablePlanner(resources, mappings, chunks)
+		var got plannedTables
+		for {
+			part, ok := planner.next(entries)
+			if !ok {
+				break
+			}
+			count := 0
+			for _, table := range part.tables {
+				count += max(len(table.Entries), 1)
+			}
+			if len(part.tables) == 0 || len(part.tables) > 1 && count > entries {
+				t.Fatalf("a part of at most %d entries has %d tables of %d", entries, len(part.tables), count)
+			}
+			got.tables = append(got.tables, part.tables...)
+			got.newChunks = append(got.newChunks, part.newChunks...)
+		}
+		if !reflect.DeepEqual(got, whole) {
+			t.Errorf("the tables planned in parts of at most %d entries are not those planned whole", entries)
+		}
+	}
+}
+
+// An import whose tables take several parts and several transactions maps
+// every page where it stored it.
+func TestGraphImportMapsTablesPlannedInParts(t *testing.T) {
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	// More tables than a transaction maps, each of a chunk's zero pages.
+	objects := graphTablesPerTransactionLimit + plannedTablePartEntries/PagesPerChunk + 1
+	var stored []StoredBinding
+	byID := make(map[ID]Chunk, objects)
+	for k := range objects {
+		id := graphCaptureObjectID(uint64(k + 1))
+		chunk := Chunk{Logical: pgalloc.LogicalChunkID{Allocator: testAllocator(1), Sequence: uint64(k)}}
+		for slot := range PagesPerChunk {
+			version := pgalloc.PageVersionID{Allocator: testAllocator(2), Sequence: uint64(k*PagesPerChunk + slot)}
+			chunk.Pages = append(chunk.Pages, Page{Slot: uint8(slot), Version: version, Zero: true})
+			stored = append(stored, capturedBinding(pgalloc.CapturedPageBinding{
+				OldOffset: uint64(k*PagesPerChunk+slot) * hostarch.PageSize, References: 1,
+				Page:    pgalloc.LogicalPageID{Allocator: chunk.Logical.Allocator, Sequence: chunk.Logical.Sequence*PagesPerChunk + uint64(slot)},
+				Version: version, Chunk: chunk.Logical, Slot: uint8(slot),
+			}, id))
+		}
+		byID[id] = chunk
+	}
+	manifest, err := CompactBindings(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := importSnapshotGraph(graph, data, origin, manifest, "parts", func(id ID) (Chunk, error) { return byID[id], nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := graph.MemoryPageEntries(result.Roots[0].Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != objects*PagesPerChunk {
+		t.Fatalf("%d pages are mapped, want %d", len(entries), objects*PagesPerChunk)
+	}
+	chunkOf := make(map[uint64]ttcsnapshot.ObjectID)
+	for _, entry := range entries {
+		object := entry.Index / PagesPerChunk
+		if entry.Identity.VersionSequence != entry.Index || entry.Location.Chunk.Kind != ttcsnapshot.ObjectKindMemoryChunk || uint64(entry.Location.Page) != entry.Index%PagesPerChunk {
+			t.Fatalf("page %d is mapped as version %d at page %d of %s", entry.Index, entry.Identity.VersionSequence, entry.Location.Page, entry.Location.Chunk.String())
+		}
+		if chunk, ok := chunkOf[object]; ok && chunk != entry.Location.Chunk {
+			t.Fatalf("the pages of object %d are in chunks %s and %s", object, chunk.String(), entry.Location.Chunk.String())
+		}
+		chunkOf[object] = entry.Location.Chunk
 	}
 }

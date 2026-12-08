@@ -17218,6 +17218,8 @@ const graphCaptureStreamBuffer = 4 << 20
 // stream is read, and for a filtered capture also answered; see
 // graphCaptureStream.
 func (b *runtimeBackend) importGraphCapture(stream io.ReadWriter, origin ttcsnapshot.SnapshotID, prefix string, images ...captureImage) (ttcchunk.GraphImportResult, error) {
+	var held captureImportHeap
+	defer held.end()
 	reuse := ttcsnapshot.MemoryReuse{States: []ttcsnapshot.SnapshotState{ttcsnapshot.SnapshotWorking, ttcsnapshot.SnapshotSealedLocal}}
 	if b.distributedSource != nil && b.distributedSource.authority != nil {
 		// Concurrent and crash-interrupted cluster captures may leave committed
@@ -17230,7 +17232,7 @@ func (b *runtimeBackend) importGraphCapture(stream io.ReadWriter, origin ttcsnap
 		reuse, release = b.captureReuse(prefix, images)
 		defer release()
 	}
-	result, err := ttcchunk.ImportGraphCaptureReusing(stream, b.snapshotGraph, b.snapshotData, origin, prefix, reuse)
+	result, err := ttcchunk.ImportGraphCaptureReporting(stream, b.snapshotGraph, b.snapshotData, origin, prefix, reuse, held.planned)
 	if err != nil {
 		return ttcchunk.GraphImportResult{}, err
 	}

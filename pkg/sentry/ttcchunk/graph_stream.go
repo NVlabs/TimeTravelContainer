@@ -687,6 +687,15 @@ func ImportGraphCaptureWithReusableStates(r io.Reader, graph *ttcsnapshot.Store,
 // A filtered capture, from WriteFilteredGraphCapture, needs r to be a two-way
 // stream: the import writes to it which pages the graph lacks.
 func ImportGraphCaptureReusing(r io.Reader, graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, origin ttcsnapshot.SnapshotID, rootPrefix string, reuse ttcsnapshot.MemoryReuse) (GraphImportResult, error) {
+	return ImportGraphCaptureReporting(r, graph, data, origin, rootPrefix, reuse, nil)
+}
+
+// ImportGraphCaptureReporting is ImportGraphCaptureReusing, and tells
+// basePages, if it is not nil, how many of the pages the capture maps are base
+// pages, not pages of 2 MiB pages, once it has read the capture's manifest and
+// before it reads any page. The import holds about 120 bytes for each such
+// page until it ends, and as little as that for each half of a 2 MiB page.
+func ImportGraphCaptureReporting(r io.Reader, graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, origin ttcsnapshot.SnapshotID, rootPrefix string, reuse ttcsnapshot.MemoryReuse, basePages func(pages uint64)) (GraphImportResult, error) {
 	if r == nil {
 		return GraphImportResult{}, errors.New("graph memory capture reader is nil")
 	}
@@ -731,6 +740,15 @@ func ImportGraphCaptureReusing(r io.Reader, graph *ttcsnapshot.Store, data *ttcs
 	}
 	if objectCount != uint64(len(wanted)) {
 		return GraphImportResult{}, fmt.Errorf("graph memory capture has %d objects, manifest references %d", objectCount, len(wanted))
+	}
+	if basePages != nil {
+		var pages uint64
+		for index := range manifest.Runs {
+			if run := &manifest.Runs[index]; !run.Huge {
+				pages += uint64(run.Pages)
+			}
+		}
+		basePages(pages)
 	}
 	// carried is every object the stream holds, in the order it holds them:
 	// all of them, unless the Sentry is told which it need not send.
