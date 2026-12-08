@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/hostthread"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -216,6 +217,115 @@ func ReleaseHeldPagePins(graph *ttcsnapshot.Store, pins []string) error {
 	return nil
 }
 
+// chunkInstallers is how many chunks an import writes at once. Written one at
+// a time, by the goroutine that read their pages, the 6,144 chunks of a 6 GiB
+// branch took 2 of the 3.3 s its dehydration streamed them for, while the
+// Sentry waited to send more.
+const chunkInstallers = 4
+
+// chunkInstaller installs the chunks an import packs, chunkInstallers at a
+// time, each from a buffer of its own, while the import reads the pages of
+// the next.
+type chunkInstaller struct {
+	data *ttcsnapshot.LocalDataStore
+	// free holds the buffers that no chunk is packed in or written from.
+	free chan *packedChunk
+	work chan *packedChunk
+	done sync.WaitGroup
+
+	// err is the error of the first install that failed, if one has.
+	mu  sync.Mutex
+	err error
+}
+
+// packedChunk is a chunk being packed or written: its pages that are not
+// zero are its extents, which refer to data.
+type packedChunk struct {
+	id      ttcsnapshot.ObjectID
+	data    []byte
+	extents []ttcsnapshot.Extent
+}
+
+// newChunkInstaller returns an installer of an import's chunks, of which
+// there are chunks, into data.
+func newChunkInstaller(data *ttcsnapshot.LocalDataStore, chunks int) *chunkInstaller {
+	installers := min(chunkInstallers, chunks)
+	installer := &chunkInstaller{
+		data: data,
+		// One buffer more than are written, for the chunk being packed.
+		free: make(chan *packedChunk, installers+1),
+		work: make(chan *packedChunk, installers),
+	}
+	if installers == 0 {
+		return installer
+	}
+	for range installers + 1 {
+		installer.free <- &packedChunk{data: make([]byte, ttcsnapshot.MemoryChunkBytes)}
+	}
+	installer.done.Add(installers)
+	for range installers {
+		go installer.run()
+	}
+	return installer
+}
+
+func (installer *chunkInstaller) run() {
+	defer installer.done.Done()
+	hostthread.SyscallsEnd()
+	for chunk := range installer.work {
+		if installer.error() == nil {
+			if err := installer.data.InstallExtentsDeferred(chunk.id, ttcsnapshot.MemoryChunkBytes, chunk.extents); err != nil {
+				installer.mu.Lock()
+				if installer.err == nil {
+					installer.err = fmt.Errorf("installing graph memory chunk %s: %w", chunk.id, err)
+				}
+				installer.mu.Unlock()
+			}
+		}
+		chunk.extents = chunk.extents[:0]
+		installer.free <- chunk
+	}
+}
+
+func (installer *chunkInstaller) error() error {
+	installer.mu.Lock()
+	defer installer.mu.Unlock()
+	return installer.err
+}
+
+// next returns a buffer in which to pack chunk id, once one is free, unless
+// an install has failed.
+func (installer *chunkInstaller) next(id ttcsnapshot.ObjectID) (*packedChunk, error) {
+	chunk := <-installer.free
+	if err := installer.error(); err != nil {
+		installer.free <- chunk
+		return nil, err
+	}
+	chunk.id = id
+	return chunk, nil
+}
+
+// install writes chunk, packed in a buffer from next, unless an install has
+// failed.
+func (installer *chunkInstaller) install(chunk *packedChunk) error {
+	if err := installer.error(); err != nil {
+		chunk.extents = chunk.extents[:0]
+		installer.free <- chunk
+		return err
+	}
+	installer.work <- chunk
+	return nil
+}
+
+// wait waits for the chunks being written, and returns the error of the first
+// install that failed. It is called once, after the last install, and none
+// runs after it returns.
+func (installer *chunkInstaller) wait() error {
+	close(installer.work)
+	installer.done.Wait()
+	return installer.error()
+}
+
 // importCapture installs manifest's pages into graph under rootPrefix, one
 // memory tree per resource. Pages the graph already holds, by the identity the
 // guest's memory manager gave them, are shared rather than stored again, and
@@ -366,18 +476,38 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 	// it commits, or it would remove it as unreferenced.
 	if err := data.WithGraphMutation(func() error {
 		// Each new chunk is filled as the objects with its pages are read,
-		// and installed once full. Its zero pages are holes.
-		installed := make([]ttcsnapshot.ObjectID, 0, len(chunks))
-		packed := make([]byte, ttcsnapshot.MemoryChunkBytes)
-		var extents []ttcsnapshot.Extent
-		install := func() error {
-			chunk := chunks[len(installed)]
-			if err := data.InstallExtentsDeferred(chunk, ttcsnapshot.MemoryChunkBytes, extents); err != nil {
-				return fmt.Errorf("installing graph memory chunk %s: %w", chunk, err)
+		// and installed once full, while the next are read. Its zero pages
+		// are holes.
+		installer := newChunkInstaller(data, len(chunks))
+		// No chunk is written once the mutation ends, however it does.
+		waited := false
+		defer func() {
+			if !waited {
+				_ = installer.wait()
 			}
-			installed = append(installed, chunk)
-			extents = extents[:0]
-			return nil
+		}()
+		// filled is how many chunks are full, and packing the next one's
+		// buffer, once one of its pages has been read.
+		filled := 0
+		var packing *packedChunk
+		pack := func() (*packedChunk, error) {
+			if packing == nil {
+				chunk, err := installer.next(chunks[filled])
+				if err != nil {
+					return nil, err
+				}
+				packing = chunk
+			}
+			return packing, nil
+		}
+		install := func() error {
+			chunk, err := pack()
+			if err != nil {
+				return err
+			}
+			packing = nil
+			filled++
+			return installer.install(chunk)
 		}
 		for _, object := range incomplete {
 			// The chunk's pages are read into the source's buffer, and so are
@@ -392,29 +522,37 @@ func importCapture(graph *ttcsnapshot.Store, data *ttcsnapshot.LocalDataStore, o
 			}
 			for _, page := range pages {
 				location := object.slot(page.Slot).location
-				for len(installed) < len(chunks) && location.Chunk != chunks[len(installed)] {
+				for filled < len(chunks) && location.Chunk != chunks[filled] {
 					if err := install(); err != nil {
 						return err
 					}
 				}
-				if len(installed) == len(chunks) {
+				if filled == len(chunks) {
 					return fmt.Errorf("memory chunk %s slot %d is packed out of order", object.id, page.Slot)
 				}
 				if !page.Zero {
+					packed, err := pack()
+					if err != nil {
+						return err
+					}
 					offset := int(location.Page) * hostarch.PageSize
-					copy(packed[offset:offset+hostarch.PageSize], page.Data)
-					extents = append(extents, ttcsnapshot.Extent{Offset: int64(offset), Data: packed[offset : offset+hostarch.PageSize]})
+					copy(packed.data[offset:offset+hostarch.PageSize], page.Data)
+					packed.extents = append(packed.extents, ttcsnapshot.Extent{Offset: int64(offset), Data: packed.data[offset : offset+hostarch.PageSize]})
 				}
 			}
 		}
-		for len(installed) < len(chunks) {
+		for filled < len(chunks) {
 			if err := install(); err != nil {
 				return err
 			}
 		}
+		waited = true
+		if err := installer.wait(); err != nil {
+			return err
+		}
 		// The chunks must be durable before a transaction naming them is.
 		// Their writeback began as each was written, while the rest streamed.
-		if err := data.SyncObjects(installed); err != nil {
+		if err := data.SyncObjects(chunks); err != nil {
 			return fmt.Errorf("syncing graph memory chunks: %w", err)
 		}
 		batch := graphTablesPerTransaction

@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -1472,4 +1473,153 @@ func writeGraphCaptureObject(w io.Writer, id ID, data []byte) error {
 		return err
 	}
 	return writeGraphCaptureBytes(w, data)
+}
+
+// manyChunkCapture is a capture of objects objects, each a whole logical
+// chunk of pages that are not zero but for slot 7, each page's bytes its own.
+func manyChunkCapture(t *testing.T, objects int) (Manifest, map[ID]Chunk) {
+	t.Helper()
+	var stored []StoredBinding
+	byID := make(map[ID]Chunk)
+	for k := range objects {
+		id := graphCaptureObjectID(uint64(k + 1))
+		chunk := Chunk{Logical: pgalloc.LogicalChunkID{Allocator: testAllocator(1), Sequence: uint64(10 + k)}}
+		for slot := range PagesPerChunk {
+			page := Page{Slot: uint8(slot), Version: pgalloc.PageVersionID{Allocator: testAllocator(2), Sequence: uint64(k*PagesPerChunk + slot + 1)}}
+			if slot == 7 {
+				page.Zero = true
+			} else {
+				page.Data = make([]byte, hostarch.PageSize)
+				for offset := 0; offset < hostarch.PageSize; offset += 8 {
+					binary.LittleEndian.PutUint64(page.Data[offset:], uint64(k)<<32|uint64(slot)<<16|uint64(offset))
+				}
+			}
+			chunk.Pages = append(chunk.Pages, page)
+			index := chunk.Logical.Sequence*PagesPerChunk + uint64(slot)
+			stored = append(stored, capturedBinding(pgalloc.CapturedPageBinding{
+				OldOffset: index * hostarch.PageSize, References: 1,
+				Page:    pgalloc.LogicalPageID{Allocator: chunk.Logical.Allocator, Sequence: index},
+				Version: page.Version, Chunk: chunk.Logical, Slot: page.Slot,
+			}, id))
+		}
+		byID[id] = chunk
+	}
+	manifest, err := CompactBindings(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return manifest, byID
+}
+
+// An import writes several chunks at once, each from a buffer of its own that
+// the next ones reuse: every page is where the graph says it is, and the zero
+// ones are zero.
+func TestGraphImportWritesManyChunksAtOnce(t *testing.T) {
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	objects := 3*chunkInstallers + 2
+	manifest, byID := manyChunkCapture(t, objects)
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := importSnapshotGraph(graph, data, origin, manifest, "many", func(id ID) (Chunk, error) { return byID[id], nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	locations := memoryLocations(t, graph, result.Roots[0].Root)
+	contents := make(map[ttcsnapshot.ObjectID][]byte)
+	for _, chunk := range byID {
+		for _, page := range chunk.Pages {
+			index := chunk.Logical.Sequence*PagesPerChunk + uint64(page.Slot)
+			location, ok := locations[index]
+			if !ok {
+				t.Fatalf("page %d is not mapped", index)
+			}
+			raw, ok := contents[location.Chunk]
+			if !ok {
+				file, err := data.Open(location.Chunk, ttcsnapshot.MemoryChunkBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err = io.ReadAll(file)
+				file.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				contents[location.Chunk] = raw
+			}
+			want := page.Data
+			if page.Zero {
+				want = make([]byte, hostarch.PageSize)
+			}
+			offset := int(location.Page) * hostarch.PageSize
+			if !bytes.Equal(raw[offset:offset+hostarch.PageSize], want) {
+				t.Fatalf("page %d at page %d of chunk %s holds other bytes than its own", index, location.Page, location.Chunk)
+			}
+		}
+	}
+	if len(contents) != objects {
+		t.Fatalf("the pages of %d whole chunks are in %d chunks", objects, len(contents))
+	}
+}
+
+// A chunk that cannot be written fails its import, which leaves no root, once
+// the chunks being written meanwhile are.
+func TestGraphImportFailsWhenAChunkCannotBeWritten(t *testing.T) {
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	manifest, byID := manyChunkCapture(t, 3*chunkInstallers+2)
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The origin's chunks have their directories in its own: a file in its
+	// place leaves them nowhere to go.
+	path, err := data.Path(ttcsnapshot.ObjectID{Snapshot: origin, Ordinal: 1, Kind: ttcsnapshot.ObjectKindMemoryChunk})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originDirectory := filepath.Dir(filepath.Dir(path))
+	if err := os.MkdirAll(filepath.Dir(originDirectory), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(originDirectory, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	_, err = importSnapshotGraph(graph, data, origin, manifest, "unwritable", func(id ID) (Chunk, error) {
+		read++
+		return byID[id], nil
+	})
+	if err == nil {
+		t.Fatal("an import whose chunks cannot be written succeeded")
+	}
+	if !strings.Contains(err.Error(), "installing graph memory chunk") {
+		t.Fatalf("import failed with %v, want the failure to install a chunk", err)
+	}
+	if read == len(byID) {
+		t.Errorf("the import read all %d objects after its first chunk failed", read)
+	}
+	if graph.HasRootUnder("unwritable") {
+		t.Fatal("a failed import left a root")
+	}
 }
