@@ -19597,12 +19597,18 @@ func (b *runtimeBackend) readGraphMemoryImage(catalog ttcsnapshot.MemoryCatalog,
 	if !ok {
 		return ttcchunk.GraphManifestResult{}, nil, nil, errors.New("graph memory catalog cannot describe bulk objects")
 	}
+	chunks := make([]ttcsnapshot.ObjectID, 0, len(adapted.Chunks))
+	for _, objectID := range adapted.Chunks {
+		chunks = append(chunks, objectID)
+	}
+	present, err := b.snapshotData.PresentAll(chunks, ttcsnapshot.MemoryChunkBytes)
+	if err != nil {
+		return ttcchunk.GraphManifestResult{}, nil, nil, fmt.Errorf("checking local memory chunks: %w", err)
+	}
 	relayed := make(map[ttcsnapshot.ObjectID]ttcsnapshot.Object)
 	missing := make(map[ttcsnapshot.ObjectID]bool)
-	for _, objectID := range adapted.Chunks {
-		if present, err := b.snapshotData.Present(objectID, ttcsnapshot.MemoryChunkBytes); err != nil {
-			return ttcchunk.GraphManifestResult{}, nil, nil, fmt.Errorf("checking local memory chunk %s: %w", objectID, err)
-		} else if present {
+	for index, objectID := range chunks {
+		if present[index] {
 			if b.snapshotResolver == nil {
 				continue
 			}

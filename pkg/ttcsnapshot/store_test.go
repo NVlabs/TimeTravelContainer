@@ -3256,6 +3256,44 @@ func TestLocalDataStorePresent(t *testing.T) {
 	}
 }
 
+// PresentAll answers for each object as Present does, whether it checks them
+// one at a time, for a few, or in parallel, for many, and fails if any check
+// fails.
+func TestLocalDataStorePresentAll(t *testing.T) {
+	data, err := OpenLocalDataStore(filepath.Join(t.TempDir(), "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	ids := make([]ObjectID, 1000)
+	for index := range ids {
+		ids[index] = ObjectID{Snapshot: 1, Kind: ObjectKindMemoryChunk, Ordinal: uint64(index + 1)}
+		if index%3 == 0 {
+			if err := data.Install(ids[index], bytes.NewReader(make([]byte, 512)), 512); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, count := range []int{0, 5, len(ids)} {
+		present, err := data.PresentAll(ids[:count], 512)
+		if err != nil || len(present) != count {
+			t.Fatalf("PresentAll of %d objects = %d answers, %v", count, len(present), err)
+		}
+		for index, got := range present {
+			if want := index%3 == 0; got != want {
+				t.Errorf("PresentAll of %d objects: object %d is present %t, want %t", count, index, got, want)
+			}
+		}
+	}
+	// An object near the end is the wrong length.
+	if err := data.Install(ids[len(ids)-2], bytes.NewReader(make([]byte, 256)), 256); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := data.PresentAll(ids, 512); err == nil {
+		t.Errorf("PresentAll with an object of the wrong length = %d answers, no error", len(present))
+	}
+}
+
 // An empty object is created in place, without a temporary file, in a store
 // with a host path and in one with only a directory descriptor. Installing it
 // again finds it there; replacing an object with an empty one replaces it

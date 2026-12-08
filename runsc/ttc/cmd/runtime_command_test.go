@@ -57,6 +57,8 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 		{"timetravel", "family", "branches", "main"},
 		{"timetravel", "family", "pause", "main", "extra"},
 		{"timetravel", "family", "filesystem-publish"},
+		{"timetravel", "family", "page-load-status"},
+		{"timetravel", "--signal", "15", "family", "distributed-status", "tx1"},
 	} {
 		if output, answered, err := embeddedRuntimeCommand(root, args); answered {
 			t.Errorf("embeddedRuntimeCommand(%q) = %q, %v, answered; want it left to the runtime", args, output, err)
@@ -80,6 +82,10 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 		{"timetravel", "--console", "c1", "missing", "console-stat", "main"},
 		{"timetravel", "missing", "filesystem-publish", "main"},
 		{"timetravel", "missing", "filesystem-publish", "main", "b1", "b2"},
+		{"timetravel", "missing", "page-load-status", "main"},
+		{"timetravel", "missing", "distributed-dependency", "main"},
+		{"timetravel", "missing", "distributed-filesystem-drain-status", "main"},
+		{"timetravel", "missing", "distributed-status", "tx1"},
 	} {
 		if _, answered, err := embeddedRuntimeCommand(root, args); !answered || err == nil {
 			t.Errorf("embeddedRuntimeCommand(%q) of a missing sandbox: answered %t, err %v; want an error", args, answered, err)

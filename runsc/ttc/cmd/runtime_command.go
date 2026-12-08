@@ -348,6 +348,23 @@ var embeddedBranchActions = map[string]func(c *container.Container, branch strin
 	"reclaim-image-chunks": func(c *container.Container, branch string) (any, error) {
 		return c.Sandbox.ReclaimImageChunks(branch)
 	},
+	// Each fork from a dehydrated branch asked for its page loads in a
+	// process of ttcd's binary of its own: 14 ms of the 92 a fork of a 6 GiB
+	// branch took on KVM.
+	"page-load-status": func(c *container.Container, branch string) (any, error) {
+		return c.Sandbox.PageLoadStatus(branch)
+	},
+	// The statuses ttcd polls while a remote fork moves a branch's memory and
+	// files, each poll a process otherwise.
+	"distributed-dependency": func(c *container.Container, branch string) (any, error) {
+		return c.Sandbox.DistributedForkDependencyStatus(branch)
+	},
+	"distributed-filesystem-drain-status": func(c *container.Container, branch string) (any, error) {
+		return c.Sandbox.DistributedForkFilesystemDrainStatus(branch)
+	},
+	"distributed-status": func(c *container.Container, transaction string) (any, error) {
+		return c.Sandbox.DistributedForkSessionStatus(transaction)
+	},
 }
 
 // embeddedRuntimeCommand runs, in ttcd's own process, the runtime commands

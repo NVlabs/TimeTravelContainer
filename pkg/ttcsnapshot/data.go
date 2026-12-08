@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1469,6 +1470,58 @@ func (store *LocalDataStore) Present(id ObjectID, length int64) (bool, error) {
 		return false, fmt.Errorf("TTC bulk object %s has length %d, want %d", id.key(), stat.Size, length)
 	}
 	return true, nil
+}
+
+// presentBatch is how many objects each of PresentAll's checkers takes at a
+// time.
+const presentBatch = 64
+
+// PresentAll reports, as Present does for each, whether the store holds every
+// object of ids complete, length bytes long. It checks them in parallel: one
+// at a time, the 6,155 chunks of a 6 GiB branch's image took 20 ms of each
+// fork from the branch dehydrated, on a host whose stats ran as fast side by
+// side.
+func (store *LocalDataStore) PresentAll(ids []ObjectID, length int64) ([]bool, error) {
+	present := make([]bool, len(ids))
+	check := func(index int) error {
+		var err error
+		if present[index], err = store.Present(ids[index], length); err != nil {
+			return fmt.Errorf("checking %s: %w", ids[index], err)
+		}
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), 16, (len(ids)+presentBatch-1)/presentBatch)
+	if workers <= 1 {
+		for index := range ids {
+			if err := check(index); err != nil {
+				return nil, err
+			}
+		}
+		return present, nil
+	}
+	var (
+		next  atomic.Int64
+		group errgroup.Group
+	)
+	for range workers {
+		group.Go(func() error {
+			for {
+				start := int(next.Add(presentBatch)) - presentBatch
+				if start >= len(ids) {
+					return nil
+				}
+				for index := start; index < min(start+presentBatch, len(ids)); index++ {
+					if err := check(index); err != nil {
+						return err
+					}
+				}
+			}
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return present, nil
 }
 
 // Fetch implements ObjectSource for authoritative standalone objects and
