@@ -2580,23 +2580,23 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	}()
 	targetKernel := branch.k
 
-	// Hold the lock for the entire operation so legacy OCI exec publication cannot
-	// race with destroyContainer(). TTC-managed sessions are instead published
-	// in the selected sandboxBranch while its operation lease is held.
+	// A legacy OCI exec holds the lock for the entire operation, so that its
+	// publication in l.processes cannot race with destroySubcontainer(). A
+	// TTC-managed session is published in its branch, whose operation lock,
+	// held above, keeps the branch from being forked, paused, resumed or
+	// destroyed meanwhile: it holds the lock only to read what the lock
+	// guards. Holding it throughout, the execs of a family's branches started
+	// one at a time.
+	managedSession := args.ExecID != ""
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	var tg *kernel.ThreadGroup
-	if targetKernel == l.k && !args.AllowStoppedContainer {
-		tg, err = l.tryThreadGroupFromIDLocked(execID{cid: args.ContainerID})
+	tg, spec, err := l.execTargetLocked(targetKernel, args)
+	if managedSession {
+		l.mu.Unlock()
 	} else {
-		tg, err = branchThreadGroup(targetKernel, args.ContainerID, 0)
+		defer l.mu.Unlock()
 	}
 	if err != nil {
 		return 0, err
-	}
-	if tg == nil {
-		return 0, fmt.Errorf("container %q not started", args.ContainerID)
 	}
 
 	// Get the container MountNamespace from the Task. Try to acquire ref may fail
@@ -2699,8 +2699,6 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		}
 	}
 
-	containerName := targetKernel.ContainerName(args.ContainerID)
-	spec := l.containerSpecs[containerName]
 	limitSpec := spec
 	if limitSpec == nil {
 		// A branch that has no spec of the container execs with the root
@@ -2752,7 +2750,7 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 	keepExecSession = true
 	keepProcess = true
 
-	if targetKernel == l.k && args.ExecID == "" {
+	if !managedSession && targetKernel == l.k {
 		// Standard OCI exec/wait uses Loader.processes. Stable TTC sessions are
 		// branch-owned, including when their selected branch is main.
 		eid := execID{cid: args.ContainerID, pid: tgid}
@@ -2773,6 +2771,28 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		}()
 	}
 	return tgid, nil
+}
+
+// execTargetLocked returns the thread group of the container that args
+// names, in targetKernel, which an exec joins, and the container's spec, or
+// nil if the loader has none.
+//
+// +checklocks:l.mu
+func (l *Loader) execTargetLocked(targetKernel *kernel.Kernel, args *control.ExecArgs) (*kernel.ThreadGroup, *specs.Spec, error) {
+	var tg *kernel.ThreadGroup
+	var err error
+	if targetKernel == l.k && !args.AllowStoppedContainer {
+		tg, err = l.tryThreadGroupFromIDLocked(execID{cid: args.ContainerID})
+	} else {
+		tg, err = branchThreadGroup(targetKernel, args.ContainerID, 0)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if tg == nil {
+		return nil, nil, fmt.Errorf("container %q not started", args.ContainerID)
+	}
+	return tg, l.containerSpecs[targetKernel.ContainerName(args.ContainerID)], nil
 }
 
 // waitContainer waits for the init process of a container to exit.
