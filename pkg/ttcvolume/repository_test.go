@@ -4178,3 +4178,94 @@ func TestWaitOutAuthorityHandoff(t *testing.T) {
 		t.Errorf("WaitOutAuthorityHandoff() = %v after %d tries; want %v after 1", err, tries, stop)
 	}
 }
+
+func TestForkManySealsTheSourceOnce(t *testing.T) {
+	manager := openTestManager(t)
+	repo, err := manager.Create("fork-many")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "value", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repo, MainBranch, ino, "base", 0)
+	before, err := repo.Branch(MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	children := []string{"a", "b", "c"}
+	if err := repo.ForkMany(MainBranch, children); err != nil {
+		t.Fatal(err)
+	}
+	main, err := repo.Branch(MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if main.Generation != before.Generation+1 {
+		t.Errorf("main's generation is %d, want %d", main.Generation, before.Generation+1)
+	}
+	if sealed, ok := repo.graph.Snapshot(ttcsnapshot.SnapshotID(before.WorkingSnapshot)); !ok || sealed.State != ttcsnapshot.SnapshotSealedLocal {
+		t.Errorf("main's former working origin %d is %+v, %t; want sealed", before.WorkingSnapshot, sealed, ok)
+	}
+	origins := map[uint64]string{main.WorkingSnapshot: MainBranch}
+	for _, child := range children {
+		branch, err := repo.Branch(child)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other, ok := origins[branch.WorkingSnapshot]; ok {
+			t.Errorf("%s and %s share working origin %d", child, other, branch.WorkingSnapshot)
+		}
+		origins[branch.WorkingSnapshot] = child
+		if working, ok := repo.graph.Snapshot(ttcsnapshot.SnapshotID(branch.WorkingSnapshot)); !ok || working.State != ttcsnapshot.SnapshotWorking {
+			t.Errorf("%s's working origin %d is %+v, %t; want working", child, branch.WorkingSnapshot, working, ok)
+		}
+		if branch.Generation != main.Generation || branch.Root != main.Root || branch.BaseRoot != main.Root {
+			t.Errorf("%s = %+v, want main's generation and root (%+v)", child, branch, main)
+		}
+		if got := readAll(t, repo, child, ino); got != "base" {
+			t.Errorf("%s reads %q, want base", child, got)
+		}
+	}
+	// Each branch's first write clones, and none sees another's.
+	for _, branch := range []string{MainBranch, "a", "b"} {
+		if cloned := write(t, repo, branch, ino, strings.ToUpper(branch[:1]), 0); !cloned {
+			t.Errorf("%s's first write after the fork did not clone", branch)
+		}
+	}
+	for branch, want := range map[string]string{MainBranch: "Mase", "a": "Aase", "b": "Base", "c": "base"} {
+		if got := readAll(t, repo, branch, ino); got != want {
+			t.Errorf("%s reads %q, want %q", branch, got, want)
+		}
+	}
+	// A fork of a child that exists forks none.
+	if err := repo.ForkMany(MainBranch, []string{"d", "a"}); err == nil {
+		t.Fatal("a fork of a branch that exists succeeded")
+	}
+	if _, err := repo.Branch("d"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("d after the failed fork: %v, want not exist", err)
+	}
+	if _, ok := repo.graph.Root(graphRootName("d")); ok {
+		t.Error("the failed fork left d's root")
+	}
+	if err := repo.ForkMany(MainBranch, []string{"e", "e"}); err == nil {
+		t.Fatal("a fork that names a child twice succeeded")
+	}
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := manager.Open("fork-many")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for branch, want := range map[string]string{MainBranch: "Mase", "a": "Aase", "b": "Base", "c": "base"} {
+		if got := readAll(t, reopened, branch, ino); got != want {
+			t.Errorf("reopened, %s reads %q, want %q", branch, got, want)
+		}
+	}
+}

@@ -660,14 +660,10 @@ func (k *Kernel) LiveForkMany(ctx context.Context, opts []LiveForkOptions, sourc
 	}
 	// captureLiveForkMetadata uses process-wide quiescence mechanisms such as
 	// fdnotifier.Pause. Finish the reusable child capture before sourceReady
-	// resumes another Kernel in this Sentry. Only copying the additional
-	// children is safe to overlap with source execution: copies read only
-	// what the recording took.
-	if err := forkPreparedFilesystemBranches(fsResources, ids[0], ids[1:], opts[0].FilesystemOrigins); err != nil {
-		loads.Done()
-		cleanup()
-		return nil, err
-	}
+	// resumes another Kernel in this Sentry. Only forking the siblings'
+	// filesystem branches from the paused primary's, which the source does
+	// not touch, and copying the additional children are safe to overlap
+	// with source execution: copies read only what the recording took.
 	recording, pmaSnapshots, err := primary.captureLiveForkMetadata(fsResources, loads)
 	if err != nil {
 		loads.Done()
@@ -680,6 +676,14 @@ func (k *Kernel) LiveForkMany(ctx context.Context, opts []LiveForkOptions, sourc
 			cleanup()
 			return nil, fmt.Errorf("making live-fork source ready: %w", err)
 		}
+	}
+	// The siblings' filesystem forks went before the resume with the
+	// capture, which ecaad4d97 moved ahead of it: 15-21 ms of the 30-37 ms
+	// that a fork of 100 on KVM paused its source.
+	if err := forkPreparedFilesystemBranches(fsResources, ids[0], ids[1:], opts[0].FilesystemOrigins); err != nil {
+		loads.Done()
+		cleanup()
+		return nil, err
 	}
 	var networkConfigSource inet.Stack
 	if rootNS := primary.rootNetworkNamespace; rootNS != nil {
@@ -728,6 +732,15 @@ func forkPreparedFilesystemBranches(resources vfs.LiveForkFilesystemResources, p
 		if clustered && len(origins) != 2*(len(siblings)+1) {
 			return fmt.Errorf("filesystem resource %q has %d clustered origins, want %d", resourceID, len(origins), 2*(len(siblings)+1))
 		}
+		// Forked one by one, each sibling sealed an origin of the primary
+		// and wrote its pointer: 15-21 ms for a fork of 100 on KVM, which
+		// one transaction takes 4-7.
+		if batch, ok := resource.(vfs.LiveForkBatchBranchingResource); ok && !clustered {
+			if err := batch.ForkMany(primary, siblings); err != nil {
+				return fmt.Errorf("forking prepared filesystem resource %q from %q as %d siblings: %w", resourceID, primary, len(siblings), err)
+			}
+			continue
+		}
 		for index, sibling := range siblings {
 			var err error
 			if clustered {
@@ -749,10 +762,10 @@ func forkPreparedFilesystemBranches(resources vfs.LiveForkFilesystemResources, p
 }
 
 // captureLiveForkMetadata prepares paused child k as an additional live-fork
-// source and records its metadata in memory, for copies. Persistent
-// filesystem branches were created before this pass, so it only establishes
-// CoW for in-memory filesystem data. The siblings that copy the recording end
-// loads.
+// source and records its metadata in memory, for copies. The siblings'
+// persistent filesystem branches are forked from k's after this pass (see
+// forkPreparedFilesystemBranches), so it only establishes CoW for in-memory
+// filesystem data. The siblings that copy the recording end loads.
 func (k *Kernel) captureLiveForkMetadata(fsResources vfs.LiveForkFilesystemResources, loads *vfs.LiveForkLoads) (*state.Recording, mm.LiveForkPMASnapshots, error) {
 	if !k.IsPaused() {
 		return nil, nil, fmt.Errorf("capturing live-fork metadata requires a paused kernel")

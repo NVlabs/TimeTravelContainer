@@ -2738,113 +2738,172 @@ func (r *Repository) beginFork(source, child string, externalOrigins []ttcsnapsh
 	}
 	var tx ForkTransaction
 	err := r.withLock(func() error {
-		sourceBranch, err := r.readBranch(source)
+		sealed, published, children, err := r.forkLocked(source, []string{child}, externalOrigins)
 		if err != nil {
-			return err
-		}
-		// A fork clones the immutable graph root, so first publish the bounded
-		// live metadata tail. This work is capped by metadataBatchOperations and
-		// does not grow with the branch's lifetime mutation count.
-		if err := r.flushMetadataBatchLocked(source); err != nil {
-			return fmt.Errorf("publishing source metadata before fork: %w", err)
-		}
-		// Root advances are published to the graph immediately and summarized
-		// in the branch pointer only at durability fences. Fork from the
-		// authoritative graph root, never from a possibly lagging summary.
-		sourceRoot, ok := r.graph.Root(graphRootName(source))
-		if !ok {
-			return fmt.Errorf("branch %q has no snapshot graph root", source)
-		}
-		sourceBranch.Root = sourceRoot.String()
-		if _, err := r.readBranch(child); err == nil {
-			return fmt.Errorf("branch %q already exists", child)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		tx.source = sourceBranch
-		sealedOrigin := sourceBranch.WorkingSnapshot
-		copies := map[string]string{
-			graphRootName(child):     graphRootName(source),
-			graphBaseRootName(child): graphRootName(source),
-		}
-		var working []ttcsnapshot.SnapshotID
-		if len(externalOrigins) == 0 {
-			working, err = r.graph.SealAndFork(
-				ttcsnapshot.SnapshotID(sourceBranch.WorkingSnapshot),
-				ttcsnapshot.SnapshotSealedLocal, copies, 2,
-			)
-		} else {
-			working = externalOrigins
-			err = r.graph.SealAndForkWithOrigins(
-				ttcsnapshot.SnapshotID(sourceBranch.WorkingSnapshot),
-				ttcsnapshot.SnapshotSealedVolatile, copies, working,
-			)
-		}
-		if err != nil {
-			return err
-		}
-		r.dirtyMu.Lock()
-		delete(r.reservedFileIDs, sealedOrigin)
-		r.dirtyMu.Unlock()
-		sourceBranch.WorkingSnapshot = uint64(working[0])
-		sourceBranch.Generation++
-		childBranch := Branch{
-			ID: child, Root: sourceBranch.Root, BaseRoot: sourceBranch.Root, WorkingSnapshot: uint64(working[1]),
-			RemoteCatalog: sourceBranch.RemoteCatalog, RemoteCatalogSnapshot: sourceBranch.RemoteCatalogSnapshot,
-			RemoteLogicalBytes: sourceBranch.RemoteLogicalBytes, RemoteShared: sourceBranch.RemoteShared,
-			RemoteInherited: sourceBranch.RemoteCatalog != "",
-			Generation:      sourceBranch.Generation, CreatedAt: time.Now().UTC(),
-		}
-		// Publish the source's new generation first. If the process crashes
-		// before the child pointer appears, the only effect is a conservative
-		// first-write clone in the source. Publishing the child first would let
-		// the old-generation source mutate an object now visible to the child.
-		if err := r.writeBranch(sourceBranch); err != nil {
-			// The graph transaction above sealed the source's working origin,
-			// which nothing may write again, and its pointer still names it:
-			// on a full disk, every later write, publication and fork of the
-			// branch failed, "snapshot N is not working", until a reopen's
-			// recovery gave it a fresh origin. The repository's next operation
-			// publishes the pointer this one could not, and releases the
-			// child's roots (see publishPendingPointersLocked).
-			if r.pendingPointers == nil {
-				r.pendingPointers = make(map[string]pendingPointer)
-			}
-			r.pendingPointers[source] = pendingPointer{
-				sealed: tx.source, published: sourceBranch,
-				childRoots: []string{graphRootName(child), graphBaseRootName(child)}, err: err,
-			}
-			return err
-		}
-		r.dirtyMu.Lock()
-		delete(r.dirtyBranches, source)
-		r.dirtyMu.Unlock()
-		if err := r.writeBranch(childBranch); err != nil {
-			// writeBranch may fail after its rename succeeded (for example,
-			// while fsyncing the directory). Remove the child pointer before
-			// restoring the source generation; the opposite order could make a
-			// shared object writable through the source while the child exists.
-			childPath := filepath.Join("branches", child+".json")
-			if removeErr := r.unlink(childPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return fmt.Errorf("publishing child branch: %w (removing possibly-published child also failed: %v)", err, removeErr)
-			}
-			if syncErr := r.syncDirectory("branches"); syncErr != nil {
-				return fmt.Errorf("publishing child branch: %w (syncing child removal also failed: %v)", err, syncErr)
-			}
-			if rootErr := r.graph.DeleteRoots([]string{graphRootName(child), graphBaseRootName(child)}); rootErr != nil {
-				return fmt.Errorf("publishing child branch: %w (releasing child graph root also failed: %v)", err, rootErr)
-			}
 			return err
 		}
 		tx.repo = r
-		tx.published = sourceBranch
-		tx.child = childBranch
+		tx.source = sealed
+		tx.published = published
+		tx.child = children[0]
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &tx, nil
+}
+
+// ForkMany forks each of children from source, as Fork of each would, in one
+// transaction: the source's working origin is sealed once, and the source and
+// each child get a fresh one of their own, and the source's pointer is written
+// once. Forked one by one, as a batch fork forked the siblings of its first
+// child, each child sealed an origin of the source, empty but for the first,
+// and wrote the source's pointer.
+func (r *Repository) ForkMany(source string, children []string) error {
+	if len(children) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(children))
+	for _, child := range children {
+		if err := validateName(child, "branch"); err != nil {
+			return err
+		}
+		if _, ok := seen[child]; ok {
+			return fmt.Errorf("branch %q is repeated", child)
+		}
+		seen[child] = struct{}{}
+	}
+	return r.withLock(func() error {
+		_, _, _, err := r.forkLocked(source, children, nil)
+		return err
+	})
+}
+
+// forkLocked forks each of children from source in one graph transaction,
+// which seals the source's working origin, gives the source and each child a
+// fresh one (externalOrigins, in that order, if given), and copies the
+// source's root to each child's; then it publishes the source's pointer and
+// each child's. It returns the source's pointer as the transaction sealed it,
+// and as it published it, and the children's. The flock and operationMu must
+// be held by the caller.
+func (r *Repository) forkLocked(source string, children []string, externalOrigins []ttcsnapshot.SnapshotID) (Branch, Branch, []Branch, error) {
+	sourceBranch, err := r.readBranch(source)
+	if err != nil {
+		return Branch{}, Branch{}, nil, err
+	}
+	// A fork clones the immutable graph root, so first publish the bounded
+	// live metadata tail. This work is capped by metadataBatchOperations and
+	// does not grow with the branch's lifetime mutation count.
+	if err := r.flushMetadataBatchLocked(source); err != nil {
+		return Branch{}, Branch{}, nil, fmt.Errorf("publishing source metadata before fork: %w", err)
+	}
+	// Root advances are published to the graph immediately and summarized
+	// in the branch pointer only at durability fences. Fork from the
+	// authoritative graph root, never from a possibly lagging summary.
+	sourceRoot, ok := r.graph.Root(graphRootName(source))
+	if !ok {
+		return Branch{}, Branch{}, nil, fmt.Errorf("branch %q has no snapshot graph root", source)
+	}
+	sourceBranch.Root = sourceRoot.String()
+	for _, child := range children {
+		if _, err := r.readBranch(child); err == nil {
+			return Branch{}, Branch{}, nil, fmt.Errorf("branch %q already exists", child)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Branch{}, Branch{}, nil, err
+		}
+	}
+	sealed := sourceBranch
+	sealedOrigin := sourceBranch.WorkingSnapshot
+	copies := make(map[string]string, 2*len(children))
+	childRoots := make([]string, 0, 2*len(children))
+	for _, child := range children {
+		copies[graphRootName(child)] = graphRootName(source)
+		copies[graphBaseRootName(child)] = graphRootName(source)
+		childRoots = append(childRoots, graphRootName(child), graphBaseRootName(child))
+	}
+	var working []ttcsnapshot.SnapshotID
+	if len(externalOrigins) == 0 {
+		working, err = r.graph.SealAndFork(
+			ttcsnapshot.SnapshotID(sourceBranch.WorkingSnapshot),
+			ttcsnapshot.SnapshotSealedLocal, copies, len(children)+1,
+		)
+	} else {
+		working = externalOrigins
+		err = r.graph.SealAndForkWithOrigins(
+			ttcsnapshot.SnapshotID(sourceBranch.WorkingSnapshot),
+			ttcsnapshot.SnapshotSealedVolatile, copies, working,
+		)
+	}
+	if err != nil {
+		return Branch{}, Branch{}, nil, err
+	}
+	if len(working) != len(children)+1 {
+		return Branch{}, Branch{}, nil, fmt.Errorf("fork of %d branches has %d fresh working origins", len(children), len(working))
+	}
+	r.dirtyMu.Lock()
+	delete(r.reservedFileIDs, sealedOrigin)
+	r.dirtyMu.Unlock()
+	sourceBranch.WorkingSnapshot = uint64(working[0])
+	sourceBranch.Generation++
+	createdAt := time.Now().UTC()
+	childBranches := make([]Branch, len(children))
+	for i, child := range children {
+		childBranches[i] = Branch{
+			ID: child, Root: sourceBranch.Root, BaseRoot: sourceBranch.Root, WorkingSnapshot: uint64(working[i+1]),
+			RemoteCatalog: sourceBranch.RemoteCatalog, RemoteCatalogSnapshot: sourceBranch.RemoteCatalogSnapshot,
+			RemoteLogicalBytes: sourceBranch.RemoteLogicalBytes, RemoteShared: sourceBranch.RemoteShared,
+			RemoteInherited: sourceBranch.RemoteCatalog != "",
+			Generation:      sourceBranch.Generation, CreatedAt: createdAt,
+		}
+	}
+	// Publish the source's new generation first. If the process crashes
+	// before the child pointers appear, the only effect is a conservative
+	// first-write clone in the source. Publishing a child first would let
+	// the old-generation source mutate an object now visible to the child.
+	if err := r.writeBranch(sourceBranch); err != nil {
+		// The graph transaction above sealed the source's working origin,
+		// which nothing may write again, and its pointer still names it:
+		// on a full disk, every later write, publication and fork of the
+		// branch failed, "snapshot N is not working", until a reopen's
+		// recovery gave it a fresh origin. The repository's next operation
+		// publishes the pointer this one could not, and releases the
+		// children's roots (see publishPendingPointersLocked).
+		if r.pendingPointers == nil {
+			r.pendingPointers = make(map[string]pendingPointer)
+		}
+		r.pendingPointers[source] = pendingPointer{
+			sealed: sealed, published: sourceBranch,
+			childRoots: childRoots, err: err,
+		}
+		return Branch{}, Branch{}, nil, err
+	}
+	r.dirtyMu.Lock()
+	delete(r.dirtyBranches, source)
+	r.dirtyMu.Unlock()
+	for i, childBranch := range childBranches {
+		if err := r.writeBranch(childBranch); err != nil {
+			// writeBranch may fail after its rename succeeded (for example,
+			// while fsyncing the directory). Remove the children's pointers
+			// before restoring the source generation; the opposite order
+			// could make a shared object writable through the source while a
+			// child exists.
+			for _, published := range children[:i+1] {
+				childPath := filepath.Join("branches", published+".json")
+				if removeErr := r.unlink(childPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return Branch{}, Branch{}, nil, fmt.Errorf("publishing child branch: %w (removing possibly-published child also failed: %v)", err, removeErr)
+				}
+			}
+			if syncErr := r.syncDirectory("branches"); syncErr != nil {
+				return Branch{}, Branch{}, nil, fmt.Errorf("publishing child branch: %w (syncing child removal also failed: %v)", err, syncErr)
+			}
+			if rootErr := r.graph.DeleteRoots(childRoots); rootErr != nil {
+				return Branch{}, Branch{}, nil, fmt.Errorf("publishing child branch: %w (releasing child graph root also failed: %v)", err, rootErr)
+			}
+			return Branch{}, Branch{}, nil, err
+		}
+	}
+	return sealed, sourceBranch, childBranches, nil
 }
 
 // Commit makes a successfully completed fork transaction permanent.

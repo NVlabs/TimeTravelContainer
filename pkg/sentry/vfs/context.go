@@ -63,9 +63,10 @@ const (
 	CtxLiveForkTransactions
 
 	// CtxLiveForkBranchesPrepared indicates that persistent destination
-	// branches were created by an earlier stage of the same batch fork.
-	// Filesystems must still prepare their in-memory state for CoW, but must
-	// not create the branches again.
+	// branches are not this preparation's to create: another stage of the
+	// same operation, before or after it, creates any. Filesystems must still
+	// prepare their in-memory state for CoW, but must not create the
+	// branches.
 	CtxLiveForkBranchesPrepared
 
 	// CtxLiveForkFilesystemResource restricts filesystem preparation to one
@@ -157,6 +158,12 @@ type LiveForkBranchingResource interface {
 	RemoveBranch(branch string) error
 }
 
+// LiveForkBatchBranchingResource forks several children of one source in one
+// transaction, as Fork of each would.
+type LiveForkBatchBranchingResource interface {
+	ForkMany(source string, children []string) error
+}
+
 // LiveForkOriginBranchingResource accepts exact working origins allocated by
 // the cluster authority state machine.
 type LiveForkOriginBranchingResource interface {
@@ -241,7 +248,7 @@ func LiveForkTransactionsFromContext(ctx goContext.Context) *LiveForkTransaction
 }
 
 // LiveForkBranchesPreparedFromContext reports whether persistent destination
-// branches have already been created for this batch fork.
+// branches are created by another stage of this operation.
 func LiveForkBranchesPreparedFromContext(ctx goContext.Context) bool {
 	prepared, _ := ctx.Value(CtxLiveForkBranchesPrepared).(bool)
 	return prepared
