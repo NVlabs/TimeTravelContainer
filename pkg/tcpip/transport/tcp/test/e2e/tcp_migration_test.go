@@ -525,9 +525,9 @@ func TestTCPMigration(t *testing.T) {
 	}
 }
 
-// restoreConnected saves c's stack, its endpoint connected, and restores it in
-// a new stack on a new link endpoint, whose packets it returns: the restored
-// endpoint's.
+// restoreConnected saves c's stack, its endpoint connected or connecting, and
+// restores it in a new stack on a new link endpoint, whose packets it returns:
+// the restored endpoint's.
 func restoreConnected(t *testing.T, c *testcontext.Context) *channel.Endpoint {
 	t.Helper()
 	c.Stack().SetAllowLiveTCPMigration(true)
@@ -602,6 +602,44 @@ func TestTCPRestoreResendsUnacknowledgedData(t *testing.T) {
 			checker.DstPort(testcontext.TestPort),
 			checker.TCPSeqNum(uint32(c.IRS)+1),
 			checker.TCPAckNum(uint32(seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1))),
+		),
+	)
+}
+
+// TestTCPRestoreResendsSYNAtOnce checks that an endpoint restored while it
+// connects sends its SYN again at once, rather than after InitialRTO: the
+// checkpoint may have lost it in flight, or the peer's answer. A connect
+// restored so took a second more to fail on a listener closed meanwhile than
+// on Linux.
+func TestTCPRestoreResendsSYNAtOnce(t *testing.T) {
+	c := testcontext.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	if err := c.EP.Connect(tcpip.FullAddress{Addr: testcontext.TestAddr, Port: testcontext.TestPort}); err != nil {
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("Connect: %s", err)
+		}
+	}
+	// The SYN is lost.
+	syn := c.GetPacket()
+	iss := header.TCP(header.IPv4(syn.AsSlice()).Payload()).SequenceNumber()
+	syn.Release()
+
+	link := restoreConnected(t, c)
+	restored := time.Now()
+	b := restoredPacket(link)
+	if b == nil {
+		t.Fatalf("the restored endpoint sent no SYN")
+	}
+	defer b.Release()
+	if after := time.Since(restored); after >= tcp.InitialRTO/2 {
+		t.Errorf("the restored endpoint sent its SYN %v after its restore, want at once", after)
+	}
+	checker.IPv4(t, b,
+		checker.TCP(
+			checker.DstPort(testcontext.TestPort),
+			checker.TCPSeqNum(iss),
+			checker.TCPFlags(header.TCPFlagSyn),
 		),
 	)
 }

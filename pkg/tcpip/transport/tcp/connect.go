@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tcp
 
 import (
@@ -630,7 +633,15 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	if err := h.retransmitTimer.reset(); err != nil {
 		return err
 	}
+	h.resendSynLocked()
+	return nil
+}
 
+// resendSynLocked sends the handshake's SYN or SYN-ACK again, as a
+// retransmission does.
+// +checklocks:h.ep.mu
+func (h *handshake) resendSynLocked() {
+	e := h.ep
 	// Resend the SYN/SYN-ACK only if the following conditions hold.
 	//  - It's an active handshake (deferAccept does not apply)
 	//  - It's a passive handshake and we have not yet got the final-ACK.
@@ -656,7 +667,6 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 		// TS option is present.
 		h.sampleRTTWithTSOnly = true
 	}
-	return nil
 }
 
 // transitionToStateEstablishedLocked transitions the endpoint of the handshake

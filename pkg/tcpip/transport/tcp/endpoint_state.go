@@ -387,6 +387,12 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
 			}
 			e.h.retransmitTimer = timer
+			// The checkpoint may have lost the SYN or SYN-ACK in flight, or
+			// the peer's answer: send it again at once, rather than after
+			// InitialRTO. A connect restored in SYN-SENT took a second
+			// more to fail on a listener that had closed meanwhile than
+			// on Linux, past the 2 s socket_inet_loopback_test allows.
+			e.h.resendSynLocked()
 			e.protocol.restore.connecting.Done()
 			e.protocol.restore.async.Done()
 			e.mu.Unlock()
