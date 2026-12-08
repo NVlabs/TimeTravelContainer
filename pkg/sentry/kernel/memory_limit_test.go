@@ -161,6 +161,85 @@ func TestMemoryLimiterCountsUncommittedMemory(t *testing.T) {
 	checkHeld("allocated past the limit", 230, false, 0)
 }
 
+// A family over its limit frees the restored memory that no branch uses any
+// more, which it keeps for its later restores, before it kills a process.
+func TestMemoryLimiterFreesUnusedRestoredMemoryFirst(t *testing.T) {
+	fd, err := unix.MemfdCreate("memory-limit-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(fd), "memory-limit-test"), pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	// A unit a rehydration installed, every page of which its branch has
+	// since copied out or freed: only the family's cache of it keeps it.
+	var object pgalloc.SparseChunkObjectID
+	object[0] = 1
+	var allocator pgalloc.LogicalAllocatorID
+	allocator[0] = 1
+	installation, err := mf.InstallSparseChunks([]pgalloc.SparseChunkInstall{{
+		Object: object,
+		Kind:   usage.Anonymous,
+		Runs: []pgalloc.SparseChunkRun{{
+			Pages:   1,
+			Page:    pgalloc.LogicalPageID{Allocator: allocator, Sequence: 7 * uint64(pgalloc.PagesPerSparseChunk())},
+			Version: pgalloc.PageVersionID{Allocator: allocator, Sequence: 30},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	unit := mf.AccountedBytes()
+	if unit == 0 {
+		t.Fatal("the installed unit is not accounted")
+	}
+	// The cgroup holds 100 MiB, short of the limit less the slack by half the
+	// unit, which takes the family over it.
+	const mib = 1 << 20
+	current, stat := cgroupFile(t), cgroupFile(t)
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	total := 100*mib + unit/2 + 4*mib
+	l := &memoryLimiter{
+		mf:      mf,
+		limit:   &MemoryLimit{Total: total, Memory: total, Current: current, Stat: stat},
+		slack:   4 * mib,
+		kernels: make(map[*Kernel]struct{}),
+	}
+	if l.check() {
+		t.Fatal("check() says a family that the unit takes over its limit is within it")
+	}
+	select {
+	case <-l.outOfMemory():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the family is still over its limit after 10 s")
+	}
+	l.mu.Lock()
+	gaveUp := l.gaveUp
+	l.mu.Unlock()
+	if gaveUp {
+		t.Error("the family went to kill a process, and found none, rather than free the unit")
+	}
+	if !l.check() {
+		t.Error("check() says the family is over its limit after freeing the unit")
+	}
+	if _, ok := mf.SparseChunkRange(object); ok {
+		t.Error("the unit is still resident")
+	}
+	if reclaimed := mf.ReclaimedSparseChunks(); len(reclaimed) != 1 || reclaimed[0] != object {
+		t.Errorf("ReclaimedSparseChunks() = %x; want the unit's, for ttcd's image pruning", reclaimed)
+	}
+}
+
 // A cgroup that may swap holds no more than the swap free on the host lets it:
 // its memory limit, the swap it holds and the host's free swap but the slack,
 // if less than its limit. With unlimited swap, that is all it holds.

@@ -474,7 +474,17 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 
 // reclaim kills processes until the family is within its limit, then closes
 // done. It kills one only once nothing frees memory any more, as Linux's
-// out-of-memory killer waits for its victim's memory to be freed.
+// out-of-memory killer waits for its victim's memory to be freed, and once
+// the family's MemoryFile keeps no restored memory that no branch uses, which
+// it frees first, as Linux frees its page cache before it kills.
+//
+// A rehydration restores a branch's memory in units that the family keeps
+// for its later restores of the same image, and a write copies its page out
+// of its unit. A unit every page of which was copied or freed stays until
+// ttcd frees it, which only a standalone daemon does, every 30 s: a process
+// that rewrote the 700 MiB it held after a rehydrate, within its family's
+// limit of 1 GiB, was killed, its copies and the units they replaced holding
+// twice that.
 func (l *memoryLimiter) reclaim(done chan struct{}) {
 	victims, r := l.startReclaim(time.Now())
 	defer func() {
@@ -490,7 +500,9 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 			return
 		}
 		now := time.Now()
-		if r.stalled(now, used, allExited(victims), l.mf.HasWaste()) {
+		// What the units free is released as waste, which stalled waits
+		// for.
+		if r.stalled(now, used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 {
 			killed := l.kill(total)
 			if len(killed) == 0 {
 				// Nothing more to kill: the host's limit decides.
