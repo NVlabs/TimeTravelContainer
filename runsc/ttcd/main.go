@@ -69,6 +69,9 @@ func main() {
 		if filepath.Base(os.Args[0]) != "ttcd-runsc" {
 			os.Args[0] = "ttcd-runsc"
 		}
+		// The gofers and sandboxes that a command starts begin with room
+		// for the descriptors they serve.
+		cmd.GrowChildFDTables()
 		maincli.Main()
 		return
 	}

@@ -6832,6 +6832,7 @@ func serveDaemon(socket, runtimePlatform string, unsafeNoHostIsolation bool, ker
 }
 
 func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPUProfile, cpuTopology cputopology.Topology, access daemonAccess, unsafeNoHostIsolation bool, kernelCompatibility hostKernelCompatibility, dataRoot, localRoot, root, runsc string, volumeCapability ttcvolume.Capability, clusterRuntime *daemonClusterRuntime, gfx gfxHost, stdout, stderr io.Writer) (err error) {
+	GrowChildFDTables()
 	snapshotGraph, err := ttcsnapshot.Open(filepath.Join(localRoot, "catalog", "snapshot-graph"))
 	if err != nil {
 		return fmt.Errorf("opening TTC snapshot graph: %w", err)

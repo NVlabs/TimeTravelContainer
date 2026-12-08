@@ -576,6 +576,38 @@ func processStatm(pid int) (resident, shared uint64, err error) {
 // in the children that execute it from /proc/self/fd.
 const carriedExecutableFD = 256
 
+// childFDTableSize is the number of descriptors that the table of each
+// process that the daemon or a runtime command starts has room for from its
+// start.
+const childFDTableSize = 1024
+
+// GrowChildFDTables keeps a descriptor open, unused, at childFDTableSize-1,
+// for as long as the process runs, so that the processes it starts begin
+// with tables of childFDTableSize descriptors: a process's table begins as
+// large as its parent's highest descriptor needs, and grows only as one that
+// it opens does. Growing the table of a process of several threads, as each
+// Go process is, waits for an RCU grace period, 3 to 9 ms on a host of 4
+// CPUs: each runtime command that made a sidecar runnable, at
+// carriedExecutableFD, waited so, and each gofer, once it served more than
+// 64 descriptors. The daemon and the runtime commands it starts call it; a
+// command that the daemon started begins with a table of that size already,
+// and keeps the descriptor without waiting.
+func GrowChildFDTables() {
+	childFDTables.Do(func() {
+		fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return
+		}
+		defer unix.Close(fd)
+		// A limit on descriptors below childFDTableSize refuses this, and
+		// leaves the tables as they were.
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, childFDTableSize-1)
+	})
+}
+
+// childFDTables keeps the descriptor of GrowChildFDTables to one.
+var childFDTables sync.Once
+
 // mfdExec is memfd_create's MFD_EXEC, which systems whose memory files are
 // not executable by default (vm.memfd_noexec, Linux 6.3) need.
 const mfdExec = 0x10

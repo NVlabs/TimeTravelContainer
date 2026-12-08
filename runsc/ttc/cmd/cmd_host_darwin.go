@@ -400,6 +400,10 @@ func runnableExecutable(name string, content []byte, dir string) (string, error)
 	return writeContainerFile(dir, name, content, 0555)
 }
 
+// GrowChildFDTables does nothing: the wait for a table's growth that it
+// avoids is Linux's.
+func GrowChildFDTables() {}
+
 // transientFile returns a new file, named name, that is gone once no
 // descriptor of it is open: one among the daemon's temporary files, unlinked.
 func transientFile(name string) (*os.File, error) {

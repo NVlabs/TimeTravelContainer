@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -120,4 +121,44 @@ func connectedUnixPair(t *testing.T) (net.Conn, net.Conn) {
 		t.Fatal("accepting the client failed")
 	}
 	return server, client
+}
+
+// TestChildFDTablesBeginGrown checks that a process that the daemon starts,
+// once it has grown its children's descriptor tables, begins with a table of
+// childFDTableSize descriptors, which it opens up to without growing it.
+func TestChildFDTablesBeginGrown(t *testing.T) {
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil || limit.Cur < childFDTableSize {
+		t.Skipf("a limit of %d descriptors (%v) leaves the tables as they are", limit.Cur, err)
+	}
+	GrowChildFDTables()
+	GrowChildFDTables()
+	out, err := exec.Command("cat", "/proc/self/status").Output()
+	if err != nil {
+		t.Fatalf("reading a child's status: %v", err)
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if size, ok := strings.CutPrefix(line, "FDSize:"); ok {
+			if n, err := strconv.Atoi(strings.TrimSpace(size)); err != nil || n < childFDTableSize {
+				t.Fatalf("a child's table has room for %q descriptors, want at least %d", size, childFDTableSize)
+			}
+			// The daemon keeps one descriptor for the purpose, however
+			// often it grows the tables.
+			kept := 0
+			entries, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if n, err := strconv.Atoi(entry.Name()); err == nil && n >= childFDTableSize-1 {
+					kept++
+				}
+			}
+			if kept != 1 {
+				t.Fatalf("%d descriptors from %d, want 1", kept, childFDTableSize-1)
+			}
+			return
+		}
+	}
+	t.Fatalf("no FDSize in a child's status:\n%s", out)
 }
