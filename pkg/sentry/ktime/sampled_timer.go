@@ -277,6 +277,32 @@ func (t *SampledTimer) Set(s Setting, f func()) (Time, Setting) {
 	return now, oldS
 }
 
+// Consume implements ConsumingTimer.Consume.
+//
+// +checklocksexclude:t.mu
+func (t *SampledTimer) Consume(consume func()) {
+	// Optimistically read t.Clock().Now() before locking t.mu, as t.clock is
+	// unlikely to change.
+	unlockedClock := t.Clock()
+	now := unlockedClock.Now()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pauseState != timerUnpaused {
+		consume()
+		return
+	}
+	if t.clock != unlockedClock {
+		now = t.clock.Now()
+	}
+	s, exp := t.setting.At(now)
+	t.setting = s
+	if exp > 0 {
+		t.listener.NotifyTimer(exp)
+	}
+	consume()
+	t.resetKickerLocked(now)
+}
+
 // SetClock atomically changes a SampledTimer's Clock and Setting.
 //
 // +checklocksexclude:t.mu
@@ -335,6 +361,11 @@ func (t *SampledTimer) tick() {
 	t.setting = s
 	if exp > 0 {
 		t.listener.NotifyTimer(exp)
+		if l, ok := t.listener.(LazyListener); ok && l.TimerExpirationsPending() {
+			// Until they are consumed; Consume counts the expirations
+			// meanwhile.
+			return
+		}
 	}
 	t.resetKickerLocked(now)
 }

@@ -51,7 +51,7 @@ type TimerFileDescription struct {
 
 var _ vfs.FileDescriptionImpl = (*TimerFileDescription)(nil)
 var _ vfs.LiveForkFileDescription = (*TimerFileDescription)(nil)
-var _ ktime.Listener = (*TimerFileDescription)(nil)
+var _ ktime.LazyListener = (*TimerFileDescription)(nil)
 
 // ValidateLiveFork implements vfs.LiveForkFileDescription.
 func (*TimerFileDescription) ValidateLiveFork() ([]*vfs.FileDescription, error) {
@@ -80,7 +80,20 @@ func (tfd *TimerFileDescription) Read(ctx context.Context, dst usermem.IOSequenc
 	if dst.NumBytes() < sizeofUint64 {
 		return 0, linuxerr.EINVAL
 	}
-	if val := tfd.val.Swap(0); val != 0 {
+	if tfd.val.Load() == 0 {
+		// The timer is waiting for its next expiration.
+		return 0, linuxerr.ErrWouldBlock
+	}
+	// The timer does not wake while expirations are pending (see
+	// TimerExpirationsPending): count those since, consume them, and have it
+	// wake for the next.
+	var val uint64
+	if c, ok := tfd.timer.(ktime.ConsumingTimer); ok {
+		c.Consume(func() { val = tfd.val.Swap(0) })
+	} else {
+		val = tfd.val.Swap(0)
+	}
+	if val != 0 {
 		var buf [sizeofUint64]byte
 		hostarch.ByteOrder.PutUint64(buf[:], val)
 		if _, err := dst.CopyOut(ctx, buf[:]); err != nil {
@@ -155,4 +168,9 @@ func (tfd *TimerFileDescription) Release(context.Context) {
 func (tfd *TimerFileDescription) NotifyTimer(exp uint64) {
 	tfd.val.Add(exp)
 	tfd.events.Notify(waiter.ReadableEvents)
+}
+
+// TimerExpirationsPending implements ktime.LazyListener.TimerExpirationsPending.
+func (tfd *TimerFileDescription) TimerExpirationsPending() bool {
+	return tfd.val.Load() != 0
 }

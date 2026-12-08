@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package ktime provides an API for clocks and timers implemented by the
 // sentry.
 package ktime
@@ -267,6 +270,39 @@ type Listener interface {
 	//
 	// Preconditions: exp > 0.
 	NotifyTimer(exp uint64)
+}
+
+// A LazyListener is a Listener whose user consumes the expirations, as a
+// timerfd's reader does. While it holds expirations that its user has yet to
+// consume, its Timer does not wake for later ones, which only add to the
+// count, and counts them when the user consumes the count: Linux's timerfd
+// does not restart its hrtimer until a read, which counts the expirations
+// missed meanwhile. Woken at every period, read or not, timers of short
+// periods took the Sentry's CPUs: stress-ng's timerfd stressor, two processes
+// of 1,024 timers of 1 us each, got 0.2% of Linux's reads.
+//
+// The user of a LazyListener of a ConsumingTimer must consume its
+// expirations through ConsumingTimer.Consume, and through nothing else that
+// leaves none pending, or the Timer may not wake for later ones.
+type LazyListener interface {
+	Listener
+
+	// TimerExpirationsPending reports whether the listener holds
+	// expirations that its user has yet to consume. It has the restrictions
+	// of NotifyTimer.
+	TimerExpirationsPending() bool
+}
+
+// A ConsumingTimer is a Timer whose expirations a LazyListener's user can
+// consume.
+type ConsumingTimer interface {
+	Timer
+
+	// Consume notifies the Timer's listener of the expirations up to now,
+	// calls consume, and has the Timer check for expirations again when the
+	// next is due. consume has the restrictions of Set's f. If the Timer is
+	// paused, Consume only calls consume; Resume has the Timer check.
+	Consume(consume func())
 }
 
 // Setting contains user-controlled mutable Timer properties.
