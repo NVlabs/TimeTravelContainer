@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package mountfd provides a "mount object" file descriptor, as returned by fsmount(2)
 // or open_tree(2) with OPEN_TREE_CLONE.
 //
@@ -27,6 +30,8 @@ import (
 )
 
 // Fd represents a mount object file descriptor.
+//
+// +stateify savable
 type Fd struct {
 	vfsfd vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl
