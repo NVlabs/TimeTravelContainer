@@ -107,6 +107,10 @@ func (s *Stack) PrepareLiveForkRestore() error {
 	// below, and CreateNICWithOptions preserves them again: left preserved,
 	// each would refuse to be made as a duplicate.
 	s.preservedNICs = make(map[tcpip.NICID]*nic)
+	// Their routes are among the saved routes, which SetRouteTable sets
+	// below: left preserved, Restore would add each again, doubling a tun/tap
+	// device's routes at every restore until adding them takes forever.
+	s.preservedRoutes = nil
 	s.loopbackNIC = nil
 	s.tables = config.tables
 	s.allowLiveTCPMigration = true
