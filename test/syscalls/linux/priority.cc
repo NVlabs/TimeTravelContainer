@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <linux/capability.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -395,6 +398,32 @@ TEST(IoprioTest, ChildPID) {
   EXPECT_THAT(
       ioprio_get(IOPRIO_WHO_PROCESS, pid),
       SyscallSucceedsWithValue(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)));
+}
+
+// A child process and a thread start with their creator's I/O priority.
+TEST(IoprioTest, CloneInheritsPriority) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(ioPrioCleanup());
+
+  constexpr int kPrio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+  ASSERT_THAT(ioprio_set(IOPRIO_WHO_PROCESS, 0, kPrio), SyscallSucceeds());
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    TEST_CHECK(ioprio_get(IOPRIO_WHO_PROCESS, 0) == kPrio);
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
+
+  ScopedThread th([&] {
+    EXPECT_THAT(ioprio_get(IOPRIO_WHO_PROCESS, 0),
+                SyscallSucceedsWithValue(kPrio));
+  });
+  th.Join();
 }
 
 }  // namespace

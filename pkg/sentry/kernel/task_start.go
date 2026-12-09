@@ -78,6 +78,9 @@ type TaskConfig struct {
 	// Niceness is the niceness of the new task.
 	Niceness int
 
+	// IOPrio is the I/O priority of the new task.
+	IOPrio int
+
 	// SchedPolicy is the scheduling policy of the new task.
 	SchedPolicy SchedPolicy
 
@@ -265,6 +268,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		numaNodeMask:    cfg.NumaNodeMask,
 		ioUsage:         &usage.IO{},
 		niceness:        cfg.Niceness,
+		ioprio:          cfg.IOPrio,
 		sched:           cfg.SchedPolicy,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,

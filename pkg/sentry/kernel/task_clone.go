@@ -329,6 +329,10 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 
 	schedPolicy, niceness := t.childSchedPolicy()
 	numaPolicy, numaNodeMask := t.NumaPolicy()
+	// Linux's copy_io gives the child an I/O context with the parent's I/O
+	// priority when that is set (with CLONE_IO, the parent's own, which is
+	// not kept shared here).
+	ioprio := t.GetIOPrio()
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -339,6 +343,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		Credentials:      childCreds,
 		NoNewPrivs:       t.GetNoNewPrivs(),
 		Niceness:         niceness,
+		IOPrio:           ioprio,
 		SchedPolicy:      schedPolicy,
 		NetworkNamespace: netns,
 		AllowedCPUMask:   t.CPUMask(),
