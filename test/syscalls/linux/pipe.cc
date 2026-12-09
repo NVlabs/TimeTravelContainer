@@ -20,6 +20,7 @@
 #include <linux/futex.h>
 #include <linux/limits.h>
 #include <linux/magic.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -732,6 +733,40 @@ TEST_P(PipeTest, PipeFdCount) {
   for (const auto fd : fds) {
     close(fd);
   }
+}
+
+// The pipe is writable only while a write of PIPE_BUF bytes, which is atomic,
+// would not fail with EAGAIN: on Linux, while the pipe has a free page.
+// Otherwise an event loop that waits for the pipe to become writable before
+// writing a short record spins.
+TEST_P(PipeTest, WritableMeansRoomForPipeBuf) {
+  SKIP_IF(!CreateNonBlocking());
+
+  std::vector<char> buf(PIPE_BUF);
+  const size_t size = Size();
+  for (size_t i = 0; i < size / PIPE_BUF; i++) {
+    ASSERT_THAT(WriteFd(wfd_.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(buf.size()));
+  }
+  struct pollfd pfd = {.fd = wfd_.get(), .events = POLLOUT};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  // Reading part of the pipe's first page leaves too little room for a
+  // PIPE_BUF write.
+  std::vector<char> rbuf(kPageSize);
+  ASSERT_THAT(ReadFd(rfd_.get(), rbuf.data(), PIPE_BUF / 2),
+              SyscallSucceedsWithValue(PIPE_BUF / 2));
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(WriteFd(wfd_.get(), buf.data(), buf.size()),
+              SyscallFailsWithErrno(EAGAIN));
+
+  // Reading the rest of the page makes room.
+  ASSERT_THAT(ReadFd(rfd_.get(), rbuf.data(), kPageSize - PIPE_BUF / 2),
+              SyscallSucceedsWithValue(kPageSize - PIPE_BUF / 2));
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
+  EXPECT_THAT(WriteFd(wfd_.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
 }
 
 std::string PipeCreatorName(::testing::TestParamInfo<PipeCreator> info) {

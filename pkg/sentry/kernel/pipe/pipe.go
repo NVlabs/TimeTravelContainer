@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package pipe provides a pipe implementation.
 package pipe
 
@@ -397,10 +400,18 @@ func (p *Pipe) rReadiness() waiter.EventMask {
 
 // wReadinessLocked calculates the write readiness.
 //
+// The pipe is writable while it has room for atomicIOBytes (PIPE_BUF), as on
+// Linux, where it is while it has a free page (pipe_poll()): a write of up to
+// PIPE_BUF bytes, which is atomic and so fails with EAGAIN rather than writing
+// part of itself, then succeeds. A pipe that said it was writable with less
+// room would make an event loop that waits for it before writing a short
+// record spin, between poll(2) saying the pipe is writable and the write
+// failing, for as long as its reader takes to make the room.
+//
 // Precondition: mu must be held.
 func (p *Pipe) wReadinessLocked() waiter.EventMask {
 	ready := waiter.EventMask(0)
-	if p.HasWriters() && p.size < p.max {
+	if p.HasWriters() && p.max-p.size >= min(atomicIOBytes, p.max) {
 		ready |= waiter.WritableEvents
 	}
 	if !p.HasReaders() {
