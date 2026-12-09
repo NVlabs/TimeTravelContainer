@@ -1170,86 +1170,140 @@ func (t *Task) waitOnce(opts *WaitOptions) (*WaitResult, error) {
 //
 // +checklocks:t.tg.pidns.owner.mu
 func (t *Task) waitParentLocked(opts *WaitOptions, parent *Task) (*WaitResult, bool) {
-	anyWaitableTasks := false
+	if opts.SpecificTID != 0 {
+		// Only the task with that thread ID can match (matchesTask), so
+		// look it up rather than go through every child and tracee: a
+		// waitpid(pid) by the parent of thousands of zombies took as long
+		// as it took to visit them. Linux's do_wait_pid does the same.
+		target, ok := parent.tg.pidns.tasks[opts.SpecificTID]
+		if !ok {
+			return nil, false
+		}
+		anyWaitableTasks := false
+		if _, ok := parent.children[target]; ok {
+			wr, waitable := t.waitChildLocked(opts, parent, target)
+			if wr != nil {
+				return wr, true
+			}
+			anyWaitableTasks = waitable
+		}
+		if _, ok := parent.ptraceTracees[target]; ok {
+			wr, waitable := t.waitTraceeLocked(opts, parent, target)
+			if wr != nil {
+				return wr, true
+			}
+			anyWaitableTasks = anyWaitableTasks || waitable
+		}
+		return nil, anyWaitableTasks
+	}
 
+	anyWaitableTasks := false
 	for child := range parent.children {
-		// parent is in t's thread group, so its children belong to t's
-		// locked TaskSet. checklocks cannot follow map membership.
-		if !opts.matchesTask(child, parent.tg.pidns, false) { // +checklocksignore
-			continue
+		wr, waitable := t.waitChildLocked(opts, parent, child)
+		if wr != nil {
+			return wr, true
 		}
-		// Non-leaders don't notify parents on exit and aren't eligible to
-		// be waited on.
-		if opts.Events&EventExit != 0 && child == child.tg.leader && !child.exitParentAcked {
-			anyWaitableTasks = true
-			if wr := t.waitCollectZombieLocked(child, opts, false); wr != nil { // +checklocksignore
-				return wr, anyWaitableTasks
-			}
-		}
-		// Check for group stops and continues. Tasks that have passed
-		// TaskExitInitiated can no longer participate in group stops.
-		if opts.Events&(EventChildGroupStop|EventGroupContinue) == 0 {
-			continue
-		}
-		if child.exitStateLocked() >= TaskExitInitiated {
-			continue
-		}
-		// If the waiter is in the same thread group as the task's
-		// tracer, do not report its group stops; they will be reported
-		// as ptrace stops instead. This also skips checking for group
-		// continues, but they'll be checked for when scanning tracees
-		// below. (Per kernel/exit.c:wait_consider_task(): "If a
-		// ptracer wants to distinguish the two events for its own
-		// children, it should create a separate process which takes
-		// the role of real parent.")
-		if tracer := child.Tracer(); tracer != nil && tracer.tg == parent.tg {
-			continue
-		}
-		anyWaitableTasks = true
-		if opts.Events&EventChildGroupStop != 0 {
-			if wr := t.waitCollectChildGroupStopLocked(child, opts); wr != nil {
-				return wr, anyWaitableTasks
-			}
-		}
-		if opts.Events&EventGroupContinue != 0 {
-			if wr := t.waitCollectGroupContinueLocked(child, opts); wr != nil {
-				return wr, anyWaitableTasks
-			}
-		}
+		anyWaitableTasks = anyWaitableTasks || waitable
 	}
 	for tracee := range parent.ptraceTracees {
-		// parent is in t's thread group, so its tracees belong to t's
-		// locked TaskSet. checklocks cannot follow map membership.
-		if !opts.matchesTask(tracee, parent.tg.pidns, true) { // +checklocksignore
-			continue
+		wr, waitable := t.waitTraceeLocked(opts, parent, tracee)
+		if wr != nil {
+			return wr, true
 		}
-		// Non-leaders do notify tracers on exit.
-		if opts.Events&EventExit != 0 && !tracee.exitTracerAcked {
-			anyWaitableTasks = true
-			if wr := t.waitCollectZombieLocked(tracee, opts, true); wr != nil { // +checklocksignore
-				return wr, anyWaitableTasks
-			}
-		}
-		if opts.Events&(EventTraceeStop|EventGroupContinue) == 0 {
-			continue
-		}
-		if tracee.exitStateLocked() >= TaskExitInitiated {
-			continue
-		}
-		anyWaitableTasks = true
-		if opts.Events&EventTraceeStop != 0 {
-			if wr := t.waitCollectTraceeStopLocked(tracee, opts); wr != nil {
-				return wr, anyWaitableTasks
-			}
-		}
-		if opts.Events&EventGroupContinue != 0 {
-			if wr := t.waitCollectGroupContinueLocked(tracee, opts); wr != nil {
-				return wr, anyWaitableTasks
-			}
+		anyWaitableTasks = anyWaitableTasks || waitable
+	}
+	return nil, anyWaitableTasks
+}
+
+// waitChildLocked returns the event that child, a child of parent, has for
+// a wait with opts, and whether child could produce one: whether the wait
+// may block for it.
+//
+// Preconditions: parent belongs to t's thread group.
+//
+// +checklocks:t.tg.pidns.owner.mu
+func (t *Task) waitChildLocked(opts *WaitOptions, parent, child *Task) (*WaitResult, bool) {
+	// parent is in t's thread group, so its children belong to t's locked
+	// TaskSet. checklocks cannot follow map membership.
+	if !opts.matchesTask(child, parent.tg.pidns, false) { // +checklocksignore
+		return nil, false
+	}
+	waitable := false
+	// Non-leaders don't notify parents on exit and aren't eligible to be
+	// waited on.
+	if opts.Events&EventExit != 0 && child == child.tg.leader && !child.exitParentAcked {
+		waitable = true
+		if wr := t.waitCollectZombieLocked(child, opts, false); wr != nil { // +checklocksignore
+			return wr, true
 		}
 	}
+	// Check for group stops and continues. Tasks that have passed
+	// TaskExitInitiated can no longer participate in group stops.
+	if opts.Events&(EventChildGroupStop|EventGroupContinue) == 0 {
+		return nil, waitable
+	}
+	if child.exitStateLocked() >= TaskExitInitiated {
+		return nil, waitable
+	}
+	// If the waiter is in the same thread group as the task's tracer, do
+	// not report its group stops; they will be reported as ptrace stops
+	// instead. This also skips checking for group continues, but they'll
+	// be checked for when scanning tracees. (Per
+	// kernel/exit.c:wait_consider_task(): "If a ptracer wants to
+	// distinguish the two events for its own children, it should create a
+	// separate process which takes the role of real parent.")
+	if tracer := child.Tracer(); tracer != nil && tracer.tg == parent.tg {
+		return nil, waitable
+	}
+	if opts.Events&EventChildGroupStop != 0 {
+		if wr := t.waitCollectChildGroupStopLocked(child, opts); wr != nil {
+			return wr, true
+		}
+	}
+	if opts.Events&EventGroupContinue != 0 {
+		if wr := t.waitCollectGroupContinueLocked(child, opts); wr != nil {
+			return wr, true
+		}
+	}
+	return nil, true
+}
 
-	return nil, anyWaitableTasks
+// waitTraceeLocked is waitChildLocked for tracee, a tracee of parent.
+//
+// Preconditions: parent belongs to t's thread group.
+//
+// +checklocks:t.tg.pidns.owner.mu
+func (t *Task) waitTraceeLocked(opts *WaitOptions, parent, tracee *Task) (*WaitResult, bool) {
+	// parent is in t's thread group, so its tracees belong to t's locked
+	// TaskSet. checklocks cannot follow map membership.
+	if !opts.matchesTask(tracee, parent.tg.pidns, true) { // +checklocksignore
+		return nil, false
+	}
+	waitable := false
+	// Non-leaders do notify tracers on exit.
+	if opts.Events&EventExit != 0 && !tracee.exitTracerAcked {
+		waitable = true
+		if wr := t.waitCollectZombieLocked(tracee, opts, true); wr != nil { // +checklocksignore
+			return wr, true
+		}
+	}
+	if opts.Events&(EventTraceeStop|EventGroupContinue) == 0 {
+		return nil, waitable
+	}
+	if tracee.exitStateLocked() >= TaskExitInitiated {
+		return nil, waitable
+	}
+	if opts.Events&EventTraceeStop != 0 {
+		if wr := t.waitCollectTraceeStopLocked(tracee, opts); wr != nil {
+			return wr, true
+		}
+	}
+	if opts.Events&EventGroupContinue != 0 {
+		if wr := t.waitCollectGroupContinueLocked(tracee, opts); wr != nil {
+			return wr, true
+		}
+	}
+	return nil, true
 }
 
 // Preconditions: t and target belong to the same TaskSet.
