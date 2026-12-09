@@ -355,7 +355,19 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 	}
 	// Drop control messages.
 	r.Control.Release(ctx)
+	if s.datagramEOFWouldBlock(r, s.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0) {
+		return 0, linuxerr.ErrWouldBlock
+	}
 	return n, err
+}
+
+// datagramEOFWouldBlock returns true if a nonblocking read by r found the
+// end of a datagram socket shut down for reading. Linux fails it with EAGAIN:
+// only a blocking receive returns end of file, and only on stream and
+// seqpacket sockets does a nonblocking one (see unix_dgram_recvmsg() and
+// __skb_wait_for_more_packets()).
+func (s *Socket) datagramEOFWouldBlock(r *EndpointReader, nonblocking bool) bool {
+	return r.Closed && nonblocking && s.stype == linux.SOCK_DGRAM
 }
 
 // PWrite implements vfs.FileDescriptionImpl.
@@ -872,6 +884,9 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	var total int64
 	if n, err := doRead(); err != linuxerr.ErrWouldBlock || dontWait {
+		if s.datagramEOFWouldBlock(&r, dontWait) {
+			return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrWouldBlock
+		}
 		var from linux.SockAddr
 		var fromLen uint32
 		if senderRequested && len([]byte(r.From.Addr)) != 0 {

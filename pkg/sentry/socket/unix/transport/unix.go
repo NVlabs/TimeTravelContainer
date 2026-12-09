@@ -1267,9 +1267,15 @@ func (e *baseEndpoint) Shutdown(flags tcpip.ShutdownFlags) *syserr.Error {
 // the write side also closes the peer's read side, the way Linux does for
 // stream and seqpacket sockets. Datagram sockets pass false: the peer is
 // unaffected, and only local sends start failing.
+//
+// A datagram socket shuts down whether or not it is connected, as Linux's
+// unix_shutdown() records a shutdown in any state: SHUT_RD closes its receive
+// queue, which ends its reads once the queue is empty and fails sends into it
+// with EPIPE, and SHUT_WR fails its own sends. Stream and seqpacket sockets
+// that are not connected are shut down by connectionedEndpoint.Shutdown.
 func (e *baseEndpoint) shutdown(flags tcpip.ShutdownFlags, closePeerRead bool) *syserr.Error {
 	e.Lock()
-	if !e.Connected() {
+	if e.receiver == nil || (closePeerRead && e.peer == nil) {
 		e.Unlock()
 		return syserr.ErrNotConnected
 	}
@@ -1298,7 +1304,7 @@ func (e *baseEndpoint) shutdown(flags tcpip.ShutdownFlags, closePeerRead bool) *
 	localHangupEvents := waiter.EventMask(0)
 	if r.IsRecvClosed() {
 		localHangupEvents |= waiter.EventRdHUp
-		if c.IsSendClosed() || e.sendShutdown {
+		if e.sendShutdown || (c != nil && c.IsSendClosed()) {
 			localHangupEvents |= waiter.EventHUp
 		}
 	}

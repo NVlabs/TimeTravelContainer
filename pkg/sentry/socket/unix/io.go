@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package unix
 
 import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
+	"gvisor.dev/gvisor/pkg/syserr"
 )
 
 // EndpointWriter implements safemem.Writer that writes to a transport.Endpoint.
@@ -91,6 +95,10 @@ type EndpointReader struct {
 	// the value of NumRights.
 	ControlTrunc bool
 
+	// Closed is set if the read found the endpoint's receive side closed
+	// with nothing left to read: an end of file, not an empty message.
+	Closed bool
+
 	// Notify is the Receiver.NotifyWriteSpace callback that is set by
 	// ReadToBlocks and should be called without mm.activeMu held (i.e.
 	// after CopyIn completes).
@@ -105,6 +113,7 @@ func (r *EndpointReader) Truncate() error {
 		Peek:      r.Peek,
 	}
 	out, notify, err := r.Endpoint.RecvMsg(r.Ctx, [][]byte{}, args)
+	r.Closed = err == syserr.ErrClosedForReceive
 	r.MsgSize = out.MsgLen
 	r.Control = out.Control
 	r.ControlTrunc = out.ControlTrunc
@@ -128,6 +137,7 @@ func (r *EndpointReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 			Peek:      r.Peek,
 		}
 		out, notify, err := r.Endpoint.RecvMsg(r.Ctx, bufs, args)
+		r.Closed = err == syserr.ErrClosedForReceive
 		r.MsgSize = out.MsgLen
 		r.Control = out.Control
 		r.ControlTrunc = out.ControlTrunc
