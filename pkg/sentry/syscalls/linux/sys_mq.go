@@ -134,20 +134,19 @@ func MqTimedsend(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	if uint64(msgLen) > q.MaxMessageSize() {
 		return 0, nil, linuxerr.EMSGSIZE
 	}
-	text := make([]byte, msgLen)
-	if _, err := t.CopyInBytes(msgAddr, text); err != nil {
+	buf := make([]byte, msgLen)
+	if _, err := t.CopyInBytes(msgAddr, buf); err != nil {
 		return 0, nil, err
 	}
+	text := string(buf)
 
-	var notify *mq.Subscriber
-	if err := mqWait(t, file, q, waiter.WritableEvents, haveDeadline, deadline, nil, func() (err error) {
-		notify, err = q.Send(string(text), priority)
-		return err
+	block := file.StatusFlags()&linux.O_NONBLOCK == 0
+	if err := mqWait(t, q, block, waiter.WritableEvents, haveDeadline, deadline, func() error {
+		return q.Send(text, priority, func(sub *mq.Subscriber) {
+			mqNotify(t, sub)
+		})
 	}); err != nil {
 		return 0, nil, err
-	}
-	if notify != nil {
-		mqNotify(t, notify)
 	}
 	return 0, nil, nil
 }
@@ -176,11 +175,21 @@ func MqTimedreceive(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 		return 0, nil, linuxerr.EMSGSIZE
 	}
 
+	// A receiver that waits counts as waiting from when it finds q empty.
+	block := file.StatusFlags()&linux.O_NONBLOCK == 0
+	var r *mq.Receiver
+	if block {
+		r = &mq.Receiver{}
+	}
 	var msg *mq.Message
-	if err := mqWait(t, file, q, waiter.ReadableEvents, haveDeadline, deadline, q.WaitToReceive, func() (err error) {
-		msg, err = q.Receive()
+	err = mqWait(t, q, block, waiter.ReadableEvents, haveDeadline, deadline, func() (err error) {
+		msg, err = q.Receive(r)
 		return err
-	}); err != nil {
+	})
+	if r != nil {
+		q.StopWaiting(r)
+	}
+	if err != nil {
 		return 0, nil, err
 	}
 	// Like Linux, the message is gone even if it cannot be copied out.
@@ -303,20 +312,18 @@ func mqDeadline(t *kernel.Task, addr hostarch.Addr) (bool, ktime.Time, error) {
 }
 
 // mqWait calls try until it no longer fails with linuxerr.ErrWouldBlock: if
-// file is non-blocking, only once, failing with EAGAIN; otherwise whenever q
-// is ready for mask, until deadline, if haveDeadline, when it fails with
-// ETIMEDOUT. While it waits, it counts itself as waiting, if waiting is not
-// nil. Like Linux, a wait that a signal interrupts restarts, unless a
-// handler without SA_RESTART runs.
-func mqWait(t *kernel.Task, file *vfs.FileDescription, q *mq.Queue, mask waiter.EventMask, haveDeadline bool, deadline ktime.Time, waiting func() func(), try func() error) error {
+// block is false, only once, failing with EAGAIN; otherwise whenever q is
+// ready for mask, until deadline, if haveDeadline, when it fails with
+// ETIMEDOUT. Like Linux, a wait that a signal interrupts restarts, unless a
+// handler without SA_RESTART runs; and a wait that a signal or the deadline
+// ends still succeeds if q became ready for it meanwhile, as Linux's does when
+// a sender or receiver handed it a message or room before it woke.
+func mqWait(t *kernel.Task, q *mq.Queue, block bool, mask waiter.EventMask, haveDeadline bool, deadline ktime.Time, try func() error) error {
 	if err := try(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return err
 	}
-	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
+	if !block {
 		return linuxerr.EAGAIN
-	}
-	if waiting != nil {
-		defer waiting()()
 	}
 	e, ch := waiter.NewChannelEntry(mask)
 	if err := q.EventRegister(&e); err != nil {
@@ -328,6 +335,9 @@ func mqWait(t *kernel.Task, file *vfs.FileDescription, q *mq.Queue, mask waiter.
 			return err
 		}
 		if err := t.BlockWithDeadlineFrom(ch, t.Kernel().RealtimeClock(), haveDeadline, deadline); err != nil {
+			if tryErr := try(); !linuxerr.Equals(linuxerr.ErrWouldBlock, tryErr) {
+				return tryErr
+			}
 			if linuxerr.Equals(linuxerr.ErrInterrupted, err) {
 				return linuxerr.ERESTARTSYS
 			}
@@ -336,7 +346,8 @@ func mqWait(t *kernel.Task, file *vfs.FileDescription, q *mq.Queue, mask waiter.
 	}
 }
 
-// mqNotify sends sub's notification of a message that t sent.
+// mqNotify sends sub's notification of a message that t sent. It runs with
+// the message's queue locked; see mq.Queue.Send.
 func mqNotify(t *kernel.Task, sub *mq.Subscriber) {
 	target, userNS, method, signal, value := sub.Notification()
 	tg, ok := target.(*kernel.ThreadGroup)

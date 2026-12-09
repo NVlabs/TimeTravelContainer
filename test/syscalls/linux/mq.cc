@@ -25,6 +25,7 @@
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -696,6 +697,56 @@ TEST(MqTest, NotifyNotForWaitingReceiver) {
               SyscallFailsWithErrno(EAGAIN));
   // The registration remains.
   EXPECT_THAT(mq_notify(fd, &sev), SyscallFailsWithErrno(EBUSY));
+}
+
+// A notification's signal is pending before a receiver can take the message
+// that caused it, so it never interrupts a receiver that took the message and
+// then waits for another: like stress-ng's, a receiver that registers again
+// and again and has a handler without SA_RESTART gets no EINTR.
+TEST(MqTest, NotifySignalDoesNotInterruptLaterReceive) {
+  struct mq_attr attr = {};
+  attr.mq_maxmsg = 10;
+  attr.mq_msgsize = 8;
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr));
+  mqd_t fd = queue.fd();
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  sigemptyset(&sa.sa_mask);
+  auto cleanup_sa = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR2, sa));
+
+  // Another process sends as fast as the queue takes messages.
+  pid_t sender = fork();
+  if (sender == 0) {
+    char msg[8] = {};
+    while (mq_send(fd, msg, sizeof(msg), 0) == 0) {
+    }
+    _exit(1);
+  }
+  ASSERT_THAT(sender, SyscallSucceeds());
+
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_SIGNAL;
+  sev.sigev_signo = SIGUSR2;
+  int interrupted = 0;
+  const absl::Time end = absl::Now() + absl::Seconds(2);
+  for (uint64_t i = 0; absl::Now() < end; i++) {
+    if (i % 64 == 0) {
+      // Fails with EBUSY while the last registration is unused.
+      mq_notify(fd, &sev);
+    }
+    char buf[8];
+    if (mq_receive(fd, buf, sizeof(buf), nullptr) < 0) {
+      EXPECT_EQ(errno, EINTR);
+      interrupted++;
+    }
+  }
+  EXPECT_THAT(mq_notify(fd, nullptr), SyscallSucceeds());
+  EXPECT_THAT(kill(sender, SIGKILL), SyscallSucceeds());
+  int status;
+  EXPECT_THAT(RetryEINTR(waitpid)(sender, &status, 0),
+              SyscallSucceedsWithValue(sender));
+  EXPECT_EQ(interrupted, 0);
 }
 
 }  // namespace

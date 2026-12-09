@@ -491,16 +491,19 @@ func (q *Queue) Attr() linux.MqAttr {
 
 // Send adds a message of text with priority to q, unless q is full, when it
 // fails with linuxerr.ErrWouldBlock. Like Linux, it ends q's notification
-// registration and returns it, for the caller to notify, when the message
-// makes q nonempty and no receiver is waiting.
+// registration when the message makes q nonempty and no receiver is waiting,
+// and passes it to notify while q is locked: the notification's signal is
+// pending before a receiver can take the message, so it cannot interrupt a
+// receiver that took the message and then waits for another, as it could if
+// it were sent later.
 //
 // Preconditions: len(text) <= q.MaxMessageSize(); priority <
-// linux.MQ_PRIO_MAX.
-func (q *Queue) Send(text string, priority uint32) (*Subscriber, error) {
+// linux.MQ_PRIO_MAX. notify does not lock q.
+func (q *Queue) Send(text string, priority uint32, notify func(*Subscriber)) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.messageCount >= q.maxMessageCount {
-		return nil, linuxerr.ErrWouldBlock
+		return linuxerr.ErrWouldBlock
 	}
 	msg := &Message{Text: text, Size: uint64(len(text)), Priority: priority}
 	// Messages are ordered by priority, and by their arrival within one.
@@ -515,22 +518,41 @@ func (q *Queue) Send(text string, priority uint32) (*Subscriber, error) {
 	}
 	q.messageCount++
 	q.byteCount += msg.Size
-	var notify *Subscriber
-	if q.messageCount == 1 && q.receivers == 0 {
-		notify, q.subscriber = q.subscriber, nil
+	if q.messageCount == 1 && q.receivers == 0 && q.subscriber != nil {
+		sub := q.subscriber
+		q.subscriber = nil
+		notify(sub)
 	}
 	q.queue.Notify(waiter.ReadableEvents)
-	return notify, nil
+	return nil
+}
+
+// Receiver is a receiver that may wait for a message from a Queue.
+type Receiver struct {
+	// waiting is true while the Queue counts the receiver as waiting.
+	waiting bool
 }
 
 // Receive removes and returns q's message of the highest priority that came
-// first, unless q is empty, when it fails with linuxerr.ErrWouldBlock.
-func (q *Queue) Receive() (*Message, error) {
+// first, unless q is empty, when it fails with linuxerr.ErrWouldBlock. Then,
+// if r is not nil, q counts r as waiting until r takes a message or calls
+// StopWaiting: like Linux, which hands a message to a waiting receiver, q
+// notifies no subscriber of a message sent meanwhile. Counting r as it finds
+// q empty leaves no moment when a message for r would notify.
+func (q *Queue) Receive(r *Receiver) (*Message, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	msg := q.messages.Front()
 	if msg == nil {
+		if r != nil && !r.waiting {
+			r.waiting = true
+			q.receivers++
+		}
 		return nil, linuxerr.ErrWouldBlock
+	}
+	if r != nil && r.waiting {
+		r.waiting = false
+		q.receivers--
 	}
 	q.messages.Remove(msg)
 	q.messageCount--
@@ -539,17 +561,14 @@ func (q *Queue) Receive() (*Message, error) {
 	return msg, nil
 }
 
-// WaitToReceive counts a receiver waiting for a message from q, until the
-// function that it returns is called: a message sent meanwhile is for a
-// receiver, so it notifies no subscriber.
-func (q *Queue) WaitToReceive() func() {
+// StopWaiting ends a wait of r that took no message: q no longer counts r as
+// waiting.
+func (q *Queue) StopWaiting(r *Receiver) {
 	q.mu.Lock()
-	q.receivers++
-	q.mu.Unlock()
-	return func() {
-		q.mu.Lock()
+	defer q.mu.Unlock()
+	if r.waiting {
+		r.waiting = false
 		q.receivers--
-		q.mu.Unlock()
 	}
 }
 
