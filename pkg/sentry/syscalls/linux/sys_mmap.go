@@ -225,6 +225,10 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, t.MemoryManager().SetDontFork(addr, length, false)
 	case linux.MADV_DONTFORK:
 		return 0, nil, t.MemoryManager().SetDontFork(addr, length, true)
+	case linux.MADV_WIPEONFORK:
+		return 0, nil, t.MemoryManager().SetWipeOnFork(addr, length, true)
+	case linux.MADV_KEEPONFORK:
+		return 0, nil, t.MemoryManager().SetWipeOnFork(addr, length, false)
 	case linux.MADV_HUGEPAGE, linux.MADV_NOHUGEPAGE:
 		fallthrough
 	case linux.MADV_MERGEABLE, linux.MADV_UNMERGEABLE:

@@ -343,6 +343,12 @@ type vma struct {
 	// dontfork is the MADV_DONTFORK setting for this vma configured by madvise().
 	dontfork bool
 
+	// wipeOnFork is the MADV_WIPEONFORK setting for this vma configured by
+	// madvise(): a child created by fork gets the vma without its pages, so
+	// that it reads zeroes there. Only private anonymous vmas set it. It is
+	// saved among realPerms' bits.
+	wipeOnFork bool `state:"manual"`
+
 	// eagerForkCopy is memmap.MMapOpts.EagerForkCopy.
 	// It tells if the vma should be copied on fork() instead of
 	// being marked for COW
@@ -401,6 +407,7 @@ func (v *vma) copy() vma {
 		growsDown:      v.growsDown,
 		isStack:        v.isStack,
 		dontfork:       v.dontfork,
+		wipeOnFork:     v.wipeOnFork,
 		eagerForkCopy:  v.eagerForkCopy,
 		sealed:         v.sealed,
 		mlockMode:      v.mlockMode,

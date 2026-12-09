@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -43,6 +48,10 @@ using ::testing::Contains;
 using ::testing::IsSupersetOf;
 using ::testing::Not;
 using ::testing::Optional;
+
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -159,6 +168,32 @@ TEST(ProcPidSmapsTest, SharedReadOnlyFile) {
     EXPECT_THAT(entry.vm_flags.value(), Not(Contains("sh")));
     EXPECT_THAT(entry.vm_flags.value(), Not(Contains("mw")));
   }
+}
+
+// VmFlags shows MADV_DONTFORK as "dc" and MADV_WIPEONFORK as "wf".
+TEST(ProcPidSmapsTest, ForkAdvice) {
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  ASSERT_THAT(madvise(m.ptr(), kPageSize, MADV_DONTFORK), SyscallSucceeds());
+  ASSERT_THAT(madvise(reinterpret_cast<void*>(m.addr() + 2 * kPageSize),
+                      kPageSize, MADV_WIPEONFORK),
+              SyscallSucceeds());
+  auto const entries = ASSERT_NO_ERRNO_AND_VALUE(ReadProcSelfSmaps());
+  auto const dontfork =
+      ASSERT_NO_ERRNO_AND_VALUE(FindUniqueSmapsEntry(entries, m.addr()));
+  auto const plain = ASSERT_NO_ERRNO_AND_VALUE(
+      FindUniqueSmapsEntry(entries, m.addr() + kPageSize));
+  auto const wiped = ASSERT_NO_ERRNO_AND_VALUE(
+      FindUniqueSmapsEntry(entries, m.addr() + 2 * kPageSize));
+  if (!dontfork.vm_flags || !plain.vm_flags || !wiped.vm_flags) {
+    GTEST_SKIP() << "VmFlags not present";
+  }
+  EXPECT_THAT(dontfork.vm_flags.value(), Contains("dc"));
+  EXPECT_THAT(dontfork.vm_flags.value(), Not(Contains("wf")));
+  EXPECT_THAT(plain.vm_flags.value(), Not(Contains("dc")));
+  EXPECT_THAT(plain.vm_flags.value(), Not(Contains("wf")));
+  EXPECT_THAT(wiped.vm_flags.value(), Contains("wf"));
+  EXPECT_THAT(wiped.vm_flags.value(), Not(Contains("dc")));
 }
 
 // Tests that gVisor's /proc/[pid]/smaps provides all of the fields we expect it

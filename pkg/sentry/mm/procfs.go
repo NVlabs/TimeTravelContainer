@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package mm
 
 import (
@@ -258,11 +261,17 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 	if vma.mlockMode != memmap.MLockNone { // VM_LOCKED
 		b.WriteString("lo ")
 	}
+	if vma.dontfork { // VM_DONTCOPY
+		b.WriteString("dc ")
+	}
 	if vma.mlockMode == memmap.MLockLazy { // VM_LOCKONFAULT
 		b.WriteString("?? ") // no explicit encoding in fs/proc/task_mmu.c:show_smap_vma_flags()
 	}
 	if vma.private && vma.effectivePerms.Write { // VM_ACCOUNT
 		b.WriteString("ac ")
+	}
+	if vma.wipeOnFork { // VM_WIPEONFORK
+		b.WriteString("wf ")
 	}
 	b.WriteString("\n")
 }

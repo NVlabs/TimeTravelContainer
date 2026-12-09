@@ -464,6 +464,9 @@ const (
 	vmaPrivate
 	vmaGrowsDown
 	vmaIsStack
+	// Builds before MADV_WIPEONFORK never set this bit, and their vmas have
+	// none of it.
+	vmaWipeOnFork
 )
 
 func (v *vma) saveRealPerms() int {
@@ -504,6 +507,9 @@ func (v *vma) saveRealPerms() int {
 	if v.isStack {
 		b |= vmaIsStack
 	}
+	if v.wipeOnFork {
+		b |= vmaWipeOnFork
+	}
 	return b
 }
 
@@ -543,6 +549,9 @@ func (v *vma) loadRealPerms(_ goContext.Context, b int) {
 	}
 	if b&vmaIsStack > 0 {
 		v.isStack = true
+	}
+	if b&vmaWipeOnFork > 0 {
+		v.wipeOnFork = true
 	}
 }
 

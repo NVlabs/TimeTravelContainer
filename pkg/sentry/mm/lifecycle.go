@@ -370,6 +370,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 
 	// Copy vmas.
 	dontforks := false
+	wipeOnForks := false
 	var eagerForkARs []hostarch.AddrRange
 	dstvgap := mm2.vmas.FirstGap()
 	for srcvseg := mm.vmas.FirstSegment(); srcvseg.Ok(); srcvseg = srcvseg.NextSegment() {
@@ -384,6 +385,11 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			}
 			dontforks = true
 			continue
+		}
+		if vma.wipeOnFork {
+			// The child keeps the vma, still wiped on its own forks, but
+			// gets none of its pages below.
+			wipeOnForks = true
 		}
 		if vma.eagerForkCopy {
 			eagerForkARs = append(eagerForkARs, vmaAR)
@@ -421,7 +427,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	defer mm.activeMu.Unlock()
 	mm2.activeMu.NestedLock(activeLockForked)
 	defer mm2.activeMu.NestedUnlock(activeLockForked)
-	if dontforks || mm.hasPinned {
+	if dontforks || wipeOnForks || mm.hasPinned {
 		defer mm.pmas.MergeInsideRange(mm.applicationAddrRange())
 	}
 	// Once either goes, the other may hold alone pages in homes that are not
@@ -452,10 +458,10 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 
 		eager := len(eagerForkARs) != 0 && eagerForkARs[0].Overlaps(srcpseg.Range())
-		if dontforks || eager {
+		if dontforks || wipeOnForks || eager {
 			srcpseg, srcvseg = mm.isolatePMAToVMALocked(srcpseg, srcvseg)
 			srcvma := srcvseg.ValuePtr()
-			if srcvma.dontfork {
+			if srcvma.dontfork || srcvma.wipeOnFork {
 				continue
 			}
 

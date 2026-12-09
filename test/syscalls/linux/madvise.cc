@@ -50,6 +50,12 @@
 #ifndef MADV_PAGEOUT
 #define MADV_PAGEOUT 21
 #endif
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+#ifndef MADV_KEEPONFORK
+#define MADV_KEEPONFORK 19
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -469,6 +475,113 @@ TEST(MadviseDontforkTest, DontforkAnonPrivate) {
   ExpectAllMappingBytes(mp1, 1);
   ExpectAllMappingBytes(mp2, 2);
   ExpectAllMappingBytes(mp3, 3);
+}
+
+// A child created by fork reads a MADV_WIPEONFORK range as zeroes, and so do
+// the child's own children; the parent keeps its data.
+TEST(MadviseWipeOnForkTest, ChildReadsZeroes) {
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  const Mapping mp1 = Mapping(reinterpret_cast<void*>(m.addr()), kPageSize);
+  const Mapping mp2 =
+      Mapping(reinterpret_cast<void*>(m.addr() + kPageSize), kPageSize);
+  const Mapping mp3 =
+      Mapping(reinterpret_cast<void*>(m.addr() + 2 * kPageSize), kPageSize);
+  m.release();
+
+  memset(mp1.ptr(), 1, kPageSize);
+  memset(mp2.ptr(), 2, kPageSize);
+  memset(mp3.ptr(), 3, kPageSize);
+  ASSERT_THAT(madvise(mp2.ptr(), kPageSize, MADV_WIPEONFORK),
+              SyscallSucceeds());
+
+  const auto rest = [&] {
+    CheckAllMappingBytes(mp1, 1);
+    TEST_CHECK(IsMapped(mp2.addr()));
+    CheckAllMappingBytes(mp2, 0);
+    CheckAllMappingBytes(mp3, 3);
+
+    memset(mp2.ptr(), 12, kPageSize);
+    pid_t const pid = fork();
+    if (pid == 0) {
+      CheckAllMappingBytes(mp2, 0);
+      _exit(0);
+    }
+    TEST_PCHECK(pid > 0);
+    int status;
+    TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CheckAllMappingBytes(mp2, 12);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+
+  ExpectAllMappingBytes(mp1, 1);
+  ExpectAllMappingBytes(mp2, 2);
+  ExpectAllMappingBytes(mp3, 3);
+}
+
+// MADV_KEEPONFORK undoes MADV_WIPEONFORK.
+TEST(MadviseWipeOnForkTest, KeepOnForkUndoes) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(m.ptr(), 4, m.len());
+  ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_WIPEONFORK), SyscallSucceeds());
+  ASSERT_THAT(madvise(m.ptr(), m.len(), MADV_KEEPONFORK), SyscallSucceeds());
+  const auto rest = [&] { CheckAllMappingBytes(m, 4); };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// mremap keeps MADV_WIPEONFORK, on the pages that a mapping grows by in place
+// and on a moved mapping.
+TEST(MadviseWipeOnForkTest, KeptByMremap) {
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  Mapping dst = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize * 2, PROT_NONE, MAP_PRIVATE));
+  ASSERT_THAT(munmap(reinterpret_cast<void*>(m.addr() + kPageSize), kPageSize),
+              SyscallSucceeds());
+
+  memset(m.ptr(), 5, kPageSize);
+  ASSERT_THAT(madvise(m.ptr(), kPageSize, MADV_WIPEONFORK), SyscallSucceeds());
+  ASSERT_THAT(Mremap(m.ptr(), kPageSize, kPageSize * 2, 0, nullptr),
+              IsPosixErrorOkAndHolds(m.ptr()));
+  memset(reinterpret_cast<void*>(m.addr() + kPageSize), 6, kPageSize);
+  const auto grown = [&] { CheckAllMappingBytes(m, 0); };
+  EXPECT_THAT(InForkedProcess(grown), IsPosixErrorOkAndHolds(0));
+
+  ASSERT_THAT(Mremap(m.ptr(), kPageSize * 2, kPageSize * 2,
+                     MREMAP_MAYMOVE | MREMAP_FIXED, dst.ptr()),
+              IsPosixErrorOkAndHolds(dst.ptr()));
+  const auto moved = [&] { CheckAllMappingBytes(dst, 0); };
+  EXPECT_THAT(InForkedProcess(moved), IsPosixErrorOkAndHolds(0));
+  const Mapping dp1 = Mapping(reinterpret_cast<void*>(dst.addr()), kPageSize);
+  const Mapping dp2 =
+      Mapping(reinterpret_cast<void*>(dst.addr() + kPageSize), kPageSize);
+  dst.release();
+  ExpectAllMappingBytes(dp1, 5);
+  ExpectAllMappingBytes(dp2, 6);
+}
+
+// MADV_WIPEONFORK applies to private anonymous memory alone; MADV_KEEPONFORK
+// applies to any mapping.
+TEST(MadviseWipeOnForkTest, RefusesSharedAndFileMappings) {
+  auto shared = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  EXPECT_THAT(madvise(shared.ptr(), shared.len(), MADV_WIPEONFORK),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(madvise(shared.ptr(), shared.len(), MADV_KEEPONFORK),
+              SyscallSucceeds());
+
+  TempPath f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      /* parent = */ GetAbsoluteTestTmpdir(),
+      /* content = */ std::string(kPageSize, 6), TempPath::kDefaultFileMode));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+  Mapping priv = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  EXPECT_THAT(madvise(priv.ptr(), priv.len(), MADV_WIPEONFORK),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(madvise(priv.ptr(), priv.len(), MADV_KEEPONFORK),
+              SyscallSucceeds());
 }
 
 // MADV_FREE lets the kernel free a private anonymous page until it is written

@@ -571,7 +571,8 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			newOffset = vseg.mappableRange().End
 		}
 		mlockMode := vma.mlockMode
-		dontfork, numaPolicy, numaNodemask := vma.dontfork, vma.numaPolicy, vma.numaNodemask
+		dontfork, wipeOnFork := vma.dontfork, vma.wipeOnFork
+		numaPolicy, numaNodemask := vma.numaPolicy, vma.numaNodemask
 		var vseg vmaIterator
 		var ar hostarch.AddrRange
 		var err error
@@ -599,7 +600,8 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			// in place was two vmas, the new one copied on fork, and a
 			// later mremap of all of it failed with EFAULT.
 			nv := vseg.ValuePtr()
-			nv.dontfork, nv.numaPolicy, nv.numaNodemask = dontfork, numaPolicy, numaNodemask
+			nv.dontfork, nv.wipeOnFork = dontfork, wipeOnFork
+			nv.numaPolicy, nv.numaNodemask = numaPolicy, numaNodemask
 			mm.vmas.MergeOutsideRange(ar)
 			if mlockMode == memmap.MLockEager {
 				mm.populateLockedVMA(ctx, mm.vmas.FindSegment(ar.Start), ar)
@@ -1569,6 +1571,26 @@ func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork
 	addr = hostarch.UntaggedUserAddr(addr)
 	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
 		vseg.ValuePtr().dontfork = dontfork
+		return nil
+	})
+}
+
+// SetWipeOnFork implements the semantics of madvise MADV_WIPEONFORK and
+// MADV_KEEPONFORK.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) SetWipeOnFork(addr hostarch.Addr, length uint64, wipe bool) error {
+	addr = hostarch.UntaggedUserAddr(addr)
+	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
+		vma := vseg.ValuePtr()
+		// "MADV_WIPEONFORK is only supported on anonymous memory." -
+		// mm/madvise.c:madvise_vma_behavior(). A vma maps a file, as one
+		// with a vm_file in Linux, if it has a MappingIdentity, and a shared
+		// anonymous vma maps a tmpfs file.
+		if wipe && (vma.mappable != nil || vma.id != nil) {
+			return linuxerr.EINVAL
+		}
+		vma.wipeOnFork = wipe
 		return nil
 	})
 }
