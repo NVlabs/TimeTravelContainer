@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/resource.h>
@@ -54,8 +57,11 @@ class PollTest : public BasePollTest {
 #pragma GCC diagnostic ignored "-Wstringop-overflow"
 TEST_F(PollTest, InvalidFds) {
   // fds is invalid because it's null, but we tell ppoll the length is non-zero.
-  EXPECT_THAT(poll(nullptr, 1, 1), SyscallFailsWithErrno(EFAULT));
-  EXPECT_THAT(poll(nullptr, -1, 1), SyscallFailsWithErrno(EINVAL));
+  // _FORTIFY_SOURCE would abort the test on such a call, unless it is through
+  // a pointer.
+  int (*volatile unchecked_poll)(struct pollfd*, nfds_t, int) = poll;
+  EXPECT_THAT(unchecked_poll(nullptr, 1, 1), SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(unchecked_poll(nullptr, -1, 1), SyscallFailsWithErrno(EINVAL));
 }
 
 TEST_F(PollTest, NullFds) {
