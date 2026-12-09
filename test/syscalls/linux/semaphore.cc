@@ -570,6 +570,69 @@ TEST(SemaphoreTest, SemCtlGetPidFork) {
       << " status " << status;
 }
 
+// GETPID reports the last process to change a semaphore after the process
+// has gone.
+TEST(SemaphoreTest, SemCtlGetPidAfterExit) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  const pid_t child_pid = fork();
+  if (child_pid == 0) {
+    TEST_PCHECK(semctl(sem.get(), 0, SETVAL, 1) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID),
+              SyscallSucceedsWithValue(child_pid));
+}
+
+// GETPID reports a process of a child PID namespace by its PID in the
+// caller's.
+TEST(SemaphoreTest, SemCtlGetPidChildNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  int ready[2], release[2];
+  ASSERT_THAT(pipe(ready), SyscallSucceeds());
+  ASSERT_THAT(pipe(release), SyscallSucceeds());
+
+  // The child, its namespace's init, changes the semaphore and waits for the
+  // parent's check.
+  const pid_t child_pid =
+      syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+  if (child_pid == 0) {
+    close(ready[0]);
+    close(release[1]);
+    TEST_PCHECK(getpid() == 1);
+    TEST_PCHECK(semctl(sem.get(), 0, SETVAL, 1) == 0);
+    TEST_PCHECK(semctl(sem.get(), 0, GETPID) == 1);
+    TEST_PCHECK(write(ready[1], "x", 1) == 1);
+    char c;
+    TEST_PCHECK(read(release[0], &c, 1) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  close(ready[1]);
+  close(release[0]);
+  // A child that failed has closed ready without writing to it.
+  char c;
+  EXPECT_THAT(read(ready[0], &c, 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID),
+              SyscallSucceedsWithValue(child_pid));
+  close(ready[0]);
+  close(release[1]);
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+}
+
 TEST(SemaphoreTest, SemIpcSet) {
   // Drop CAP_IPC_OWNER which allows us to bypass semaphore permissions.
   AutoCapability cap(CAP_IPC_OWNER, false);

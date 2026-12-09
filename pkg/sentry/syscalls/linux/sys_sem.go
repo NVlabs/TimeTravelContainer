@@ -397,12 +397,19 @@ func getPID(t *kernel.Task, id ipc.ID, num int32) (int32, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Convert pid from init namespace to the caller's namespace.
-	tg := t.PIDNamespace().ThreadGroupWithID(kernel.ThreadID(gpid))
-	if tg == nil {
-		return 0, nil
+	// Convert pid from the root PID namespace, which keeps it, to the
+	// caller's, which may not hold the process.
+	root := t.Kernel().RootPIDNamespace()
+	if tg := root.ThreadGroupWithID(kernel.ThreadID(gpid)); tg != nil {
+		return int32(t.PIDNamespace().IDOfThreadGroup(tg)), nil
 	}
-	return int32(tg.ID()), nil
+	// The process has gone, as one has once its exit applied its SEM_UNDO
+	// adjustments. Linux still reports it; the number kept is its PID in the
+	// root namespace, and only there.
+	if t.PIDNamespace() == root {
+		return gpid, nil
+	}
+	return 0, nil
 }
 
 func getZCnt(t *kernel.Task, id ipc.ID, num int32) (uint16, error) {
