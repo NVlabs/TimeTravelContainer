@@ -459,6 +459,9 @@ func (p *Pipe) queuedLocked() int64 {
 }
 
 // SetFifoSize implements fs.FifoSizer.SetFifoSize.
+//
+// Growing the pipe wakes its writers, which may now have room, as Linux's
+// pipe_resize_ring() does.
 func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	if size < 0 {
 		return 0, linuxerr.EINVAL
@@ -470,10 +473,15 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 		return 0, linuxerr.EPERM
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if size < p.size {
+		p.mu.Unlock()
 		return 0, linuxerr.EBUSY
 	}
+	grew := size > p.max
 	p.max = size
+	p.mu.Unlock()
+	if grew {
+		p.queue.Notify(waiter.WritableEvents)
+	}
 	return size, nil
 }

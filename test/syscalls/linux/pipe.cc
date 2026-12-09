@@ -769,6 +769,37 @@ TEST_P(PipeTest, WritableMeansRoomForPipeBuf) {
               SyscallSucceedsWithValue(buf.size()));
 }
 
+// Growing a full pipe wakes a writer that waits for room in it, as on Linux.
+TEST_P(PipeTest, SizeChangeWakesWriter) {
+  SKIP_IF(!CreateBlocking());
+
+  ASSERT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, kPageSize), SyscallSucceeds());
+  std::vector<char> buf(Size());
+  ASSERT_THAT(WriteFd(wfd_.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
+
+  std::atomic<bool> wrote = false;
+  ScopedThread writer([&] {
+    char c = 'x';
+    EXPECT_THAT(WriteFd(wfd_.get(), &c, 1), SyscallSucceedsWithValue(1));
+    wrote = true;
+  });
+  // Give the writer time to wait for room; the test holds either way.
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, 2 * kPageSize),
+              SyscallSucceeds());
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (!wrote && absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_TRUE(wrote);
+  if (!wrote) {
+    // Let the writer finish.
+    char c;
+    ASSERT_THAT(ReadFd(rfd_.get(), &c, 1), SyscallSucceedsWithValue(1));
+  }
+}
+
 std::string PipeCreatorName(::testing::TestParamInfo<PipeCreator> info) {
   return info.param.name_;  // Use the name specified.
 }
