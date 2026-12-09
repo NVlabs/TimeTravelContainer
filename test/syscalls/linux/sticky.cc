@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/capability.h>
@@ -58,7 +61,7 @@ TEST(StickyTest, StickyBitPermDenied) {
   // still have the ability to open it.
   const FileDescriptor parent_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(parent.path(), O_DIRECTORY));
-  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT), SyscallSucceeds());
+  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT, 0644), SyscallSucceeds());
   ASSERT_THAT(mkdirat(parent_fd.get(), "dir", 0777), SyscallSucceeds());
   ASSERT_THAT(symlinkat("xyz", parent_fd.get(), "link"), SyscallSucceeds());
 
@@ -98,7 +101,7 @@ TEST(StickyTest, StickyBitSameUID) {
   // still have the ability to open it.
   const FileDescriptor parent_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(parent.path(), O_DIRECTORY));
-  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT), SyscallSucceeds());
+  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT, 0644), SyscallSucceeds());
   ASSERT_THAT(mkdirat(parent_fd.get(), "dir", 0777), SyscallSucceeds());
   ASSERT_THAT(symlinkat("xyz", parent_fd.get(), "link"), SyscallSucceeds());
 
@@ -237,7 +240,7 @@ TEST(StickyTest, StickyBitCapFOWNER) {
   // still have the ability to open it.
   const FileDescriptor parent_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(parent.path(), O_DIRECTORY));
-  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT), SyscallSucceeds());
+  ASSERT_THAT(openat(parent_fd.get(), "file", O_CREAT, 0644), SyscallSucceeds());
   ASSERT_THAT(mkdirat(parent_fd.get(), "dir", 0777), SyscallSucceeds());
   ASSERT_THAT(symlinkat("xyz", parent_fd.get(), "link"), SyscallSucceeds());
 
