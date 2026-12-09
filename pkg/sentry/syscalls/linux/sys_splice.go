@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package linux
 
 import (
@@ -265,6 +268,89 @@ func Tee(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *k
 	// We can only pass a single file to handleIOError, so pick inFile arbitrarily.
 	// This is used only for debugging purposes.
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "tee", inFile)
+}
+
+// Vmsplice implements Linux syscall vmsplice(2).
+//
+// Writing to a pipe, Linux hands it the pages of the iovecs rather than a copy
+// of them, but a program must leave the pages alone while the pipe holds them,
+// so it cannot tell that from the copy that this makes, as writev(2) does;
+// reading from a pipe copies on Linux too. Unlike writev(2), vmsplice writes
+// what fits and returns, waiting only while nothing fits. Reading or writing,
+// it waits unless it is given SPLICE_F_NONBLOCK, whatever the pipe's
+// O_NONBLOCK: Linux's wait_for_space() and splice_from_pipe_next() look at the
+// flag alone.
+func Vmsplice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
+	fd := args[0].Int()
+	addr := args[1].Pointer()
+	nrSegs := args[2].Uint64()
+	flags := args[3].Uint()
+
+	if flags&^(linux.SPLICE_F_MOVE|linux.SPLICE_F_NONBLOCK|linux.SPLICE_F_MORE|linux.SPLICE_F_GIFT) != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	file := t.GetFile(fd)
+	if file == nil {
+		return 0, nil, linuxerr.EBADF
+	}
+	defer file.DecRef(t)
+	// A pipe open for writing, even one open for reading as well, is
+	// written to, and one open only for reading is read from.
+	toPipe := file.IsWritable()
+	if !toPipe && !file.IsReadable() {
+		return 0, nil, linuxerr.EBADF
+	}
+	if nrSegs > linux.UIO_MAXIOV {
+		return 0, nil, linuxerr.EINVAL
+	}
+	ios, err := t.IovecsIOSequence(addr, int(nrSegs), usermem.IOOpts{})
+	if err != nil {
+		return 0, nil, err
+	}
+	// As on Linux, nothing to move succeeds before the file is looked at.
+	if ios.NumBytes() == 0 {
+		return 0, nil, nil
+	}
+	if _, ok := file.Impl().(*pipe.VFSPipeFD); !ok {
+		return 0, nil, linuxerr.EBADF
+	}
+
+	mask := eventMaskRead
+	if toPipe {
+		mask = eventMaskWrite
+	}
+	var (
+		n  int64
+		w  waiter.Entry
+		ch chan struct{}
+	)
+	for {
+		if toPipe {
+			n, err = file.Write(t, ios, vfs.WriteOptions{})
+		} else {
+			n, err = file.Read(t, ios, vfs.ReadOptions{})
+		}
+		if n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || flags&linux.SPLICE_F_NONBLOCK != 0 {
+			break
+		}
+		if ch == nil {
+			// Try again once registered, so that room or data that
+			// came in between is not missed.
+			w, ch = waiter.NewChannelEntry(mask)
+			if err = file.EventRegister(&w); err != nil {
+				ch = nil
+				break
+			}
+			continue
+		}
+		if err = t.Block(ch); err != nil {
+			break
+		}
+	}
+	if ch != nil {
+		file.EventUnregister(&w)
+	}
+	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "vmsplice", file)
 }
 
 var sendfileBufPool = sync.Pool{

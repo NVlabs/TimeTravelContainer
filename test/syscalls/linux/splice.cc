@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <fcntl.h>
 #include <linux/limits.h>
 #include <signal.h>
@@ -19,9 +22,11 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -29,6 +34,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -960,6 +966,222 @@ TEST(SpliceTest, FromPipeWithWriterToDevNull) {
   ASSERT_THAT(
       splice(rfd.get(), nullptr, out_fd.get(), nullptr, 1, SPLICE_F_NONBLOCK),
       SyscallFailsWithErrno(EAGAIN));
+}
+
+// vmsplice(2) of the write end of a pipe queues the iovecs' bytes in the pipe.
+TEST(VmspliceTest, ToPipe) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  std::vector<char> buf(kPageSize);
+  RandomizeBuffer(buf.data(), buf.size());
+  struct iovec iov[2] = {
+      {.iov_base = buf.data(), .iov_len = 100},
+      {.iov_base = buf.data() + 100, .iov_len = buf.size() - 100},
+  };
+  ASSERT_THAT(vmsplice(wfd.get(), iov, 2, 0),
+              SyscallSucceedsWithValue(kPageSize));
+
+  std::vector<char> rbuf(kPageSize);
+  ASSERT_THAT(ReadFd(rfd.get(), rbuf.data(), rbuf.size()),
+              SyscallSucceedsWithValue(kPageSize));
+  EXPECT_EQ(memcmp(rbuf.data(), buf.data(), buf.size()), 0);
+}
+
+// vmsplice(2) of the read end of a pipe copies what the pipe holds to the
+// iovecs, returning without waiting to fill them.
+TEST(VmspliceTest, FromPipe) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  std::vector<char> buf(100);
+  RandomizeBuffer(buf.data(), buf.size());
+  ASSERT_THAT(WriteFd(wfd.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
+
+  std::vector<char> rbuf(kPageSize);
+  struct iovec iov[2] = {
+      {.iov_base = rbuf.data(), .iov_len = 50},
+      {.iov_base = rbuf.data() + 50, .iov_len = rbuf.size() - 50},
+  };
+  EXPECT_THAT(vmsplice(rfd.get(), iov, 2, 0),
+              SyscallSucceedsWithValue(buf.size()));
+  EXPECT_EQ(memcmp(rbuf.data(), buf.data(), buf.size()), 0);
+}
+
+// vmsplice(2) moves what fits and returns rather than waiting to move the
+// rest.
+TEST(VmspliceTest, ToPipeShort) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  const int size = fcntl(wfd.get(), F_GETPIPE_SZ);
+  ASSERT_THAT(size, SyscallSucceeds());
+
+  std::vector<char> buf(2 * size);
+  RandomizeBuffer(buf.data(), buf.size());
+  struct iovec iov = {.iov_base = buf.data(), .iov_len = buf.size()};
+  const ssize_t n = vmsplice(wfd.get(), &iov, 1, 0);
+  ASSERT_GT(n, 0);
+  ASSERT_LE(n, size);
+
+  std::vector<char> rbuf(n);
+  ASSERT_THAT(ReadFd(rfd.get(), rbuf.data(), rbuf.size()),
+              SyscallSucceedsWithValue(n));
+  EXPECT_EQ(memcmp(rbuf.data(), buf.data(), n), 0);
+}
+
+// SPLICE_F_NONBLOCK makes vmsplice(2) fail with EAGAIN rather than wait.
+TEST(VmspliceTest, NonBlockingFlag) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  char c;
+  struct iovec iov = {.iov_base = &c, .iov_len = 1};
+  EXPECT_THAT(vmsplice(rfd.get(), &iov, 1, SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EAGAIN));
+
+  // Fill the pipe.
+  std::vector<char> buf(kPageSize);
+  struct iovec biov = {.iov_base = buf.data(), .iov_len = buf.size()};
+  int n;
+  while ((n = vmsplice(wfd.get(), &biov, 1, SPLICE_F_NONBLOCK)) > 0) {
+  }
+  EXPECT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(vmsplice(wfd.get(), &iov, 1, SPLICE_F_NONBLOCK),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// Without SPLICE_F_NONBLOCK, vmsplice(2) waits for data or room even if the
+// pipe is O_NONBLOCK, as on Linux.
+TEST(VmspliceTest, WaitsDespiteONonblock) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  char rbuf[10];
+  struct iovec riov = {.iov_base = rbuf, .iov_len = sizeof(rbuf)};
+  {
+    ScopedThread writer([&] {
+      absl::SleepFor(absl::Milliseconds(100));
+      EXPECT_THAT(WriteFd(wfd.get(), "hello", 5), SyscallSucceedsWithValue(5));
+    });
+    EXPECT_THAT(vmsplice(rfd.get(), &riov, 1, 0), SyscallSucceedsWithValue(5));
+  }
+
+  // Fill the pipe.
+  std::vector<char> buf(kPageSize);
+  int n;
+  while ((n = write(wfd.get(), buf.data(), buf.size())) > 0) {
+  }
+  ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+  const int size = fcntl(wfd.get(), F_GETPIPE_SZ);
+  ASSERT_THAT(size, SyscallSucceeds());
+  {
+    ScopedThread reader([&] {
+      absl::SleepFor(absl::Milliseconds(100));
+      std::vector<char> drain(size);
+      EXPECT_THAT(ReadFd(rfd.get(), drain.data(), drain.size()),
+                  SyscallSucceedsWithValue(size));
+    });
+    struct iovec wiov = {.iov_base = buf.data(), .iov_len = 10};
+    EXPECT_THAT(vmsplice(wfd.get(), &wiov, 1, 0), SyscallSucceedsWithValue(10));
+  }
+}
+
+// vmsplice(2) of the read end of an empty pipe without writers returns 0.
+TEST(VmspliceTest, FromPipeWithoutWriters) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  ASSERT_THAT(close(fds[1]), SyscallSucceeds());
+
+  char c;
+  struct iovec iov = {.iov_base = &c, .iov_len = 1};
+  EXPECT_THAT(vmsplice(rfd.get(), &iov, 1, 0), SyscallSucceedsWithValue(0));
+}
+
+// vmsplice(2) of the write end of a pipe without readers fails with EPIPE
+// and raises SIGPIPE.
+TEST(VmspliceTest, ToPipeWithoutReaders) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(close(fds[0]), SyscallSucceeds());
+
+  const auto mask = ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, SIGPIPE));
+  char c = 'x';
+  struct iovec iov = {.iov_base = &c, .iov_len = 1};
+  EXPECT_THAT(vmsplice(wfd.get(), &iov, 1, 0), SyscallFailsWithErrno(EPIPE));
+
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  const struct timespec zero = {};
+  EXPECT_THAT(RetryEINTR(sigtimedwait)(&set, nullptr, &zero),
+              SyscallSucceedsWithValue(SIGPIPE));
+}
+
+// A FIFO open for both reading and writing is written to.
+TEST(VmspliceTest, ReadWriteFifoIsWrittenTo) {
+  const std::string path = NewTempAbsPath();
+  ASSERT_THAT(mkfifo(path.c_str(), 0600), SyscallSucceeds());
+  auto cleanup = absl::MakeCleanup([&] { unlink(path.c_str()); });
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR));
+
+  char buf[100];
+  RandomizeBuffer(buf, sizeof(buf));
+  struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  ASSERT_THAT(vmsplice(fd.get(), &iov, 1, 0),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  char rbuf[sizeof(buf)];
+  ASSERT_THAT(ReadFd(fd.get(), rbuf, sizeof(rbuf)),
+              SyscallSucceedsWithValue(sizeof(rbuf)));
+  EXPECT_EQ(memcmp(rbuf, buf, sizeof(buf)), 0);
+}
+
+TEST(VmspliceTest, Errors) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  char c = 'x';
+  struct iovec iov = {.iov_base = &c, .iov_len = 1};
+
+  // A flag that splice(2) does not know.
+  EXPECT_THAT(vmsplice(wfd.get(), &iov, 1, 0x10), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(vmsplice(-1, &iov, 1, 0), SyscallFailsWithErrno(EBADF));
+
+  // A file that is not a pipe, unless there is nothing to move.
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor ffd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+  EXPECT_THAT(vmsplice(ffd.get(), &iov, 1, 0), SyscallFailsWithErrno(EBADF));
+  struct iovec empty = {.iov_base = &c, .iov_len = 0};
+  EXPECT_THAT(vmsplice(ffd.get(), &empty, 1, 0), SyscallSucceedsWithValue(0));
+
+  // Too many iovecs.
+  std::vector<struct iovec> many(UIO_MAXIOV + 1, iov);
+  EXPECT_THAT(vmsplice(wfd.get(), many.data(), many.size(), 0),
+              SyscallFailsWithErrno(EINVAL));
+
+  // Bad addresses, which leave what the pipe holds in it.
+  EXPECT_THAT(vmsplice(wfd.get(), reinterpret_cast<struct iovec*>(8), 1, 0),
+              SyscallFailsWithErrno(EFAULT));
+  struct iovec bad = {.iov_base = reinterpret_cast<void*>(8), .iov_len = 1};
+  EXPECT_THAT(vmsplice(wfd.get(), &bad, 1, 0), SyscallFailsWithErrno(EFAULT));
+  ASSERT_THAT(WriteFd(wfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(vmsplice(rfd.get(), &bad, 1, 0), SyscallFailsWithErrno(EFAULT));
+  char r = 0;
+  EXPECT_THAT(ReadFd(rfd.get(), &r, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(r, c);
 }
 
 }  // namespace
