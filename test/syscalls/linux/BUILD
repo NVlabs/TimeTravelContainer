@@ -3622,6 +3622,23 @@ cc_binary(
 )
 
 cc_binary(
+    name = "socket_unix_peer_type_test",
+    testonly = 1,
+    srcs = ["socket_unix_peer_type.cc"],
+    linkstatic = 1,
+    malloc = "//test/util:errno_safe_allocator",
+    deps = select_gtest() + [
+        "//test/util:file_descriptor",
+        "//test/util:posix_error",
+        "//test/util:socket_util",
+        "//test/util:temp_path",
+        "//test/util:test_main",
+        "//test/util:test_util",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+cc_binary(
     name = "socket_unix_dgram_full_test",
     testonly = 1,
     srcs = ["socket_unix_dgram_full.cc"],

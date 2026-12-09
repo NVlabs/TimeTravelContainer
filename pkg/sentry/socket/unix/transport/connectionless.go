@@ -164,8 +164,17 @@ func (e *connectionlessEndpoint) Close(ctx context.Context) {
 	r.Release(ctx)
 }
 
-// BidirectionalConnect implements BoundEndpoint.BidirectionalConnect.
+// BidirectionalConnect implements BoundEndpoint.BidirectionalConnect. A
+// stream or seqpacket socket cannot connect to a datagram socket: Linux's
+// unix_find_other() fails it with EPROTOTYPE while the datagram socket lives
+// at the address, and with ECONNREFUSED once it closed.
 func (e *connectionlessEndpoint) BidirectionalConnect(ctx context.Context, ce ConnectingEndpoint, returnConnect func(Receiver, Sender)) *syserr.Error {
+	e.Lock()
+	live := e.isBound()
+	e.Unlock()
+	if t := ce.Type(); live && (t == linux.SOCK_STREAM || t == linux.SOCK_SEQPACKET) {
+		return syserr.ErrWrongProtocolForSocket
+	}
 	return syserr.ErrConnectionRefused
 }
 
@@ -205,9 +214,11 @@ func (e *connectionlessEndpoint) SendMsg(ctx context.Context, data [][]byte, c C
 		return n, notify, err
 	}
 
+	// Fail as connect(2) to the address would: ECONNREFUSED if its socket
+	// closed, EPROTOTYPE if it is not a datagram socket (it was EINVAL).
 	peer, err := to.UnidirectionalConnect(ctx)
 	if err != nil {
-		return 0, nil, syserr.ErrInvalidEndpointState
+		return 0, nil, err
 	}
 	defer peer.Release(ctx)
 

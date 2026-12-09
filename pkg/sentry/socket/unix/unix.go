@@ -614,6 +614,16 @@ func (s *Socket) Listen(t *kernel.Task, backlog int) *syserr.Error {
 	return nil
 }
 
+// sameSockType returns true if an endpoint of type et serves a socket of
+// type stype, as the socket's own type: SOCK_RAW is SOCK_DGRAM, and 0 (no
+// type known) is any.
+func sameSockType(et, stype linux.SockType) bool {
+	if et == linux.SOCK_RAW {
+		et = linux.SOCK_DGRAM
+	}
+	return et == 0 || et == stype
+}
+
 // extractEndpoint retrieves the transport.BoundEndpoint associated with a Unix
 // socket path. The Release must be called on the transport.BoundEndpoint when
 // the caller is done with it.
@@ -634,7 +644,15 @@ func (s *Socket) extractEndpoint(t *kernel.Task, sockaddr []byte) (transport.Bou
 			// No socket found.
 			return nil, syserr.ErrConnectionRefused
 		}
-
+		// Linux keeps abstract names apart by socket type (the type is part
+		// of unix_abstract_hash()), so a socket of another type under the
+		// name is not found either. A path names one socket, and finding
+		// one of another type fails with EPROTOTYPE instead (see the
+		// endpoints' BidirectionalConnect and UnidirectionalConnect).
+		if typed, ok := ep.(interface{ Type() linux.SockType }); ok && !sameSockType(typed.Type(), s.stype) {
+			ep.Release(t)
+			return nil, syserr.ErrConnectionRefused
+		}
 		return ep, nil
 	}
 

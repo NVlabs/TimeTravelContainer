@@ -340,6 +340,12 @@ func (e *connectionedEndpoint) swapPeerCredsLocked(ctx context.Context, cend Con
 // BidirectionalConnect implements BoundEndpoint.BidirectionalConnect.
 func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce ConnectingEndpoint, returnConnect func(Receiver, Sender)) *syserr.Error {
 	if ce.Type() != e.stype {
+		// Linux's unix_find_other() fails a connection to a socket of
+		// another type with EPROTOTYPE while that socket lives at the
+		// address, and with ECONNREFUSED once it closed.
+		if !e.boundToAddress() {
+			return syserr.ErrConnectionRefused
+		}
 		return syserr.ErrWrongProtocolForSocket
 	}
 
@@ -448,9 +454,26 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
 	}
 }
 
-// UnidirectionalConnect implements BoundEndpoint.UnidirectionalConnect.
+// UnidirectionalConnect implements BoundEndpoint.UnidirectionalConnect. A
+// datagram socket cannot connect or send to a stream or seqpacket socket:
+// Linux's unix_find_other() fails it with EPROTOTYPE while that socket lives
+// at the address, and with ECONNREFUSED once it closed.
 func (e *connectionedEndpoint) UnidirectionalConnect(ctx context.Context) (Sender, *syserr.Error) {
+	if e.boundToAddress() && (e.stype == linux.SOCK_STREAM || e.stype == linux.SOCK_SEQPACKET) {
+		return nil, syserr.ErrWrongProtocolForSocket
+	}
 	return nil, syserr.ErrConnectionRefused
+}
+
+// boundToAddress returns true if the endpoint still holds the address that
+// it was bound to, as a socket that lives there. Close gives up the address,
+// except that a socket that closes connected keeps its path, which its peer's
+// getpeername(2) still reports, as on Linux: such a socket passes for one
+// that lives at the address.
+func (e *connectionedEndpoint) boundToAddress() bool {
+	e.Lock()
+	defer e.Unlock()
+	return e.path != ""
 }
 
 // Connect attempts to directly connect to another Endpoint.

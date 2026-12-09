@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package inet
 
 import (
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -51,6 +55,14 @@ type AbstractSocketNamespace struct {
 type boundEndpoint struct {
 	transport.BoundEndpoint
 	socket refs.TryRefCounter
+}
+
+// Type returns the type of the bound socket, or 0 if its endpoint has none.
+func (e *boundEndpoint) Type() linux.SockType {
+	if t, ok := e.BoundEndpoint.(interface{ Type() linux.SockType }); ok {
+		return t.Type()
+	}
+	return 0
 }
 
 // Release implements transport.BoundEndpoint.Release.
