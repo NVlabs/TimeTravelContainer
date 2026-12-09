@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package vfs
 
 import (
@@ -40,6 +43,11 @@ type FilesystemType interface {
 }
 
 // GetFilesystemOptions contains options to FilesystemType.GetFilesystem.
+//
+// An fsopen(2) context keeps one, in its MountOptions, from
+// FSCONFIG_CMD_CREATE until fsmount(2), so a checkpoint saves it then.
+//
+// +stateify savable
 type GetFilesystemOptions struct {
 	// InternalMount indicates whether the mount operation is coming from the
 	// application, i.e. through mount(2). If InternalMount is true, allow the use

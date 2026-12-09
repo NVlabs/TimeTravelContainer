@@ -224,6 +224,7 @@ go_test(
         "device_test.go",
         "file_description_impl_util_test.go",
         "mount_test.go",
+        "options_state_test.go",
         "permissions_test.go",
         "posix_acl_test.go",
     ],
