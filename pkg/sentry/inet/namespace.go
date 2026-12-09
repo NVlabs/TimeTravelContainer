@@ -136,6 +136,7 @@ func NewNamespace(root *Namespace, userNS *auth.UserNamespace) *Namespace {
 	}
 	n.registry.register(n)
 	n.init()
+	n.abstractSockets.init()
 	return n
 }
 
@@ -209,6 +210,7 @@ func (n *Namespace) ResetStack() {
 	n.stack = nil
 }
 
+// init gives a namespace other than the root its stack.
 func (n *Namespace) init() {
 	// Root network namespace will have stack assigned later.
 	if n.isRoot {
@@ -218,7 +220,6 @@ func (n *Namespace) init() {
 		// TTC serialized this Sentry-owned namespace's complete configuration.
 		// Retain the decoded stack instead of replacing it with the ordinary
 		// checkpoint restore template.
-		n.abstractSockets.init()
 		return
 	}
 	if n.creator != nil {
@@ -231,7 +232,6 @@ func (n *Namespace) init() {
 			eventPublishingStack.AddInterfaceEventSubscriber(n.netlinkMcastTable)
 		}
 	}
-	n.abstractSockets.init()
 }
 
 // afterLoad is invoked by stateify.
@@ -243,6 +243,13 @@ func (n *Namespace) afterLoad(goContext.Context) {
 	}
 	n.registry.register(n)
 	n.init()
+	// The abstract socket names were saved with the sockets bound to them,
+	// which are restored still bound: keep them, as the root namespace does,
+	// so that the names still reach the sockets and a socket that closes finds
+	// its name to remove.
+	if n.abstractSockets.endpoints == nil {
+		n.abstractSockets.init()
+	}
 }
 
 // AbstractSockets returns AbstractSocketNamespace.
