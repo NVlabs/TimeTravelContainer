@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include "test/syscalls/linux/socket_unix_dgram.h"
 
 #include <fcntl.h>
@@ -47,6 +50,39 @@ TEST_P(DgramUnixSocketPairTest, WriteOneSideClosed) {
   constexpr char kStr[] = "abc";
   ASSERT_THAT(write(sockets->second_fd(), kStr, 3),
               SyscallFailsWithErrno(ECONNREFUSED));
+}
+
+// A datagram socket whose peer closed reads what it holds, then finds
+// nothing more: unlike a stream socket's, its receives see no end of file and
+// it never polls hung up (see unix_release_sock() in Linux).
+TEST_P(DgramUnixSocketPairTest, PeerClosedReadsQueuedThenWaits) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  ASSERT_THAT(write(sockets->first_fd(), "a", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
+
+  struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLOUT | POLLRDHUP,
+                           0};
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLIN | POLLOUT);
+  char got = 0;
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), &got, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(got, 'a');
+
+  poll_fd.revents = 0;
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLOUT);
+  EXPECT_THAT(recv(sockets->second_fd(), &got, 1, MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+  // A blocking receive waits: it ends only at its timeout.
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
+  ASSERT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  EXPECT_THAT(recv(sockets->second_fd(), &got, 1, 0),
+              SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST_P(DgramUnixSocketPairTest, IncreasedSocketSendBufUnblocksWrites) {

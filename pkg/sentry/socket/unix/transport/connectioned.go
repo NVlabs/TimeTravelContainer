@@ -268,12 +268,20 @@ func (e *connectionedEndpoint) Close(ctx context.Context) {
 	)
 	switch {
 	case e.Connected():
-		e.peer.CloseSend()
 		e.receiver.CloseRecv()
-		// Still have unread data? If yes, we set this into the write
-		// end so that the peer can get ECONNRESET) when it does read.
-		if e.receiver.RecvQueuedSize() > 0 {
-			e.peer.CloseUnread()
+		// Linux shuts a closing socket's peer down, and resets it if the
+		// socket leaves data unread, only for stream and seqpacket
+		// sockets (see unix_release_sock()). The peer of a datagram
+		// socketpair (SOCK_DGRAM or SOCK_RAW) reads what it holds, then
+		// waits for more: it never reads end of file or polls hung up.
+		if e.stype == linux.SOCK_STREAM || e.stype == linux.SOCK_SEQPACKET {
+			e.peer.CloseSend()
+			// Still have unread data? If yes, we set this into the
+			// write end so that the peer can get ECONNRESET) when it
+			// does read.
+			if e.receiver.RecvQueuedSize() > 0 {
+				e.peer.CloseUnread()
+			}
 		}
 		c = e.peer
 		r = e.receiver
