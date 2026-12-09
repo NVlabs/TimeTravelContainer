@@ -280,8 +280,12 @@ restart:
 		s.usertrap.UnwindTrap(ctx, ac)
 	}
 
-	// See if this can be handled as a CPUID exception.
-	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
+	// See if this can be handled as a CPUID exception. With CPUID faulting,
+	// CPUID raises #GP, which the host reports as SIGSEGV from SI_KERNEL. A
+	// page fault (SEGV_MAPERR, SEGV_ACCERR) is never one: reading its
+	// instruction would cost each fault a copy that waits for the address
+	// space's lock behind the faults of the process's other threads.
+	if linux.Signal(si.Signo) == linux.SIGSEGV && si.Code == linux.SI_KERNEL && platform.TryCPUIDEmulate(ctx, mm, ac) {
 		if platform.ResumeAfterExit(ctx) {
 			goto restart
 		}
