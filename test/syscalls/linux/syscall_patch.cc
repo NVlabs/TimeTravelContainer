@@ -479,35 +479,45 @@ TEST(SyscallPatchTest, RestartSyscallAfterStop) {
   for (int k = 0; k < kNumKinds; k++) {
     const Kind kind = static_cast<Kind>(k);
     void* const code = Linked(kind);
-    const pid_t pid = fork();
-    if (pid == 0) {
-      Stack stack;
-      // Patch the sequence.
-      if (Call(kind, code, stack.sp(), SYS_getppid).ret != getppid()) {
-        _exit(2);
+    // A save and restore during the parent's sleep (the suites run tests
+    // under repeated ones) can let the child's sleep end first. Such an
+    // attempt stops nothing, and is made again.
+    bool stopped = false;
+    for (int attempt = 0; attempt < 5 && !stopped; attempt++) {
+      const pid_t pid = fork();
+      if (pid == 0) {
+        Stack stack;
+        // Patch the sequence.
+        if (Call(kind, code, stack.sp(), SYS_getppid).ret != getppid()) {
+          _exit(2);
+        }
+        struct timespec ts = {.tv_sec = 0, .tv_nsec = 400 * 1000 * 1000};
+        const absl::Time start = absl::Now();
+        const Result r = Call(kind, code, stack.sp(), SYS_nanosleep,
+                              reinterpret_cast<long>(&ts), 0);
+        _exit(r.ret == 0 && r.mov_ok &&
+                      absl::Now() - start >= absl::Milliseconds(400)
+                  ? 0
+                  : 1);
       }
-      struct timespec ts = {.tv_sec = 0, .tv_nsec = 400 * 1000 * 1000};
-      const absl::Time start = absl::Now();
-      const Result r = Call(kind, code, stack.sp(), SYS_nanosleep,
-                            reinterpret_cast<long>(&ts), 0);
-      _exit(r.ret == 0 && r.mov_ok &&
-                    absl::Now() - start >= absl::Milliseconds(400)
-                ? 0
-                : 1);
+      ASSERT_THAT(pid, SyscallSucceeds());
+      absl::SleepFor(absl::Milliseconds(150));
+      ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
+      int status;
+      ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
+                  SyscallSucceedsWithValue(pid));
+      if (WIFSTOPPED(status)) {
+        stopped = true;
+        absl::SleepFor(absl::Milliseconds(50));
+        ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+        ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                    SyscallSucceedsWithValue(pid));
+      }
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+          << kName[kind] << ": status " << status;
     }
-    ASSERT_THAT(pid, SyscallSucceeds());
-    absl::SleepFor(absl::Milliseconds(150));
-    ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
-    int status;
-    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
-                SyscallSucceedsWithValue(pid));
-    EXPECT_TRUE(WIFSTOPPED(status)) << kName[kind] << ": status " << status;
-    absl::SleepFor(absl::Milliseconds(50));
-    ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
-    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
-                SyscallSucceedsWithValue(pid));
-    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-        << kName[kind] << ": status " << status;
+    EXPECT_TRUE(stopped) << kName[kind]
+                         << ": each child's sleep ended before its stop";
   }
 }
 
