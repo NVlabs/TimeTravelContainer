@@ -82,6 +82,37 @@ type State struct {
 	// mode is one of the usertrapMode* values. It is reconstructed from the
 	// usertrap table header after address-space fork or restore.
 	mode uint32 `state:"nosave"`
+	// trappedOnce holds the patchable system call sites that have trapped
+	// once in this address space (see trappedBeforeLocked).
+	trappedOnce map[hostarch.Addr]struct{} `state:"nosave"`
+}
+
+// maxTrappedOnce bounds State.trappedOnce: with as many sites pending, a site
+// is patched at its first trap.
+const maxTrappedOnce = 1024
+
+// trappedBeforeLocked returns whether the system call at site has trapped
+// before in this address space, and remembers that it has if not. A site is
+// patched only once it traps again: patching copies the page of code it is
+// in, and maps the trap table into the address space the first time, which a
+// site that a process runs once does not repay: the start-up of a process
+// and of its libraries, its exit, an execve. A site that runs often traps
+// once more than it would have.
+//
+// Preconditions: s.mu must be locked.
+func (s *State) trappedBeforeLocked(site hostarch.Addr) bool {
+	if _, ok := s.trappedOnce[site]; ok {
+		delete(s.trappedOnce, site)
+		return true
+	}
+	if len(s.trappedOnce) >= maxTrappedOnce {
+		return true
+	}
+	if s.trappedOnce == nil {
+		s.trappedOnce = make(map[hostarch.Addr]struct{})
+	}
+	s.trappedOnce[site] = struct{}{}
+	return false
 }
 
 const (
@@ -323,6 +354,9 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 
 	sysno := ac.SyscallNo()
 	patchAddr := ac.IP() - uintptr(len(jmpInst))
+	if !s.trappedBeforeLocked(hostarch.Addr(patchAddr)) {
+		return nil
+	}
 
 	prevCode := make([]uint8, len(jmpInst))
 	if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(patchAddr), prevCode); err != nil {
