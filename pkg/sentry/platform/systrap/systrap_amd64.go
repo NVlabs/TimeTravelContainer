@@ -45,6 +45,11 @@ func (*Systrap) PrepareGuestGSBase(ctx context.Context, mm platform.MemoryManage
 	return s.usertrap.Disable(ctx, mm)
 }
 
+// RunsSyscallPatches implements platform.SyscallPatchRunner.
+func (*Systrap) RunsSyscallPatches() bool {
+	return !disableSyscallPatching
+}
+
 // SanitizeFeatureSet implements platform.FeatureSetSanitizer. While any
 // address space may still use GS-dependent syscall trampolines, applications
 // must request GS changes through arch_prctl so systrap can observe and retire

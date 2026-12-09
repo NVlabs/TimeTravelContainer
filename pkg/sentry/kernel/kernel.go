@@ -1884,6 +1884,7 @@ func (k *Kernel) startLocked(resumeTime bool) error {
 		k.timePausedByStartPaused = true
 	}
 
+	k.retireForeignSyscallPatches()
 	k.started = true
 	k.watchAddressSpaceDeaths()
 	k.limitMemory()

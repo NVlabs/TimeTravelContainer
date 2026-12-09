@@ -21,11 +21,13 @@ go_library(
     deps = [
         "//pkg/context",
         "//pkg/hostarch",
+        "//pkg/marshal",
         "//pkg/marshal/primitive",
         "//pkg/rand",
         "//pkg/sentry/arch",
         "//pkg/sentry/kernel",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/platform",
         "//pkg/sentry/platform/systrap/sysmsg",
         "//pkg/sync",
         "//pkg/usermem",
@@ -39,5 +41,11 @@ go_test(
     size = "small",
     srcs = ["usertrap_amd64_test.go"],
     library = ":usertrap",
-    deps = ["//pkg/hostarch"],
+    deps = [
+        "//pkg/context",
+        "//pkg/hostarch",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/memmap",
+        "//pkg/usermem",
+    ],
 )

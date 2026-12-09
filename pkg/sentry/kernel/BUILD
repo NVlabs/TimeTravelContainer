@@ -316,6 +316,7 @@ go_library(
         "signal_handlers.go",
         "signal_handlers_mutex.go",
         "state_migrations.go",
+        "syscall_patches.go",
         "syscalls.go",
         "syscalls_state.go",
         "syslog.go",

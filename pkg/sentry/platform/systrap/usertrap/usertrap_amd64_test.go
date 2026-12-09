@@ -8,9 +8,14 @@ package usertrap
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestIsPatchableSyscall(t *testing.T) {
@@ -177,5 +182,148 @@ func TestJmpTarget(t *testing.T) {
 	}
 	if _, ok := jmpTarget([]byte{0xff, 0x25, 0x25, 0xf0, 0x00, 0x06, 0x00}); ok {
 		t.Errorf("jmpTarget accepted a different jmp")
+	}
+}
+
+// retireMM is the memory of a process at addresses 0 to len(Bytes), with a
+// usertrap table at tableAddr, or none if tableAddr is 0.
+type retireMM struct {
+	usermem.BytesIO
+	tableAddr hostarch.Addr
+}
+
+func (*retireMM) MMap(context.Context, memmap.MMapOpts) (hostarch.Addr, error) {
+	return 0, fmt.Errorf("no mmap")
+}
+
+func (m *retireMM) FindVMAByName(_ hostarch.AddrRange, name string) (hostarch.Addr, uint64, error) {
+	if m.tableAddr == 0 || name != tableVMAName {
+		return 0, 0, fmt.Errorf("no %q", name)
+	}
+	return m.tableAddr, 0, nil
+}
+
+func TestRetireForeign(t *testing.T) {
+	const tableAddr = hostarch.Addr(0x60000)
+	trapAt := func(trap uint32) hostarch.Addr {
+		return tableAddr + hostarch.Addr(trap*trapSize)
+	}
+	jmpTo := func(trap uint32) []byte {
+		code := jmpInst
+		binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAt(trap)))
+		return code[:]
+	}
+	mov := []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}
+	sites := []struct {
+		name string
+		addr hostarch.Addr
+		trap []byte
+		// code is the site's code before RetireForeign; want, after.
+		code, want []byte
+	}{
+		{
+			name: "mov $sysno",
+			addr: 0x80010,
+			trap: sysnoTrapCode(uint64(trapAt(1)), 0x80010+7, 202),
+			code: jmpTo(1),
+			want: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05},
+		},
+		{
+			name: "stack mov",
+			addr: 0x80100,
+			trap: stackMovTrapCode(uint64(trapAt(2)), 0x80100+7, mov),
+			code: jmpTo(2),
+			want: append(append([]byte(nil), mov...), 0x0f, 0x05),
+		},
+		{
+			// The application wrote code of its own over the patch.
+			name: "changed",
+			addr: 0x80200,
+			trap: sysnoTrapCode(uint64(trapAt(3)), 0x80200+7, 39),
+			code: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
+			want: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
+		},
+	}
+	newMM := func(flags uint32) *retireMM {
+		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
+		hdr := header{nextTrap: uint32(len(sites)) + 1, flags: flags}
+		hdr.MarshalBytes(m.Bytes[tableAddr:])
+		for i, s := range sites {
+			copy(m.Bytes[trapAt(uint32(i)+1):], s.trap)
+			copy(m.Bytes[s.addr:], s.code)
+		}
+		return m
+	}
+	// Threads stopped at a trap's first instruction resume at the restored
+	// code, one past a stack-mov trap's copy of the mov at its syscall;
+	// threads elsewhere stay.
+	threads := []struct {
+		ip, want hostarch.Addr
+	}{
+		{ip: trapAt(1) + 8, want: sites[0].addr},
+		{ip: trapAt(2) + 8, want: sites[1].addr},
+		{ip: trapAt(2) + stackMovTrapResume, want: sites[1].addr + stackMovLen},
+		{ip: trapAt(1) + 20, want: trapAt(1) + 20},
+		{ip: sites[0].addr + 7, want: sites[0].addr + 7},
+		{ip: 0x401000, want: 0x401000},
+	}
+	contexts := func() []*arch.Context64 {
+		acs := make([]*arch.Context64, len(threads))
+		for i, th := range threads {
+			acs[i] = &arch.Context64{}
+			acs[i].SetIP(uintptr(th.ip))
+		}
+		return acs
+	}
+	ctx := context.Background()
+
+	m := newMM(0)
+	table := append([]byte(nil), m.Bytes[tableAddr:trapAt(uint32(len(sites))+1)]...)
+	for round := 0; round < 2; round++ {
+		acs := contexts()
+		if err := RetireForeign(ctx, m, acs); err != nil {
+			t.Fatalf("RetireForeign, round %d: %v", round, err)
+		}
+		for _, s := range sites {
+			if got := m.Bytes[s.addr : s.addr+hostarch.Addr(len(jmpInst))]; !bytes.Equal(got, s.want) {
+				t.Errorf("round %d, %s: code %x, want %x", round, s.name, got, s.want)
+			}
+		}
+		for i, th := range threads {
+			if got := hostarch.Addr(acs[i].IP()); got != th.want {
+				t.Errorf("round %d: a thread at %#x moved to %#x, want %#x", round, th.ip, got, th.want)
+			}
+		}
+		// The table keeps its traps, for copies of a patch elsewhere.
+		if got := m.Bytes[tableAddr:trapAt(uint32(len(sites))+1)]; !bytes.Equal(got, table) {
+			t.Errorf("round %d: the table changed", round)
+		}
+	}
+
+	// A table retired when the process set GS has nothing patched.
+	m = newMM(headerFlagDisabled)
+	if err := RetireForeign(ctx, m, nil); err != nil {
+		t.Fatalf("RetireForeign of a disabled table: %v", err)
+	}
+	if got := m.Bytes[sites[0].addr : sites[0].addr+hostarch.Addr(len(jmpInst))]; !bytes.Equal(got, sites[0].code) {
+		t.Errorf("RetireForeign of a disabled table changed %x to %x", sites[0].code, got)
+	}
+
+	// Without a table, systrap patched nothing.
+	acs := contexts()
+	if err := RetireForeign(ctx, &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x1000)}}, acs); err != nil {
+		t.Errorf("RetireForeign without a table: %v", err)
+	}
+	for i, th := range threads {
+		if got := hostarch.Addr(acs[i].IP()); got != th.ip {
+			t.Errorf("without a table, a thread at %#x moved to %#x", th.ip, got)
+		}
+	}
+
+	m = newMM(0)
+	hdr := header{nextTrap: trapNR + 1}
+	hdr.MarshalBytes(m.Bytes[tableAddr:])
+	if err := RetireForeign(ctx, m, nil); err == nil {
+		t.Errorf("RetireForeign of a table of %d traps succeeded", trapNR+1)
 	}
 }

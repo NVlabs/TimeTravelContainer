@@ -31,11 +31,13 @@ import (
 	"golang.org/x/time/rate"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -90,6 +92,12 @@ const (
 // New returns the new state structure.
 func New() *State {
 	return &State{}
+}
+
+func init() {
+	platform.RegisterSyscallPatchRetirer(func(ctx context.Context, mm platform.MemoryManager, threads []*arch.Context64) error {
+		return RetireForeign(ctx, mm, threads)
+	})
 }
 
 // +marshal
@@ -431,10 +439,28 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 	}
 
 	ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
-	for trap := uint32(1); trap < s.nextTrap; trap++ {
-		trapAddr := s.trapAddr(trap)
+	if err := retireTraps(ignorePermContext, s.tableAddr, s.nextTrap); err != nil {
+		return err
+	}
+
+	hdr := header{nextTrap: s.nextTrap, flags: headerFlagDisabled}
+	if _, err := hdr.CopyOut(ignorePermContext, s.tableAddr); err != nil {
+		return fmt.Errorf("persisting disabled usertrap mode: %w", err)
+	}
+	atomic.StoreUint32(&s.mode, usertrapModeDisabled)
+	return nil
+}
+
+// retireTraps restores the code of the syscalls patched to jump to traps 1 to
+// nextTrap-1 of the table at tableAddr, through cc, which ignores memory
+// permissions so that patched code the application made unreadable is
+// restored too. A site the application has since changed or unmapped stays
+// as it is.
+func retireTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, nextTrap uint32) error {
+	for trap := uint32(1); trap < nextTrap; trap++ {
+		trapAddr := tableAddr + hostarch.Addr(trapSize*trap)
 		trapCode := make([]byte, trapSize)
-		if _, err := primitive.CopyUint8SliceIn(task, trapAddr, trapCode); err != nil {
+		if _, err := primitive.CopyUint8SliceIn(cc, trapAddr, trapCode); err != nil {
 			return fmt.Errorf("reading usertrap %d: %w", trap, err)
 		}
 		// parseTrap fully validates the fields needed to reconstruct the
@@ -448,7 +474,7 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 		expectedPatch := jmpInst
 		binary.LittleEndian.PutUint32(expectedPatch[jmpInstOpcodeLen:], uint32(trapAddr))
 		current := make([]byte, len(jmpInst))
-		if _, err := primitive.CopyUint8SliceIn(task, patchAddr, current); err != nil {
+		if _, err := primitive.CopyUint8SliceIn(cc, patchAddr, current); err != nil {
 			// The patched mapping may have been legitimately unmapped since the
 			// trap was allocated.
 			continue
@@ -463,7 +489,7 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 		// concurrent entrants fault until the complete original instruction
 		// sequence is visible; HandleFault restarts them after this lock drops.
 		faultInstB := primitive.ByteSlice(faultInst[:])
-		if _, err := faultInstB.CopyOut(ignorePermContext, patchAddr); err != nil {
+		if _, err := faultInstB.CopyOut(cc, patchAddr); err != nil {
 			return fmt.Errorf("arming usertrap retirement at %#x: %w", patchAddr, err)
 		}
 		if kind == trapStackMov {
@@ -471,38 +497,70 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 			// invalid until the rest of the mov and the syscall's second
 			// byte are back: a thread there ran the mov and resumes at the
 			// syscall.
-			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+1, original[1:faultInstOffset]); err != nil {
-				_, _ = primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, expectedPatch[:1])
+			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:faultInstOffset]); err != nil {
+				_, _ = primitive.CopyUint8SliceOut(cc, patchAddr, expectedPatch[:1])
 				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 			}
-			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+hostarch.Addr(faultInstOffset)+1, original[faultInstOffset+1:]); err != nil {
+			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset)+1, original[faultInstOffset+1:]); err != nil {
 				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 			}
-			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+hostarch.Addr(faultInstOffset), original[faultInstOffset:faultInstOffset+1]); err != nil {
+			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset), original[faultInstOffset:faultInstOffset+1]); err != nil {
 				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 			}
-			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, original[:1]); err != nil {
+			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr, original[:1]); err != nil {
 				return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
 			}
 			continue
 		}
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+1, original[1:]); err != nil {
+		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:]); err != nil {
 			// Best effort: restore the old jump opcode so a failed transition
 			// does not strand the instruction at the fault byte.
-			_, _ = primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, expectedPatch[:1])
+			_, _ = primitive.CopyUint8SliceOut(cc, patchAddr, expectedPatch[:1])
 			return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 		}
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, original[:1]); err != nil {
+		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr, original[:1]); err != nil {
 			return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
 		}
 	}
-
-	hdr := header{nextTrap: s.nextTrap, flags: headerFlagDisabled}
-	if _, err := hdr.CopyOut(ignorePermContext, s.tableAddr); err != nil {
-		return fmt.Errorf("persisting disabled usertrap mode: %w", err)
-	}
-	atomic.StoreUint32(&s.mode, usertrapModeDisabled)
 	return nil
+}
+
+// RetireForeign restores the code of every syscall that systrap patched in
+// mm, for a platform that does not run usertraps, as Disable does, and moves
+// each of threads, the registers of the threads that use mm, that stopped at
+// a trap's first instructions to where the patched code would have stopped,
+// as UnwindTrap does. A process that ran on systrap may be restored on KVM,
+// or on systrap with patching disabled, where a trap's stores through GS
+// would fault; systrap stops a thread that it interrupts there without
+// unwinding it, since the trap goes on when the thread resumes. The table
+// keeps its traps and stays enabled: a copy of a patch elsewhere still
+// jumps to the trap it jumped to, and if the process comes back to systrap,
+// systrap patches its syscalls again with new traps.
+func RetireForeign(ctx context.Context, mm memoryManager, threads []*arch.Context64) error {
+	addr, off, err := mm.FindVMAByName(trapTableAddrRange, tableVMAName)
+	if err != nil {
+		// Systrap patched no syscall in mm.
+		return nil
+	}
+	if off != 0 {
+		return fmt.Errorf("the usertrap vma has been overmounted")
+	}
+	cc := &usermem.IOCopyContext{Ctx: ctx, IO: mm, Opts: usermem.IOOpts{IgnorePermissions: true}}
+	for _, ac := range threads {
+		unwindTrap(cc, ac)
+	}
+	var hdr header
+	if _, err := hdr.CopyIn(cc, addr); err != nil {
+		return fmt.Errorf("reading the usertrap header: %w", err)
+	}
+	if hdr.flags&headerFlagDisabled != 0 {
+		// Disable retired the patches when the process set GS.
+		return nil
+	}
+	if hdr.nextTrap == 0 || hdr.nextTrap > trapNR {
+		return fmt.Errorf("invalid next usertrap index %d", hdr.nextTrap)
+	}
+	return retireTraps(cc, addr, hdr.nextTrap)
 }
 
 func isPatchableSyscall(code []byte, sysno uintptr) bool {
@@ -600,9 +658,9 @@ func parseTrap(trapAddr hostarch.Addr, trapCode []byte) (kind trapKind, retAddr 
 }
 
 // readTrap returns the kind of the trap at trapAddr, as parseTrap.
-func readTrap(task *kernel.Task, trapAddr hostarch.Addr) (trapKind, uint64, [7]byte) {
+func readTrap(cc marshal.CopyContext, trapAddr hostarch.Addr) (trapKind, uint64, [7]byte) {
 	trapCode := make([]byte, trapSize)
-	if _, err := primitive.CopyUint8SliceIn(task, trapAddr, trapCode); err != nil {
+	if _, err := primitive.CopyUint8SliceIn(cc, trapAddr, trapCode); err != nil {
 		return trapNone, 0, [7]byte{}
 	}
 	return parseTrap(trapAddr, trapCode)
@@ -628,21 +686,29 @@ func jmpTarget(code []byte) (hostarch.Addr, bool) {
 // thread in the trap would leave the thread to block in its syscall. And
 // trap code never runs with an application GS after Disable.
 func (s *State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
-	ip := hostarch.Addr(ac.IP())
-	if !trapTableAddrRange.Contains(ip) {
+	if !trapTableAddrRange.Contains(hostarch.Addr(ac.IP())) {
 		return
 	}
 	task := kernel.TaskFromContext(ctx)
 	if task == nil {
 		return
 	}
+	unwindTrap(task, ac)
+}
+
+// unwindTrap is UnwindTrap, reading the traps through cc.
+func unwindTrap(cc marshal.CopyContext, ac *arch.Context64) {
+	ip := hostarch.Addr(ac.IP())
+	if !trapTableAddrRange.Contains(ip) {
+		return
+	}
 	// parseTrap checks the self pointer before the first instruction of a
 	// trap, which identifies the trap.
-	if kind, retAddr, _ := readTrap(task, ip-8); kind != trapNone && retAddr >= uint64(len(jmpInst)) {
+	if kind, retAddr, _ := readTrap(cc, ip-8); kind != trapNone && retAddr >= uint64(len(jmpInst)) {
 		ac.SetIP(uintptr(retAddr) - uintptr(len(jmpInst)))
 		return
 	}
-	if kind, retAddr, _ := readTrap(task, ip-stackMovTrapResume); kind == trapStackMov && retAddr >= arch.SyscallWidth {
+	if kind, retAddr, _ := readTrap(cc, ip-stackMovTrapResume); kind == trapStackMov && retAddr >= arch.SyscallWidth {
 		ac.SetIP(uintptr(retAddr - arch.SyscallWidth))
 	}
 }

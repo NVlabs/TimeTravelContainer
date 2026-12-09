@@ -219,6 +219,45 @@ func SanitizeFeatureSet(p Platform, fs cpuid.FeatureSet) cpuid.FeatureSet {
 	return fs
 }
 
+// SyscallPatchRunner is implemented by platforms that patch an application's
+// syscall instructions into jumps to trampolines of their own, as systrap
+// does unless its patching is disabled.
+type SyscallPatchRunner interface {
+	// RunsSyscallPatches returns whether the platform runs code patched so.
+	RunsSyscallPatches() bool
+}
+
+// SyscallPatchRetirer restores the syscall instructions that a
+// SyscallPatchRunner patched in mm, and moves each of threads, the registers
+// of the threads that use mm, that stopped in a trampoline to where the
+// original code would have stopped.
+type SyscallPatchRetirer func(ctx context.Context, mm MemoryManager, threads []*arch.Context64) error
+
+// syscallPatchRetirer is the function that RegisterSyscallPatchRetirer
+// registered.
+var syscallPatchRetirer SyscallPatchRetirer
+
+// RegisterSyscallPatchRetirer registers f. The package that patches syscall
+// instructions registers it when it is initialized.
+func RegisterSyscallPatchRetirer(f SyscallPatchRetirer) {
+	syscallPatchRetirer = f
+}
+
+// RetireForeignSyscallPatches restores the syscall instructions patched in mm,
+// and moves threads out of the trampolines, unless p runs code patched so. An
+// address space that ran on a platform that patched them may be restored on
+// another, such as a branch saved on systrap and restored on KVM, where a
+// patched syscall would jump to a trampoline that only systrap can run.
+func RetireForeignSyscallPatches(ctx context.Context, p Platform, mm MemoryManager, threads []*arch.Context64) error {
+	if runner, ok := p.(SyscallPatchRunner); ok && runner.RunsSyscallPatches() {
+		return nil
+	}
+	if syscallPatchRetirer == nil {
+		return nil
+	}
+	return syscallPatchRetirer(ctx, mm, threads)
+}
+
 // TSCAdjustablePlatform is an optional interface that may be implemented by a
 // Platform that applies an offset to the guest TSC.
 type TSCAdjustablePlatform interface {
