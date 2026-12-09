@@ -39,4 +39,5 @@ go_test(
     size = "small",
     srcs = ["usertrap_amd64_test.go"],
     library = ":usertrap",
+    deps = ["//pkg/hostarch"],
 )

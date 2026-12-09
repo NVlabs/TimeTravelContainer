@@ -5,7 +5,13 @@
 
 package usertrap
 
-import "testing"
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/hostarch"
+)
 
 func TestIsPatchableSyscall(t *testing.T) {
 	const sysno = uintptr(202)
@@ -29,5 +35,147 @@ func TestIsPatchableSyscall(t *testing.T) {
 				t.Fatalf("isPatchableSyscall(%#v, %d) = %t, want %t", test.code, test.no, got, test.want)
 			}
 		})
+	}
+}
+
+func TestIsStackMov(t *testing.T) {
+	tests := []struct {
+		name string
+		code []byte
+		want bool
+	}{
+		// glibc 2.41+: __internal_syscall_cancel and __syscall_cancel_arch.
+		{name: "load rax", code: []byte{0x48, 0x8b, 0x44, 0x24, 0x20}, want: true},
+		{name: "store r11", code: []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}, want: true},
+		// syscall(3).
+		{name: "load r9", code: []byte{0x4c, 0x8b, 0x4c, 0x24, 0x08}, want: true},
+		{name: "load off r12", code: []byte{0x49, 0x8b, 0x44, 0x24, 0x10}, want: true},
+		{name: "store rsp", code: []byte{0x48, 0x89, 0x64, 0x24, 0x08}, want: true},
+		{name: "load r12", code: []byte{0x4c, 0x8b, 0x64, 0x24, 0x08}, want: true},
+		{name: "load rsp", code: []byte{0x48, 0x8b, 0x64, 0x24, 0x08}},
+		{name: "32-bit", code: []byte{0x44, 0x8b, 0x44, 0x24, 0x08}},
+		{name: "index", code: []byte{0x4a, 0x8b, 0x44, 0x24, 0x08}},
+		{name: "lea", code: []byte{0x48, 0x8d, 0x44, 0x24, 0x08}},
+		{name: "no displacement", code: []byte{0x48, 0x8b, 0x04, 0x24, 0x90}},
+		{name: "32-bit displacement", code: []byte{0x48, 0x8b, 0x84, 0x24, 0x08}},
+		{name: "rbp", code: []byte{0x48, 0x8b, 0x45, 0xf8, 0x90}},
+		{name: "scaled index", code: []byte{0x48, 0x8b, 0x44, 0x64, 0x08}},
+		{name: "mov sysno", code: []byte{0xb8, 0xca, 0x00, 0x00, 0x00}},
+		{name: "short", code: []byte{0x48, 0x8b, 0x44, 0x24}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isStackMov(test.code); got != test.want {
+				t.Fatalf("isStackMov(%#v) = %t, want %t", test.code, got, test.want)
+			}
+			code := append(append([]byte(nil), test.code...), 0x0f, 0x05)
+			if got := isStackMovSyscall(code); got != test.want {
+				t.Fatalf("isStackMovSyscall(%#v) = %t, want %t", code, got, test.want)
+			}
+		})
+	}
+	if isStackMovSyscall([]byte{0x48, 0x8b, 0x44, 0x24, 0x20, 0x0f, 0x04}) {
+		t.Errorf("isStackMovSyscall accepted sysenter")
+	}
+}
+
+// TestTrapCode checks the two trap layouts against each other, the trap
+// syshandler expects (the sysmsg fields they write must be the same), and
+// parseTrap against both.
+func TestTrapCode(t *testing.T) {
+	const (
+		trapAddr = uint64(0x60000 + 3*trapSize)
+		retAddr  = uint64(0x7f1234567890)
+		sysno    = uint32(202)
+	)
+	mov := []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}
+	sysnoTrap := sysnoTrapCode(trapAddr, retAddr, sysno)
+	movTrap := stackMovTrapCode(trapAddr, retAddr, mov)
+	for _, trap := range [][]byte{sysnoTrap, movTrap} {
+		if len(trap) > trapSize {
+			t.Fatalf("trap of %d bytes, more than %d", len(trap), trapSize)
+		}
+		if got := binary.LittleEndian.Uint64(trap[:8]); got != trapAddr+8 {
+			t.Errorf("self pointer %#x, want %#x", got, trapAddr+8)
+		}
+	}
+	// Instruction by instruction: [start, end) in each, the same bytes
+	// (opcode and %gs offset or immediate) but in the trap's own fields.
+	same := []struct {
+		name               string
+		sysnoAt, movAt, at int
+	}{
+		{name: "mov $prep, %gs:state", sysnoAt: 8, movAt: 13, at: 12},
+		{name: "mov %rsp, %gs:app_stack", sysnoAt: 20, movAt: 25, at: 9},
+		{name: "mov %gs:syshandler_stack, %rsp", sysnoAt: 29, movAt: 34, at: 9},
+		{name: "jmp *%gs:syshandler", sysnoAt: 62, movAt: 62, at: 8},
+	}
+	for _, s := range same {
+		if a, b := sysnoTrap[s.sysnoAt:s.sysnoAt+s.at], movTrap[s.movAt:s.movAt+s.at]; !bytes.Equal(a, b) {
+			t.Errorf("%s: %x in the stack-mov trap, %x in the sysno trap", s.name, b, a)
+		}
+	}
+	if got := movTrap[8:stackMovTrapResume]; !bytes.Equal(got, mov) {
+		t.Errorf("copy of the mov %x, want %x", got, mov)
+	}
+	// movabs $ret_addr, %rcx; mov %rcx, %gs:ret_addr, with the sysno
+	// trap's %rax ones' %gs offset.
+	if got, want := movTrap[stackMovTrapRetAddr-2:stackMovTrapRetAddr], []byte{0x48, 0xb9}; !bytes.Equal(got, want) {
+		t.Errorf("movabs opcode %x, want %x", got, want)
+	}
+	if got := binary.LittleEndian.Uint64(movTrap[stackMovTrapRetAddr:]); got != retAddr {
+		t.Errorf("return address %#x, want %#x", got, retAddr)
+	}
+	if got, want := movTrap[53:58], []byte{0x65, 0x48, 0x89, 0x0c, 0x25}; !bytes.Equal(got, want) {
+		t.Errorf("store of %%rcx %x, want %x", got, want)
+	}
+	if a, b := sysnoTrap[53:57], movTrap[58:62]; !bytes.Equal(a, b) {
+		t.Errorf("ret_addr offset %x, want the sysno trap's %x", b, a)
+	}
+
+	pad := func(trap []byte) []byte {
+		return append(append([]byte(nil), trap...), make([]byte, trapSize-len(trap))...)
+	}
+	for _, test := range []struct {
+		name     string
+		trap     []byte
+		kind     trapKind
+		original []byte
+	}{
+		{name: "sysno", trap: sysnoTrap, kind: trapSysno, original: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}},
+		{name: "stack mov", trap: movTrap, kind: trapStackMov, original: append(append([]byte(nil), mov...), 0x0f, 0x05)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			kind, ret, original := parseTrap(hostarch.Addr(trapAddr), pad(test.trap))
+			if kind != test.kind || ret != retAddr || !bytes.Equal(original[:], test.original) {
+				t.Fatalf("parseTrap = %d, %#x, %x; want %d, %#x, %x", kind, ret, original, test.kind, retAddr, test.original)
+			}
+			if kind, _, _ := parseTrap(hostarch.Addr(trapAddr+trapSize), pad(test.trap)); kind != trapNone {
+				t.Errorf("parseTrap at another address = %d, want trapNone", kind)
+			}
+			if kind, _, _ := parseTrap(hostarch.Addr(0x70000), pad(test.trap)); kind != trapNone {
+				t.Errorf("parseTrap outside the table = %d, want trapNone", kind)
+			}
+		})
+	}
+	if kind, _, _ := parseTrap(hostarch.Addr(trapAddr), make([]byte, trapSize)); kind != trapNone {
+		t.Errorf("parseTrap of zeroes = %d, want trapNone", kind)
+	}
+	broken := pad(movTrap)
+	broken[8] = 0x48 // mov 0x8(%rsp),%rsp
+	broken[9] = 0x8b
+	broken[10] = 0x64
+	if kind, _, _ := parseTrap(hostarch.Addr(trapAddr), broken); kind != trapNone {
+		t.Errorf("parseTrap of a trap loading %%rsp = %d, want trapNone", kind)
+	}
+}
+
+func TestJmpTarget(t *testing.T) {
+	code := []byte{0xff, 0x24, 0x25, 0xf0, 0x00, 0x06, 0x00}
+	if addr, ok := jmpTarget(code); !ok || addr != 0x600f0 {
+		t.Errorf("jmpTarget(%x) = %#x, %t; want 0x600f0, true", code, addr, ok)
+	}
+	if _, ok := jmpTarget([]byte{0xff, 0x25, 0x25, 0xf0, 0x00, 0x06, 0x00}); ok {
+		t.Errorf("jmpTarget accepted a different jmp")
 	}
 }

@@ -229,6 +229,18 @@ struct thread_context* switch_context_amd64(
   return ctx;
 }
 
+// is_stack_mov mirrors usertrap.isStackMov: whether the five bytes at code are
+// a 64-bit mov between a register and an 8-bit displacement off %rsp or %r12,
+// which does not load %rsp. Since glibc 2.41, its cancellable syscalls end
+// with one of these and syscall, the syscall number in a register.
+static int is_stack_mov(const uint8_t* code) {
+  uint8_t rex = code[0], op = code[1], modrm = code[2], sib = code[3];
+  if ((rex & 0xfa) != 0x48 || (op != 0x89 && op != 0x8b)) return 0;
+  if ((modrm & 0xc7) != 0x44 || sib != 0x24) return 0;
+  int reg = ((rex & 0x4) << 1) | ((modrm >> 3) & 0x7);
+  return op != 0x8b || reg != 4;
+}
+
 static void prep_fpstate_for_sigframe(void* buf, uint32_t user_size,
                                       bool use_xsave);
 
@@ -366,14 +378,16 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
           for (int b = 0; b < 4; b++) copy[1 + b] = (uint8_t)(head >> (8 * b));
           for (int b = 0; b < 4; b++) copy[4 + b] = (uint8_t)(tail >> (8 * b));
         }
-        // The mov instruction is 5 bytes:  b8 <sysno, 4 bytes>.
+        // The mov instruction is 5 bytes:  b8 <sysno, 4 bytes>, or an
+        // is_stack_mov instruction, also 5 bytes.
         // The syscall instruction is 2 bytes: 0f 05.
         uint32_t sysno = *(uint32_t*)(syscall_code + 2);
         int need_trap = *(syscall_code + 6) == 0x0f &&  // syscall
                         *(syscall_code + 7) == 0x05 &&
-                        *(syscall_code + 1) == 0xb8 &&  // mov sysno, %eax
-                        sysno == siginfo->si_syscall &&
-                        sysno == ctx->ptregs.rax;
+                        ((*(syscall_code + 1) == 0xb8 &&  // mov sysno, %eax
+                          sysno == siginfo->si_syscall &&
+                          sysno == ctx->ptregs.rax) ||
+                         is_stack_mov(syscall_code + 1));
 
         // Restart syscall if it has been patched by another thread.  When a
         // syscall instruction set is replaced on a function call, all threads
@@ -385,9 +399,12 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
         // A binary patch is built so that the first byte of the syscall
         // instruction is changed on the invalid instruction. If we meet this
         // case, this means that another thread has been patched this syscall
-        // and we need to restart it.
+        // and we need to restart it. Restart at the invalid instruction: the
+        // thread ran the mov, and the Sentry resumes it in the trap, after
+        // the trap's copy of an is_stack_mov mov, whose store of %r11 must
+        // not be repeated now that the syscall instruction changed %r11.
         if (syscall_opcode == FAULT_OPCODE) {
-          ucontext->uc_mcontext.gregs[REG_RIP] -= 7;
+          ucontext->uc_mcontext.gregs[REG_RIP] -= 2;
           return;
         }
 

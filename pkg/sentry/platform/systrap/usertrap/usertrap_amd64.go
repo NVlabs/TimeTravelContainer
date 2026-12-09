@@ -297,75 +297,118 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		return err
 	}
 
-	// Only patch the exact instruction sequence "mov $sysno, %eax; syscall".
-	// Checking only the first byte is unsafe: for a syscall reached through a
-	// branch, the 5 bytes before the syscall instruction are unrelated code and
-	// may coincidentally begin with 0xb8. This is especially common in
-	// JIT-generated code. Replacing that code corrupts the application.
-	if isPatchableSyscall(prevCode, sysno) {
-		ctx.Debugf("Found the pattern at ip %x:sysno %d", patchAddr, sysno)
+	// Only patch exact instruction sequences: "mov $sysno, %eax; syscall", or
+	// one isStackMov instruction and syscall. Checking only the first byte is
+	// unsafe: for a syscall reached through a branch, the 5 bytes before the
+	// syscall instruction are unrelated code and may coincidentally begin with
+	// 0xb8. This is especially common in JIT-generated code. Replacing that
+	// code corrupts the application.
+	var kind trapKind
+	switch {
+	case isPatchableSyscall(prevCode, sysno):
+		kind = trapSysno
+	case isStackMovSyscall(prevCode):
+		kind = trapStackMov
+	default:
+		return nil
+	}
+	ctx.Debugf("Found the pattern at ip %x:sysno %d kind %d", patchAddr, sysno, kind)
 
-		trapAddr, err := s.addTrapLocked(ctx, ac, mm, uint32(sysno))
-		if trapAddr == 0 || err != nil {
-			ctx.Warningf("Failed to add a new trap: %v", err)
-			return nil
+	var trapAddr uint64
+	var err error
+	if kind == trapSysno {
+		trapAddr, err = s.addTrapLocked(ctx, ac, mm, uint32(sysno))
+	} else {
+		trapAddr, err = s.addStackMovTrapLocked(ctx, ac, mm, prevCode[:stackMovLen])
+	}
+	if trapAddr == 0 || err != nil {
+		ctx.Warningf("Failed to add a new trap: %v", err)
+		return nil
+	}
+
+	// Replace the instructions with "jmp trapAddr".
+	newCode := make([]uint8, len(jmpInst))
+	copy(newCode[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen])
+	binary.LittleEndian.PutUint32(newCode[jmpInstOpcodeLen:], uint32(trapAddr))
+	if newCode[faultInstOffset] != faultInst[0] {
+		// Never: trapTableAddrRange puts the third byte of every trap
+		// address, where the syscall instruction was, at faultInst.
+		return fmt.Errorf("usertrap at %#x does not guard the syscall", trapAddr)
+	}
+
+	ctx.Debugf("Apply the binary patch addr %x trap addr %x (%v -> %v)", patchAddr, trapAddr, prevCode, newCode)
+
+	ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
+	faultInstB := primitive.ByteSlice(faultInst[:])
+	if kind == trapStackMov {
+		// The mov does not begin with the opcode of "mov sysno, %eax", so
+		// a partly written jmp would not decode as that mov up to the
+		// invalid byte, as below. Make both instruction boundaries invalid
+		// first. A thread that faults on the syscall has run the mov, and
+		// HandleFault resumes it in the trap past the copy of the mov; one
+		// that faults on the mov restarts there, at the jmp. Then write the
+		// bytes no thread decodes from, the jmp's first byte last.
+		for _, off := range []uintptr{faultInstOffset, 0} {
+			if _, err := faultInstB.CopyOut(ignorePermContext, hostarch.Addr(patchAddr+off)); err != nil {
+				return err
+			}
 		}
-
-		// Replace "mov sysno, %eax; syscall" with "jmp trapAddr".
-		newCode := make([]uint8, len(jmpInst))
-		copy(newCode[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen])
-		binary.LittleEndian.PutUint32(newCode[jmpInstOpcodeLen:], uint32(trapAddr))
-
-		ctx.Debugf("Apply the binary patch addr %x trap addr %x (%v -> %v)", patchAddr, trapAddr, prevCode, newCode)
-
-		ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
-
-		// The patch can't be applied atomically, so we need to
-		// guarantee that in each moment other threads will read a
-		// valid set of instructions, detect any inconsistent states
-		// and restart the patched code if so.
-		//
-		// A subtle aspect is the address at which the user trap table
-		// is always mapped which is 0x60000. The first byte of this is
-		// 0x06 which is an invalid opcode. That’s why when we
-		// overwrite all the bytes but the first 1 in the second step
-		// it works fine since the jump address still writes a 0x6 at
-		// the location of the first byte of syscall instruction that
-		// we are removing and any threads reading the instructions
-		// will still fault at the same place.
-		//
-		// Another subtle aspect is the second step is done using a
-		// regular non-atomic write which means a thread decoding the
-		// mov instruction could read a garbage value of the immediate
-		// operand for the ‘mov sysyno, %eax” instruction. But it
-		// doesn’t matter since we don’t change the first byte which is
-		// the one that contains the opcode. Also since the thread will
-		// fault on the 0x6 right after and will be restarted with the
-		// patched code the mov reading a garbage immediate operand
-		// doesn’t impact correctness.
-
-		// The patch is applied in three steps:
-		//
-		// The first step is to replace the first byte of the syscall
-		// instruction by one-byte invalid instruction (0x06), so that
-		// other threads which have passed the mov instruction fault on
-		// the invalid instruction and restart a patched code.
-		faultInstB := primitive.ByteSlice(faultInst[:])
-		if _, err := faultInstB.CopyOut(ignorePermContext, hostarch.Addr(patchAddr+faultInstOffset)); err != nil {
+		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+1), newCode[1:faultInstOffset]); err != nil {
 			return err
 		}
-		// The second step is to replace all bytes except the first one
-		// which is the opcode of the mov instruction, so that the first
-		// five bytes remain "mov XXX, %rax".
-		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+1), newCode[1:]); err != nil {
+		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+faultInstOffset+1), newCode[faultInstOffset+1:]); err != nil {
 			return err
 		}
-		// The final step is to replace the first byte of the patch.
-		// After this point, all threads will read the valid jmp
-		// instruction.
 		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr), newCode[0:1]); err != nil {
 			return err
 		}
+		return nil
+	}
+
+	// The patch can't be applied atomically, so we need to
+	// guarantee that in each moment other threads will read a
+	// valid set of instructions, detect any inconsistent states
+	// and restart the patched code if so.
+	//
+	// A subtle aspect is the address at which the user trap table
+	// is always mapped which is 0x60000. The first byte of this is
+	// 0x06 which is an invalid opcode. That’s why when we
+	// overwrite all the bytes but the first 1 in the second step
+	// it works fine since the jump address still writes a 0x6 at
+	// the location of the first byte of syscall instruction that
+	// we are removing and any threads reading the instructions
+	// will still fault at the same place.
+	//
+	// Another subtle aspect is the second step is done using a
+	// regular non-atomic write which means a thread decoding the
+	// mov instruction could read a garbage value of the immediate
+	// operand for the ‘mov sysyno, %eax” instruction. But it
+	// doesn’t matter since we don’t change the first byte which is
+	// the one that contains the opcode. Also since the thread will
+	// fault on the 0x6 right after and will be restarted with the
+	// patched code the mov reading a garbage immediate operand
+	// doesn’t impact correctness.
+
+	// The patch is applied in three steps:
+	//
+	// The first step is to replace the first byte of the syscall
+	// instruction by one-byte invalid instruction (0x06), so that
+	// other threads which have passed the mov instruction fault on
+	// the invalid instruction and restart a patched code.
+	if _, err := faultInstB.CopyOut(ignorePermContext, hostarch.Addr(patchAddr+faultInstOffset)); err != nil {
+		return err
+	}
+	// The second step is to replace all bytes except the first one
+	// which is the opcode of the mov instruction, so that the first
+	// five bytes remain "mov XXX, %rax".
+	if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr+1), newCode[1:]); err != nil {
+		return err
+	}
+	// The final step is to replace the first byte of the patch.
+	// After this point, all threads will read the valid jmp
+	// instruction.
+	if _, err := primitive.CopyUint8SliceOut(ignorePermContext, hostarch.Addr(patchAddr), newCode[0:1]); err != nil {
+		return err
 	}
 	return nil
 }
@@ -394,19 +437,13 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 		if _, err := primitive.CopyUint8SliceIn(task, trapAddr, trapCode); err != nil {
 			return fmt.Errorf("reading usertrap %d: %w", trap, err)
 		}
-		// Padding entries and entries never fully initialized have no self
-		// pointer. Fully validate the fields needed to reconstruct the patch;
-		// the trap table is guest-mapped and therefore untrusted.
-		if binary.LittleEndian.Uint64(trapCode[:8]) != uint64(trapAddr)+8 ||
-			trapCode[57] != 0xb8 {
-			continue
-		}
-		returnAddr := binary.LittleEndian.Uint64(trapCode[40:48])
-		if returnAddr < uint64(len(jmpInst)) {
+		// parseTrap fully validates the fields needed to reconstruct the
+		// patch; the trap table is guest-mapped and therefore untrusted.
+		kind, returnAddr, original := parseTrap(trapAddr, trapCode)
+		if kind == trapNone || returnAddr < uint64(len(jmpInst)) {
 			continue
 		}
 		patchAddr := hostarch.Addr(returnAddr - uint64(len(jmpInst)))
-		sysno := binary.LittleEndian.Uint32(trapCode[58:62])
 
 		expectedPatch := jmpInst
 		binary.LittleEndian.PutUint32(expectedPatch[jmpInstOpcodeLen:], uint32(trapAddr))
@@ -422,14 +459,32 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 			continue
 		}
 
-		original := [7]byte{0xb8, 0, 0, 0, 0, 0x0f, 0x05}
-		binary.LittleEndian.PutUint32(original[1:5], sysno)
 		// Reverse the installation protocol. The invalid first byte makes
 		// concurrent entrants fault until the complete original instruction
 		// sequence is visible; HandleFault restarts them after this lock drops.
 		faultInstB := primitive.ByteSlice(faultInst[:])
 		if _, err := faultInstB.CopyOut(ignorePermContext, patchAddr); err != nil {
 			return fmt.Errorf("arming usertrap retirement at %#x: %w", patchAddr, err)
+		}
+		if kind == trapStackMov {
+			// The syscall's first byte, the jmp's at faultInstOffset, stays
+			// invalid until the rest of the mov and the syscall's second
+			// byte are back: a thread there ran the mov and resumes at the
+			// syscall.
+			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+1, original[1:faultInstOffset]); err != nil {
+				_, _ = primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, expectedPatch[:1])
+				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+			}
+			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+hostarch.Addr(faultInstOffset)+1, original[faultInstOffset+1:]); err != nil {
+				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+			}
+			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+hostarch.Addr(faultInstOffset), original[faultInstOffset:faultInstOffset+1]); err != nil {
+				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+			}
+			if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr, original[:1]); err != nil {
+				return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
+			}
+			continue
 		}
 		if _, err := primitive.CopyUint8SliceOut(ignorePermContext, patchAddr+1, original[1:]); err != nil {
 			// Best effort: restore the old jump opcode so a failed transition
@@ -457,6 +512,139 @@ func isPatchableSyscall(code []byte, sysno uintptr) bool {
 	return code[0] == 0xb8 &&
 		binary.LittleEndian.Uint32(code[1:5]) == uint32(sysno) &&
 		code[5] == 0x0f && code[6] == 0x05
+}
+
+// stackMovLen is the length of the instructions isStackMov accepts. With the
+// two bytes of syscall, they fill a jmpInst, and the syscall starts at
+// faultInstOffset, as after "mov sysno, %eax".
+const stackMovLen = 5
+
+// isStackMov reports whether code is one instruction that a trap can run in
+// its place before a syscall: a 64-bit mov between a register and an 8-bit
+// displacement off %rsp or %r12, which does not load %rsp.
+//
+// Since glibc 2.41, every cancellable syscall (read, write, close, recv...)
+// leaves glibc from one of two sites that end so, with the syscall number in
+// a register: "mov disp8(%rsp),%rax; syscall" and "mov %r11,disp8(%rsp);
+// syscall". syscall(3) ends with "mov disp8(%rsp),%r9; syscall".
+func isStackMov(code []byte) bool {
+	if len(code) != stackMovLen {
+		return false
+	}
+	rex, op, modrm, sib := code[0], code[1], code[2], code[3]
+	// REX.W, without REX.X: a SIB index of 100 is then no index.
+	if rex&0xfa != 0x48 || (op != 0x89 && op != 0x8b) {
+		return false
+	}
+	// Mod 01, an 8-bit displacement, with a SIB byte without index or
+	// scale whose base is %rsp (%r12 with REX.B).
+	if modrm&0xc7 != 0x44 || sib != 0x24 {
+		return false
+	}
+	// A load into %rsp would move the stack that the trap saves.
+	reg := (rex&0x4)<<1 | (modrm>>3)&0x7
+	return op != 0x8b || reg != 4
+}
+
+// isStackMovSyscall reports whether code is an isStackMov instruction followed
+// by syscall.
+func isStackMovSyscall(code []byte) bool {
+	return len(code) == len(jmpInst) && isStackMov(code[:stackMovLen]) &&
+		code[stackMovLen] == 0x0f && code[stackMovLen+1] == 0x05
+}
+
+// trapKind is the kind of code a trap replaces.
+type trapKind int
+
+const (
+	// trapNone is not a valid trap.
+	trapNone trapKind = iota
+	// trapSysno replaces "mov sysno, %eax; syscall" (sysnoTrapCode).
+	trapSysno
+	// trapStackMov replaces "mov; syscall", mov being an isStackMov
+	// instruction (stackMovTrapCode).
+	trapStackMov
+)
+
+const (
+	// stackMovTrapResume is the offset in a trapStackMov trap past its copy
+	// of the mov.
+	stackMovTrapResume = 8 + stackMovLen
+	// stackMovTrapRetAddr is the offset of the return address in a
+	// trapStackMov trap (the immediate of its movabs).
+	stackMovTrapRetAddr = 45
+)
+
+// parseTrap returns the kind of the trap at trapAddr whose code is trapCode,
+// the address its syscall returns to, and the code its jmp replaced. The trap
+// table is guest-mapped, so everything is validated.
+func parseTrap(trapAddr hostarch.Addr, trapCode []byte) (kind trapKind, retAddr uint64, original [7]byte) {
+	// Padding entries and entries never fully initialized have no self
+	// pointer.
+	if !trapTableAddrRange.Contains(trapAddr) || len(trapCode) != trapSize ||
+		binary.LittleEndian.Uint64(trapCode[:8]) != uint64(trapAddr)+8 {
+		return trapNone, 0, original
+	}
+	switch {
+	case trapCode[57] == 0xb8:
+		original = [7]byte{0xb8, 0, 0, 0, 0, 0x0f, 0x05}
+		copy(original[1:5], trapCode[58:62])
+		return trapSysno, binary.LittleEndian.Uint64(trapCode[40:48]), original
+	case isStackMov(trapCode[8:stackMovTrapResume]) && trapCode[stackMovTrapResume] == 0x65 &&
+		trapCode[stackMovTrapRetAddr-2] == 0x48 && trapCode[stackMovTrapRetAddr-1] == 0xb9:
+		copy(original[:stackMovLen], trapCode[8:stackMovTrapResume])
+		original[stackMovLen], original[stackMovLen+1] = 0x0f, 0x05
+		return trapStackMov, binary.LittleEndian.Uint64(trapCode[stackMovTrapRetAddr : stackMovTrapRetAddr+8]), original
+	}
+	return trapNone, 0, original
+}
+
+// readTrap returns the kind of the trap at trapAddr, as parseTrap.
+func readTrap(task *kernel.Task, trapAddr hostarch.Addr) (trapKind, uint64, [7]byte) {
+	trapCode := make([]byte, trapSize)
+	if _, err := primitive.CopyUint8SliceIn(task, trapAddr, trapCode); err != nil {
+		return trapNone, 0, [7]byte{}
+	}
+	return parseTrap(trapAddr, trapCode)
+}
+
+// jmpTarget returns the trap that code, a jmpInst, jumps to.
+func jmpTarget(code []byte) (hostarch.Addr, bool) {
+	if len(code) != len(jmpInst) || !bytes.Equal(code[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen]) {
+		return 0, false
+	}
+	return hostarch.Addr(binary.LittleEndian.Uint32(code[jmpInstOpcodeLen:])), true
+}
+
+// UnwindTrap moves a context that stopped in a trap before the trap deferred
+// interrupts back to where the patched instructions would have stopped: to the
+// jmp if it stopped at the trap's first instruction, or to the syscall if it
+// stopped past a trapStackMov trap's copy of the mov. There, a resumed thread
+// faults on the guard byte and HandleFault resumes it past the copy. Contexts
+// stop deeper in a trap only in syshandler, which reports the syscall's.
+//
+// Signal handlers then see the original code: glibc 2.41+ acts on a SIGCANCEL
+// at once only if it interrupted __syscall_cancel_arch, so one that stopped a
+// thread in the trap would leave the thread to block in its syscall. And
+// trap code never runs with an application GS after Disable.
+func (s *State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
+	ip := hostarch.Addr(ac.IP())
+	if !trapTableAddrRange.Contains(ip) {
+		return
+	}
+	task := kernel.TaskFromContext(ctx)
+	if task == nil {
+		return
+	}
+	// parseTrap checks the self pointer before the first instruction of a
+	// trap, which identifies the trap.
+	if kind, retAddr, _ := readTrap(task, ip-8); kind != trapNone && retAddr >= uint64(len(jmpInst)) {
+		ac.SetIP(uintptr(retAddr) - uintptr(len(jmpInst)))
+		return
+	}
+	if kind, retAddr, _ := readTrap(task, ip-stackMovTrapResume); kind == trapStackMov && retAddr >= arch.SyscallWidth {
+		ac.SetIP(uintptr(retAddr - arch.SyscallWidth))
+	}
 }
 
 // HandleFault handles a fault on a patched syscall instruction.
@@ -492,9 +680,16 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 			}
 			ip := ac.IP() - delta
 			code := make([]byte, len(jmpInst))
-			if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err == nil &&
-				isPatchableSyscall(code, uintptr(binary.LittleEndian.Uint32(code[1:5]))) {
+			if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err != nil {
+				continue
+			}
+			if isPatchableSyscall(code, uintptr(binary.LittleEndian.Uint32(code[1:5]))) {
 				ac.SetIP(ip)
+				return ErrFaultRestart
+			}
+			if isStackMovSyscall(code) {
+				// Restart where the thread faulted: at the mov, or at
+				// the syscall once it has run the mov.
 				return ErrFaultRestart
 			}
 		}
@@ -502,19 +697,21 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 
 	code := make([]uint8, len(jmpInst))
 	ip := ac.IP() - faultInstOffset
-	if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err != nil {
-		return err
-	}
-
-	for i := 0; i < jmpInstOpcodeLen; i++ {
-		if code[i] != jmpInst[i] {
-			return nil
+	if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err != nil ||
+		!bytes.Equal(code[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen]) ||
+		!bytes.Equal(code[faultInstOffset:faultInstOffset+uintptr(len(faultInst))], faultInst[:]) {
+		// Not the syscall of a patch. A thread that reached the first byte
+		// of an isStackMov instruction while PatchSyscall replaced it, after
+		// that byte became invalid, restarts at the finished jmp.
+		cur := make([]byte, len(jmpInst))
+		if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ac.IP()), cur); err == nil {
+			if trapAddr, ok := jmpTarget(cur); ok {
+				if kind, _, _ := readTrap(task, trapAddr); kind == trapStackMov {
+					return ErrFaultRestart
+				}
+			}
 		}
-	}
-	for i := 0; i < len(faultInst); i++ {
-		if code[i+int(faultInstOffset)] != faultInst[i] {
-			return nil
-		}
+		return nil
 	}
 
 	regs := &ac.StateData().Regs
@@ -532,6 +729,16 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 		return ErrFaultSyscall
 	}
 
+	trapAddr, _ := jmpTarget(code)
+	if kind, _, _ := readTrap(task, trapAddr); kind == trapStackMov {
+		// The thread ran the mov: the original one before the patch, or
+		// the trap's copy before a syscall that the Sentry restarts by
+		// moving it back to the syscall instruction. Resume it past the
+		// trap's copy, which may not be idempotent ("mov %r11,8(%rsp)"
+		// after %r11 changed).
+		ac.SetIP(uintptr(trapAddr) + stackMovTrapResume)
+		return ErrFaultRestart
+	}
 	ac.SetIP(ip)
 	return ErrFaultRestart
 }

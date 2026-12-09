@@ -273,6 +273,13 @@ restart:
 
 	si := c.signalInfo
 
+	// Report a context stopped early in a syscall trap as stopped in the
+	// code the trap replaced, except after a single step, which would then
+	// make no progress.
+	if linux.Signal(si.Signo) != linux.SIGTRAP {
+		s.usertrap.UnwindTrap(ctx, ac)
+	}
+
 	// See if this can be handled as a CPUID exception.
 	if linux.Signal(si.Signo) == linux.SIGSEGV && platform.TryCPUIDEmulate(ctx, mm, ac) {
 		if platform.ResumeAfterExit(ctx) {

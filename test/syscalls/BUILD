@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 load("//test/runner:defs.bzl", "syscall_test")
 load("//tools:defs.bzl", "more_shards", "most_shards")
 
@@ -1235,6 +1238,10 @@ syscall_test(
 
 syscall_test(
     test = "//test/syscalls/linux:syslog_test",
+)
+
+syscall_test(
+    test = "//test/syscalls/linux:syscall_patch_test",
 )
 
 syscall_test(
