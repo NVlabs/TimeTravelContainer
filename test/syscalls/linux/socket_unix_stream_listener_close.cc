@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <errno.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -124,6 +130,67 @@ TEST_F(UnixStreamListenerCloseTest, SOErrorReturnsECONNRESET) {
   ASSERT_THAT(getsockopt(client_.get(), SOL_SOCKET, SO_ERROR, &err, &len),
               SyscallSucceeds());
   EXPECT_EQ(err, 0);
+}
+
+// Connections to a listener that processes are blocked accepting on reach
+// one each, whether each wakes every acceptor or one that leaves the rest to
+// wake the next.
+TEST(UnixStreamAcceptTest, EveryBlockedAcceptorGetsAConnection) {
+  constexpr int kAcceptors = 8;
+  struct sockaddr_un addr = {};
+  addr.sun_family = AF_UNIX;
+  snprintf(&addr.sun_path[1], sizeof(addr.sun_path) - 1,
+           "test_acceptors_%d", getpid());
+  socklen_t addr_len =
+      offsetof(struct sockaddr_un, sun_path) + 1 + strlen(&addr.sun_path[1]);
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_THAT(bind(listener.get(), reinterpret_cast<struct sockaddr*>(&addr),
+                   addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), kAcceptors), SyscallSucceeds());
+  std::vector<pid_t> pids;
+  for (int i = 0; i < kAcceptors; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      _exit(accept(listener.get(), nullptr, nullptr) >= 0 ? 0 : 1);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    pids.push_back(pid);
+  }
+  // Let the acceptors block.
+  usleep(200 * 1000);
+  std::vector<FileDescriptor> clients;
+  for (int i = 0; i < kAcceptors; i++) {
+    clients.push_back(
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_UNIX, SOCK_STREAM, 0)));
+    ASSERT_THAT(connect(clients.back().get(),
+                        reinterpret_cast<struct sockaddr*>(&addr), addr_len),
+                SyscallSucceeds());
+  }
+  // Wait up to 10 s for every acceptor, then kill those left.
+  int ok = 0;
+  for (int tries = 0; !pids.empty() && tries < 1000; tries++) {
+    for (auto it = pids.begin(); it != pids.end();) {
+      int status;
+      if (waitpid(*it, &status, WNOHANG) == *it) {
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          ok++;
+        }
+        it = pids.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (!pids.empty()) {
+      usleep(10 * 1000);
+    }
+  }
+  for (pid_t pid : pids) {
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  }
+  EXPECT_EQ(ok, kAcceptors);
 }
 
 }  // namespace

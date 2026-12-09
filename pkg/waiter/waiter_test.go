@@ -283,3 +283,94 @@ func TestConcurrentNotification(t *testing.T) {
 		t.Errorf("cnt = %d, want %d", cnt.Load(), concurrency*waiterCount)
 	}
 }
+
+func TestExclusiveNotifyWakesOne(t *testing.T) {
+	var q Queue
+	e1, ch1 := NewExclusiveChannelEntry(EventIn | EventHUp)
+	e2, ch2 := NewExclusiveChannelEntry(EventIn | EventHUp)
+	e3, ch3 := NewChannelEntry(EventIn | EventHUp)
+	q.EventRegister(&e1)
+	q.EventRegister(&e2)
+	q.EventRegister(&e3)
+
+	q.Notify(EventIn)
+	if len(ch1) != 1 || len(ch2) != 0 || len(ch3) != 1 {
+		t.Fatalf("after one notification, pending wakeups = %d, %d, %d, want 1, 0, 1", len(ch1), len(ch2), len(ch3))
+	}
+	// The first exclusive waiter is woken already: the next one is.
+	q.Notify(EventIn)
+	if len(ch1) != 1 || len(ch2) != 1 {
+		t.Fatalf("after two notifications, pending wakeups = %d, %d, want 1, 1", len(ch1), len(ch2))
+	}
+	// Both are woken already: nothing changes, nothing blocks.
+	q.Notify(EventIn)
+
+	<-ch1
+	<-ch2
+	<-ch3
+	// A hangup wakes every waiter.
+	q.Notify(EventHUp)
+	if len(ch1) != 1 || len(ch2) != 1 || len(ch3) != 1 {
+		t.Fatalf("after a hangup, pending wakeups = %d, %d, %d, want 1, 1, 1", len(ch1), len(ch2), len(ch3))
+	}
+}
+
+func TestExclusiveNotifyWakesOneOfEachEvent(t *testing.T) {
+	var q Queue
+	r1, rch1 := NewExclusiveChannelEntry(EventIn)
+	r2, rch2 := NewExclusiveChannelEntry(EventIn)
+	w1, wch1 := NewExclusiveChannelEntry(EventOut)
+	w2, wch2 := NewExclusiveChannelEntry(EventOut)
+	for _, e := range []*Entry{&r1, &w1, &r2, &w2} {
+		q.EventRegister(e)
+	}
+	q.Notify(EventIn | EventOut)
+	if len(rch1) != 1 || len(rch2) != 0 || len(wch1) != 1 || len(wch2) != 0 {
+		t.Fatalf("pending wakeups = %d, %d (readers), %d, %d (writers), want 1, 0, 1, 0", len(rch1), len(rch2), len(wch1), len(wch2))
+	}
+}
+
+func TestExclusivePassOn(t *testing.T) {
+	var q Queue
+	e1, ch1 := NewExclusiveChannelEntry(EventIn)
+	e2, ch2 := NewExclusiveChannelEntry(EventIn)
+	q.EventRegister(&e1)
+	q.EventRegister(&e2)
+
+	q.Notify(EventIn)
+	if len(ch1) != 1 || len(ch2) != 0 {
+		t.Fatalf("pending wakeups = %d, %d, want 1, 0", len(ch1), len(ch2))
+	}
+	// e1's task stops waiting without taking its wakeup, and the object is
+	// still ready: the wakeup goes to e2.
+	q.EventUnregister(&e1)
+	e1.PassOn(0)
+	if len(ch2) != 0 {
+		t.Fatalf("PassOn with nothing ready woke a waiter")
+	}
+	e1.PassOn(EventIn)
+	if len(ch2) != 1 {
+		t.Fatalf("PassOn did not wake the next exclusive waiter")
+	}
+
+	// A non-exclusive entry passes nothing on.
+	e3, ch3 := NewChannelEntry(EventIn)
+	q.EventRegister(&e3)
+	<-ch2
+	q.EventUnregister(&e3)
+	e3.PassOn(EventIn)
+	if len(ch2) != 0 || len(ch3) != 0 {
+		t.Fatalf("PassOn of a non-exclusive entry woke a waiter")
+	}
+}
+
+func TestInitClearsExclusive(t *testing.T) {
+	e, _ := NewExclusiveChannelEntry(EventIn)
+	if !e.Exclusive() {
+		t.Fatalf("NewExclusiveChannelEntry's entry is not exclusive")
+	}
+	e.Init(&NoopListener{}, EventIn)
+	if e.Exclusive() {
+		t.Fatalf("Init kept the entry exclusive")
+	}
+}

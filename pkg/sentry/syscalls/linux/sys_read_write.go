@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -107,7 +108,7 @@ func read(t *kernel.Task, fd int32, file *vfs.FileDescription, dst usermem.IOSeq
 	defer t.ClearWaitInfo()
 
 	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskRead)
+	w, ch := ioWaitEntry(file, eventMaskRead)
 	if err := file.EventRegister(&w); err != nil {
 		return n, err
 	}
@@ -134,8 +135,32 @@ func read(t *kernel.Task, fd int32, file *vfs.FileDescription, dst usermem.IOSeq
 		}
 	}
 	file.EventUnregister(&w)
+	passOn(file, &w)
 
 	return total, err
+}
+
+// ioWaitEntry returns the entry with which a task waits to read or write
+// file: an exclusive one for a pipe, whose readers, and writers, Linux wakes
+// one at a time (pipe_read, pipe_write), so that a write to a pipe that
+// processes wait to read, a jobserver's say, wakes one rather than all.
+func ioWaitEntry(file *vfs.FileDescription, mask waiter.EventMask) (waiter.Entry, chan struct{}) {
+	if _, ok := file.Impl().(*pipe.VFSPipeFD); ok {
+		return waiter.NewExclusiveChannelEntry(mask)
+	}
+	return waiter.NewChannelEntry(mask)
+}
+
+// passOn passes on a wakeup that exclusive entry w, now unregistered from
+// file, may have left untaken: if file is still ready for w's events, it
+// wakes another of its waiters, as Linux's pipe_read and pipe_write wake the
+// next reader or writer when they leave something to read or room to write.
+func passOn(file waiter.Waitable, w *waiter.Entry) {
+	if !w.Exclusive() {
+		return
+	}
+	mask := w.Mask() | waiter.EventHUp | waiter.EventErr
+	w.PassOn(file.Readiness(mask) & mask)
 }
 
 func blockOnRead(t *kernel.Task, file *vfs.FileDescription, ch <-chan struct{}, hasDeadline bool, deadline ktime.Time) error {
@@ -359,7 +384,7 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 	}
 
 	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskWrite)
+	w, ch := ioWaitEntry(file, eventMaskWrite)
 	if err := file.EventRegister(&w); err != nil {
 		return n, err
 	}
@@ -386,6 +411,7 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 		}
 	}
 	file.EventUnregister(&w)
+	passOn(file, &w)
 	return total, err
 }
 

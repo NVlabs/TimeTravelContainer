@@ -33,6 +33,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2913,6 +2914,100 @@ TEST_P(SimpleTcpSocketTest, SetUnsupportedPMTUDISC) {
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));
+
+// ReapWithin waits up to timeout for the processes of pids to exit, kills
+// those left, and returns how many exited with status 0.
+int ReapWithin(std::vector<pid_t> pids, absl::Duration timeout) {
+  int ok = 0;
+  const absl::Time deadline = absl::Now() + timeout;
+  while (!pids.empty()) {
+    for (auto it = pids.begin(); it != pids.end();) {
+      int status;
+      if (waitpid(*it, &status, WNOHANG) == *it) {
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          ok++;
+        }
+        it = pids.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (pids.empty()) {
+      break;
+    }
+    if (absl::Now() > deadline) {
+      for (pid_t pid : pids) {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+      }
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  return ok;
+}
+
+constexpr int kAcceptors = 8;
+
+// ListenWithAcceptors returns a loopback listener, its address in addr, and
+// the PIDs of kAcceptors processes blocked accepting on it, each of which
+// exits with 0 if accept's result passes ok.
+PosixErrorOr<FileDescriptor> ListenWithAcceptors(
+    sockaddr_storage* addr, socklen_t* addrlen, std::vector<pid_t>* pids,
+    bool (*ok)(int)) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor listener,
+                         Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(*addr, InetLoopbackAddrZeroPort(AF_INET));
+  *addrlen = sizeof(sockaddr_in);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(listener.get(), AsSockAddr(addr), *addrlen));
+  RETURN_ERROR_IF_SYSCALL_FAIL(listen(listener.get(), kAcceptors));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(listener.get(), AsSockAddr(addr), addrlen));
+  for (int i = 0; i < kAcceptors; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      _exit(ok(accept(listener.get(), nullptr, nullptr)) ? 0 : 1);
+    }
+    RETURN_ERROR_IF_SYSCALL_FAIL(pid);
+    pids->push_back(pid);
+  }
+  // Let the acceptors block.
+  absl::SleepFor(absl::Milliseconds(200));
+  return listener;
+}
+
+// Connections to a listener that processes are blocked accepting on reach
+// one each, whether each wakes every acceptor or one that leaves the rest to
+// wake the next.
+TEST(TcpSocketTest, EveryBlockedAcceptorGetsAConnection) {
+  sockaddr_storage addr;
+  socklen_t addrlen;
+  std::vector<pid_t> pids;
+  FileDescriptor listener = ASSERT_NO_ERRNO_AND_VALUE(ListenWithAcceptors(
+      &addr, &addrlen, &pids, [](int fd) { return fd >= 0; }));
+  std::vector<FileDescriptor> clients;
+  for (int i = 0; i < kAcceptors; i++) {
+    clients.push_back(ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)));
+    ASSERT_THAT(RetryEINTR(connect)(clients.back().get(), AsSockAddr(&addr),
+                                    addrlen),
+                SyscallSucceeds());
+  }
+  EXPECT_EQ(ReapWithin(pids, absl::Seconds(10)), kAcceptors);
+}
+
+// Shutting a listener down for reading fails every blocked accept.
+TEST(TcpSocketTest, ShutdownFailsEveryBlockedAccept) {
+  sockaddr_storage addr;
+  socklen_t addrlen;
+  std::vector<pid_t> pids;
+  FileDescriptor listener = ASSERT_NO_ERRNO_AND_VALUE(
+      ListenWithAcceptors(&addr, &addrlen, &pids,
+                          [](int fd) { return fd < 0 && errno == EINVAL; }));
+  ASSERT_THAT(shutdown(listener.get(), SHUT_RD), SyscallSucceeds());
+  EXPECT_EQ(ReapWithin(pids, absl::Seconds(10)), kAcceptors);
+}
 
 }  // namespace
 

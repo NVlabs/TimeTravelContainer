@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include <errno.h>
 #include <fcntl.h> /* Obtain O_* constant definitions */
 #include <linux/futex.h>
@@ -23,6 +26,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
 
@@ -808,6 +812,123 @@ INSTANTIATE_TEST_SUITE_P(
             },
         }),
     PipeCreatorName);
+
+// ReapWithin waits up to timeout for the processes of pids to exit, kills
+// those left, and returns how many exited with status 0.
+int ReapWithin(std::vector<pid_t> pids, absl::Duration timeout) {
+  int ok = 0;
+  const absl::Time deadline = absl::Now() + timeout;
+  while (!pids.empty()) {
+    for (auto it = pids.begin(); it != pids.end();) {
+      int status;
+      if (waitpid(*it, &status, WNOHANG) == *it) {
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+          ok++;
+        }
+        it = pids.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (pids.empty()) {
+      break;
+    }
+    if (absl::Now() > deadline) {
+      for (pid_t pid : pids) {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
+      }
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  return ok;
+}
+
+constexpr int kWakeupProcs = 8;
+
+// A write of a byte for each of the processes blocked reading a byte from the
+// pipe wakes them all, whether the write wakes them all or one that leaves
+// the rest to wake the next (Linux's wake_next_reader).
+TEST(PipeWakeupTest, OneWriteWakesAReaderPerByte) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  std::vector<pid_t> pids;
+  for (int i = 0; i < kWakeupProcs; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      char c;
+      TEST_PCHECK(read(rfd.get(), &c, 1) == 1);
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    pids.push_back(pid);
+  }
+  // Let the readers block.
+  absl::SleepFor(absl::Milliseconds(200));
+  char buf[kWakeupProcs] = {};
+  ASSERT_THAT(WriteFd(wfd.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_EQ(ReapWithin(pids, absl::Seconds(10)), kWakeupProcs);
+}
+
+// The last writer's close wakes every blocked reader, each to read the end of
+// the file.
+TEST(PipeWakeupTest, WriterCloseWakesEveryReader) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  std::vector<pid_t> pids;
+  for (int i = 0; i < kWakeupProcs; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      TEST_PCHECK(close(wfd.get()) == 0);
+      char c;
+      TEST_PCHECK(read(rfd.get(), &c, 1) == 0);
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    pids.push_back(pid);
+  }
+  absl::SleepFor(absl::Milliseconds(200));
+  wfd.reset();
+  EXPECT_EQ(ReapWithin(pids, absl::Seconds(10)), kWakeupProcs);
+}
+
+// Draining a full pipe lets every blocked writer write its byte.
+TEST(PipeWakeupTest, DrainWakesEveryWriter) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  int size;
+  ASSERT_THAT(size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  std::vector<char> buf(size);
+  ASSERT_THAT(WriteFd(wfd.get(), buf.data(), size),
+              SyscallSucceedsWithValue(size));
+  ASSERT_THAT(fcntl(wfd.get(), F_SETFL, 0), SyscallSucceeds());
+  std::vector<pid_t> pids;
+  for (int i = 0; i < kWakeupProcs; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      char c = 'w';
+      TEST_PCHECK(write(wfd.get(), &c, 1) == 1);
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    pids.push_back(pid);
+  }
+  absl::SleepFor(absl::Milliseconds(200));
+  ASSERT_THAT(ReadFd(rfd.get(), buf.data(), size),
+              SyscallSucceedsWithValue(size));
+  EXPECT_EQ(ReapWithin(pids, absl::Seconds(10)), kWakeupProcs);
+  char got[kWakeupProcs];
+  EXPECT_THAT(ReadFd(rfd.get(), got, sizeof(got)),
+              SyscallSucceedsWithValue(sizeof(got)));
+}
 
 }  // namespace
 }  // namespace testing

@@ -153,6 +153,20 @@ type Entry struct {
 	// must not race with mask updates. The queue is not stored in Entry, so
 	// its lock cannot be named by a field annotation.
 	mask EventMask
+
+	// exclusive is true for the entry of a task that waits to take what a
+	// notification announces (NewExclusiveChannelEntry), as Linux's
+	// exclusive waits: a notification wakes the first exclusive entry it
+	// matches that is not woken already, not every one of them, unless it
+	// carries EventHUp or EventErr. The task must pass a wakeup on when it
+	// stops waiting with the object still ready (PassOn). Only blocked tasks'
+	// entries are exclusive, and none is registered while the kernel is
+	// saved.
+	exclusive bool `state:"nosave"`
+
+	// queue is the Queue the entry was last registered with, for PassOn.
+	// Only the entry's owner registers it, and reads queue after.
+	queue *Queue `state:"nosave"`
 }
 
 // Init initializes the Entry.
@@ -161,6 +175,7 @@ type Entry struct {
 func (e *Entry) Init(eventListener EventListener, mask EventMask) {
 	e.eventListener = eventListener
 	e.mask = mask
+	e.exclusive = false
 }
 
 // SetQueuedMask changes the entry mask.
@@ -206,6 +221,57 @@ func NewChannelEntry(mask EventMask) (e Entry, ch chan struct{}) {
 	ch = make(chan struct{}, 1)
 	e.Init(ChannelNotifier(ch), mask)
 	return e, ch
+}
+
+// exclusiveChannelNotifier is the listener of an exclusive entry.
+type exclusiveChannelNotifier chan struct{}
+
+// NotifyEvent implements waiter.EventListener.NotifyEvent.
+func (c exclusiveChannelNotifier) NotifyEvent(EventMask) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
+}
+
+// tryNotify wakes the waiter unless a wakeup is already pending for it, and
+// returns whether it did.
+func (c exclusiveChannelNotifier) tryNotify() bool {
+	select {
+	case c <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// NewExclusiveChannelEntry is NewChannelEntry for an exclusive entry, that of
+// a task that waits to take what a notification announces, as one of several
+// tasks blocked reading a pipe or accepting on a socket may be: of those, a
+// notification wakes one, as Linux wakes one, rather than every one. After
+// unregistering the entry, the task must call PassOn if the object is still
+// ready, for what it left to wake another.
+func NewExclusiveChannelEntry(mask EventMask) (e Entry, ch chan struct{}) {
+	ch = make(chan struct{}, 1)
+	e.Init(exclusiveChannelNotifier(ch), mask)
+	e.exclusive = true
+	return e, ch
+}
+
+// PassOn notifies the waiters of the queue that exclusive entry e was last
+// registered with of the events ready, to be called after unregistering e
+// with the object still ready for them: the wakeup that e's task left
+// untaken, or what it left of what it took, then wakes another exclusive
+// waiter, as a Linux task leaving an exclusive wait passes it on.
+func (e *Entry) PassOn(ready EventMask) {
+	if e.exclusive && e.queue != nil && ready != 0 {
+		e.queue.Notify(ready)
+	}
+}
+
+// Exclusive returns whether e is an exclusive entry.
+func (e *Entry) Exclusive() bool {
+	return e.exclusive
 }
 
 // transientChannelNotifier is a host-runtime notification channel that must
@@ -316,6 +382,7 @@ func (q *Queue) StateLoad(_ context.Context, s state.Source) {
 //
 // +checklocksexclude:q.mu
 func (q *Queue) EventRegister(e *Entry) {
+	e.queue = q
 	q.mu.Lock()
 	q.list.PushBack(e)
 	q.mu.Unlock()
@@ -331,17 +398,29 @@ func (q *Queue) EventUnregister(e *Entry) {
 }
 
 // Notify notifies all waiters in the queue whose masks have at least one bit
-// in common with the notification mask.
+// in common with the notification mask, but of the exclusive ones only the
+// first for each event that is not woken already, unless mask has EventHUp or
+// EventErr, which wake all, as Linux's wake_up_all for them.
 //
 // Callbacks run with q.mu read-locked and must not call methods that acquire
 // the same mutex. checklocks cannot convey that owner through EventListener.
 //
 // +checklocksexclude:q.mu
 func (q *Queue) Notify(mask EventMask) {
+	all := mask&(EventHUp|EventErr) != 0
+	// The events an exclusive waiter was woken for: a pipe's readers and
+	// writers wait in one queue, and one of each is woken.
+	var woken EventMask
 	q.mu.RLock()
 	for e := q.list.Front(); e != nil; e = e.Next() {
 		m := mask & e.mask
 		if m == 0 {
+			continue
+		}
+		if e.exclusive && !all {
+			if m&^woken != 0 && e.eventListener.(exclusiveChannelNotifier).tryNotify() {
+				woken |= m
+			}
 			continue
 		}
 		e.eventListener.NotifyEvent(m) // Skip intermediate call.

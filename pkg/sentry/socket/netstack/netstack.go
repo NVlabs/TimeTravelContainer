@@ -998,10 +998,18 @@ func (s *sock) Listen(_ *kernel.Task, backlog int) *syserr.Error {
 // blockingAccept implements a blocking version of accept(2), that is, if no
 // connections are ready to be accept, it will block until one becomes ready.
 func (s *sock) blockingAccept(t *kernel.Task, peerAddr *tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, *syserr.Error) {
-	// Register for notifications.
-	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	// Register for notifications. The entry is exclusive: Linux wakes one
+	// of the tasks blocked accepting on a socket for each connection
+	// (inet_csk_wait_for_connect), not each of a pre-forked server's
+	// processes.
+	e, ch := waiter.NewExclusiveChannelEntry(waiter.ReadableEvents)
 	s.EventRegister(&e)
-	defer s.EventUnregister(&e)
+	defer func() {
+		s.EventUnregister(&e)
+		// Pass on a wakeup for a connection left to accept.
+		mask := waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr
+		e.PassOn(s.Readiness(mask) & mask)
+	}()
 
 	// Try to accept the connection again; if it fails, then wait until we
 	// get a notification.
