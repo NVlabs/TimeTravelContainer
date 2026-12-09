@@ -2024,6 +2024,38 @@ TEST_F(JobControlTest, SetTTYDifferentSession) {
   ASSERT_NO_ERRNO(res);
 }
 
+// A process that leads no session, or that has a controlling terminal
+// already, cannot take one; opening another terminal leaves the one it has.
+TEST_F(JobControlTest, SetTTYNotPermitted) {
+  // A child leads no session.
+  ASSERT_NO_ERRNO(RunInChild([=]() {
+    TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) == -1 && errno == EPERM);
+  }));
+
+  ASSERT_NO_ERRNO(RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    // Open a second terminal without O_NOCTTY.
+    int master2 = open("/dev/ptmx", O_RDWR | O_NONBLOCK);
+    TEST_PCHECK(master2 >= 0);
+    int n;
+    TEST_PCHECK(!ioctl(master2, TIOCGPTN, &n));
+    int unlock = 0;
+    TEST_PCHECK(!ioctl(master2, TIOCSPTLCK, &unlock));
+    int replica2 =
+        open(absl::StrCat("/dev/pts/", n).c_str(), O_RDWR | O_NONBLOCK);
+    TEST_PCHECK(replica2 >= 0);
+
+    // The first is still the controlling terminal, and the second cannot
+    // become it.
+    pid_t pgrp;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGPGRP, &pgrp));
+    TEST_PCHECK(ioctl(replica2, TIOCGPGRP, &pgrp) == -1 && errno == ENOTTY);
+    TEST_PCHECK(ioctl(replica2, TIOCSCTTY, 0) == -1 && errno == EPERM);
+  }));
+}
+
 TEST_F(JobControlTest, ReleaseTTY) {
   ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
 

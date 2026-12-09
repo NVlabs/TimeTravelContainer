@@ -504,11 +504,18 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 
 	// "The calling process must be a session leader and not have a
 	// controlling terminal already." - tty_ioctl(4)
+	//
+	// Linux's tiocsctty fails with EPERM otherwise, and tty_open leaves a
+	// session leader's controlling terminal as it is when it opens another
+	// terminal.
 	if tg.processGroup.session.leader != tg {
-		return linuxerr.EINVAL
+		return linuxerr.EPERM
 	}
 	if tg.tty == tty {
 		return nil
+	}
+	if tg.tty != nil {
+		return linuxerr.EPERM
 	}
 
 	creds := auth.CredentialsFromContext(ctx)
@@ -549,9 +556,6 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 	}
 
 	// Set the controlling terminal and foreground process group.
-	if tg.tty != nil {
-		toDecRef = append(toDecRef, tg.tty)
-	}
 	tty.IncRef()
 	tg.tty = tty
 	tg.processGroup.session.foreground = tg.processGroup
