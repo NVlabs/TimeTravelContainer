@@ -62,3 +62,13 @@ func commitHostFile(fd int, fr memmap.FileRange) error {
 func decommitHostFile(fd int, fr memmap.FileRange) error {
 	return unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, int64(fr.Start), int64(fr.Length()))
 }
+
+// hostCachestat returns how many pages of fr in fd are in the host's page
+// cache, and how many are not that were: of shmem, those swapped out.
+func hostCachestat(fd int, fr memmap.FileRange) (cached, evicted uint64, err error) {
+	var cs unix.Cachestat_t
+	if err := unix.Cachestat(uint(fd), &unix.CachestatRange{Off: fr.Start, Len: fr.Length()}, &cs, 0); err != nil {
+		return 0, 0, err
+	}
+	return cs.Cache, cs.Evicted, nil
+}

@@ -26,6 +26,10 @@ func commitHostFile(int, memmap.FileRange) error { return nil }
 // Returning EOPNOTSUPP selects MemoryFile's mandatory manual-zero fallback.
 func decommitHostFile(int, memmap.FileRange) error { return unix.EOPNOTSUPP }
 
+// hostCachestat fails: a platform backing has no home chunks, whose recycled
+// waste alone is looked up.
+func hostCachestat(int, memmap.FileRange) (uint64, uint64, error) { return 0, 0, unix.ENOSYS }
+
 // mapHugeView maps nothing: a platform backing has no home chunks.
 func mapHugeView(uintptr, uint64, uint64, bool) (uintptr, error) { return 0, unix.ENOSYS }
 

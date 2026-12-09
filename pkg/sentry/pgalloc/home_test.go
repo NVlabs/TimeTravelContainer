@@ -8,9 +8,11 @@ package pgalloc
 import (
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -30,6 +32,24 @@ func newHomeTestMemoryFile(t testing.TB, maxHomes int) *MemoryFile {
 		file.Close()
 		t.Fatal(err)
 	}
+	return newHomeTestMemoryFileOn(t, file, maxHomes)
+}
+
+// newHomeTestMemFDMemoryFile returns a MemoryFile as newHomeTestMemoryFile
+// does, backed by a memfd, as the Sentry's is.
+func newHomeTestMemFDMemoryFile(t testing.TB, maxHomes int) *MemoryFile {
+	t.Helper()
+	fd, err := unix.MemfdCreate("ttc-home", 0)
+	if err != nil {
+		t.Fatalf("memfd_create: %v", err)
+	}
+	return newHomeTestMemoryFileOn(t, os.NewFile(uintptr(fd), "ttc-home"), maxHomes)
+}
+
+// newHomeTestMemoryFileOn returns a MemoryFile, backed by file, as
+// newHomeTestMemoryFile does.
+func newHomeTestMemoryFileOn(t testing.TB, file *os.File, maxHomes int) *MemoryFile {
+	t.Helper()
 	mf, err := NewMemoryFile(file, MemoryFileOpts{
 		DelayedEviction:         DelayedEvictionDisabled,
 		DisableIMAWorkAround:    true,
@@ -94,6 +114,33 @@ func waitForRelease(t *testing.T, mf *MemoryFile) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// dataPages returns the pages of fr, by index from fr.Start, that are not
+// holes of mf's file (lseek(2) SEEK_DATA), whether resident or swapped out.
+func dataPages(t *testing.T, mf *MemoryFile, fr memmap.FileRange) []uint64 {
+	t.Helper()
+	fd := int(mf.file.Fd())
+	var pages []uint64
+	for off := fr.Start; off < fr.End; {
+		data, err := unix.Seek(fd, int64(off), unix.SEEK_DATA)
+		if err == unix.ENXIO || (err == nil && uint64(data) >= fr.End) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("lseek(SEEK_DATA): %v", err)
+		}
+		hole, err := unix.Seek(fd, data, unix.SEEK_HOLE)
+		if err != nil {
+			t.Fatalf("lseek(SEEK_HOLE): %v", err)
+		}
+		end := min(uint64(hole), fr.End)
+		for p := uint64(data); p < end; p += hostarch.PageSize {
+			pages = append(pages, (p-fr.Start)/hostarch.PageSize)
+		}
+		off = end
+	}
+	return pages
 }
 
 func slotRange(home memmap.FileRange, page, pages uint64) memmap.FileRange {
@@ -163,6 +210,133 @@ func TestHomeSlots(t *testing.T) {
 	mf.mu.Unlock()
 	if _, err := mf.AllocateAt(slotRange(home, 3, 2), opts); err != nil {
 		t.Fatalf("allocating released slots: %v", err)
+	}
+}
+
+// A home allocation that recycles a long run of waste zeroes the pages of it
+// that hold data, and leaves its holes holes: zeroing them would commit them,
+// for an application that may never touch them. Data in more runs than are
+// looked up is zeroed whole.
+func TestHomeRecycledWasteHoles(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 4)
+	home, err := mf.ReserveHome(NewHomeOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the waste from being released before it is recycled.
+	mf.mu.Lock()
+	mf.holdReleaserLocked()
+	mf.mu.Unlock()
+	defer func() {
+		mf.mu.Lock()
+		mf.unholdReleaserLocked()
+		mf.mu.Unlock()
+	}()
+	opts := AllocOpts{Kind: usage.Anonymous}
+
+	// AllocateAt commits the first page of each 2 MiB that it allocates
+	// (MemoryFileOpts.AdviseNoHugepage), and no other.
+	run := slotRange(home, 0, 256)
+	if _, err := mf.AllocateAt(run, opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dataPages(t, mf, run), []uint64{0}; !slices.Equal(got, want) {
+		t.Fatalf("pages with data in fresh slots: %v, want %v", got, want)
+	}
+	fillPages(t, mf, slotRange(home, 1, 1), 0x5a)
+	fillPages(t, mf, slotRange(home, 200, 4), 0x5a)
+	mf.DecRef(run)
+	if _, err := mf.AllocateAt(run, opts); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := dataPages(t, mf, run), []uint64{0, 1, 200, 201, 202, 203}; !slices.Equal(got, want) {
+		t.Errorf("pages with data in recycled slots: %v, want %v", got, want)
+	}
+	if !pagesHold(t, mf, run, 0) {
+		t.Error("recycled waste was not zeroed")
+	}
+	mf.DecRef(run)
+
+	// Every other page of 2 MiB: more runs of data than are looked up.
+	run = slotRange(home, 512, 512)
+	if _, err := mf.AllocateAt(run, opts); err != nil {
+		t.Fatal(err)
+	}
+	for page := uint64(512); page < 1024; page += 2 {
+		fillPages(t, mf, slotRange(home, page, 1), 0xa5)
+	}
+	mf.DecRef(run)
+	if _, err := mf.AllocateAt(run, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !pagesHold(t, mf, run, 0) {
+		t.Error("recycled waste in many runs was not zeroed")
+	}
+}
+
+// A page of recycled waste that the host swapped out, which it reports as not
+// resident, as a hole, is zeroed: whether the host still counts it swapped out
+// or has swapped it in since it reported it not resident.
+func TestHomeRecycledWasteSwappedOut(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		evicted uint64 // pages that cachestat counts swapped out
+		extra   uint64 // pages that cachestat counts cached, beyond resident
+	}{
+		{name: "swapped out", evicted: 1},
+		{name: "swapped in since", extra: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newHomeTestMemFDMemoryFile(t, 4)
+			home, err := mf.ReserveHome(NewHomeOwner())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mf.mu.Lock()
+			mf.holdReleaserLocked()
+			mf.mu.Unlock()
+			defer func() {
+				mf.mu.Lock()
+				mf.unholdReleaserLocked()
+				mf.mu.Unlock()
+			}()
+			opts := AllocOpts{Kind: usage.Anonymous}
+			run := slotRange(home, 0, 256)
+			if _, err := mf.AllocateAt(run, opts); err != nil {
+				t.Fatal(err)
+			}
+			fillPages(t, mf, slotRange(home, 1, 1), 0x5a)
+			fillPages(t, mf, slotRange(home, 100, 1), 0x5a)
+			mf.DecRef(run)
+
+			// The host reports page 100 not resident, as it reports a page
+			// swapped out.
+			var resident uint64
+			wasteResident = func(b []byte, vec []byte) error {
+				if err := mincore(b, vec); err != nil {
+					return err
+				}
+				vec[100] = 0
+				resident = 0
+				for _, v := range vec {
+					resident += uint64(v & 1)
+				}
+				return nil
+			}
+			wasteCachestat = func(int, memmap.FileRange) (uint64, uint64, error) {
+				return resident + tc.extra, tc.evicted, nil
+			}
+			defer func() {
+				wasteResident = mincore
+				wasteCachestat = hostCachestat
+			}()
+			if _, err := mf.AllocateAt(run, opts); err != nil {
+				t.Fatal(err)
+			}
+			if !pagesHold(t, mf, run, 0) {
+				t.Error("recycled waste with a page swapped out was not zeroed")
+			}
+		})
 	}
 }
 

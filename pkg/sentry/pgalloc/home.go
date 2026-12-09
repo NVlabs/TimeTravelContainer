@@ -491,11 +491,11 @@ func (f *MemoryFile) markHomeUsedLocked(fr memmap.FileRange, opts AllocOpts, hug
 }
 
 // populateHome commits what AllocateAt commits of fr, which it has just
-// marked used, and zeroes its waste parts. 2 MiB pages whose slots were all
-// free it commits through view, the address of the huge view of fr's home, or
-// a mapping of their own if that is 0; and if opts has a ReaderFunc, it fills
-// them through it too: filled is true then, n is how many bytes the
-// ReaderFunc filled, and err is its error.
+// marked used, and zeroes its waste parts (see zeroRecycledWaste). 2 MiB pages
+// whose slots were all free it commits through view, the address of the huge
+// view of fr's home, or a mapping of their own if that is 0; and if opts has a
+// ReaderFunc, it fills them through it too: filled is true then, n is how
+// many bytes the ReaderFunc filled, and err is its error.
 func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge bool, waste []memmap.FileRange, view uintptr) (n uint64, filled bool, err error) {
 	if f.file == nil {
 		return 0, false, nil
@@ -512,19 +512,9 @@ func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge bool
 			return n, committed, err
 		}
 	}
-	if len(waste) != 0 {
-		for _, wasteFR := range waste {
-			dsts, lease, err := f.MapInternalWithLease(wasteFR, hostarch.Write)
-			if err != nil {
-				return 0, false, err
-			}
-			_, err = safemem.ZeroSeq(dsts)
-			if lease != nil {
-				lease.Release()
-			}
-			if err != nil {
-				return 0, false, err
-			}
+	for _, wasteFR := range waste {
+		if err := f.zeroRecycledWaste(wasteFR); err != nil {
+			return 0, false, err
 		}
 	}
 	if !huge && f.opts.AdviseNoHugepage {
@@ -567,6 +557,125 @@ func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge bool
 		panic(fmt.Sprintf("unknown AllocOpts.Mode %d", opts.Mode))
 	}
 	return 0, false, nil
+}
+
+// wastePiecePages is how many pages of recycled waste zeroRecycledWaste looks
+// up at once.
+const wastePiecePages = hostarch.HugePageSize / hostarch.PageSize
+
+// noWasteLookup is set once the host has failed a lookup of recycled waste,
+// which is zeroed whole since.
+var noWasteLookup atomicbitops.Uint32
+
+// wasteResident and wasteCachestat are how zeroRecycledWaste asks the host
+// about recycled waste; tests replace them.
+var (
+	wasteResident  = mincore
+	wasteCachestat = hostCachestat
+)
+
+// zeroRecycledWaste zeroes fr, waste of a home chunk that an allocation
+// recycles, where it may hold data. A hole reads as zero already, and zeroing
+// it would commit it, a fault of the Sentry's per page, for an application
+// that may never touch it. Allocate leaves waste longer than
+// maxRecycledUncommittedBytes to the releaser, and takes free pages instead;
+// but a home's slots are fixed, and the pages that a fault or an eager mmap
+// allocates around an access recycle whatever waste their slots hold. A
+// shorter run, which applications mostly refill, is zeroed whole: that costs
+// less than looking up its holes.
+//
+// The host reports which pages of the file are resident (mincore(2)) without
+// taking the file's lock, which its releases (fallocate(2)) hold for
+// milliseconds. The file is shmem, as a home's is (it is not on disk), and a
+// page of shmem that is swapped out is not resident, as a hole is not. So the
+// pages that are not resident are taken for holes only if the host then counts
+// no page of their piece swapped out, and as many in its page cache as it
+// reported resident (cachestat(2)): a page swapped out when mincore looked is
+// either still swapped out, or was swapped in and is one more in the cache;
+// and a page resident then and swapped out since is counted swapped out.
+// Holes then stay holes, or are filled with zeroes, as nothing else writes
+// these pages.
+func (f *MemoryFile) zeroRecycledWaste(fr memmap.FileRange) error {
+	if fr.Length() <= maxRecycledUncommittedBytes || f.opts.DiskBackedFile || noWasteLookup.Load() != 0 {
+		return f.zeroFileRange(fr)
+	}
+	dsts, lease, err := f.MapInternalWithLease(fr, hostarch.Write)
+	if err != nil {
+		return err
+	}
+	if lease != nil {
+		defer lease.Release()
+	}
+	off := fr.Start
+	for rem := dsts; !rem.IsEmpty(); rem = rem.Tail() {
+		for b := rem.Head(); b.Len() != 0; {
+			piece := b.TakeFirst(wastePiecePages * hostarch.PageSize)
+			if err := f.zeroWastePiece(piece, memmap.FileRange{Start: off, End: off + uint64(piece.Len())}); err != nil {
+				return err
+			}
+			off += uint64(piece.Len())
+			b = b.DropFirst(piece.Len())
+		}
+	}
+	return nil
+}
+
+// zeroWastePiece zeroes piece, the Sentry's mapping of fr, at most
+// wastePiecePages pages of recycled waste, where it may hold data; see
+// zeroRecycledWaste.
+func (f *MemoryFile) zeroWastePiece(piece safemem.Block, fr memmap.FileRange) error {
+	n := piece.Len() / hostarch.PageSize
+	var vec [wastePiecePages]byte
+	if err := wasteResident(piece.ToSlice(), vec[:n]); err != nil {
+		log.Warningf("Zeroing recycled waste whole: mincore(%v) failed: %v", fr, err)
+		noWasteLookup.Store(1)
+		_, err := safemem.Zero(piece)
+		return err
+	}
+	resident := uint64(0)
+	for _, v := range vec[:n] {
+		resident += uint64(v & 1)
+	}
+	if resident != uint64(n) {
+		cached, evicted, err := wasteCachestat(int(f.file.Fd()), fr)
+		if err != nil {
+			log.Infof("Zeroing recycled waste whole: cachestat(%v) failed: %v", fr, err)
+			noWasteLookup.Store(1)
+		}
+		if err == nil && evicted == 0 && cached == resident {
+			// Zero the runs of resident pages.
+			for i := 0; i < n; {
+				if vec[i]&1 == 0 {
+					i++
+					continue
+				}
+				j := i + 1
+				for j < n && vec[j]&1 != 0 {
+					j++
+				}
+				if _, err := safemem.Zero(piece.DropFirst(i * hostarch.PageSize).TakeFirst((j - i) * hostarch.PageSize)); err != nil {
+					return err
+				}
+				i = j
+			}
+			return nil
+		}
+	}
+	_, err := safemem.Zero(piece)
+	return err
+}
+
+// zeroFileRange zeroes fr through the Sentry's mapping.
+func (f *MemoryFile) zeroFileRange(fr memmap.FileRange) error {
+	dsts, lease, err := f.MapInternalWithLease(fr, hostarch.Write)
+	if err != nil {
+		return err
+	}
+	_, err = safemem.ZeroSeq(dsts)
+	if lease != nil {
+		lease.Release()
+	}
+	return err
 }
 
 // mergeHomeWasteLocked moves the waste of home chunks into unwasteSmall, for
