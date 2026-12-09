@@ -320,10 +320,82 @@ func TestRetireForeign(t *testing.T) {
 		}
 	}
 
+	// Builds before the trap at the table's last bytes counted as their
+	// last trap one past the table's end. It was written, and is retired,
+	// where something was mapped there.
 	m = newMM(0)
 	hdr := header{nextTrap: trapNR + 1}
 	hdr.MarshalBytes(m.Bytes[tableAddr:])
+	const pastSite = hostarch.Addr(0x80300)
+	copy(m.Bytes[trapAt(trapNR):], sysnoTrapCode(uint64(trapAt(trapNR)), uint64(pastSite)+7, 60))
+	copy(m.Bytes[pastSite:], jmpTo(trapNR))
+	if err := RetireForeign(ctx, m, nil); err != nil {
+		t.Fatalf("RetireForeign of a table of %d traps: %v", trapNR+1, err)
+	}
+	want := []byte{0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05}
+	if got := m.Bytes[pastSite : pastSite+hostarch.Addr(len(jmpInst))]; !bytes.Equal(got, want) {
+		t.Errorf("the site of the trap past the table's end: code %x, want %x", got, want)
+	}
+	m = &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, trapAt(trapNR))}, tableAddr: tableAddr}
+	hdr.MarshalBytes(m.Bytes[tableAddr:])
+	if err := RetireForeign(ctx, m, nil); err != nil {
+		t.Errorf("RetireForeign of a table of %d traps, nothing mapped past it: %v", trapNR+1, err)
+	}
+
+	m = newMM(0)
+	hdr = header{nextTrap: trapNR + 2}
+	hdr.MarshalBytes(m.Bytes[tableAddr:])
 	if err := RetireForeign(ctx, m, nil); err == nil {
-		t.Errorf("RetireForeign of a table of %d traps succeeded", trapNR+1)
+		t.Errorf("RetireForeign of a table of %d traps succeeded", trapNR+2)
+	}
+}
+
+func TestTrapAllocation(t *testing.T) {
+	tableEnd := trapTableAddrRange.Start + trapTableSize
+	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
+	traps := 0
+	for {
+		trap, ok := s.freeTrapLocked()
+		if !ok {
+			break
+		}
+		start := s.trapAddr(trap)
+		end := start + trapSize
+		if trap < s.nextTrap || end > tableEnd {
+			t.Fatalf("trap %d at [%#x, %#x) after %d, in a table ending at %#x", trap, start, end, s.nextTrap, tableEnd)
+		}
+		if start/hostarch.PageSize != (end-1)/hostarch.PageSize {
+			t.Errorf("trap %d at [%#x, %#x) straddles two pages", trap, start, end)
+		}
+		s.nextTrap = trap + 1
+		traps++
+	}
+	// All of the table but its header and the 4 traps straddling its pages,
+	// up to the last trap, at the table's last bytes.
+	if want := trapNR - 1 - 4; traps != want || s.nextTrap != trapNR {
+		t.Errorf("handed out %d traps up to %d, want %d up to %d", traps, s.nextTrap, want, trapNR)
+	}
+	// A table full by the count of builds before is full.
+	s.nextTrap = trapNR + 1
+	if trap, ok := s.freeTrapLocked(); ok {
+		t.Errorf("handed out trap %d in a full table", trap)
+	}
+}
+
+func TestValidNextTrap(t *testing.T) {
+	for _, tc := range []struct {
+		nextTrap uint32
+		want     bool
+	}{
+		{0, false},
+		{1, true},
+		{trapNR, true},
+		{trapNR + 1, true},
+		{trapNR + 2, false},
+		{1 << 31, false},
+	} {
+		if got := validNextTrap(tc.nextTrap); got != tc.want {
+			t.Errorf("validNextTrap(%d) = %t, want %t", tc.nextTrap, got, tc.want)
+		}
 	}
 }

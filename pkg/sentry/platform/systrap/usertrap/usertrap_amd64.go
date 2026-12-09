@@ -63,6 +63,9 @@ var (
 // on every syscall the traced process makes.
 var tracerWarnLimiter = rate.NewLimiter(rate.Every(time.Minute), 1)
 
+// tableFullLimiter limits how often a full trap table is logged.
+var tableFullLimiter = rate.NewLimiter(rate.Every(time.Minute), 1)
+
 type memoryManager interface {
 	usermem.IO
 	MMap(ctx context.Context, opts memmap.MMapOpts) (hostarch.Addr, error)
@@ -104,6 +107,14 @@ func init() {
 type header struct {
 	nextTrap uint32
 	flags    uint32
+}
+
+// validNextTrap returns whether nextTrap, from a table's header, can be what
+// newTrapLocked left there: up to trapNR+1, as builds before the trap at the
+// table's last bytes counted as its last handed out trap trapNR, past the
+// table's end (see retireTraps).
+func validNextTrap(nextTrap uint32) bool {
+	return nextTrap != 0 && nextTrap <= trapNR+1
 }
 
 func (s *State) trapAddr(trap uint32) hostarch.Addr {
@@ -150,7 +161,7 @@ func (s *State) initLocked(ctx context.Context, mm memoryManager, create bool) e
 	if _, err := hdr.CopyIn(task.OwnCopyContext(usermem.IOOpts{}), addr); err != nil {
 		return err
 	}
-	if hdr.nextTrap == 0 || hdr.nextTrap > trapNR {
+	if !validNextTrap(hdr.nextTrap) {
 		return fmt.Errorf("invalid next usertrap index %d", hdr.nextTrap)
 	}
 	s.nextTrap = hdr.nextTrap
@@ -179,6 +190,19 @@ func (s *State) GuestGSMode(ctx context.Context, mm memoryManager) (bool, error)
 	return atomic.LoadUint32(&s.mode) == usertrapModeDisabled, nil
 }
 
+// freeTrapLocked returns the trap newTrapLocked hands out next, and whether
+// it is in the table.
+//
+// Preconditions: s.mu must be locked.
+func (s *State) freeTrapLocked() (uint32, bool) {
+	trap := s.nextTrap
+	// An entire trap has to be on the same page to avoid memory faults.
+	if addr := s.trapAddr(trap); addr/hostarch.PageSize != (addr+trapSize-1)/hostarch.PageSize {
+		trap++
+	}
+	return trap, trap < trapNR
+}
+
 // newTrapLocked allocates a new trap entry.
 //
 // Preconditions: s.mu must be locked.
@@ -195,18 +219,14 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 		return 0, err
 	}
 	ctx.Debugf("Allocate a new trap: %p %d", s, s.nextTrap)
-	if s.nextTrap >= trapNR {
+	trap, ok := s.freeTrapLocked()
+	if !ok {
 		ctx.Warningf("No space in the trap table")
 		return 0, fmt.Errorf("no space in the trap table")
 	}
-	trap := s.nextTrap
-	s.nextTrap++
-
-	// An entire trap has to be on the same page to avoid memory faults.
-	addr := s.trapAddr(trap)
-	if addr/hostarch.PageSize != (addr+trapSize)/hostarch.PageSize {
-		trap = s.nextTrap
-		s.nextTrap++
+	s.nextTrap = trap + 1
+	if s.nextTrap >= trapNR && tableFullLimiter.Allow() {
+		ctx.Infof("The usertrap table is full: further system call sites are not patched")
 	}
 	hdr = header{
 		nextTrap: s.nextTrap,
@@ -294,6 +314,10 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		if s.nextTrap > 0 && tracerWarnLimiter.Allow() {
 			ctx.Warningf("LIKELY ERROR: Attached tracer to process with patched syscalls (traps %d)! Systrap is not fully compatible with ptrace/debuggers, program may die unexpectedly soon! Use `--systrap-disable-syscall-patching` as a workaround.", s.nextTrap)
 		}
+		return nil
+	}
+	if s.nextTrap >= trapNR {
+		// The trap table is full: the system call stays a trap.
 		return nil
 	}
 
@@ -461,6 +485,12 @@ func retireTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, nextTrap uint3
 		trapAddr := tableAddr + hostarch.Addr(trapSize*trap)
 		trapCode := make([]byte, trapSize)
 		if _, err := primitive.CopyUint8SliceIn(cc, trapAddr, trapCode); err != nil {
+			if trap == trapNR {
+				// Builds before the trap at the table's last bytes counted
+				// as its last handed out this one, past the table's end,
+				// whose write failed unless something was mapped there.
+				continue
+			}
 			return fmt.Errorf("reading usertrap %d: %w", trap, err)
 		}
 		// parseTrap fully validates the fields needed to reconstruct the
@@ -557,7 +587,7 @@ func RetireForeign(ctx context.Context, mm memoryManager, threads []*arch.Contex
 		// Disable retired the patches when the process set GS.
 		return nil
 	}
-	if hdr.nextTrap == 0 || hdr.nextTrap > trapNR {
+	if !validNextTrap(hdr.nextTrap) {
 		return fmt.Errorf("invalid next usertrap index %d", hdr.nextTrap)
 	}
 	return retireTraps(cc, addr, hdr.nextTrap)
