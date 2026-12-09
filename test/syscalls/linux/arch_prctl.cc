@@ -1129,9 +1129,8 @@ TEST(ArchPrctlTest, SigillAtRevertedPatchSiteIsDelivered) {
     munmap(gs_page, kPageSize);
   });
 
-  // Systrap only patches a syscall if it can read the byte before its mov
-  // instruction.
-  uint8_t* code = static_cast<uint8_t*>(code_page) + 16;
+  // The stub starts the mapping: Systrap reads no byte before its mov.
+  uint8_t* code = static_cast<uint8_t*>(code_page);
   auto stub = reinterpret_cast<pid_t (*)()>(code);
 
   // Systrap patches the stub the first time it runs.

@@ -334,21 +334,37 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
         // instruction match the "mov sysno, %eax" instruction, they can be a
         // part of a longer instruction. Here is not easy way to decode x86
         // instructions in reverse.
-        uint64_t syscall_code_int[2];
+        uint64_t syscall_code_int[2] = {0, 0};
         uint8_t* syscall_code = (uint8_t*)&syscall_code_int[0];
 
         // We need to receive 5 bytes before the syscall instruction, but they
         // are not aligned, so we can't read them atomically. Let's read them
         // twice. If the second copy will not contain the FAULT_OPCODE, this
         // will mean that the first copy is in the consistent state.
+        //
+        // Each copy holds the 7 bytes in bytes 1-7, from two 4-byte loads that
+        // overlap at byte 4. No load reaches before the mov: the mov may
+        // start a mapping whose preceding page this process has not mapped,
+        // and a fault there would leave the syscall unpatched for good. A
+        // load that faults leaves zeros.
         for (int i = 0; i < 2; i++) {
-          // fault_jump is set to the size of "mov (%rbx)" which is 3 bytes.
-          atomic_store(&sysmsg->fault_jump, 3);
-          asm volatile("movq (%1), %0\n"
-                       : "=a"(syscall_code_int[i])
-                       : "b"(rip - 8)
+          uint32_t head = 0, tail = 0;
+          // fault_jump is set to the size of "mov (%rbx), %eax" which is 2
+          // bytes. A fault clears it.
+          atomic_store(&sysmsg->fault_jump, 2);
+          asm volatile("movl (%1), %0\n"
+                       : "+a"(head)
+                       : "b"(rip - 7)
+                       : "cc", "memory");
+          atomic_store(&sysmsg->fault_jump, 2);
+          asm volatile("movl (%1), %0\n"
+                       : "+a"(tail)
+                       : "b"(rip - 4)
                        : "cc", "memory");
           atomic_store(&sysmsg->fault_jump, 0);
+          uint8_t* copy = (uint8_t*)&syscall_code_int[i];
+          for (int b = 0; b < 4; b++) copy[1 + b] = (uint8_t)(head >> (8 * b));
+          for (int b = 0; b < 4; b++) copy[4 + b] = (uint8_t)(tail >> (8 * b));
         }
         // The mov instruction is 5 bytes:  b8 <sysno, 4 bytes>.
         // The syscall instruction is 2 bytes: 0f 05.
