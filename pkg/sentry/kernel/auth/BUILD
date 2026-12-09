@@ -101,7 +101,10 @@ go_library(
 
 go_test(
     name = "auth_test",
-    srcs = ["capability_set_test.go"],
+    srcs = [
+        "capability_set_test.go",
+        "key_test.go",
+    ],
     embed = [":auth"],
     deps = [
         "//pkg/abi/linux",

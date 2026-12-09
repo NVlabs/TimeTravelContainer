@@ -739,6 +739,10 @@ type Task struct {
 	// sessionKeyring is a pointer to the task's session keyring, if set.
 	// It is guaranteed to be of type "keyring".
 	//
+	// It changes only with the TaskSet mutex locked for writing as well as
+	// mu, so that a task holding the TaskSet mutex can see which keys any
+	// task holds (TaskSet.releaseUnheldKeyringsLocked).
+	//
 	// +checklocks:mu
 	sessionKeyring *auth.Key
 

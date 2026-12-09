@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -20,9 +23,33 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
+// releaseUnheldKeyringsLocked releases the keys of s that no task holds as its
+// session keyring: those of tasks that exited, or that joined another one
+// since. Every key operation of a task does this first, so that what a
+// task can see of keys is as if each was freed when its last holder let it
+// go, as in Linux.
+//
+// A task's session keyring changes only with the TaskSet mutex locked for
+// writing, so no task can take a key meanwhile.
+//
+// +checklocks:ts.mu
+func (ts *TaskSet) releaseUnheldKeyringsLocked(s *auth.KeySet) {
+	held := make(map[*auth.Key]struct{})
+	ts.forEachTaskLocked(func(t *Task) {
+		// Written only with ts.mu locked for writing, which the caller holds.
+		if key := t.sessionKeyring; key != nil { // +checklocksignore
+			held[key] = struct{}{}
+		}
+	})
+	s.ReleaseUnheld(func(key *auth.Key) bool {
+		_, ok := held[key]
+		return ok
+	})
+}
+
 // joinNewSessionKeyringLocked creates a new session keyring with the given
 // description, and joins it immediately.
-// Preconditions: t.mu is held.
+// Preconditions: t.mu is held, and the TaskSet mutex for writing.
 //
 // +checklocks:t.mu
 func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.KeyPermissions) (*auth.Key, error) {
@@ -42,6 +69,10 @@ func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.K
 // If `keyDesc` is nil, then the task joins a newly-instantiated session
 // keyring instead.
 func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
+	ts := t.k.tasks
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.releaseUnheldKeyringsLocked(&t.UserNamespace().Keys)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	creds := t.Credentials()
@@ -72,7 +103,7 @@ func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
 // must check the permissions required by its operation. If the session keyring
 // is requested but unset, it is implicitly initialized.
 //
-// Preconditions: t.mu is held.
+// Preconditions: t.mu is held, and the TaskSet mutex for writing.
 //
 // +checklocks:t.mu
 func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
@@ -92,6 +123,10 @@ func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
 // LookupKey looks up a key by ID and checks search permission using this task's
 // credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
 func (t *Task) LookupKey(keyID auth.KeySerial) (*auth.Key, error) {
+	ts := t.k.tasks
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.releaseUnheldKeyringsLocked(&t.UserNamespace().Keys)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key, err := t.lookupKeyLocked(keyID)
@@ -108,6 +143,10 @@ func (t *Task) LookupKey(keyID auth.KeySerial) (*auth.Key, error) {
 // SetPermsOnKey sets the permission bits on the given key using the task's
 // credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
 func (t *Task) SetPermsOnKey(keyID auth.KeySerial, perms auth.KeyPermissions) error {
+	ts := t.k.tasks
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.releaseUnheldKeyringsLocked(&t.UserNamespace().Keys)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key, err := t.lookupKeyLocked(keyID)

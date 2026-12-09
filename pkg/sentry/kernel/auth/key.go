@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package auth
 
 import (
@@ -112,6 +115,17 @@ type Key struct {
 	//
 	// +checkatomic
 	perms atomicbitops.Uint64 `state:".(KeyPermissions)"`
+
+	// released is set when its KeySet releases the key, which no task holds
+	// any more (KeySet.ReleaseUnheld). The kernel serializes it with the
+	// tasks' changes of their session keyrings.
+	released bool `state:"nosave"`
+}
+
+// Released returns whether k's KeySet released it because no task held it.
+// The caller must hold what KeySet.ReleaseUnheld's caller holds.
+func (k *Key) Released() bool {
+	return k.released
 }
 
 // savePerms is invoked by stateify.
@@ -350,6 +364,29 @@ func (s *KeySet) ForEach(fn func(*Key) bool) {
 	for _, key := range s.keys {
 		if fn(key) {
 			return
+		}
+	}
+}
+
+// ReleaseUnheld removes the keys of s for which held returns false, as Linux
+// frees a key when its last user lets it go: with every key a session
+// keyring, held only by the tasks that joined it, the keys of processes
+// that exited had stayed in s, counted against its size limit, until no
+// process of the user namespace could join or create a session keyring
+// (EDQUOT), and named ones could still be joined. A released key is
+// marked so (Key.Released).
+//
+// The caller must keep any task from taking a key of s as its session
+// keyring meanwhile.
+//
+// +checklocksexclude:s.mu
+func (s *KeySet) ReleaseUnheld(held func(*Key) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, k := range s.keys {
+		if !held(k) {
+			k.released = true
+			delete(s.keys, id)
 		}
 	}
 }

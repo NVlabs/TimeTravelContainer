@@ -341,6 +341,15 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
+	// The session keyring the source held when it was cloned may have been
+	// released since (TaskSet.releaseUnheldKeyringsLocked), if the source
+	// joined another one meanwhile and no task held the first. Take the
+	// source's current one then, as if the clone had followed the join. A
+	// task's session keyring changes only with ts.mu locked for writing.
+	if key := t.sessionKeyring; key != nil && key.Released() && srcT != nil { // +checklocksignore: t is not visible yet
+		t.sessionKeyring = srcT.sessionKeyring // +checklocksignore
+	}
+
 	// GetTTY takes the bond reference under srcT's signal mutex, so
 	// the IncRef cannot race with a final DecRef.
 	//

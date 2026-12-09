@@ -21,6 +21,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -909,6 +910,29 @@ TEST(KeysTest, SearchableKeyringIsSharedAcrossThreads) {
         << "Bit " << bit << " in second child key";
   }
   EXPECT_EQ(first_child_final_key.perm, second_child_final_key.perm);
+}
+
+// The session keyrings of processes that exited do not count against the
+// limit on keys: any number of processes can each join a new one in turn.
+TEST(KeysTest, SessionKeyringsOfExitedProcessesAreReleased) {
+  // More than the 200 keys a user may hold: Linux's default
+  // kernel.keys.maxkeys for users but root, and gVisor's limit per user
+  // namespace.
+  constexpr int kProcesses = 300;
+  for (int i = 0; i < kProcesses; i++) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      TEST_PCHECK(syscall(SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, 0, 0, 0,
+                          0) > 0);
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "process " << i << " ended with status " << status;
+  }
 }
 
 }  // namespace
