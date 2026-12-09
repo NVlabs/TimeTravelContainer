@@ -280,6 +280,25 @@ TEST(SemaphoreTest, SemTimedOpBlock) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+// An operation of -32768 waits, as no value is enough for it.
+TEST(SemaphoreTest, SemOpMinimumWaits) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  ASSERT_THAT(semctl(sem.get(), 0, SETVAL, 5), SyscallSucceeds());
+
+  struct sembuf buf = {};
+  buf.sem_op = -32768;
+  buf.sem_flg = IPC_NOWAIT;
+  EXPECT_THAT(semop(sem.get(), &buf, 1), SyscallFailsWithErrno(EAGAIN));
+
+  buf.sem_flg = 0;
+  struct timespec timeout = {};
+  timeout.tv_nsec = 5e7;
+  EXPECT_THAT(RetryEINTR(semtimedop)(sem.get(), &buf, 1, &timeout),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(5));
+}
+
 // Tests that IPC_NOWAIT returns with no wait.
 TEST(SemaphoreTest, SemOpNoBlock) {
   AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
@@ -518,6 +537,20 @@ TEST(SemaphoreTest, SemCtlVal) {
   ASSERT_THAT(semctl(sem.get(), 0, SETVAL, 0), SyscallSucceeds());
   EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(0));
   thZero.Join();
+}
+
+// SETVAL refuses a value outside [0, SEMVMX], whatever its low 16 bits.
+TEST(SemaphoreTest, SemCtlValRange) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  ASSERT_THAT(semctl(sem.get(), 0, SETVAL, 5), SyscallSucceeds());
+
+  for (int val : {-1, 32768, -65536 + 7, 65536 + 7}) {
+    EXPECT_THAT(semctl(sem.get(), 0, SETVAL, val),
+                SyscallFailsWithErrno(ERANGE))
+        << "value " << val;
+  }
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(5));
 }
 
 TEST(SemaphoreTest, SemCtlValAll) {

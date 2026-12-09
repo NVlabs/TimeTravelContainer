@@ -257,6 +257,21 @@ func TestWaitForZeroWakesAtZero(t *testing.T) {
 	}
 }
 
+// An operation of -32768, which int16 cannot negate, waits as on Linux: no
+// value is enough for it.
+func TestWaitForMinimum(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 1)}
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: valueMax}}, false)
+	ch := executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -valueMax - 1}}, true)
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -1}}, false)
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: 1}}, false)
+	if signalled(ch) {
+		t.Fatalf("waiter for 32768 woken at %d", valueMax)
+	}
+	wantValues(t, set, valueMax)
+}
+
 func TestUnregister(t *testing.T) {
 	ctx := contexttest.Context(t)
 	r := NewRegistry(auth.NewRootUserNamespace())

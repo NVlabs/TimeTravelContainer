@@ -677,12 +677,9 @@ func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32, und
 			// Handle 'wait for zero' operation.
 			blocked = sem.value != 0
 		} else if op.SemOp < 0 {
-			// Handle 'wait' operation.
-			if -op.SemOp > valueMax {
-				s.revertOpsLocked(ops[:i], u)
-				return nil, 0, linuxerr.ERANGE
-			}
-			blocked = -op.SemOp > sem.value
+			// Handle 'wait' operation. As on Linux, an operation of -32768,
+			// which int16 cannot negate, waits for a value it cannot reach.
+			blocked = int32(sem.value)+int32(op.SemOp) < 0
 		} else if sem.value > valueMax-op.SemOp {
 			// op.SemOp > 0: Handle 'signal' operation.
 			s.revertOpsLocked(ops[:i], u)
@@ -773,13 +770,6 @@ func (s *Set) Destroy() {
 	}
 }
 
-func abs(val int16) int16 {
-	if val < 0 {
-		return -val
-	}
-	return val
-}
-
 // wakeWaiters goes over all waiters and checks which of them can be notified.
 //
 // Preconditions: The owning Set.mu must be held.
@@ -787,7 +777,7 @@ func (s *sem) wakeWaiters() {
 	for w := s.waiters.Front(); w != nil; {
 		// A waiter for zero waits for the value to be 0, as Linux's
 		// wake_const_ops() wakes one, and other waiters for it to be enough.
-		if (w.value == 0 && s.value != 0) || s.value < abs(w.value) {
+		if (w.value == 0 && s.value != 0) || int32(s.value)+int32(w.value) < 0 {
 			// Still blocked, skip it.
 			w = w.Next()
 			continue

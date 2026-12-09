@@ -193,8 +193,10 @@ func Semctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 
 	switch cmd {
 	case linux.SETVAL:
+		// Check the value before it becomes an int16, which would turn some
+		// negative values into valid ones (-65536 + 7 into 7).
 		val := args[3].Int()
-		if val > math.MaxInt16 {
+		if val < 0 || val > math.MaxInt16 {
 			return 0, nil, linuxerr.ERANGE
 		}
 		return 0, nil, setVal(t, id, num, int16(val))
