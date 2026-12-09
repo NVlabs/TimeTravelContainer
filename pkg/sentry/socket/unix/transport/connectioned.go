@@ -20,6 +20,7 @@ package transport
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
@@ -130,7 +131,24 @@ type connectionedEndpoint struct {
 	//
 	// boundSocketFD is protected by baseEndpoint.mu.
 	boundSocketFD BoundSocketFD
+
+	// recvShutdown is true if the endpoint was shut down for reading
+	// (SHUT_RD) while it was not connected, as Linux's unix_shutdown() sets
+	// RCV_SHUTDOWN in any state. A listener so shut down, or one that
+	// listens after it, refuses connections, and accept(2) fails on it once
+	// no connection is left to accept; a socket that connects after it
+	// starts with its receive side closed. A connected endpoint records
+	// SHUT_RD in its receiver instead.
+	//
+	// recvShutdown is protected by baseEndpoint.mu.
+	recvShutdown bool
 }
+
+// ErrListenerShutDown is returned by Accept when the listener was shut down
+// for reading and has no connection left to accept: Linux's unix_accept()
+// then fails a blocking accept(2) with EINVAL, and a nonblocking one with
+// EAGAIN.
+var ErrListenerShutDown = syserr.New("listener shut down for reading", errno.EINVAL)
 
 var (
 	_ = BoundEndpoint((*connectionedEndpoint)(nil))
@@ -343,8 +361,9 @@ func (e *connectionedEndpoint) BidirectionalConnect(ctx context.Context, ce Conn
 		return syserr.ErrInvalidEndpointState
 	}
 
-	// Check bound state.
-	if !e.ListeningLocked() {
+	// Check bound state. A listener shut down for reading refuses
+	// connections, as Linux's unix_stream_connect() does.
+	if !e.ListeningLocked() || e.recvShutdown {
 		e.NestedUnlock(endpointLockHigherid)
 		ce.Unlock()
 		return syserr.ErrConnectionRefused
@@ -430,6 +449,13 @@ func (e *connectionedEndpoint) UnidirectionalConnect(ctx context.Context) (Sende
 // Implements Endpoint.Connect.
 func (e *connectionedEndpoint) Connect(ctx context.Context, server BoundEndpoint) *syserr.Error {
 	returnConnect := func(r Receiver, ce Sender) {
+		// A socket shut down for reading before it connected reads EOF,
+		// and its peer's sends fail with EPIPE, as on Linux, where the
+		// connection keeps the socket's RCV_SHUTDOWN. Its SHUT_WR
+		// (sendShutdown) carries over as it is. Nothing waits on r yet.
+		if e.recvShutdown {
+			r.CloseRecv()
+		}
 		e.receiver = r
 		e.peer = ce
 		// Make sure the newly created connected endpoint's write queue is updated
@@ -491,6 +517,10 @@ func (e *connectionedEndpoint) Accept(ctx context.Context, peerAddr *Address) (E
 	}
 
 	ne, err := e.getAcceptedEndpointLocked(ctx)
+	if err == syserr.ErrWouldBlock && e.recvShutdown {
+		// Connections queued before the shutdown are still accepted.
+		err = ErrListenerShutDown
+	}
 	e.Unlock()
 	if err != nil {
 		return nil, err
@@ -595,7 +625,29 @@ func (e *connectionedEndpoint) isBoundSocketReadable() bool {
 // side closes the peer's read side only for stream and seqpacket sockets;
 // the peer of a datagram (or raw, which Linux treats as datagram)
 // socketpair is unaffected (see unix_shutdown() in net/unix/af_unix.c).
+//
+// An endpoint that is not connected, such as a listener, records the
+// shutdown and succeeds, as Linux's does (see recvShutdown and
+// sendShutdown): the idiom of shutting a listener down to end the accept(2)
+// calls blocked on it would otherwise leave them blocked.
 func (e *connectionedEndpoint) Shutdown(flags tcpip.ShutdownFlags) *syserr.Error {
+	e.Lock()
+	if !e.Connected() {
+		if flags&tcpip.ShutdownRead != 0 {
+			e.recvShutdown = true
+		}
+		if flags&tcpip.ShutdownWrite != 0 {
+			e.sendShutdown = true
+		}
+		e.Unlock()
+		// unix_shutdown() wakes every waiter (sk_state_change). EventHUp in
+		// the mask has Notify wake each exclusive waiter, such as every
+		// task blocked in accept(2), not one of them.
+		e.WaitQueue.Notify(waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp)
+		return nil
+	}
+	e.Unlock()
+	// A connected endpoint stays connected.
 	closePeerRead := e.stype == linux.SOCK_STREAM || e.stype == linux.SOCK_SEQPACKET
 	return e.shutdown(flags, closePeerRead)
 }
@@ -641,11 +693,34 @@ func (e *connectionedEndpoint) Readiness(mask waiter.EventMask) waiter.EventMask
 			}
 		}
 	case e.ListeningLocked():
-		if mask&waiter.ReadableEvents != 0 && (len(e.acceptedChan) > 0 || e.isBoundSocketReadable()) {
+		if mask&waiter.ReadableEvents != 0 && (len(e.acceptedChan) > 0 || e.recvShutdown || e.isBoundSocketReadable()) {
 			ready |= waiter.ReadableEvents
 		}
+		ready |= e.unconnectedShutdownEvents() & mask
+	default:
+		// Linux's unix_poll() reports a stream or seqpacket socket that is
+		// neither connected nor listening (TCP_CLOSE) as writable and hung
+		// up.
+		ready |= (waiter.WritableEvents | waiter.EventHUp | e.unconnectedShutdownEvents()) & mask
 	}
 
+	return ready
+}
+
+// unconnectedShutdownEvents returns the events that the shutdown of an
+// endpoint that is not connected makes ready, as Linux's unix_poll() reports
+// sk_shutdown: SHUT_RD makes it readable and read-hung-up, and shutting down
+// both sides hangs it up.
+//
+// Preconditions: e is locked.
+func (e *connectionedEndpoint) unconnectedShutdownEvents() waiter.EventMask {
+	var ready waiter.EventMask
+	if e.recvShutdown {
+		ready |= waiter.ReadableEvents | waiter.EventRdHUp
+		if e.sendShutdown {
+			ready |= waiter.EventHUp
+		}
+	}
 	return ready
 }
 

@@ -51,3 +51,17 @@ func init() {
 		Renamed: map[string]string{"ReaderQueue": "readerWaiters", "WriterQueue": "writerWaiters"},
 	})
 }
+
+// How connectionedEndpoint loads from what every build through 94aa46798
+// saved, before and after the merge.
+func init() {
+	// TTC records SHUT_RD on a stream or seqpacket endpoint that is not
+	// connected (recvShutdown). Those builds refused that shutdown with
+	// ENOTCONN, so none of their endpoints was shut down so: false is right
+	// for each.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/socket/unix/transport.connectionedEndpoint",
+		Fields: []string{"baseEndpoint", "id", "idGenerator", "stype", "peerCreds", "acceptedChan", "boundSocketFD"},
+		Zero:   []string{"recvShutdown"},
+	})
+}

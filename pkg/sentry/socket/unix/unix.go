@@ -205,6 +205,11 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 	}
 	ep, err := s.ep.Accept(t, peerAddr)
 	if err != nil {
+		if err == transport.ErrListenerShutDown && !blocking {
+			// A blocking accept fails with EINVAL, here or once
+			// blockingAccept is woken by the shutdown.
+			return 0, nil, 0, syserr.ErrWouldBlock
+		}
 		if err != syserr.ErrWouldBlock || !blocking {
 			return 0, nil, 0, err
 		}
