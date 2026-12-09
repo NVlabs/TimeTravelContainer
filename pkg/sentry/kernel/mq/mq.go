@@ -211,11 +211,14 @@ func (r *Registry) newQueueLocked(creds *auth.Credentials, attr *linux.MqAttr) (
 	//  attr->mq_msgsize must be less than or equal to the msgsize_max limit.
 	//  In addition, even in a privileged process, attr->mq_maxmsg cannot
 	//  exceed the HARD_MAX limit." - man mq_open(3).
+	//
+	// Linux's mqueue_get_inode holds attr->mq_msgsize to HARD_MSGSIZEMAX
+	// too, so that no message of a privileged process's queue can be larger.
 	if attr.MqMaxmsg <= 0 || attr.MqMsgsize <= 0 {
 		return nil, linuxerr.EINVAL
 	}
 
-	if attr.MqMaxmsg > maxMsgHardLimit || (!creds.HasCapabilityIn(linux.CAP_SYS_RESOURCE, r.userNS) && (attr.MqMaxmsg > maxMsgLimit || attr.MqMsgsize > msgSizeLimit)) {
+	if attr.MqMaxmsg > maxMsgHardLimit || attr.MqMsgsize > msgSizeHardLimit || (!creds.HasCapabilityIn(linux.CAP_SYS_RESOURCE, r.userNS) && (attr.MqMaxmsg > maxMsgLimit || attr.MqMsgsize > msgSizeLimit)) {
 		return nil, linuxerr.EINVAL
 	}
 

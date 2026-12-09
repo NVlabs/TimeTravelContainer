@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -203,6 +204,25 @@ TEST(MqTest, OpenInvalidArgs) {
 
   EXPECT_THAT(MqOpen(std::string(max), O_RDWR | O_CREAT | O_EXCL, 0777, &attr),
               PosixErrorIs(ENAMETOOLONG));
+}
+
+// Even with CAP_SYS_RESOURCE, a queue holds at most HARD_MSGMAX messages of
+// at most HARD_MSGSIZEMAX bytes.
+TEST(MqTest, OpenOverHardLimits) {
+  constexpr long kHardMsgMax = 65536;
+  constexpr long kHardMsgSizeMax = 16 * 1024 * 1024;
+  struct mq_attr attr = {};
+  attr.mq_maxmsg = 1;
+  attr.mq_msgsize = kHardMsgSizeMax + 1;
+  EXPECT_THAT(MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr),
+              PosixErrorIs(EINVAL));
+  attr.mq_msgsize = LONG_MAX;
+  EXPECT_THAT(MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr),
+              PosixErrorIs(EINVAL));
+  attr.mq_maxmsg = kHardMsgMax + 1;
+  attr.mq_msgsize = 8;
+  EXPECT_THAT(MqOpen(O_RDWR | O_CREAT | O_EXCL, 0777, &attr),
+              PosixErrorIs(EINVAL));
 }
 
 // Test creating a queue that already exists.
