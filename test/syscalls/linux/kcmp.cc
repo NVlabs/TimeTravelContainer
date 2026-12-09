@@ -159,6 +159,33 @@ TEST(KcmpTest, Thread) {
   done.Notify();
 }
 
+// A task has an I/O context and a System V semaphore undo list only once it
+// needs one, and two tasks that have none compare equal: two children that
+// have not needed them, unlike their address spaces.
+TEST(KcmpTest, ObjectsNeitherTaskHas) {
+  WaitingChild child1;
+  WaitingChild child2;
+  EXPECT_THAT(Kcmp(child1.pid(), child2.pid(), KCMP_IO, 0, 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(Kcmp(child1.pid(), child2.pid(), KCMP_SYSVSEM, 0, 0),
+              SyscallSucceedsWithValue(0));
+  ExpectDiffer(child1.pid(), child2.pid(), KCMP_VM, 0, 0);
+}
+
+// Setting a task's I/O priority gives it an I/O context of its own.
+TEST(KcmpTest, IOPriorityGivesIOContext) {
+  WaitingChild child1;
+  WaitingChild child2;
+  constexpr int kIOPrioWhoProcess = 1;
+  constexpr int kIOPrioBestEffort4 = (2 << 13) | 4;
+  ASSERT_THAT(syscall(SYS_ioprio_set, kIOPrioWhoProcess, child1.pid(),
+                      kIOPrioBestEffort4),
+              SyscallSucceeds());
+  ExpectDiffer(child1.pid(), child2.pid(), KCMP_IO, 0, 0);
+  EXPECT_THAT(Kcmp(child1.pid(), child1.pid(), KCMP_IO, 0, 0),
+              SyscallSucceedsWithValue(0));
+}
+
 TEST(KcmpTest, SameTask) {
   const pid_t pid = getpid();
   for (int type : {KCMP_VM, KCMP_FILES, KCMP_FS, KCMP_SIGHAND, KCMP_IO,

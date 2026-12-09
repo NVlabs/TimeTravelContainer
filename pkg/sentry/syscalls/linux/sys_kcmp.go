@@ -24,11 +24,9 @@ const kcmpUnequal = 3
 // Kcmp implements Linux syscall kcmp(2): whether two tasks share a kernel
 // object, 0 if they do and kcmpUnequal if they do not.
 //
-// The I/O context that CLONE_IO shares is not kept, and is taken to be a
-// task's own. Nor are the System V semaphore undo lists that CLONE_SYSVSEM
-// shares, since SEM_UNDO is not supported: the tasks of a thread group,
-// created with CLONE_SYSVSEM by pthread_create(3), are taken to share one, and
-// other tasks not.
+// Linux gives a task an I/O context and a System V semaphore undo list only
+// once it needs one, and two tasks without one compare equal, their pointers
+// both NULL (see KCMP_IO and KCMP_SYSVSEM below).
 func Kcmp(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	pid1 := kernel.ThreadID(args[0].Int())
 	pid2 := kernel.ThreadID(args[1].Int())
@@ -76,9 +74,17 @@ func Kcmp(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	case linux.KCMP_SIGHAND:
 		same = t1.ThreadGroup().SignalHandlers() == t2.ThreadGroup().SignalHandlers()
 	case linux.KCMP_IO:
-		same = t1 == t2
+		// Linux gives a task an I/O context when its I/O priority is set
+		// (ioprio_set(2)) or an I/O scheduler keeps state for it, and
+		// CLONE_IO shares the parent's. Here a task has one while its I/O
+		// priority is set; CLONE_IO is not kept, so two tasks that have one
+		// differ.
+		same = t1 == t2 || (t1.GetIOPrio() == 0 && t2.GetIOPrio() == 0)
 	case linux.KCMP_SYSVSEM:
-		same = t1.ThreadGroup() == t2.ThreadGroup()
+		// Linux gives a task an undo list for a semop(2) with SEM_UNDO, or
+		// for a clone with CLONE_SYSVSEM, whose child shares it. Both are
+		// ignored here, so no task has one.
+		same = true
 	case linux.KCMP_EPOLL_TFD:
 		var slot linux.KcmpEpollSlot
 		if _, err := slot.CopyIn(t, args[4].Pointer()); err != nil {
