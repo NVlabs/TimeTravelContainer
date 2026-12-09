@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package transport
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -31,6 +35,87 @@ import (
 // +stateify savable
 type connectionlessEndpoint struct {
 	baseEndpoint
+
+	// peerWake wakes the endpoint's waiters when the last full receive
+	// queue that one of its sends found gains room.
+	//
+	// peerWake is protected by baseEndpoint.mu.
+	peerWake peerWake
+}
+
+// peerWake relays the wakeups of another socket's full receive queue to a
+// datagram socket waiting to send into it, as Linux's
+// unix_dgram_peer_wake_me() does. A connectionless receive queue is shared
+// by every socket sending into it, so its writerWaiters are no sender's own:
+// without the relay, a sender blocked in sendmsg(2), or waiting in poll(2)
+// or epoll for room, would not learn that the receiver read.
+//
+// The relay stays registered with its target until a send finds another
+// queue full or the endpoint closes, since Notify cannot unregister the entry
+// it notifies; it wakes the endpoint once each time it is armed, not at every
+// read that leaves the queue with room.
+//
+// +stateify savable
+type peerWake struct {
+	// entry is registered with target.writerWaiters while target is set.
+	entry waiter.Entry
+
+	// ep is the endpoint whose waiters a wakeup of target wakes. It is set
+	// before entry is first registered, and never changes.
+	ep *connectionlessEndpoint
+
+	// target is the receive queue that the endpoint's last send found
+	// full, or nil. The relay holds no reference on it.
+	target *queue
+
+	// woken is true if the relay woke ep since it was last armed.
+	woken atomicbitops.Bool
+}
+
+// NotifyEvent implements waiter.EventListener.NotifyEvent.
+func (w *peerWake) NotifyEvent(waiter.EventMask) {
+	if w.woken.Swap(true) {
+		return
+	}
+	w.ep.WaitQueue.Notify(waiter.WritableEvents)
+}
+
+// armPeerWakeLocked has the endpoint's waiters woken when q, a full receive
+// queue that it sends into, gains room.
+//
+// Preconditions: e.mu is locked.
+func (e *connectionlessEndpoint) armPeerWakeLocked(q *queue) {
+	w := &e.peerWake
+	w.woken.Store(false)
+	if w.target == q {
+		return
+	}
+	w.disarm()
+	w.ep = e
+	w.entry.Init(w, waiter.WritableEvents)
+	w.target = q
+	q.writerWaiters.EventRegister(&w.entry)
+}
+
+// disarm unregisters the relay.
+//
+// Preconditions: The owning endpoint's mu is locked.
+func (w *peerWake) disarm() {
+	if w.target != nil {
+		w.target.writerWaiters.EventUnregister(&w.entry)
+		w.target = nil
+	}
+}
+
+// armPeerWakeForLocked arms the relay for the queue that s, a Sender into
+// another socket's receive queue, sends into. Senders into host sockets
+// have no queue here; their waiters are not woken.
+//
+// Preconditions: e.mu is locked.
+func (e *connectionlessEndpoint) armPeerWakeForLocked(s Sender) {
+	if qs, ok := s.(*queueSender); ok {
+		e.armPeerWakeLocked(qs.writeQueue)
+	}
 }
 
 var (
@@ -59,6 +144,7 @@ func (e *connectionlessEndpoint) isBound() bool {
 // with it.
 func (e *connectionlessEndpoint) Close(ctx context.Context) {
 	e.Lock()
+	e.peerWake.disarm()
 	peer := e.peer
 	e.peer = nil
 
@@ -105,7 +191,18 @@ func (e *connectionlessEndpoint) UnidirectionalConnect(ctx context.Context) (Sen
 // This method does not block if the data cannot be written.
 func (e *connectionlessEndpoint) SendMsg(ctx context.Context, data [][]byte, c ControlMessages, to BoundEndpoint) (int64, func(), *syserr.Error) {
 	if to == nil {
-		return e.baseEndpoint.SendMsg(ctx, data, c, nil)
+		n, notify, err := e.baseEndpoint.SendMsg(ctx, data, c, nil)
+		if err == syserr.ErrWouldBlock {
+			// The queue may have gained room since; a sender waiting for
+			// it retries the send after it registers to be woken, as the
+			// socket layer's blocking sends do.
+			e.Lock()
+			if e.peer != nil {
+				e.armPeerWakeForLocked(e.peer)
+			}
+			e.Unlock()
+		}
+		return n, notify, err
 	}
 
 	peer, err := to.UnidirectionalConnect(ctx)
@@ -120,6 +217,9 @@ func (e *connectionlessEndpoint) SendMsg(ctx context.Context, data [][]byte, c C
 		return 0, nil, syserr.ErrClosedForSend
 	}
 	n, notify, err := peer.Send(ctx, data, c, Address{Addr: e.path})
+	if err == syserr.ErrWouldBlock {
+		e.armPeerWakeForLocked(peer)
+	}
 	e.Unlock()
 
 	var notifyFn func()
@@ -216,8 +316,23 @@ func (e *connectionlessEndpoint) Readiness(mask waiter.EventMask) waiter.EventMa
 		ready |= waiter.ReadableEvents
 	}
 
-	if e.Connected() {
-		if mask&waiter.WritableEvents != 0 && e.peer.Writable() {
+	if mask&waiter.WritableEvents != 0 {
+		if e.Connected() {
+			if e.peer.Writable() {
+				ready |= waiter.WritableEvents
+			} else {
+				// Have the waiters woken when the queue gains room, as
+				// Linux's unix_dgram_poll() does, and look again: it may
+				// have gained room before the relay was armed.
+				e.armPeerWakeForLocked(e.peer)
+				if e.peer.Writable() {
+					ready |= waiter.WritableEvents
+				}
+			}
+		} else if t := e.peerWake.target; t == nil || t.IsWritable() {
+			// An unconnected socket is writable unless the queue that its
+			// last send found full still is. Linux's is writable while its
+			// own send buffer, which its queued datagrams fill, has room.
 			ready |= waiter.WritableEvents
 		}
 	}

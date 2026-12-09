@@ -65,3 +65,17 @@ func init() {
 		Zero:   []string{"recvShutdown"},
 	})
 }
+
+// How connectionlessEndpoint loads from what every build through d7dd9add4
+// saved, before and after the merge.
+func init() {
+	// TTC relays the wakeups of a full receive queue that a datagram socket
+	// waits to send into (peerWake). Those builds had no relay, so none of
+	// their endpoints waited on one: unset is right for each, and a send or
+	// poll that finds a queue full arms it.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/socket/unix/transport.connectionlessEndpoint",
+		Fields: []string{"baseEndpoint"},
+		Zero:   []string{"peerWake"},
+	})
+}

@@ -121,6 +121,7 @@ go_test(
     name = "transport_test",
     size = "small",
     srcs = [
+        "connectionless_test.go",
         "host_test.go",
         "live_fork_test.go",
         "queue_test.go",
