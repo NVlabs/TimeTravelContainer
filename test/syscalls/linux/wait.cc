@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -772,6 +773,58 @@ TEST(WaitTest, WaitidNoWEXITED) {
   EXPECT_THAT(Waitid(P_ALL, 0, nullptr, WSTOPPED),
               SyscallFailsWithErrno(ECHILD));
   EXPECT_THAT(Waitid(P_ALL, 0, nullptr, WEXITED), SyscallSucceeds());
+}
+
+// waitid(P_PID) takes only positive IDs, and waitid(P_PGID) no negative one.
+TEST(WaitTest, WaitidInvalidIDs) {
+  pid_t child;
+  ASSERT_THAT(child = ForkAndExit(0, 0), SyscallSucceeds());
+  siginfo_t info;
+  EXPECT_THAT(Waitid(P_PID, 0, &info, WEXITED), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(Waitid(P_PID, static_cast<id_t>(-1), &info, WEXITED),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(Waitid(P_PGID, static_cast<id_t>(-1), &info, WEXITED),
+              SyscallFailsWithErrno(EINVAL));
+  // None of them waited for the child.
+  ASSERT_THAT(Waitid(P_PID, child, &info, WEXITED), SyscallSucceeds());
+  EXPECT_EQ(child, info.si_pid);
+}
+
+// waitid(P_PGID, 0) waits for a child in the caller's process group, as
+// wait4(0) does.
+TEST(WaitTest, WaitidPGIDZeroIsCallersGroup) {
+  // A child in a process group of its own, which exits once it is there.
+  int pipefd[2];
+  ASSERT_THAT(pipe(pipefd), SyscallSucceeds());
+  pid_t other = fork();
+  if (other == 0) {
+    TEST_PCHECK(setpgid(0, 0) == 0);
+    TEST_PCHECK(write(pipefd[1], "x", 1) == 1);
+    _exit(1);
+  }
+  ASSERT_THAT(other, SyscallSucceeds());
+  ASSERT_THAT(close(pipefd[1]), SyscallSucceeds());
+  char c;
+  ASSERT_THAT(ReadFd(pipefd[0], &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(close(pipefd[0]), SyscallSucceeds());
+
+  // A child in the caller's process group, which exits after a while.
+  pid_t same;
+  ASSERT_THAT(same = ForkAndExit(2, 1), SyscallSucceeds());
+
+  siginfo_t info;
+  ASSERT_THAT(Waitid(P_PGID, 0, &info, WEXITED), SyscallSucceeds());
+  EXPECT_EQ(same, info.si_pid);
+  EXPECT_EQ(2, info.si_status);
+  // Reap the other child, whichever it is, so that no later test finds it.
+  pid_t rest = info.si_pid == same ? other : same;
+  ASSERT_THAT(Waitid(P_PID, rest, &info, WEXITED), SyscallSucceeds());
+}
+
+// wait4(INT_MIN), whose process group would be -INT_MIN, fails with ESRCH.
+TEST(WaitTest, Wait4IntMin) {
+  EXPECT_THAT(Wait4(INT_MIN, nullptr, WNOHANG, nullptr),
+              SyscallFailsWithErrno(ESRCH));
 }
 
 // WNOWAIT allows the same wait result to be returned again.

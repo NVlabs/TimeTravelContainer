@@ -19,6 +19,7 @@ package linux
 
 import (
 	"fmt"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -283,6 +284,10 @@ func wait4(t *kernel.Task, pid int, statusAddr hostarch.Addr, options int, rusag
 	if options&^(linux.WNOHANG|linux.WUNTRACED|linux.WCONTINUED|linux.WNOTHREAD|linux.WALL|linux.WCLONE) != 0 {
 		return 0, linuxerr.EINVAL
 	}
+	// -INT_MIN is no process group ID (Linux's kernel_wait4).
+	if pid == math.MinInt32 {
+		return 0, linuxerr.ESRCH
+	}
 	wopts := kernel.WaitOptions{
 		Events:       kernel.EventExit | kernel.EventTraceeStop,
 		ConsumeEvent: true,
@@ -374,9 +379,22 @@ func Waitid(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	switch idtype {
 	case linux.P_ALL:
 	case linux.P_PID:
+		// As Linux's kernel_waitid: an ID of 0 had waited for any child.
+		if id <= 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
 		wopts.SpecificTID = kernel.ThreadID(id)
 	case linux.P_PGID:
-		wopts.SpecificPGID = kernel.ProcessGroupID(id)
+		if id < 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
+		if id == 0 {
+			// The caller's process group, as for wait4(0), since Linux
+			// 5.4; it had been any child's.
+			wopts.SpecificPGID = t.PIDNamespace().IDOfProcessGroup(t.ThreadGroup().ProcessGroup())
+		} else {
+			wopts.SpecificPGID = kernel.ProcessGroupID(id)
+		}
 	case linux.P_PIDFD:
 		if id < 0 {
 			return 0, nil, linuxerr.EINVAL
