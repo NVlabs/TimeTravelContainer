@@ -373,6 +373,10 @@ syscall_test(
 )
 
 syscall_test(
+    test = "//test/syscalls/linux:kcmp_test",
+)
+
+syscall_test(
     test = "//test/syscalls/linux:keys_test",
 )
 

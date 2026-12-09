@@ -420,6 +420,30 @@ func (ep *EpollInstance) DeleteInterest(file *FileDescription, num int32) error 
 	return nil
 }
 
+// TargetFile returns the file that ep watches under file descriptor number
+// num, the off'th of them in the order of their addresses, as Linux's
+// ep_find_tfd() walks its tree of them, or nil if there is none: ep watches
+// more than one file under a number only if the number was reused while the
+// file first added under it stayed open elsewhere. It takes no reference on
+// the file, which the caller may only compare with others (kcmp(2)).
+func (ep *EpollInstance) TargetFile(num int32, off uint64) *FileDescription {
+	ep.interestMu.Lock()
+	defer ep.interestMu.Unlock()
+	var files []*FileDescription
+	for key := range ep.interest {
+		if key.num == num {
+			files = append(files, key.file)
+		}
+	}
+	if off >= uint64(len(files)) {
+		return nil
+	}
+	if len(files) > 1 {
+		sortFilesByAddress(files)
+	}
+	return files[off]
+}
+
 // NotifyEvent implements waiter.EventListener.NotifyEvent.
 func (epi *epollInterest) NotifyEvent(waiter.EventMask) {
 	newReady := false

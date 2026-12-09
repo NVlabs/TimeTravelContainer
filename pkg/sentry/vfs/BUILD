@@ -143,6 +143,7 @@ go_library(
         "epoll.go",
         "epoll_instance_mutex.go",
         "epoll_interest_list.go",
+        "epoll_unsafe.go",
         "epoll_mutex.go",
         "event_list.go",
         "file_description.go",

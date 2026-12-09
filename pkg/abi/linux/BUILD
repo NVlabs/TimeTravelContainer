@@ -46,6 +46,7 @@ go_library(
         "iouring.go",
         "ip.go",
         "ipc.go",
+        "kcmp.go",
         "keyctl.go",
         "landlock.go",
         "limits.go",
