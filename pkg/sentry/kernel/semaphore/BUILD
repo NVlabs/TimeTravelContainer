@@ -22,12 +22,15 @@ go_library(
     name = "semaphore",
     srcs = [
         "semaphore.go",
+        "state_migrations.go",
+        "undo.go",
         "waiter_list.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/kernel/semaphore",
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/bitmap",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -35,6 +38,7 @@ go_library(
         "//pkg/sentry/kernel/ipc",
         "//pkg/sentry/ktime",
         "//pkg/sentry/vfs",
+        "//pkg/state",
         "//pkg/sync",
     ],
 )
@@ -42,7 +46,10 @@ go_library(
 go_test(
     name = "semaphore_test",
     size = "small",
-    srcs = ["semaphore_test.go"],
+    srcs = [
+        "semaphore_test.go",
+        "undo_test.go",
+    ],
     embed = [":semaphore"],
     deps = [
         "//pkg/abi/linux",  # keep

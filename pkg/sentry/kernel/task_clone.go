@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -113,6 +114,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if args.Flags&(linux.CLONE_FS|linux.CLONE_NEWNS) == linux.CLONE_FS|linux.CLONE_NEWNS {
+		return 0, nil, linuxerr.EINVAL
+	}
+	// Semaphore adjustments are shared within an IPC namespace alone
+	// (kernel/fork.c:copy_process()).
+	if args.Flags&(linux.CLONE_NEWIPC|linux.CLONE_SYSVSEM) == linux.CLONE_NEWIPC|linux.CLONE_SYSVSEM {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -327,6 +333,14 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		childCreds = creds.ForkIntoUserNamespace(userns)
 	}
 
+	// Like Linux's copy_semundo(), give t a semaphore undo list to share if it
+	// has none, so that both see the adjustments that either records later.
+	var semUndos *semaphore.UndoList
+	if args.Flags&linux.CLONE_SYSVSEM != 0 {
+		semUndos = t.SemUndoList()
+		semUndos.IncRef()
+	}
+
 	schedPolicy, niceness := t.childSchedPolicy()
 	numaPolicy, numaNodeMask := t.NumaPolicy()
 	// Linux's copy_io gives the child an I/O context with the parent's I/O
@@ -340,6 +354,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		TaskImage:        image,
 		FSContext:        fsContext,
 		FDTable:          fdTable,
+		SemUndoList:      semUndos,
 		Credentials:      childCreds,
 		NoNewPrivs:       t.GetNoNewPrivs(),
 		Niceness:         niceness,
@@ -869,6 +884,13 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 		nss.fsContext.cwd = vd // +checklocksignore
 	}
 
+	// Joining an IPC namespace drops the semaphore undo list, as exiting does:
+	// the sets of the old namespace are out of reach (Linux's
+	// kernel/nsproxy.c:commit_nsset()).
+	if nss.ipcNS != nil {
+		t.dropSemUndos()
+	}
+
 	// Swap to new namespaces.
 	// Store replaced resources in nss so that they're cleaned up by the deferred function.
 	t.mu.Lock()
@@ -1042,6 +1064,12 @@ func (t *Task) Unshare(flags int32) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	// Unsharing CLONE_SYSVSEM, which a new IPC namespace implies, drops the
+	// semaphore undo list, as exiting does (kernel/fork.c:ksys_unshare()).
+	if flags&(linux.CLONE_SYSVSEM|linux.CLONE_NEWIPC) != 0 {
+		t.dropSemUndos()
 	}
 
 	// Switch to new execution context. Store replaced resources in new* so

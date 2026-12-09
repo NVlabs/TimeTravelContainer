@@ -44,6 +44,10 @@ const (
 
 	// Maximum number of semaphores in all semaphore sets.
 	semsTotalMax = linux.SEMMNS
+
+	// Number of semaphores in a set whose working copies a semop(2) keeps on
+	// the stack.
+	smallSet = 16
 )
 
 // Registry maintains a set of semaphores that can be found by key or ID.
@@ -113,6 +117,11 @@ type Set struct {
 	//
 	// +checklocks:mu
 	dead bool
+
+	// undos holds the adjustments of the set that undo lists hold.
+	//
+	// +checklocks:mu
+	undos []*undo
 }
 
 // sem represents a single semaphore from a set.
@@ -470,7 +479,7 @@ func (s *Set) SetVal(ctx context.Context, num int32, val int16, creds *auth.Cred
 		return linuxerr.ERANGE
 	}
 
-	// TODO(gvisor.dev/issue/137): Clear undo entries in all processes.
+	s.clearUndosLocked(num)
 	sem.value = val
 	sem.pid = pid
 	s.changeTime = ktime.NowFromContext(ctx)
@@ -503,10 +512,9 @@ func (s *Set) SetValAll(ctx context.Context, vals []uint16, creds *auth.Credenti
 		return linuxerr.EACCES
 	}
 
+	s.clearUndosLocked(-1)
 	for i, val := range vals {
 		sem := &s.sems[i]
-
-		// TODO(gvisor.dev/issue/137): Clear undo entries in all processes.
 		sem.value = int16(val)
 		sem.pid = pid
 		sem.wakeWaiters()
@@ -622,8 +630,10 @@ func (s *Set) CountNegativeWaiters(num int32, creds *auth.Credentials) (uint16, 
 // On failure, it may return an error (retries are hopeless) or it may return
 // a channel that can be waited on before attempting again.
 //
+// undos is the caller's undo list, which operations with SEM_UNDO need.
+//
 // +checklocksexclude:s.mu
-func (s *Set) ExecuteOps(ctx context.Context, ops []linux.Sembuf, creds *auth.Credentials, pid int32) (chan struct{}, int32, error) {
+func (s *Set) ExecuteOps(ctx context.Context, ops []linux.Sembuf, creds *auth.Credentials, pid int32, undos *UndoList) (chan struct{}, int32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -651,7 +661,7 @@ func (s *Set) ExecuteOps(ctx context.Context, ops []linux.Sembuf, creds *auth.Cr
 		return nil, 0, linuxerr.EACCES
 	}
 
-	ch, num, err := s.executeOps(ctx, ops, pid)
+	ch, num, err := s.executeOps(ctx, ops, pid, undos)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -659,12 +669,21 @@ func (s *Set) ExecuteOps(ctx context.Context, ops []linux.Sembuf, creds *auth.Cr
 }
 
 // +checklocks:s.mu
-func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32) (chan struct{}, int32, error) {
+func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32, undos *UndoList) (chan struct{}, int32, error) {
 	// Changes to semaphores go to this slice temporarily until they all succeed.
-	tmpVals := make([]int16, len(s.sems))
-	for i := range s.sems {
-		tmpVals[i] = s.sems[i].value
+	// A small set's stay on the stack.
+	var tmpBuf [smallSet]int16
+	tmpVals := tmpBuf[:0]
+	if len(s.sems) > smallSet {
+		tmpVals = make([]int16, 0, len(s.sems))
 	}
+	for i := range s.sems {
+		tmpVals = append(tmpVals, s.sems[i].value)
+	}
+	// So do changes to the caller's adjustments of the set.
+	var u *undo
+	var adjBuf [smallSet]int16
+	var adj []int16
 
 	for _, op := range ops {
 		sem := &s.sems[op.SemNum]
@@ -703,16 +722,27 @@ func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32) (ch
 				}
 			}
 
+			if op.SemFlg&linux.SEM_UNDO != 0 && undos != nil {
+				if u == nil {
+					u = s.undoLocked(undos)
+					adj = append(adjBuf[:0], u.adj...)
+				}
+				if err := recordUndo(adj, op); err != nil {
+					return nil, 0, err
+				}
+			}
 			tmpVals[op.SemNum] += op.SemOp
 		}
 	}
 
 	// All operations succeeded, apply them.
-	// TODO(gvisor.dev/issue/137): handle undo operations.
 	for i, v := range tmpVals {
 		s.sems[i].value = v
 		s.sems[i].wakeWaiters()
 		s.sems[i].pid = pid
+	}
+	if u != nil {
+		copy(u.adj, adj)
 	}
 	s.opTime = ktime.NowFromContext(ctx)
 	return nil, 0, nil
@@ -743,6 +773,8 @@ func (s *Set) Destroy() {
 	// Notify all waiters. They will fail on the next attempt to execute
 	// operations and return error.
 	s.dead = true
+	// Adjustments of the set are void, as Linux's freeary() makes them.
+	s.dropUndosLocked()
 	for _, s := range s.sems {
 		for w := s.waiters.Front(); w != nil; w = w.Next() {
 			w.ch <- struct{}{}

@@ -338,6 +338,7 @@ go_library(
         "task_net.go",
         "task_run.go",
         "task_sched.go",
+        "task_sem.go",
         "task_signals.go",
         "task_start.go",
         "task_stop.go",

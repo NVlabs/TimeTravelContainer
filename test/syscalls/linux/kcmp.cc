@@ -8,6 +8,8 @@
 #include <linux/kcmp.h>
 #include <sched.h>
 #include <sys/epoll.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -184,6 +186,53 @@ TEST(KcmpTest, IOPriorityGivesIOContext) {
   ExpectDiffer(child1.pid(), child2.pid(), KCMP_IO, 0, 0);
   EXPECT_THAT(Kcmp(child1.pid(), child1.pid(), KCMP_IO, 0, 0),
               SyscallSucceedsWithValue(0));
+}
+
+// A semop(2) with SEM_UNDO gives a task an undo list, which a child cloned
+// with CLONE_SYSVSEM shares and a forked child does not.
+TEST(KcmpTest, SemUndoGivesUndoList) {
+  const int sem = semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT);
+  ASSERT_THAT(sem, SyscallSucceeds());
+  const pid_t pid = fork();
+  if (pid == 0) {
+    // A forked process has no undo list, as its own forked child has none.
+    {
+      WaitingChild child;
+      TEST_CHECK(Kcmp(getpid(), child.pid(), KCMP_SYSVSEM, 0, 0) == 0);
+    }
+    struct sembuf op = {0, 1, SEM_UNDO};
+    TEST_PCHECK(semop(sem, &op, 1) == 0);
+    {
+      WaitingChild child;
+      const int ret = Kcmp(getpid(), child.pid(), KCMP_SYSVSEM, 0, 0);
+      TEST_CHECK(ret >= 1 && ret <= 3);
+    }
+    int release[2];
+    TEST_PCHECK(pipe(release) == 0);
+    const pid_t sharer =
+        syscall(SYS_clone, CLONE_SYSVSEM | SIGCHLD, 0, 0, 0, 0);
+    if (sharer == 0) {
+      close(release[1]);
+      char c;
+      TEST_PCHECK(read(release[0], &c, 1) == 0);
+      _exit(0);
+    }
+    TEST_PCHECK(sharer > 0);
+    close(release[0]);
+    TEST_CHECK(Kcmp(getpid(), sharer, KCMP_SYSVSEM, 0, 0) == 0);
+    close(release[1]);
+    int status;
+    TEST_PCHECK(RetryEINTR(waitpid)(sharer, &status, 0) == sharer);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+  EXPECT_THAT(semctl(sem, 0, IPC_RMID), SyscallSucceeds());
 }
 
 TEST(KcmpTest, SameTask) {

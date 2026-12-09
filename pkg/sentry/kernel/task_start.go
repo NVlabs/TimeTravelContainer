@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -66,6 +67,12 @@ type TaskConfig struct {
 	// FDMap, which is transferred to TaskSet.NewTask whether or not it
 	// succeeds.
 	FDTable *FDTable
+
+	// SemUndoList is the semaphore undo list that the new task shares with
+	// the task that clones it with CLONE_SYSVSEM, or nil. A reference must be
+	// held on it, which is transferred to TaskSet.NewTask whether or not it
+	// succeeds.
+	SemUndoList *semaphore.UndoList
 
 	// Credentials is the Credentials of the new task. A reference must be held
 	// on Credentials.UserNamespace, which is transferred to TaskSet.NewTask
@@ -174,6 +181,11 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cfg.Credentials.UserNamespace.DecRef(ctx)
 		cfg.FSContext.DecRef(ctx)
 		cfg.FDTable.DecRef(ctx)
+		if cfg.SemUndoList != nil {
+			// The cloning task holds the list too, so this is not the last
+			// reference, which applies its adjustments.
+			cfg.SemUndoList.DecRef(ctx, 0)
+		}
 		cfg.UTSNamespace.DecRef(ctx)
 		cfg.IPCNamespace.DecRef(ctx)
 		cfg.CgroupNamespace.DecRef(ctx)
@@ -261,6 +273,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		signalStack:     linux.SignalStack{Flags: linux.SS_DISABLE},
 		image:           *image,
 		fdTable:         cfg.FDTable,
+		semUndos:        cfg.SemUndoList,
 		k:               cfg.Kernel,
 		ptraceTracees:   make(map[*Task]struct{}),
 		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),

@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 )
 
@@ -162,8 +163,15 @@ func semTimedOp(t *kernel.Task, id ipc.ID, ops []linux.Sembuf, haveDeadline bool
 	}
 	creds := auth.CredentialsFromContext(t)
 	pid := t.Kernel().RootPIDNamespace().IDOfThreadGroup(t.ThreadGroup())
+	var undos *semaphore.UndoList
+	for _, op := range ops {
+		if op.SemFlg&linux.SEM_UNDO != 0 {
+			undos = t.SemUndoList()
+			break
+		}
+	}
 	for {
-		ch, num, err := set.ExecuteOps(t, ops, creds, int32(pid))
+		ch, num, err := set.ExecuteOps(t, ops, creds, int32(pid), undos)
 		if ch == nil || err != nil {
 			return err
 		}

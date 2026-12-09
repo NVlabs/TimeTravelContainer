@@ -81,10 +81,9 @@ func Kcmp(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 		// differ.
 		same = t1 == t2 || (t1.GetIOPrio() == 0 && t2.GetIOPrio() == 0)
 	case linux.KCMP_SYSVSEM:
-		// Linux gives a task an undo list for a semop(2) with SEM_UNDO, or
-		// for a clone with CLONE_SYSVSEM, whose child shares it. Both are
-		// ignored here, so no task has one.
-		same = true
+		// A task has an undo list once it makes a semop(2) with SEM_UNDO,
+		// or a clone with CLONE_SYSVSEM, whose child shares it.
+		same = t1.SemUndos() == t2.SemUndos()
 	case linux.KCMP_EPOLL_TFD:
 		var slot linux.KcmpEpollSlot
 		if _, err := slot.CopyIn(t, args[4].Pointer()); err != nil {

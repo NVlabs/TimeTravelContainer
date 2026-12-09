@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/semaphore"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -701,6 +702,13 @@ type Task struct {
 	// robustList is a pointer to the head of the tasks's robust futex
 	// list.
 	robustList hostarch.Addr
+
+	// semUndos holds the task's System V semaphore adjustments (SEM_UNDO),
+	// which tasks share across clone(CLONE_SYSVSEM). It is nil until the task
+	// needs one. Only the task goroutine changes it.
+	//
+	// +checklocks:mu
+	semUndos *semaphore.UndoList
 
 	// startTime is the real time at which the task started. It is set when
 	// a Task is created or invokes execve(2).

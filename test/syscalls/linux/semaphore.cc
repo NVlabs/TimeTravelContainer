@@ -32,6 +32,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <set>
@@ -1143,6 +1144,150 @@ TEST(SemaphoreTest, RemoveWithoutPermission) {
   struct semid_ds ds = {};
   EXPECT_THAT(semctl(sem.get(), 0, IPC_STAT, &ds), SyscallSucceeds());
   // AutoSem's destructor checks that removal by the owner still succeeds.
+}
+
+// Runs fn in a forked child and expects it to exit with status 0.
+void ExpectInChild(const std::function<void()>& fn) {
+  const pid_t child_pid = fork();
+  if (child_pid == 0) {
+    fn();
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+}
+
+// A process's operations with SEM_UNDO are undone when it exits, and only
+// those.
+TEST(SemaphoreTest, SemUndoAtExit) {
+  AutoSem sem(semget(IPC_PRIVATE, 2, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  ASSERT_THAT(semctl(sem.get(), 1, SETVAL, 5), SyscallSucceeds());
+
+  const pid_t child_pid = fork();
+  if (child_pid == 0) {
+    struct sembuf ops[] = {{0, 3, SEM_UNDO}, {1, -2, SEM_UNDO}};
+    TEST_PCHECK(semop(sem.get(), ops, 2) == 0);
+    struct sembuf plain = {0, 1, 0};
+    TEST_PCHECK(semop(sem.get(), &plain, 1) == 0);
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 4);
+    TEST_CHECK(semctl(sem.get(), 1, GETVAL) == 3);
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(semctl(sem.get(), 1, GETVAL), SyscallSucceedsWithValue(5));
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID),
+              SyscallSucceedsWithValue(child_pid));
+}
+
+// A process's threads share its adjustments: a thread's exit undoes nothing,
+// the process's does.
+TEST(SemaphoreTest, SemUndoSharedByThreads) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  ExpectInChild([&] {
+    ScopedThread t([&] {
+      struct sembuf op = {0, 1, SEM_UNDO};
+      TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+    });
+    t.Join();
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 1);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(0));
+}
+
+// Processes that clone(CLONE_SYSVSEM) shares adjustments with undo them when
+// the last of them exits.
+TEST(SemaphoreTest, SemUndoSharedByCloneSysvsem) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  ExpectInChild([&] {
+    const pid_t pid = syscall(SYS_clone, CLONE_SYSVSEM | SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+      struct sembuf op = {0, 2, SEM_UNDO};
+      TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+      _exit(0);
+    }
+    TEST_PCHECK(pid > 0);
+    int status;
+    TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 2);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(0));
+}
+
+// unshare(CLONE_SYSVSEM) undoes the caller's operations at once, as exiting
+// does, and later ones start over.
+TEST(SemaphoreTest, SemUndoUnshareSysvsem) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  ExpectInChild([&] {
+    struct sembuf op = {0, 3, SEM_UNDO};
+    TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+    TEST_PCHECK(unshare(CLONE_SYSVSEM) == 0);
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 0);
+    op.sem_op = 1;
+    TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 1);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(0));
+}
+
+// SETVAL and SETALL void the adjustments of what they set.
+TEST(SemaphoreTest, SemUndoClearedBySetVal) {
+  AutoSem sem(semget(IPC_PRIVATE, 2, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  ExpectInChild([&] {
+    struct sembuf ops[] = {{0, 2, SEM_UNDO}, {1, 3, SEM_UNDO}};
+    TEST_PCHECK(semop(sem.get(), ops, 2) == 0);
+    TEST_PCHECK(semctl(sem.get(), 0, SETVAL, 10) == 0);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(10));
+  EXPECT_THAT(semctl(sem.get(), 1, GETVAL), SyscallSucceedsWithValue(0));
+
+  ExpectInChild([&] {
+    struct sembuf ops[] = {{0, 1, SEM_UNDO}, {1, 1, SEM_UNDO}};
+    TEST_PCHECK(semop(sem.get(), ops, 2) == 0);
+    unsigned short vals[] = {4, 4};
+    TEST_PCHECK(semctl(sem.get(), 0, SETALL, vals) == 0);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(4));
+  EXPECT_THAT(semctl(sem.get(), 1, GETVAL), SyscallSucceedsWithValue(4));
+}
+
+// An adjustment stays within [-32768, 32767], or its operation fails with
+// ERANGE; undoing keeps values within [0, 32767].
+TEST(SemaphoreTest, SemUndoRange) {
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  ExpectInChild([&] {
+    struct sembuf op = {0, kSemVmx, SEM_UNDO};
+    TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+    struct sembuf plain = {0, -kSemVmx, 0};
+    TEST_PCHECK(semop(sem.get(), &plain, 1) == 0);
+    op.sem_op = 1;
+    TEST_PCHECK(semop(sem.get(), &op, 1) == 0);
+    TEST_CHECK(semop(sem.get(), &op, 1) == -1 && errno == ERANGE);
+    TEST_CHECK(semctl(sem.get(), 0, GETVAL) == 1);
+  });
+  EXPECT_THAT(semctl(sem.get(), 0, GETVAL), SyscallSucceedsWithValue(0));
 }
 
 TEST(SempahoreTest, RemoveNonExistentSemaphore) {

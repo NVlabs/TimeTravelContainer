@@ -343,6 +343,10 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
 	t.unstopVforkParent()
 
+	// Undo the task's semaphore operations with SEM_UNDO if no task still
+	// shares them, as Linux's do_exit() => exit_sem() does.
+	t.dropSemUndos()
+
 	t.FSContext().DecRef(t)
 	t.fdTable.DecRef(t)
 

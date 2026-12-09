@@ -9,8 +9,9 @@ import (
 )
 
 // How this package's types load from what builds before TTC's merge of
-// upstream gVisor through 2026-10-28 (TTC's dailies through 20261023) saved;
-// see pkg/state/migrate.go, and runsc/ttcd/schemas for their shapes.
+// upstream gVisor through 2026-10-28 (TTC's dailies through 20261023) saved,
+// and later builds where noted; see pkg/state/migrate.go, and
+// runsc/ttcd/schemas for their shapes.
 func init() {
 	// TTC sets neither new flag: the signal-unkillable policy is none, which is
 	// zero, and no signal dumps goroutines, as 0 does not. Restores set each
@@ -35,7 +36,7 @@ func init() {
 	state.RegisterMigration(state.Migration{
 		Type:   "pkg/sentry/kernel.Task",
 		Fields: []string{"taskNode", "runState", "taskWorkCount", "taskWork", "haveSyscallReturn", "gostate", "gostateTime", "appCPUClock", "appSysCPUClock", "yieldCount", "pendingSignals", "signalMask", "realSignalMask", "haveSavedSignalMask", "savedSignalMask", "signalStack", "signalQueue", "groupStopPending", "groupStopAcknowledged", "trapStopPending", "trapNotifyPending", "stop", "exitStatus", "syscallRestartBlock", "k", "containerID", "image", "fsContext", "fdTable", "userDumpable", "vforkParent", "exitState", "exitTracerNotified", "exitTracerAcked", "exitParentNotified", "exitParentAcked", "ptraceTracer", "ptraceTracees", "ptraceSeized", "ptraceOpts", "ptraceSyscallMode", "ptraceSinglestep", "ptraceCode", "ptraceSiginfo", "ptraceEventMsg", "ptraceYAMAExceptionAdded", "ioUsage", "creds", "noNewPrivs", "utsns", "ipcns", "cgroupns", "mountNamespace", "parentDeathSignal", "seccomp", "cleartid", "allowedCPUMask", "cpu", "sched", "niceness", "ioprio", "numaPolicy", "numaNodeMask", "netns", "rseqCPU", "oldRSeqCPUAddr", "rseqAddr", "rseqSignature", "robustList", "startTime", "kcov", "cgroups", "cgroup2", "memCgID", "userCounters", "sessionKeyring", "personality", "Origin", "onDestroyAction", "execveCredsMutexOwner", "pid"},
-		Zero:   []string{"freezeOrdered", "hasFreezeCredit", "freezeCreditCgroup"},
+		Zero:   []string{"freezeOrdered", "hasFreezeCredit", "freezeCreditCgroup", "semUndos"},
 		Set:    []string{"gostate", "ptracerCreds", "bypassSeccompRestartSyscall"},
 		Old:    map[string]any{"gostate": new(atomicbitops.Uint32), "gostateTime": new(atomicbitops.Int64)},
 		Fix: func(obj any, old map[string]any) {
@@ -55,6 +56,13 @@ func init() {
 				mm.SetUserNamespace(t.Credentials().UserNamespace)
 			}
 		},
+	})
+	// Builds since the merge, before SEM_UNDO, kept no semaphore adjustments:
+	// their tasks hold no undo list.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/kernel.Task",
+		Fields: []string{"taskNode", "runState", "taskWorkCount", "taskWork", "haveSyscallReturn", "bypassSeccompRestartSyscall", "gostate", "appCPUClock", "appSysCPUClock", "yieldCount", "pendingSignals", "signalMask", "realSignalMask", "haveSavedSignalMask", "savedSignalMask", "signalStack", "signalQueue", "groupStopPending", "freezeOrdered", "hasFreezeCredit", "freezeCreditCgroup", "groupStopAcknowledged", "trapStopPending", "trapNotifyPending", "stop", "exitStatus", "syscallRestartBlock", "k", "containerID", "image", "fsContext", "fdTable", "userDumpable", "vforkParent", "exitState", "exitTracerNotified", "exitTracerAcked", "exitParentNotified", "exitParentAcked", "ptraceTracer", "ptracerCreds", "ptraceTracees", "ptraceSeized", "ptraceOpts", "ptraceSyscallMode", "ptraceSinglestep", "ptraceCode", "ptraceSiginfo", "ptraceEventMsg", "ptraceYAMAExceptionAdded", "ioUsage", "creds", "noNewPrivs", "utsns", "ipcns", "cgroupns", "mountNamespace", "parentDeathSignal", "seccomp", "cleartid", "allowedCPUMask", "cpu", "sched", "niceness", "ioprio", "numaPolicy", "numaNodeMask", "netns", "rseqCPU", "oldRSeqCPUAddr", "rseqAddr", "rseqSignature", "robustList", "startTime", "kcov", "cgroups", "cgroup2", "memCgID", "userCounters", "sessionKeyring", "personality", "Origin", "onDestroyAction", "execveCredsMutexOwner", "pid"},
+		Zero:   []string{"semUndos"},
 	})
 	// Older builds did not run execute-only binaries.
 	state.RegisterMigration(state.Migration{
