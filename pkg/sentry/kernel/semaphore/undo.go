@@ -97,8 +97,7 @@ func (s *Set) undoLocked(l *UndoList) *undo {
 // recordUndo adds to adj, a semop(2) caller's adjustments of a set, the
 // inverse of op, which the caller applies with SEM_UNDO, failing with ERANGE
 // if the adjustment would leave the range that Linux keeps adjustments in
-// (ipc/sem.c:perform_atomic_semop()). The caller stores adj in its undo list
-// once all of its operations apply.
+// (ipc/sem.c:perform_atomic_semop()).
 func recordUndo(adj []int16, op linux.Sembuf) error {
 	v := int32(adj[op.SemNum]) - int32(op.SemOp)
 	if v < -linux.SEMAEM-1 || v > linux.SEMAEM {

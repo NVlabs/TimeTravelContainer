@@ -571,6 +571,38 @@ TEST(SemaphoreTest, SemCtlGetPidFork) {
       << " status " << status;
 }
 
+// GETPID reports the last process to operate on each semaphore of a set,
+// which operations on the others leave alone.
+TEST(SemaphoreTest, SemCtlGetPidPerSemaphore) {
+  AutoSem sem(semget(IPC_PRIVATE, 3, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+
+  const pid_t child_pid = fork();
+  if (child_pid == 0) {
+    struct sembuf buf = {};
+    buf.sem_num = 1;
+    buf.sem_op = 1;
+    TEST_PCHECK(semop(sem.get(), &buf, 1) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+
+  struct sembuf buf = {};
+  buf.sem_num = 2;
+  buf.sem_op = 1;
+  ASSERT_THAT(semop(sem.get(), &buf, 1), SyscallSucceeds());
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(semctl(sem.get(), 1, GETPID),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_THAT(semctl(sem.get(), 2, GETPID),
+              SyscallSucceedsWithValue(getpid()));
+}
+
 // GETPID reports the last process to change a semaphore after the process
 // has gone.
 TEST(SemaphoreTest, SemCtlGetPidAfterExit) {

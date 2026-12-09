@@ -18,6 +18,7 @@
 package semaphore
 
 import (
+	"slices"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -139,6 +140,120 @@ func TestNoWait(t *testing.T) {
 	ops[0].SemFlg = linux.IPC_NOWAIT
 	if _, _, err := set.executeOps(ctx, ops, 123, nil); err != linuxerr.ErrWouldBlock {
 		t.Fatalf("ExecuteOps(ops) wrong result, got: %v, expected: %v", err, linuxerr.ErrWouldBlock)
+	}
+}
+
+// A semop(2)'s operations apply all at once or not at all: when one would
+// block or fails, those before it, and the adjustments they recorded, are
+// reverted.
+func TestOpsApplyAtOnce(t *testing.T) {
+	ctx := contexttest.Context(t)
+	_, set := newUndoTestSet(ctx, t, 2)
+	l := NewUndoList()
+	run := func(ops ...linux.Sembuf) error {
+		set.mu.Lock()
+		defer set.mu.Unlock()
+		ch, _, err := set.executeOps(ctx, ops, 7, l)
+		if ch != nil {
+			t.Fatalf("executeOps(%+v) blocked", ops)
+		}
+		return err
+	}
+	wantAdj := func(want ...int16) {
+		t.Helper()
+		set.mu.Lock()
+		defer set.mu.Unlock()
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if len(l.undos) != 1 || !slices.Equal(l.undos[0].adj, want) {
+			t.Errorf("adjustments: got %+v, want one undo of %v", l.undos, want)
+		}
+	}
+	undo := int16(linux.SEM_UNDO)
+	nowait := int16(linux.IPC_NOWAIT)
+
+	if err := run(linux.Sembuf{SemNum: 0, SemOp: 1, SemFlg: undo}, linux.Sembuf{SemNum: 1, SemOp: -1, SemFlg: nowait}); err != linuxerr.ErrWouldBlock {
+		t.Errorf("an operation that would block: got %v, want EAGAIN", err)
+	}
+	wantValues(t, set, 0, 0)
+	wantAdj(0, 0)
+
+	if err := run(linux.Sembuf{SemNum: 0, SemOp: 1, SemFlg: undo}, linux.Sembuf{SemNum: 1, SemOp: valueMax}, linux.Sembuf{SemNum: 1, SemOp: 1}); !linuxerr.Equals(linuxerr.ERANGE, err) {
+		t.Errorf("a value beyond SEMVMX: got %v, want ERANGE", err)
+	}
+	wantValues(t, set, 0, 0)
+	wantAdj(0, 0)
+
+	set.mu.Lock()
+	l.undos[0].adj[1] = -linux.SEMAEM - 1
+	set.mu.Unlock()
+	if err := run(linux.Sembuf{SemNum: 0, SemOp: 1, SemFlg: undo}, linux.Sembuf{SemNum: 1, SemOp: 1, SemFlg: undo}); !linuxerr.Equals(linuxerr.ERANGE, err) {
+		t.Errorf("an adjustment beyond -(SEMAEM+1): got %v, want ERANGE", err)
+	}
+	wantValues(t, set, 0, 0)
+	wantAdj(0, -linux.SEMAEM-1)
+
+	// Operations on one semaphore apply in turn.
+	if err := run(linux.Sembuf{SemNum: 0, SemOp: 2, SemFlg: undo}, linux.Sembuf{SemNum: 0, SemOp: -1, SemFlg: undo}); err != nil {
+		t.Errorf("operations on one semaphore: got %v", err)
+	}
+	wantValues(t, set, 1, 0)
+	wantAdj(-1, -linux.SEMAEM-1)
+	if err := run(linux.Sembuf{SemNum: 0, SemOp: 2, SemFlg: undo}, linux.Sembuf{SemNum: 0, SemOp: -4, SemFlg: undo | nowait}); err != linuxerr.ErrWouldBlock {
+		t.Errorf("operations on one semaphore that would block: got %v, want EAGAIN", err)
+	}
+	wantValues(t, set, 1, 0)
+	wantAdj(-1, -linux.SEMAEM-1)
+}
+
+// A semop(2) records its caller as the last process to operate on the
+// semaphores it names, and on no other, as Linux does.
+func TestPIDOfNamedSemaphores(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 3)}
+	run := func(pid int32, ops ...linux.Sembuf) {
+		t.Helper()
+		set.mu.Lock()
+		defer set.mu.Unlock()
+		if ch, _, err := set.executeOps(ctx, ops, pid, nil); ch != nil || err != nil {
+			t.Fatalf("executeOps(%+v): got channel %v, error %v; want neither", ops, ch, err)
+		}
+	}
+	wantPIDs := func(want ...int32) {
+		t.Helper()
+		set.mu.Lock()
+		defer set.mu.Unlock()
+		for i, pid := range want {
+			if got := set.sems[i].pid; got != pid {
+				t.Errorf("semaphore %d: got pid %d, want %d", i, got, pid)
+			}
+		}
+	}
+	run(7, linux.Sembuf{SemNum: 1, SemOp: 1})
+	wantPIDs(0, 7, 0)
+	// Waiting for zero counts as an operation.
+	run(8, linux.Sembuf{SemNum: 2, SemOp: 1}, linux.Sembuf{SemNum: 0, SemOp: 0})
+	wantPIDs(8, 7, 8)
+}
+
+// A waiter for zero wakes when its semaphore reaches 0, not as it goes down
+// or as other semaphores change.
+func TestWaitForZeroWakesAtZero(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 2)}
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: 2}}, false)
+	ch := executeOps(ctx, t, set, []linux.Sembuf{{SemOp: 0}}, true)
+	executeOps(ctx, t, set, []linux.Sembuf{{SemNum: 1, SemOp: 1}}, false)
+	if signalled(ch) {
+		t.Fatalf("waiter for zero woken by another semaphore")
+	}
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -1}}, false)
+	if signalled(ch) {
+		t.Fatalf("waiter for zero woken at 1")
+	}
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -1}}, false)
+	if !signalled(ch) {
+		t.Fatalf("waiter for zero not woken at 0")
 	}
 }
 

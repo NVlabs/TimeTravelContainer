@@ -44,10 +44,6 @@ const (
 
 	// Maximum number of semaphores in all semaphore sets.
 	semsTotalMax = linux.SEMMNS
-
-	// Number of semaphores in a set whose working copies a semop(2) keeps on
-	// the stack.
-	smallSet = 16
 )
 
 // Registry maintains a set of semaphores that can be found by key or ID.
@@ -670,82 +666,76 @@ func (s *Set) ExecuteOps(ctx context.Context, ops []linux.Sembuf, creds *auth.Cr
 
 // +checklocks:s.mu
 func (s *Set) executeOps(ctx context.Context, ops []linux.Sembuf, pid int32, undos *UndoList) (chan struct{}, int32, error) {
-	// Changes to semaphores go to this slice temporarily until they all succeed.
-	// A small set's stay on the stack.
-	var tmpBuf [smallSet]int16
-	tmpVals := tmpBuf[:0]
-	if len(s.sems) > smallSet {
-		tmpVals = make([]int16, 0, len(s.sems))
-	}
-	for i := range s.sems {
-		tmpVals = append(tmpVals, s.sems[i].value)
-	}
-	// So do changes to the caller's adjustments of the set.
+	// Apply the operations in order, each to the values that those before it
+	// left. If one cannot apply, revert those before it, so that they apply
+	// all at once or not at all, as Linux's perform_atomic_semop_slow() does.
 	var u *undo
-	var adjBuf [smallSet]int16
-	var adj []int16
-
-	for _, op := range ops {
+	for i, op := range ops {
 		sem := &s.sems[op.SemNum]
+		blocked := false
 		if op.SemOp == 0 {
 			// Handle 'wait for zero' operation.
-			if tmpVals[op.SemNum] != 0 {
-				// Semaphore isn't 0, must wait.
-				if op.SemFlg&linux.IPC_NOWAIT != 0 {
-					return nil, 0, linuxerr.ErrWouldBlock
-				}
-
-				w := newWaiter(op.SemOp)
-				sem.waiters.PushBack(w)
-				return w.ch, int32(op.SemNum), nil
+			blocked = sem.value != 0
+		} else if op.SemOp < 0 {
+			// Handle 'wait' operation.
+			if -op.SemOp > valueMax {
+				s.revertOpsLocked(ops[:i], u)
+				return nil, 0, linuxerr.ERANGE
 			}
-		} else {
-			if op.SemOp < 0 {
-				// Handle 'wait' operation.
-				if -op.SemOp > valueMax {
-					return nil, 0, linuxerr.ERANGE
-				}
-				if -op.SemOp > tmpVals[op.SemNum] {
-					// Not enough resources, must wait.
-					if op.SemFlg&linux.IPC_NOWAIT != 0 {
-						return nil, 0, linuxerr.ErrWouldBlock
-					}
-
-					w := newWaiter(op.SemOp)
-					sem.waiters.PushBack(w)
-					return w.ch, int32(op.SemNum), nil
-				}
-			} else {
-				// op.SemOp > 0: Handle 'signal' operation.
-				if tmpVals[op.SemNum] > valueMax-op.SemOp {
-					return nil, 0, linuxerr.ERANGE
-				}
-			}
-
-			if op.SemFlg&linux.SEM_UNDO != 0 && undos != nil {
-				if u == nil {
-					u = s.undoLocked(undos)
-					adj = append(adjBuf[:0], u.adj...)
-				}
-				if err := recordUndo(adj, op); err != nil {
-					return nil, 0, err
-				}
-			}
-			tmpVals[op.SemNum] += op.SemOp
+			blocked = -op.SemOp > sem.value
+		} else if sem.value > valueMax-op.SemOp {
+			// op.SemOp > 0: Handle 'signal' operation.
+			s.revertOpsLocked(ops[:i], u)
+			return nil, 0, linuxerr.ERANGE
 		}
+		if blocked {
+			s.revertOpsLocked(ops[:i], u)
+			if op.SemFlg&linux.IPC_NOWAIT != 0 {
+				return nil, 0, linuxerr.ErrWouldBlock
+			}
+			w := newWaiter(op.SemOp)
+			sem.waiters.PushBack(w)
+			return w.ch, int32(op.SemNum), nil
+		}
+		if op.SemOp != 0 && op.SemFlg&linux.SEM_UNDO != 0 && undos != nil {
+			if u == nil {
+				u = s.undoLocked(undos)
+			}
+			if err := recordUndo(u.adj, op); err != nil {
+				s.revertOpsLocked(ops[:i], u)
+				return nil, 0, err
+			}
+		}
+		sem.value += op.SemOp
 	}
 
-	// All operations succeeded, apply them.
-	for i, v := range tmpVals {
-		s.sems[i].value = v
-		s.sems[i].wakeWaiters()
-		s.sems[i].pid = pid
+	// All operations applied. As Linux does, record the caller as the last
+	// process to operate on the semaphores they name, and on no other, and
+	// wake the waiters of those that changed.
+	for _, op := range ops {
+		s.sems[op.SemNum].pid = pid
 	}
-	if u != nil {
-		copy(u.adj, adj)
+	for _, op := range ops {
+		if op.SemOp != 0 {
+			s.sems[op.SemNum].wakeWaiters()
+		}
 	}
 	s.opTime = ktime.NowFromContext(ctx)
 	return nil, 0, nil
+}
+
+// revertOpsLocked reverts ops, which executeOps applied, and the adjustments
+// that they recorded in u.
+//
+// +checklocks:s.mu
+func (s *Set) revertOpsLocked(ops []linux.Sembuf, u *undo) {
+	for i := len(ops) - 1; i >= 0; i-- {
+		op := ops[i]
+		s.sems[op.SemNum].value -= op.SemOp
+		if u != nil && op.SemOp != 0 && op.SemFlg&linux.SEM_UNDO != 0 {
+			u.adj[op.SemNum] += op.SemOp
+		}
+	}
 }
 
 // AbortWait notifies that a waiter is giving up and will not wait on the
@@ -794,9 +784,10 @@ func abs(val int16) int16 {
 //
 // Preconditions: The owning Set.mu must be held.
 func (s *sem) wakeWaiters() {
-	// Note that this will release all waiters waiting for 0 too.
 	for w := s.waiters.Front(); w != nil; {
-		if s.value < abs(w.value) {
+		// A waiter for zero waits for the value to be 0, as Linux's
+		// wake_const_ops() wakes one, and other waiters for it to be enough.
+		if (w.value == 0 && s.value != 0) || s.value < abs(w.value) {
 			// Still blocked, skip it.
 			w = w.Next()
 			continue
