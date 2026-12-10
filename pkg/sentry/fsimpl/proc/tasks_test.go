@@ -569,6 +569,49 @@ func TestProcSelf(t *testing.T) {
 	s.AssertAllDirentTypes(collector, taskStaticFiles)
 }
 
+// TestTaskLinks checks that a task's directory, which makes its entries as
+// they are looked up, counts its subdirectories before it has made them, and
+// lists every entry once after some were looked up.
+func TestTaskLinks(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	tc := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	if _, err := testutil.CreateTask(s.Ctx, "name", tc, s.MntNs, s.Root, s.Root); err != nil {
+		t.Fatalf("CreateTask(): %v", err)
+	}
+	for _, dir := range []string{"/proc/1", "/proc/1/task/1"} {
+		stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(dir), &vfs.StatOptions{Mask: linux.STATX_NLINK})
+		if err != nil {
+			t.Fatalf("StatAt(%q): %v", dir, err)
+		}
+		for _, name := range []string{"exe", "net", "stat"} {
+			if _, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(dir+"/"+name), &vfs.StatOptions{Mask: linux.STATX_MODE}); err != nil {
+				t.Fatalf("StatAt(%q): %v", dir+"/"+name, err)
+			}
+		}
+		dirents := s.ListDirents(s.PathOpAtRoot(dir)).OrderedDirents()
+		subdirs := uint32(0)
+		seen := make(map[string]bool)
+		for _, d := range dirents {
+			if seen[d.Name] {
+				t.Errorf("%s lists %q twice", dir, d.Name)
+			}
+			seen[d.Name] = true
+			if d.Type == linux.DT_DIR && d.Name != "." && d.Name != ".." {
+				subdirs++
+			}
+		}
+		if want := 2 + subdirs; stat.Nlink != want {
+			t.Errorf("%s: nlink %d, want %d for its %d subdirectories", dir, stat.Nlink, want, subdirs)
+		}
+		if want := len(taskEntryNames) + 3; len(dirents) != want {
+			t.Errorf("%s lists %d entries, want %d", dir, len(dirents), want)
+		}
+	}
+}
+
 func iterateDir(ctx context.Context, t *testing.T, s *testutil.System, fd *vfs.FileDescription) {
 	var collector testutil.DirentCollector
 	if err := fd.IterDirents(ctx, &collector); err != nil {

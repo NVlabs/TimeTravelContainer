@@ -12,6 +12,13 @@ import (
 // upstream gVisor through 2026-10-28 (TTC's dailies through 20261023) saved;
 // see pkg/state/migrate.go, and runsc/ttcd/schemas for their shapes.
 func init() {
+	// A task's directory that a build before made has all of its entries,
+	// as lazy nil says (see taskInode.lazy).
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/fsimpl/proc.taskInode",
+		Fields: []string{"implStatFS", "InodeAttrs", "InodeDirectoryNoNewChildren", "InodeNotAnonymous", "InodeNotSymlink", "InodeTemporary", "InodeWatches", "OrderedChildren", "taskInodeRefs", "locks", "task", "dentries"},
+		Zero:   []string{"lazy"},
+	})
 	// They serve only the creation of a procfs, which a loaded one does not
 	// repeat.
 	state.RegisterMigration(state.Migration{

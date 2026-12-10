@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernfs
 
 import (
@@ -567,6 +570,44 @@ func (o *OrderedChildren) Inserter(name string, makeChild func() Inode) (Inode, 
 	}
 	o.order.PushBack(s)
 	o.set[name] = s
+	return child, nil
+}
+
+// LookupOrPopulate returns the child named name, as Lookup does. If o has
+// none, it makes one with makeChild, holding none of o's locks, and inserts it
+// as Populate does; if another was inserted meanwhile, it releases the one it
+// made and returns that one. If makeChild returns nil, as for a name that
+// names no child, LookupOrPopulate returns ENOENT.
+//
+// Precondition: makeChild returns its inode with a reference, which o takes
+// over.
+//
+// Postcondition: the caller holds a reference on the returned inode, as from
+// Lookup.
+func (o *OrderedChildren) LookupOrPopulate(ctx context.Context, name string, makeChild func() Inode) (Inode, error) {
+	if inode, err := o.Lookup(ctx, name); err == nil {
+		return inode, nil
+	}
+	child := makeChild()
+	if child == nil {
+		return nil, linuxerr.ENOENT
+	}
+	o.mu.Lock()
+	if s, ok := o.set[name]; ok {
+		s.inode.IncRef()
+		o.mu.Unlock()
+		child.DecRef(ctx)
+		return s.inode, nil
+	}
+	s := &slot{
+		name:   name,
+		inode:  child,
+		static: true,
+	}
+	o.order.PushBack(s)
+	o.set[name] = s
+	child.IncRef() // The caller's, as Lookup's.
+	o.mu.Unlock()
 	return child, nil
 }
 

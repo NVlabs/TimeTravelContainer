@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package proc
 
 import (
@@ -19,6 +22,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
@@ -51,6 +55,143 @@ type taskInode struct {
 	//
 	// +checklocks:dentriesMu
 	dentries map[*kernfs.Dentry]struct{}
+
+	// lazy, if not nil, makes the directory's entries as they are looked up,
+	// and all of them when the directory is opened. It is nil in a directory
+	// that has all of its entries, as one that a build before made has.
+	// Immutable.
+	lazy *taskEntries
+}
+
+// taskEntries makes the entries of a task's directory (see taskInode.lazy).
+//
+// +stateify savable
+type taskEntries struct {
+	fs                    *filesystem
+	pidns                 *kernel.PIDNamespace
+	isThreadGroup         bool
+	fakeCgroupControllers map[string]string
+
+	// all is set once the directory has all of its entries.
+	all atomicbitops.Bool
+}
+
+// taskEntryNames are the entries of every task's directory; a thread group's
+// also has "task", and a thread's "children".
+var taskEntryNames = [...]string{
+	"auxv",
+	"cgroup",
+	"cmdline",
+	"comm",
+	"coredump_filter",
+	"cwd",
+	"environ",
+	"exe",
+	"fd",
+	"fdinfo",
+	"gid_map",
+	"io",
+	"limits",
+	"maps",
+	"mem",
+	"mountinfo",
+	"mounts",
+	"net",
+	"ns",
+	"oom_score",
+	"oom_score_adj",
+	"root",
+	"setgroups",
+	"smaps",
+	"stat",
+	"statm",
+	"status",
+	"uid_map",
+}
+
+// taskDirLinks returns the number of a task directory's entries that are
+// directories: fd, fdinfo, net and ns, and a thread group's task.
+func taskDirLinks(isThreadGroup bool) uint32 {
+	if isThreadGroup {
+		return 5
+	}
+	return 4
+}
+
+// make makes the entry name of task's directory, or returns nil if the
+// directory has none by that name.
+func (e *taskEntries) make(ctx context.Context, task *kernel.Task, name string) kernfs.Inode {
+	fs := e.fs
+	switch name {
+	case "auxv":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, &mmFile{task: task, ftype: auxvMMFile})
+	case "cgroup":
+		if len(e.fakeCgroupControllers) > 0 {
+			return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, newFakeCgroupData(e.fakeCgroupControllers))
+		}
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &taskCgroupData{task: task})
+	case "children":
+		if !e.isThreadGroup {
+			return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &childrenData{task: task, pidns: e.pidns})
+		}
+	case "cmdline":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &cmdlineData{task: task})
+	case "comm":
+		return fs.newComm(ctx, task, fs.NextIno(), 0644)
+	case "coredump_filter":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &coredumpFilterData{task: task})
+	case "cwd":
+		return fs.newCwdSymlink(ctx, task, fs.NextIno())
+	case "environ":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, &mmFile{task: task, ftype: environMMFile})
+	case "exe":
+		return fs.newExeSymlink(ctx, task, fs.NextIno())
+	case "fd":
+		return fs.newFDDirInode(ctx, task)
+	case "fdinfo":
+		return fs.newFDInfoDirInode(ctx, task)
+	case "gid_map":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &idMapData{task: task, gids: true})
+	case "io":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, newIO(task, e.isThreadGroup))
+	case "limits":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &limitsData{task: task})
+	case "maps":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mmFile{task: task, ftype: mapsMMFile})
+	case "mem":
+		return fs.newMemInode(ctx, task, fs.NextIno(), 0600)
+	case "mountinfo":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mountInfoData{fs: fs, task: task})
+	case "mounts":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mountsData{fs: fs, task: task})
+	case "net":
+		return fs.newTaskNetDir(ctx, task)
+	case "ns":
+		return fs.newTaskNSDir(ctx, task)
+	case "oom_score":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, newStaticFile("0\n"))
+	case "oom_score_adj":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &oomScoreAdj{task: task})
+	case "root":
+		return fs.newRootSymlink(ctx, task, fs.NextIno())
+	case "setgroups":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &setgroupsData{task: task})
+	case "smaps":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mmFile{task: task, ftype: smapsMMFile})
+	case "stat":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &taskStatData{task: task, pidns: e.pidns, tgstats: e.isThreadGroup})
+	case "statm":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &statmData{task: task})
+	case "status":
+		return fs.newStatusInode(ctx, task, e.pidns, fs.NextIno(), 0444)
+	case "task":
+		if e.isThreadGroup {
+			return fs.newSubtasks(ctx, task, e.pidns, e.fakeCgroupControllers)
+		}
+	case "uid_map":
+		return fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &idMapData{task: task, gids: false})
+	}
+	return nil
 }
 
 var _ kernfs.Inode = (*taskInode)(nil)
@@ -60,6 +201,34 @@ func (fs *filesystem) newTaskInode(ctx context.Context, task *kernel.Task, pidns
 		return nil, linuxerr.ESRCH
 	}
 
+	// The directory's entries are made as they are looked up: most lookups
+	// in a task's directory, such as the readlink of /proc/self/exe in the
+	// start-up of every static glibc binary, need one or two of its 29
+	// entries, and none of the 20 in its net and ns directories.
+	taskInode := &taskInode{
+		task:     task,
+		dentries: make(map[*kernfs.Dentry]struct{}),
+		lazy: &taskEntries{
+			fs:                    fs,
+			pidns:                 pidns,
+			isThreadGroup:         isThreadGroup,
+			fakeCgroupControllers: fakeCgroupControllers,
+		},
+	}
+	// Note: credentials are overridden by taskOwnedInode.
+	taskInode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
+	taskInode.InitRefs()
+
+	inode := &taskOwnedInode{Inode: taskInode, owner: task}
+
+	taskInode.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
+	taskInode.IncLinks(taskDirLinks(isThreadGroup))
+
+	return inode, nil
+}
+
+// newTaskNSDir makes the ns directory of task's directory.
+func (fs *filesystem) newTaskNSDir(ctx context.Context, task *kernel.Task) kernfs.Inode {
 	nsEntries := map[string]kernfs.Inode{
 		"net":  fs.newNamespaceSymlink(ctx, task, fs.NextIno(), linux.CLONE_NEWNET),
 		"mnt":  fs.newNamespaceSymlink(ctx, task, fs.NextIno(), linux.CLONE_NEWNS),
@@ -71,62 +240,33 @@ func (fs *filesystem) newTaskInode(ctx context.Context, task *kernel.Task, pidns
 	if task.Kernel().Cgroup2FS().EverMounted() {
 		nsEntries["cgroup"] = fs.newNamespaceSymlink(ctx, task, fs.NextIno(), linux.CLONE_NEWCGROUP)
 	}
+	return fs.newTaskOwnedDir(ctx, task, fs.NextIno(), 0511, nsEntries)
+}
 
-	contents := map[string]kernfs.Inode{
-		"auxv":            fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, &mmFile{task: task, ftype: auxvMMFile}),
-		"cmdline":         fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &cmdlineData{task: task}),
-		"coredump_filter": fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &coredumpFilterData{task: task}),
-		"comm":            fs.newComm(ctx, task, fs.NextIno(), 0644),
-		"cwd":             fs.newCwdSymlink(ctx, task, fs.NextIno()),
-		"environ":         fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, &mmFile{task: task, ftype: environMMFile}),
-		"exe":             fs.newExeSymlink(ctx, task, fs.NextIno()),
-		"fd":              fs.newFDDirInode(ctx, task),
-		"fdinfo":          fs.newFDInfoDirInode(ctx, task),
-		"gid_map":         fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &idMapData{task: task, gids: true}),
-		"io":              fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, newIO(task, isThreadGroup)),
-		"limits":          fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &limitsData{task: task}),
-		"maps":            fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mmFile{task: task, ftype: mapsMMFile}),
-		"mem":             fs.newMemInode(ctx, task, fs.NextIno(), 0600),
-		"mountinfo":       fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mountInfoData{fs: fs, task: task}),
-		"mounts":          fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mountsData{fs: fs, task: task}),
-		"net":             fs.newTaskNetDir(ctx, task),
-		"ns":              fs.newTaskOwnedDir(ctx, task, fs.NextIno(), 0511, nsEntries),
-		"oom_score":       fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, newStaticFile("0\n")),
-		"oom_score_adj":   fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &oomScoreAdj{task: task}),
-		"root":            fs.newRootSymlink(ctx, task, fs.NextIno()),
-		"setgroups":       fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &setgroupsData{task: task}),
-		"smaps":           fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &mmFile{task: task, ftype: smapsMMFile}),
-		"stat":            fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &taskStatData{task: task, pidns: pidns, tgstats: isThreadGroup}),
-		"statm":           fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &statmData{task: task}),
-		"status":          fs.newStatusInode(ctx, task, pidns, fs.NextIno(), 0444),
-		"uid_map":         fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &idMapData{task: task, gids: false}),
+// makeAllEntries makes each entry of the directory that it has not made yet,
+// for a listing.
+func (i *taskInode) makeAllEntries(ctx context.Context) {
+	e := i.lazy
+	if e == nil || e.all.Load() {
+		return
 	}
-	if isThreadGroup {
-		contents["task"] = fs.newSubtasks(ctx, task, pidns, fakeCgroupControllers)
+	makeEntry := func(name string) {
+		child, err := i.OrderedChildren.LookupOrPopulate(ctx, name, func() kernfs.Inode {
+			return e.make(ctx, i.task, name)
+		})
+		if err == nil {
+			child.DecRef(ctx)
+		}
+	}
+	for _, name := range taskEntryNames {
+		makeEntry(name)
+	}
+	if e.isThreadGroup {
+		makeEntry("task")
 	} else {
-		contents["children"] = fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &childrenData{task: task, pidns: pidns})
+		makeEntry("children")
 	}
-	if len(fakeCgroupControllers) > 0 {
-		contents["cgroup"] = fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, newFakeCgroupData(fakeCgroupControllers))
-	} else {
-		contents["cgroup"] = fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &taskCgroupData{task: task})
-	}
-
-	taskInode := &taskInode{
-		task:     task,
-		dentries: make(map[*kernfs.Dentry]struct{}),
-	}
-	// Note: credentials are overridden by taskOwnedInode.
-	taskInode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0555)
-	taskInode.InitRefs()
-
-	inode := &taskOwnedInode{Inode: taskInode, owner: task}
-
-	taskInode.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
-	links := taskInode.OrderedChildren.Populate(contents)
-	taskInode.IncLinks(links)
-
-	return inode, nil
+	e.all.Store(true)
 }
 
 // +checklocksexclude:i.dentriesMu
@@ -183,6 +323,7 @@ func (i *taskInode) Valid(ctx context.Context, parent *kernfs.Dentry, name strin
 
 // Open implements kernfs.Inode.Open.
 func (i *taskInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	i.makeAllEntries(ctx)
 	fd, err := kernfs.NewGenericDirectoryFD(rp.Mount(), d, rp.Credentials(), &i.OrderedChildren, &i.locks, &opts, kernfs.GenericDirectoryFDOptions{
 		SeekEnd: kernfs.SeekEndZero,
 	})
@@ -211,6 +352,11 @@ func (i *taskInode) Lookup(ctx context.Context, name string) (kernfs.Inode, erro
 		return nil, linuxerr.ESRCH
 	}
 	i.dentriesMu.RUnlock()
+	if e := i.lazy; e != nil && !e.all.Load() {
+		return i.OrderedChildren.LookupOrPopulate(ctx, name, func() kernfs.Inode {
+			return e.make(ctx, i.task, name)
+		})
+	}
 	return i.OrderedChildren.Lookup(ctx, name)
 }
 

@@ -643,3 +643,78 @@ func TestRenameOntoDotInReadOnlyMount(t *testing.T) {
 		}
 	}
 }
+
+// TestLookupOrPopulate checks that LookupOrPopulate makes a child once and
+// keeps it, and that when another child of the name is inserted while it
+// makes one, it releases the one it made and returns the other.
+func TestLookupOrPopulate(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	fs := &filesystem{}
+	newChild := func() *readonlyDir {
+		return fs.newReadonlyDir(ctx, creds, 0755, nil).(*readonlyDir)
+	}
+	var o kernfs.OrderedChildren
+	o.Init(kernfs.OrderedChildrenOptions{})
+
+	if _, err := o.LookupOrPopulate(ctx, "none", func() kernfs.Inode { return nil }); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("LookupOrPopulate of a name with no child = %v, want ENOENT", err)
+	}
+	if o.HasChildren() {
+		t.Errorf("LookupOrPopulate of a name with no child inserted one")
+	}
+
+	a := newChild()
+	if got, err := o.LookupOrPopulate(ctx, "a", func() kernfs.Inode { return a }); err != nil || got != a {
+		t.Fatalf("first LookupOrPopulate(a) = %v, %v, want the child made", got, err)
+	}
+	if got, err := o.LookupOrPopulate(ctx, "a", func() kernfs.Inode {
+		t.Errorf("second LookupOrPopulate(a) made a child")
+		return nil
+	}); err != nil || got != a {
+		t.Fatalf("second LookupOrPopulate(a) = %v, %v, want the first child", got, err)
+	}
+	// o's reference and each caller's.
+	if refs := a.ReadRefs(); refs != 3 {
+		t.Errorf("a has %d references, want 3", refs)
+	}
+
+	b, lost := newChild(), newChild()
+	got, err := o.LookupOrPopulate(ctx, "b", func() kernfs.Inode {
+		// Another caller inserts b while this one makes its child.
+		inner, err := o.LookupOrPopulate(ctx, "b", func() kernfs.Inode { return b })
+		if err != nil || inner != b {
+			t.Fatalf("inner LookupOrPopulate(b) = %v, %v, want b", inner, err)
+		}
+		inner.DecRef(ctx)
+		return lost
+	})
+	if err != nil || got != b {
+		t.Fatalf("LookupOrPopulate(b) racing an insert = %v, %v, want the inserted child", got, err)
+	}
+	if refs := lost.ReadRefs(); refs != 0 {
+		t.Errorf("the child made in the race has %d references, want 0 (released)", refs)
+	}
+	// o's reference and the outer caller's.
+	if refs := b.ReadRefs(); refs != 2 {
+		t.Errorf("b has %d references, want 2", refs)
+	}
+
+	n := 0
+	o.ForEachChild(func(string, kernfs.Inode) { n++ })
+	if n != 2 {
+		t.Errorf("o has %d children, want 2", n)
+	}
+
+	// The children are static: o releases its references when destroyed.
+	a.DecRef(ctx)
+	a.DecRef(ctx)
+	b.DecRef(ctx)
+	o.Destroy(ctx)
+	if refs := a.ReadRefs(); refs != 0 {
+		t.Errorf("a has %d references after Destroy, want 0", refs)
+	}
+	if refs := b.ReadRefs(); refs != 0 {
+		t.Errorf("b has %d references after Destroy, want 0", refs)
+	}
+}
