@@ -77,9 +77,9 @@ func NewProxy(pair ProxyPair, cid string) *Proxy {
 
 // readFrom reads from the application's vfs.FileDescription and writes to the shim.
 func (pf *Proxy) readFrom(ctx context.Context) error {
-	buf := make([]byte, 16384 /* 16kb buffer size */)
+	buf := make([]byte, minCopyBuffer)
 	for ctx.Err() == nil {
-		if err := doCopy(ctx, pf.to, pf.from, buf, pf.cancelFrom); err != nil {
+		if err := doCopy(ctx, pf.to, pf.from, &buf, pf.cancelFrom); err != nil {
 			return fmt.Errorf("readFrom failed on container %q: %v", pf.cid, err)
 		}
 	}
@@ -88,17 +88,29 @@ func (pf *Proxy) readFrom(ctx context.Context) error {
 
 // readTo writes to the application's vfs.FileDescription and reads from the shim.
 func (pf *Proxy) readTo(ctx context.Context) error {
-	buf := make([]byte, 16384 /* 16kb buffer size */)
+	buf := make([]byte, minCopyBuffer)
 	for ctx.Err() == nil {
-		if err := doCopy(ctx, pf.from, pf.to, buf, pf.cancelTo); err != nil {
+		if err := doCopy(ctx, pf.from, pf.to, &buf, pf.cancelTo); err != nil {
 			return fmt.Errorf("readTo failed on container %q: %v", pf.cid, err)
 		}
 	}
 	return ctx.Err()
 }
 
+// A proxy copies through a buffer of minCopyBuffer bytes, which doubles, up
+// to maxCopyBuffer, after each read that fills it, and returns to
+// minCopyBuffer after a read of a small message: a stream crosses in fewer,
+// larger writes, each of which costs a host socket its protocol's work, and
+// a connection that exchanges small messages, or has stopped streaming,
+// keeps a small buffer.
+const (
+	minCopyBuffer = 16 << 10
+	maxCopyBuffer = 256 << 10
+)
+
 // doCopy is the shared copy code for each of 'readFrom' and 'readTo'.
-func doCopy(ctx context.Context, dst, src proxyConn, buf []byte, cancel chan struct{}) error {
+func doCopy(ctx context.Context, dst, src proxyConn, bufp *[]byte, cancel chan struct{}) error {
+	buf := *bufp
 	n, err := src.Read(ctx, buf, cancel)
 	if err != nil {
 		return fmt.Errorf("failed to read from %q: err %v", src.Name(), err)
@@ -113,6 +125,14 @@ func doCopy(ctx context.Context, dst, src proxyConn, buf []byte, cancel chan str
 		if nw == 0 {
 			return fmt.Errorf("failed to write to %q after %d of %d bytes: err %v", dst.Name(), written, n, io.ErrShortWrite)
 		}
+	}
+	switch {
+	case n == len(buf) && len(buf) < maxCopyBuffer:
+		// The read left more behind.
+		*bufp = make([]byte, 2*len(buf))
+	case n <= minCopyBuffer/4 && len(buf) > minCopyBuffer:
+		// A small message: whatever streamed has drained.
+		*bufp = make([]byte, minCopyBuffer)
 	}
 	return nil
 }

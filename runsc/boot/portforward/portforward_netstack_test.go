@@ -412,7 +412,7 @@ func TestDoCopyDrainsLargeRead(t *testing.T) {
 
 	buf := make([]byte, bufLen)
 	for {
-		if err := doCopy(ctx, dst, src, buf, cancel); err != nil {
+		if err := doCopy(ctx, dst, src, &buf, cancel); err != nil {
 			break
 		}
 	}
@@ -442,7 +442,7 @@ func TestDoCopyRetriesShortWrite(t *testing.T) {
 	defer src.Close(ctx)
 
 	buf := make([]byte, len(payload))
-	if err := doCopy(ctx, dst, src, buf, cancel); err != nil {
+	if err := doCopy(ctx, dst, src, &buf, cancel); err != nil {
 		t.Fatalf("doCopy failed: %v", err)
 	}
 
@@ -451,6 +451,55 @@ func TestDoCopyRetriesShortWrite(t *testing.T) {
 	dst.mu.Unlock()
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("copied %d bytes, want intact %d-byte payload", len(got), len(payload))
+	}
+}
+
+// scriptedConn is a proxyConn whose reads return the next of its sizes, or
+// the buffer's whole length if that is less, and whose writes discard.
+type scriptedConn struct {
+	sizes []int
+}
+
+func (s *scriptedConn) Name() string {
+	return "scripted"
+}
+
+func (s *scriptedConn) Read(_ context.Context, buf []byte, _ <-chan struct{}) (int, error) {
+	if len(s.sizes) == 0 {
+		return 0, io.EOF
+	}
+	n := min(s.sizes[0], len(buf))
+	s.sizes = s.sizes[1:]
+	return n, nil
+}
+
+func (s *scriptedConn) Write(_ context.Context, p []byte, _ <-chan struct{}) (int, error) {
+	return len(p), nil
+}
+
+func (s *scriptedConn) Close(context.Context) {}
+
+// TestDoCopyBufferFollowsTheStream checks that the copy buffer doubles after
+// each read that fills it, up to maxCopyBuffer, and returns to minCopyBuffer
+// after a small read.
+func TestDoCopyBufferFollowsTheStream(t *testing.T) {
+	const full = 1 << 30
+	ctx := context.Background()
+	src := &scriptedConn{sizes: []int{full, full, full, full, full, 100, full}}
+	dst := &scriptedConn{}
+	cancel := make(chan struct{})
+	defer close(cancel)
+	buf := make([]byte, minCopyBuffer)
+	for i, want := range []int{
+		2 * minCopyBuffer, 4 * minCopyBuffer, 8 * minCopyBuffer, maxCopyBuffer,
+		maxCopyBuffer, minCopyBuffer, 2 * minCopyBuffer,
+	} {
+		if err := doCopy(ctx, dst, src, &buf, cancel); err != nil {
+			t.Fatalf("doCopy %d: %v", i, err)
+		}
+		if len(buf) != want {
+			t.Errorf("after read %d, the buffer holds %d bytes, want %d", i, len(buf), want)
+		}
 	}
 }
 
