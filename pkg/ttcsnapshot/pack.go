@@ -164,17 +164,67 @@ func validatePackHeader(file *os.File, snapshot SnapshotID, number uint32, expec
 	return nil
 }
 
-func writePadding(file *os.File) error {
-	offset, err := file.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return err
+// packAppender appends extents to a new pack after its header. It leaves
+// each page of zeros a hole, as it does the padding between extents: a
+// pack of sparse files takes no more than their data on disk, and over
+// NFS. A reader reads a hole as the zeros it stands for.
+type packAppender struct {
+	file *os.File
+	// offset is where the next byte goes: the pack's size, once finished.
+	offset int64
+}
+
+func newPackAppender(file *os.File) packAppender {
+	return packAppender{file: file, offset: sharedPackAlignment}
+}
+
+// write appends data, at an offset that pad aligned to a page.
+func (a *packAppender) write(data []byte) error {
+	for start := 0; start < len(data); {
+		end := min(start+sparsePageSize, len(data))
+		if bytes.Equal(data[start:end], zeroSparsePage[:end-start]) {
+			start = end
+			continue
+		}
+		for end < len(data) {
+			next := min(end+sparsePageSize, len(data))
+			if bytes.Equal(data[end:next], zeroSparsePage[:next-end]) {
+				break
+			}
+			end = next
+		}
+		if _, err := a.file.WriteAt(data[start:end], a.offset+int64(start)); err != nil {
+			return err
+		}
+		start = end
 	}
-	padding := alignPack(offset) - offset
-	if padding == 0 {
-		return nil
+	a.offset += int64(len(data))
+	return nil
+}
+
+// copy appends length bytes of source, read through buffer.
+func (a *packAppender) copy(source io.Reader, length int64, buffer []byte) error {
+	for length != 0 {
+		n, err := io.ReadFull(source, buffer[:min(length, int64(len(buffer)))])
+		if err != nil {
+			return err
+		}
+		if err := a.write(buffer[:n]); err != nil {
+			return err
+		}
+		length -= int64(n)
 	}
-	_, err = file.Write(make([]byte, padding))
-	return err
+	return nil
+}
+
+// pad aligns the next extent.
+func (a *packAppender) pad() {
+	a.offset = alignPack(a.offset)
+}
+
+// finish sets the pack's size, which a hole may end.
+func (a *packAppender) finish() error {
+	return a.file.Truncate(a.offset)
 }
 
 // Publish writes every object allocated by snapshot into a range-readable
@@ -284,6 +334,7 @@ func (store *SharedPackStore) publish(ctx context.Context, graph *Store, snapsho
 		return err
 	}
 	manifest := SnapshotManifest{Version: sharedPackVersion, Snapshot: snapshot, References: references}
+	appender := newPackAppender(temporary)
 	buffer := make([]byte, sharedPackExtent)
 	for _, object := range objects {
 		if err := ctx.Err(); err != nil {
@@ -310,25 +361,21 @@ func (store *SharedPackStore) publish(ctx context.Context, graph *Store, snapsho
 			remaining := int64(length)
 			for remaining != 0 {
 				amount := min(remaining, sharedPackExtent)
-				offset, _ := temporary.Seek(0, io.SeekCurrent)
+				offset := appender.offset
 				n, copyErr := io.ReadFull(reader, buffer[:amount])
 				if copyErr != nil {
 					reader.Close()
 					temporary.Close()
 					return fmt.Errorf("reading object %s: %w", object.ID.key(), copyErr)
 				}
-				if _, err := temporary.Write(buffer[:n]); err != nil {
+				if err := appender.write(buffer[:n]); err != nil {
 					reader.Close()
 					temporary.Close()
 					return err
 				}
 				packed.Extents = append(packed.Extents, PackExtent{Pack: packNumber, Offset: offset, Length: int64(n)})
 				remaining -= int64(n)
-				if err := writePadding(temporary); err != nil {
-					reader.Close()
-					temporary.Close()
-					return err
-				}
+				appender.pad()
 			}
 			if extra := make([]byte, 1); true {
 				n, readErr := reader.Read(extra)
@@ -344,6 +391,10 @@ func (store *SharedPackStore) publish(ctx context.Context, graph *Store, snapsho
 			}
 		}
 		manifest.Objects = append(manifest.Objects, packed)
+	}
+	if err := appender.finish(); err != nil {
+		temporary.Close()
+		return err
 	}
 	if err := temporary.Sync(); err != nil {
 		temporary.Close()
@@ -1185,6 +1236,8 @@ func (store *SharedPackStore) Compact(snapshot SnapshotID, objects []Object, ref
 	if err := writePackHeader(temporary, snapshot, packNumber); err != nil {
 		return fail(err)
 	}
+	appender := newPackAppender(temporary)
+	var buffer []byte
 	replacement := SnapshotManifest{Version: sharedPackVersion, Snapshot: snapshot, References: make(map[string]ObjectID, len(references))}
 	for name, object := range references {
 		replacement.References[name] = object
@@ -1201,20 +1254,22 @@ func (store *SharedPackStore) Compact(snapshot SnapshotID, objects []Object, ref
 			if err != nil {
 				return fail(err)
 			}
-			offset, err := temporary.Seek(0, io.SeekCurrent)
-			if err == nil {
-				_, err = io.CopyN(temporary, io.NewSectionReader(source, extent.Offset, extent.Length), extent.Length)
+			if buffer == nil {
+				buffer = make([]byte, sharedPackExtent)
 			}
+			offset := appender.offset
+			err = appender.copy(io.NewSectionReader(source, extent.Offset, extent.Length), extent.Length, buffer)
 			closeErr := source.Close()
 			if err != nil || closeErr != nil {
 				return fail(errors.Join(err, closeErr))
 			}
 			packed.Extents = append(packed.Extents, PackExtent{Pack: packNumber, Offset: offset, Length: extent.Length})
-			if err := writePadding(temporary); err != nil {
-				return fail(err)
-			}
+			appender.pad()
 		}
 		replacement.Objects = append(replacement.Objects, packed)
+	}
+	if err := appender.finish(); err != nil {
+		return fail(err)
 	}
 	if err := temporary.Sync(); err != nil {
 		return fail(err)

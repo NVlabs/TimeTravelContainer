@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -142,6 +143,101 @@ func TestSharedPackPublicationAndRandomAccess(t *testing.T) {
 	if err != nil || length != 0 || len(got) != 0 {
 		t.Fatalf("metadata fetch length=%d bytes=%d err=%v", length, len(got), err)
 	}
+}
+
+// A pack, published or compacted, leaves an object's pages of zeros holes:
+// a sparse file takes its data on the shared root, not its size.
+func TestSharedPackLeavesZeroPagesAsHoles(t *testing.T) {
+	directory := t.TempDir()
+	graph, err := Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	local, err := OpenLocalDataStore(filepath.Join(directory, "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := OpenSharedPackStore(filepath.Join(directory, "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Four pages of data: the first, two that one string crosses, and the
+	// last, partial.
+	data := make([]byte, 8<<20+100)
+	copy(data, "the first page")
+	copy(data[3<<20+4090:], "across two pages")
+	copy(data[len(data)-100:], bytes.Repeat([]byte{0xee}, 100))
+	id, err := graph.ReserveObject(origin, ObjectKindFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Install(id, bytes.NewReader(data), int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.CommitReservedObject(id, "sparse", uint64(len(data)), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Seal(origin, SnapshotSealedLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.Publish(context.Background(), graph, origin, local); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		manifest, err := shared.Manifest(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stat syscall.Stat_t
+		if err := syscall.Stat(filepath.Join(shared.snapshotDirectory(origin), packName(manifest.Packs[0].Number)), &stat); err != nil {
+			t.Fatal(err)
+		}
+		if stat.Size != manifest.Packs[0].Size || stat.Size < int64(len(data)) {
+			t.Fatalf("%s: the pack has %d bytes, its manifest says %d", when, stat.Size, manifest.Packs[0].Size)
+		}
+		// Its header and four pages of data, and a block of the file
+		// system's own at most.
+		if allocated := stat.Blocks * 512; allocated > 16*sparsePageSize {
+			t.Errorf("%s: the pack of %d bytes takes %d bytes", when, stat.Size, allocated)
+		}
+		reader, length, err := shared.Fetch(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(reader)
+		reader.Close()
+		if err != nil || length != uint64(len(data)) || !bytes.Equal(got, data) {
+			t.Fatalf("%s: fetched %d bytes of %d (%v), the same: %t", when, len(got), length, err, bytes.Equal(got, data))
+		}
+	}
+	check("published")
+
+	manifest, err := shared.Manifest(origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects := make([]Object, len(manifest.Objects))
+	for i := range manifest.Objects {
+		objects[i] = manifest.Objects[i].Object
+	}
+	ledger := NewReferenceLedger()
+	if err := ledger.ImportOrigin(origin, objects, manifest.References); err != nil {
+		t.Fatal(err)
+	}
+	liveObjects, liveReferences, ok := ledger.OriginManifest(origin)
+	if !ok {
+		t.Fatal("the ledger has no view of the origin")
+	}
+	if stats, busy, err := shared.Compact(origin, liveObjects, liveReferences); err != nil || busy {
+		t.Fatalf("Compact=(%+v,busy=%t,err=%v)", stats, busy, err)
+	}
+	check("compacted")
 }
 
 func TestSharedPackHandoffUsesDurableBaseline(t *testing.T) {
