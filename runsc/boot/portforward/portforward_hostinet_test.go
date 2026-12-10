@@ -303,3 +303,56 @@ func TestHostInetConnKeepsPartialWrites(t *testing.T) {
 		t.Errorf("payload went in %d write, want it split by the full queue", writes)
 	}
 }
+
+// TestHostStreamConnEndsWithItsLifeline ends a donated connection when the
+// donor's end of its lifeline closes, as the donor's exit closes it: a read
+// waiting on the connection returns, as does the first read of one whose
+// lifeline closed before the connection was made.
+func TestHostStreamConnEndsWithItsLifeline(t *testing.T) {
+	ctx := context.Background()
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed-before=%t", early), func(t *testing.T) {
+			conn, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("unix.Socketpair: %v", err)
+			}
+			defer unix.Close(conn[1])
+			lifeline, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("unix.Socketpair: %v", err)
+			}
+			if early {
+				unix.Close(lifeline[1])
+			}
+			c, err := NewHostStreamConn(conn[0], lifeline[0])
+			if err != nil {
+				t.Fatalf("NewHostStreamConn: %v", err)
+			}
+			defer c.Close(ctx)
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.Read(ctx, make([]byte, 16), make(chan struct{}))
+				done <- err
+			}()
+			if !early {
+				select {
+				case err := <-done:
+					t.Fatalf("Read returned %v while the lifeline held", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				unix.Close(lifeline[1])
+			}
+			select {
+			case err := <-done:
+				if err != io.EOF {
+					t.Errorf("Read after the lifeline closed: %v, want io.EOF", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Read still waiting 5 s after the lifeline closed")
+			}
+			if _, err := c.Write(ctx, []byte("late"), make(chan struct{})); err != io.EOF {
+				t.Errorf("Write after the lifeline closed: %v, want io.EOF", err)
+			}
+		})
+	}
+}

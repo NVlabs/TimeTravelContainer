@@ -3369,13 +3369,16 @@ func createFDTable(ctx context.Context, console bool, stdioFDs []*fd.FD, passFDs
 // portForward implements initiating a portForward connection in the sandbox. portForwardProxies
 // represent a two connections each copying to each other (read ends to write ends) in goroutines.
 // The proxies are stored and can be cleaned up, or clean up after themselves if the connection
-// is broken.
+// is broken. With connection, opts.Files[0] is a connected host stream
+// socket of any family, which the proxy reads and writes itself, rather
+// than a Unix socket imported as a file.
 //
 // +checklocksexclude:l.mu
-func (l *Loader) portForward(opts *sentryapi.PortForwardOpts) error {
+func (l *Loader) portForward(opts *sentryapi.PortForwardOpts, connection bool) error {
 	// Validate that we have a stream FD to write to. If this happens then
 	// it means there is a misbehaved urpc client or a bug has occurred.
-	if len(opts.Files) != 1 {
+	// A connection may come with its lifeline.
+	if len(opts.Files) != 1 && !(connection && len(opts.Files) == 2) {
 		return fmt.Errorf("stream FD is required for port forward")
 	}
 
@@ -3402,19 +3405,41 @@ func (l *Loader) portForward(opts *sentryapi.PortForwardOpts) error {
 		return fmt.Errorf("container %q is not started in branch %q", cid, branchID)
 	}
 
-	// Import the fd for the UDS.
 	ctx := branch.k.SupervisorContext()
-	fd, err := importFD(ctx, branch.k, opts.Files[0])
-	if err != nil {
-		return fmt.Errorf("importing stream fd: %w", err)
-	}
-	cu := cleanup.Make(func() { fd.DecRef(ctx) })
+	var pair pf.ProxyPair
+	var cu cleanup.Cleanup
 	defer cu.Clean()
+	if connection {
+		hostFD, err := fd.NewFromFile(opts.Files[0])
+		if err != nil {
+			return fmt.Errorf("importing connection fd: %w", err)
+		}
+		lifeline := -1
+		if len(opts.Files) == 2 {
+			lifelineFD, err := fd.NewFromFile(opts.Files[1])
+			if err != nil {
+				hostFD.Close()
+				return fmt.Errorf("importing connection lifeline fd: %w", err)
+			}
+			lifeline = lifelineFD.Release()
+		}
+		conn, err := pf.NewHostStreamConn(hostFD.Release(), lifeline)
+		if err != nil {
+			return fmt.Errorf("importing connection fd: %w", err)
+		}
+		cu.Add(func() { conn.Close(ctx) })
+		pair.To = conn
+	} else {
+		// Import the fd for the UDS.
+		fd, err := importFD(ctx, branch.k, opts.Files[0])
+		if err != nil {
+			return fmt.Errorf("importing stream fd: %w", err)
+		}
+		cu.Add(func() { fd.DecRef(ctx) })
 
-	fdConn := pf.NewFileDescriptionConn(fd)
-
-	// Create a proxy to forward data between the fdConn and the sandboxed application.
-	pair := pf.ProxyPair{To: fdConn}
+		// Create a proxy to forward data between the fdConn and the sandboxed application.
+		pair.To = pf.NewFileDescriptionConn(fd)
+	}
 
 	switch l.root.conf.Network {
 	case config.NetworkSandbox, config.NetworkTimeTravel:

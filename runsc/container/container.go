@@ -819,6 +819,17 @@ func (c *Container) PortForward(opts *sentryapi.PortForwardOpts) error {
 	return c.Sandbox.PortForward(opts)
 }
 
+// PortForwardConnection is Sandbox.PortForwardConnection for the container.
+func (c *Container) PortForwardConnection(opts *sentryapi.PortForwardOpts) (bool, error) {
+	if !opts.AllowStoppedContainer {
+		if err := c.requireStatus("port forward", Running); err != nil {
+			return false, err
+		}
+	}
+	opts.ContainerID = c.ID
+	return c.Sandbox.PortForwardConnection(opts)
+}
+
 // SandboxPid returns the Getpid of the sandbox the container is running in, or -1 if the
 // container is not running.
 func (c *Container) SandboxPid() int {

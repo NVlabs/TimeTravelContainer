@@ -1011,6 +1011,28 @@ func (s *Sandbox) PortForward(opts *sentryapi.PortForwardOpts) error {
 	return nil
 }
 
+// PortForwardConnection is PortForward of opts.Files[0], a connected host
+// stream socket of any family, which the Sentry reads and writes itself. It
+// returns false, and does nothing, if the Sentry is of a build without the
+// call, which a newer runtime may run beside.
+func (s *Sandbox) PortForwardConnection(opts *sentryapi.PortForwardOpts) (bool, error) {
+	log.Debugf("Requesting port forward of a connection for container %q in sandbox %q: %+v", opts.ContainerID, s.ID, opts)
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+
+	err = conn.Call(sentryapi.ContMgrPortForwardConnection, opts, nil)
+	if remote := (urpc.RemoteError{}); errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error() {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("port forwarding a connection to sandbox: %v", err)
+	}
+	return true, nil
+}
+
 // SetRootDir sets the root directory from the current runsc invocation.
 func (s *Sandbox) SetRootDir(rootDir string) {
 	s.rootDir = rootDir

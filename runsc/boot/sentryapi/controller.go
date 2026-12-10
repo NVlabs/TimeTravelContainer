@@ -97,6 +97,12 @@ const ContMgrCheckpoint = "containerManager.Checkpoint"
 // ContMgrPortForward starts port forwarding with the sandbox.
 const ContMgrPortForward = "containerManager.PortForward"
 
+// ContMgrPortForwardConnection is ContMgrPortForward of a connection itself,
+// any connected host stream socket, not only a Unix one: the Sentry reads
+// and writes it, where the caller would otherwise relay its bytes to a Unix
+// socket for the Sentry. A Sentry of an earlier build has no such method.
+const ContMgrPortForwardConnection = "containerManager.PortForwardConnection"
+
 // PortForwardOpts contains options for port forwarding to a port in a
 // container.
 type PortForwardOpts struct {

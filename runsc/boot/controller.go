@@ -622,8 +622,19 @@ func (cm *containerManager) CheckpointBranch(o *BranchCheckpointArgs, _ *struct{
 // PortForward initiates a port forward to the container.
 func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *struct{}) error {
 	log.Debugf("containerManager.PortForward, cid: %s, branch: %s, port: %d", opts.ContainerID, opts.BranchID, opts.Port)
-	if err := cm.l.portForward(opts); err != nil {
+	if err := cm.l.portForward(opts, false); err != nil {
 		log.Debugf("containerManager.PortForward failed, opts: %+v, err: %v", opts, err)
+		return err
+	}
+	return nil
+}
+
+// PortForwardConnection is PortForward of a connected host stream socket,
+// which the Sentry reads and writes itself.
+func (cm *containerManager) PortForwardConnection(opts *sentryapi.PortForwardOpts, _ *struct{}) error {
+	log.Debugf("containerManager.PortForwardConnection, cid: %s, branch: %s, port: %d", opts.ContainerID, opts.BranchID, opts.Port)
+	if err := cm.l.portForward(opts, true); err != nil {
+		log.Debugf("containerManager.PortForwardConnection failed, opts: %+v, err: %v", opts, err)
 		return err
 	}
 	return nil

@@ -24,6 +24,7 @@ go_library(
         "//runsc:__subpackages__",
     ],
     deps = [
+        "//pkg/atomicbitops",
         "//pkg/cleanup",
         "//pkg/context",
         "//pkg/errors/linuxerr",

@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/google/subcommands"
@@ -249,11 +250,14 @@ func localForward(ctx context.Context, c *container.Container, branch string, al
 				if interactive {
 					fmt.Println("Forwarding new connection...")
 				}
-				err := portCopy(ctx, c, branch, allowStoppedSandbox, localConn, containerPort)
+				forwarded, err := forwardConnection(c, branch, allowStoppedSandbox, localConn, containerPort)
+				if err == nil && !forwarded {
+					err = portCopy(ctx, c, branch, allowStoppedSandbox, localConn, containerPort)
+				}
 				if err != nil {
 					log.Warningf("port forwarding: %v", err)
 				}
-				if interactive {
+				if interactive && !forwarded {
 					fmt.Println("Finished forwarding connection...")
 				}
 			}()
@@ -290,6 +294,80 @@ func (p *PortForward) doStream(ctx context.Context, port string, c *container.Co
 	}
 
 	return nil
+}
+
+// portForwardConnectionRefused is set once the Sentry has not taken a
+// connection itself, as one of an earlier build does not.
+var portForwardConnectionRefused atomic.Bool
+
+// portForwardLifeline is a socket pair this process holds while it runs:
+// the Sentry gets a copy of one end with each connection it is given, and
+// ends the connection when the other end closes, as it does when this
+// process exits. A connection then lasts no longer than this process, as
+// one whose bytes it copied did: stopping a published port, to unpublish or
+// quarantine its branch, still ends the port's connections.
+var portForwardLifeline struct {
+	once sync.Once
+	// donated is the end of which the Sentry gets copies.
+	donated *os.File
+	// held is the end only this process holds, and never writes.
+	held *os.File
+	err  error
+}
+
+// lifeline returns the end of portForwardLifeline the Sentry gets copies of.
+func lifeline() (*os.File, error) {
+	l := &portForwardLifeline
+	l.once.Do(func() {
+		// Close-on-exec from the start: this process starts none, but the
+		// pair must not outlive it in another.
+		syscall.ForkLock.RLock()
+		fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+		if err == nil {
+			syscall.CloseOnExec(fds[0])
+			syscall.CloseOnExec(fds[1])
+		}
+		syscall.ForkLock.RUnlock()
+		if err != nil {
+			l.err = fmt.Errorf("creating port-forward lifeline: %w", err)
+			return
+		}
+		l.donated = os.NewFile(uintptr(fds[0]), "port-forward-lifeline")
+		l.held = os.NewFile(uintptr(fds[1]), "port-forward-lifeline-held")
+	})
+	return l.donated, l.err
+}
+
+// forwardConnection gives the Sentry localConn itself, which it then reads
+// and writes, with nothing here between them. It returns false if the
+// Sentry does not take connections so.
+func forwardConnection(c *container.Container, branch string, allowStoppedSandbox bool, localConn net.Conn, port uint16) (bool, error) {
+	if portForwardConnectionRefused.Load() {
+		return false, nil
+	}
+	tcpConn, ok := localConn.(*net.TCPConn)
+	if !ok {
+		return false, nil
+	}
+	donated, err := lifeline()
+	if err != nil {
+		return false, err
+	}
+	file, err := tcpConn.File()
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	forwarded, err := c.PortForwardConnection(&sentryapi.PortForwardOpts{
+		Port:                  port,
+		BranchID:              branch,
+		AllowStoppedContainer: allowStoppedSandbox,
+		FilePayload:           urpc.FilePayload{Files: []*os.File{file, donated}},
+	})
+	if err == nil && !forwarded {
+		portForwardConnectionRefused.Store(true)
+	}
+	return forwarded, err
 }
 
 // portCopy creates a UDS and begins copying data to and from the local

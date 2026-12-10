@@ -23,6 +23,7 @@ import (
 	"sync"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	fileDescriptor "gvisor.dev/gvisor/pkg/fd"
@@ -43,8 +44,78 @@ type hostInetConn struct {
 	fd *fileDescriptor.FD
 	// port is the port on which to connect.
 	port uint16
+	// donated is true of a connection the Sentry was given, not one it made.
+	donated bool
+	// lifeline, if any, is a socket of a donated connection whose peer the
+	// donor holds open while the connection may live: the donor's end
+	// closes when it exits, and ends the connection, as the donor's own
+	// copy of the connection's bytes would have.
+	lifeline *fileDescriptor.FD
+	// lifelineQueue is the WaitQueue registered with fdnotifier for lifeline.
+	lifelineQueue waiter.Queue
+	// lifelineEntry, registered with lifelineQueue, ends the connection.
+	lifelineEntry waiter.Entry
+	// ended is set when the connection has ended: its reads and writes
+	// return io.EOF.
+	ended atomicbitops.Bool
 	// once makes sure we close only once.
 	once sync.Once
+}
+
+// NewHostStreamConn creates a hostInetConn of fd, a connected host stream
+// socket of any family that the caller gives up: the connection a
+// published port accepted, which the proxy then reads and writes itself.
+// lifeline, unless it is -1, is a socket whose peer the donor of fd holds
+// open while the connection may live; the caller gives it up too.
+func NewHostStreamConn(fd, lifeline int) (proxyConn, error) {
+	s := &hostInetConn{fd: fileDescriptor.New(fd), donated: true}
+	if lifeline >= 0 {
+		s.lifeline = fileDescriptor.New(lifeline)
+	}
+	cu := cleanup.Make(func() {
+		s.fd.Close()
+		if s.lifeline != nil {
+			s.lifeline.Close()
+		}
+	})
+	defer cu.Clean()
+	// The descriptor may have been passed in blocking mode, which would hold
+	// a thread in each read and write and keep cancel from stopping them.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return nil, err
+	}
+	if err := fdnotifier.AddFD(int32(fd), &s.wq); err != nil {
+		return nil, err
+	}
+	cu.Add(func() { fdnotifier.RemoveFD(int32(fd)) })
+	if s.lifeline != nil {
+		if err := unix.SetNonblock(lifeline, true); err != nil {
+			return nil, err
+		}
+		if err := fdnotifier.AddFD(int32(lifeline), &s.lifelineQueue); err != nil {
+			return nil, err
+		}
+		cu.Add(func() { fdnotifier.RemoveFD(int32(lifeline)) })
+		// The donor never writes to its end, so the lifeline turns readable
+		// only when that end closes.
+		mask := waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr
+		s.lifelineEntry = waiter.NewFunctionEntry(mask, func(waiter.EventMask) { s.end() })
+		s.lifelineQueue.EventRegister(&s.lifelineEntry)
+		fdnotifier.UpdateFD(int32(lifeline))
+		// The donor may have exited before the entry was registered.
+		if fdnotifier.NonBlockingPoll(int32(lifeline), mask) != 0 {
+			s.end()
+		}
+	}
+	cu.Release()
+	return s, nil
+}
+
+// end ends the connection: its reads and writes, those waiting too, return
+// io.EOF, and the proxy then closes it.
+func (s *hostInetConn) end() {
+	s.ended.Store(true)
+	s.wq.Notify(waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp)
 }
 
 // NewHostInetConn creates a hostInetConn backed by a host socket on the localhost address.
@@ -103,11 +174,17 @@ func NewHostInetConn(port uint16) (proxyConn, error) {
 }
 
 func (s *hostInetConn) Name() string {
+	if s.donated {
+		return fmt.Sprintf("connection:fd:%d", s.fd.FD())
+	}
 	return fmt.Sprintf("localhost:port:%d", s.port)
 }
 
 // Read implements io.Reader.Read. It performs a blocking read on the fd.
 func (s *hostInetConn) Read(ctx context.Context, buf []byte, cancel <-chan struct{}) (int, error) {
+	if s.ended.Load() {
+		return 0, io.EOF
+	}
 	var ch chan struct{}
 	var e waiter.Entry
 	n, err := s.fd.Read(buf)
@@ -117,6 +194,10 @@ func (s *hostInetConn) Read(ctx context.Context, buf []byte, cancel <-chan struc
 			// Register for when the endpoint is writable or disconnected.
 			s.eventRegister(&e)
 			defer s.eventUnregister(&e)
+		}
+		// After the entry is registered, end cannot pass unseen.
+		if s.ended.Load() {
+			return 0, io.EOF
 		}
 		select {
 		case <-ch:
@@ -132,6 +213,9 @@ func (s *hostInetConn) Read(ctx context.Context, buf []byte, cancel <-chan struc
 
 // Write implements io.Writer.Write. It performs a blocking write on the fd.
 func (s *hostInetConn) Write(ctx context.Context, buf []byte, cancel <-chan struct{}) (int, error) {
+	if s.ended.Load() {
+		return 0, io.EOF
+	}
 	var ch chan struct{}
 	var e waiter.Entry
 	n, err := s.fd.Write(buf)
@@ -148,6 +232,10 @@ func (s *hostInetConn) Write(ctx context.Context, buf []byte, cancel <-chan stru
 			s.eventRegister(&e)
 			defer s.eventUnregister(&e)
 
+		}
+		// After the entry is registered, end cannot pass unseen.
+		if s.ended.Load() {
+			return 0, io.EOF
 		}
 		select {
 		case <-ch:
@@ -180,6 +268,11 @@ func (s *hostInetConn) eventUnregister(e *waiter.Entry) {
 // Close closes the host socket and removes it from notifications.
 func (s *hostInetConn) Close(_ context.Context) {
 	s.once.Do(func() {
+		if s.lifeline != nil {
+			s.lifelineQueue.EventUnregister(&s.lifelineEntry)
+			fdnotifier.RemoveFD(int32(s.lifeline.FD()))
+			s.lifeline.Close()
+		}
 		fdnotifier.RemoveFD(int32(s.fd.FD()))
 		s.fd.Close()
 	})
