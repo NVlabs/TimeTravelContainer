@@ -662,6 +662,11 @@ func resolvePlacementFamily(placements cluster.PlacementCatalog, identifier stri
 	if err != nil {
 		return "", err
 	}
+	return placementFamilyIn(records, identifier)
+}
+
+// placementFamilyIn is resolvePlacementFamily of the placements in records.
+func placementFamilyIn(records []cluster.PlacementRecord, identifier string) (string, error) {
 	matched := make(map[string]struct{})
 	for _, record := range records {
 		if record.FamilyID == identifier || record.FamilyName == identifier || strings.HasPrefix(record.FamilyID, identifier) {

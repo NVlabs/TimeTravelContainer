@@ -13160,8 +13160,11 @@ func (b *runtimeBackend) ensurePublishedPort(info ttcbundle.ContainerInfo, bindi
 	return nil
 }
 
+// branchRuntimeState returns the state of target's branch in its runtime.
+// Each connection to a cluster's published port asks, so it lists the
+// runtime's branches without what their forks measured.
 func (b *runtimeBackend) branchRuntimeState(target selector) (string, error) {
-	families, err := b.listRuntimeFamiliesOf(target.container)
+	families, err := b.listRuntimeFamilyStatesOf(target.container)
 	if err != nil {
 		return "", err
 	}

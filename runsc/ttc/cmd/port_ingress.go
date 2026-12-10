@@ -59,6 +59,9 @@ type portIngressManager struct {
 type portIngressRouter interface {
 	Resolve(selector) (selector, error)
 	ResolveFamily(string) (string, error)
+	// Forward connects a connection to a port of the guest of a target,
+	// which it resolves as Resolve does, from the same reads of the
+	// authority that route the connection.
 	Forward(context.Context, selector, uint16, net.Conn) error
 	Clustered() bool
 }
@@ -101,51 +104,121 @@ func (r daemonPortIngressRouter) Clustered() bool {
 }
 
 func (r daemonPortIngressRouter) Resolve(target selector) (selector, error) {
+	resolved, _, _, err := r.resolve(target)
+	return resolved, err
+}
+
+// resolve is Resolve, which in a cluster also returns the branch's placement,
+// and what the authority said of the branch, which the branch's resolution on
+// this node takes rather than reading it again: a connection is routed by one
+// read of the authority, where it took four, 3.7 ms of each connection to a
+// node that does not hold the authority.
+func (r daemonPortIngressRouter) resolve(target selector) (selector, *cluster.PlacementRecord, *claimedBranchAuthority, error) {
 	if r.server == nil {
-		return selector{}, errors.New("published-port daemon is unavailable")
+		return selector{}, nil, nil, errors.New("published-port daemon is unavailable")
 	}
 	if r.server.clusterPlacements != nil {
-		family, err := resolvePlacementFamily(r.server.clusterPlacements, target.container)
+		family, placement, claim, err := r.placementOf(target)
 		if err != nil {
-			return selector{}, fmt.Errorf("resolving placement family %q: %w", target.container, err)
-		}
-		placement, err := r.server.clusterPlacements.Lookup(family, target.branch)
-		if err != nil {
-			return selector{}, err
+			return selector{}, nil, nil, err
 		}
 		if placement.State != cluster.PlacementRunning && placement.State != cluster.PlacementPaused {
-			return selector{}, fmt.Errorf("branch %q is %s", target.branch, placement.State)
+			return selector{}, nil, nil, fmt.Errorf("branch %q is %s", target.branch, placement.State)
 		}
 		if placement.Quarantined {
-			return selector{}, fmt.Errorf("branch %q is quarantined", target.branch)
+			return selector{}, nil, nil, fmt.Errorf("branch %q is quarantined", target.branch)
 		}
 		if info, loadErr := r.serverStore().LoadContainer(family); loadErr == nil {
 			if info.NetworkMode != "ttc" {
-				return selector{}, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
+				return selector{}, nil, nil, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
 			}
 		} else if !errors.Is(loadErr, os.ErrNotExist) && r.server.dataRoot != "" {
-			return selector{}, fmt.Errorf("loading published-port family metadata: %w", loadErr)
+			return selector{}, nil, nil, fmt.Errorf("loading published-port family metadata: %w", loadErr)
 		}
-		return selector{container: family, branch: target.branch}, nil
+		return selector{container: family, branch: target.branch}, placement, claim, nil
 	}
 	info, err := r.serverStore().LoadContainer(target.container)
 	if err != nil {
-		return selector{}, err
+		return selector{}, nil, nil, err
 	}
 	branch, err := persistentBranchInfo(info, target.branch)
 	if err != nil {
-		return selector{}, err
+		return selector{}, nil, nil, err
 	}
 	if branch.State != "running" && branch.State != "paused" {
-		return selector{}, fmt.Errorf("branch %q is %s", target.branch, branch.State)
+		return selector{}, nil, nil, fmt.Errorf("branch %q is %s", target.branch, branch.State)
 	}
 	if branch.Quarantined {
-		return selector{}, fmt.Errorf("branch %q is quarantined", target.branch)
+		return selector{}, nil, nil, fmt.Errorf("branch %q is quarantined", target.branch)
 	}
 	if info.NetworkMode != "ttc" {
-		return selector{}, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
+		return selector{}, nil, nil, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
 	}
-	return selector{container: info.ID, branch: target.branch}, nil
+	return selector{container: info.ID, branch: target.branch}, nil, nil, nil
+}
+
+// placementOf returns the family that target names and the placement of its
+// branch, with what the authority said of the branch, from one read of the
+// authority, as a routed command's claim is validated: of the branch's records
+// if target names its family by ID, as a published port's does once its
+// family exists, or of every placement and branch, to find the family by
+// name as resolvePlacementFamily does. With no authority to read but the
+// placement catalog, it reads that, and returns no claim.
+func (r daemonPortIngressRouter) placementOf(target selector) (string, *cluster.PlacementRecord, *claimedBranchAuthority, error) {
+	placements := r.server.clusterPlacements
+	source := r.server.distributedSource
+	if source == nil || source.authority == nil {
+		family, err := resolvePlacementFamily(placements, target.container)
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("resolving placement family %q: %w", target.container, err)
+		}
+		placement, err := placements.Lookup(family, target.branch)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		return family, placement, nil, nil
+	}
+	if isContainerID(target.container) {
+		state, err := source.authority.AuthorityStateOf(cluster.ResolutionQuery(target.container, target.container, target.branch))
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("loading placement authority: %w", err)
+		}
+		placement, err := state.PlacementOf(target.container, target.branch)
+		if err == nil {
+			return target.container, placement, &claimedBranchAuthority{family: target.container, branch: target.branch, state: state}, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", nil, nil, err
+		}
+		// A name of that form, or a branch the family does not have.
+	}
+	state, err := source.authority.AuthorityStateOf(cluster.AuthorityQuery{Placements: cluster.All[string](), Branches: cluster.All[string]()})
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("loading placement authority: %w", err)
+	}
+	family, err := placementFamilyIn(state.PlacementList(), target.container)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("resolving placement family %q: %w", target.container, err)
+	}
+	placement, err := state.PlacementOf(family, target.branch)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return family, placement, &claimedBranchAuthority{family: family, branch: target.branch, state: state}, nil
+}
+
+// isContainerID reports whether s has the form of a container's ID: 64
+// lowercase hex digits.
+func isContainerID(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (r daemonPortIngressRouter) serverStore() ttcbundle.Store {
@@ -254,24 +327,17 @@ func (m *portIngressManager) serve(ctx context.Context, entry *portIngressBindin
 }
 
 func (m *portIngressManager) forward(ctx context.Context, target selector, port uint16, conn net.Conn) error {
-	resolved, err := m.router.Resolve(target)
-	if err != nil {
-		return err
-	}
-	return m.router.Forward(ctx, resolved, port, conn)
+	return m.router.Forward(ctx, target, port, conn)
 }
 
 func (r daemonPortIngressRouter) Forward(ctx context.Context, target selector, port uint16, conn net.Conn) error {
+	target, placement, claim, err := r.resolve(target)
+	if err != nil {
+		return err
+	}
 	server := r.server
 	owner := ""
-	if server.clusterPlacements != nil && server.clusterCapabilities != nil {
-		placement, err := server.clusterPlacements.Lookup(target.container, target.branch)
-		if err != nil {
-			return err
-		}
-		if placement.State != cluster.PlacementRunning && placement.State != cluster.PlacementPaused {
-			return fmt.Errorf("branch %s is not connectable (placement=%s)", target, placement.State)
-		}
+	if placement != nil && server.clusterCapabilities != nil {
 		owner = placement.OwnerNode
 	}
 	if owner == "" || server.clusterCapabilities == nil || owner == server.clusterCapabilities.NodeID {
@@ -279,6 +345,7 @@ func (r daemonPortIngressRouter) Forward(ctx context.Context, target selector, p
 		server.configureVolumeBackend(backend)
 		backend.nodeID = owner
 		backend.distributedSource = server.distributedSource
+		backend.claimedAuthority = claim
 		guest, err := backend.openGuestPortStream(ctx, target, port)
 		if err != nil {
 			return err
@@ -325,30 +392,41 @@ func controlOnlyPlacement(state *cluster.AuthorityState, target selector) (clust
 }
 
 func (r controlOnlyPortIngressRouter) Resolve(target selector) (selector, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	placement, err := r.resolve(context.Background(), target)
+	if err != nil {
+		return selector{}, err
+	}
+	return selector{container: placement.FamilyID, branch: placement.BranchID}, nil
+}
+
+// resolve is Resolve, which returns the placement of the branch it resolves
+// target to, and which Forward routes the connection by: one read of the
+// authority, where a connection took two.
+func (r controlOnlyPortIngressRouter) resolve(ctx context.Context, target selector) (cluster.PlacementRecord, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	state, err := r.placements(ctx)
 	if err != nil {
-		return selector{}, err
+		return cluster.PlacementRecord{}, err
 	}
 	placement, err := controlOnlyPlacement(state, target)
 	if err != nil {
-		return selector{}, err
+		return cluster.PlacementRecord{}, err
 	}
 	if placement.State != cluster.PlacementRunning && placement.State != cluster.PlacementPaused {
-		return selector{}, fmt.Errorf("branch %q is %s", target.branch, placement.State)
+		return cluster.PlacementRecord{}, fmt.Errorf("branch %q is %s", target.branch, placement.State)
 	}
 	if placement.Quarantined {
-		return selector{}, fmt.Errorf("branch %q is quarantined", target.branch)
+		return cluster.PlacementRecord{}, fmt.Errorf("branch %q is quarantined", target.branch)
 	}
 	info, err := (ttcbundle.Store{Root: r.root}).LoadContainer(placement.FamilyID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return selector{}, fmt.Errorf("loading published-port family metadata: %w", err)
+		return cluster.PlacementRecord{}, fmt.Errorf("loading published-port family metadata: %w", err)
 	}
 	if err == nil && info.NetworkMode != "ttc" {
-		return selector{}, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
+		return cluster.PlacementRecord{}, fmt.Errorf("container %q uses network mode %q, not ttc", info.Name, info.NetworkMode)
 	}
-	return selector{container: placement.FamilyID, branch: placement.BranchID}, nil
+	return placement, nil
 }
 
 func (r controlOnlyPortIngressRouter) ResolveFamily(container string) (string, error) {
@@ -367,16 +445,9 @@ func (r controlOnlyPortIngressRouter) ResolveFamily(container string) (string, e
 }
 
 func (r controlOnlyPortIngressRouter) Forward(ctx context.Context, target selector, port uint16, conn net.Conn) error {
-	state, err := r.placements(ctx)
+	placement, err := r.resolve(ctx, target)
 	if err != nil {
 		return err
-	}
-	placement, err := controlOnlyPlacement(state, target)
-	if err != nil {
-		return err
-	}
-	if placement.State != cluster.PlacementRunning && placement.State != cluster.PlacementPaused {
-		return fmt.Errorf("branch %s is not connectable (placement=%s)", target, placement.State)
 	}
 	for _, peer := range r.cluster.peerSnapshot() {
 		if peer.nodeID == placement.OwnerNode {
