@@ -12,11 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package portforward
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -24,8 +30,11 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	fileDescriptor "gvisor.dev/gvisor/pkg/fd"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
 )
 
 func TestLocalHostSocket(t *testing.T) {
@@ -243,5 +252,54 @@ func doHostinetTest(t *testing.T, name string, requests map[string]string) {
 		if string(got) != resp {
 			t.Fatalf("shim mismatch: got: %s want: %s", string(got), resp)
 		}
+	}
+}
+
+// TestHostInetConnKeepsPartialWrites writes more than a host socket's queue
+// holds: each write that fills the queue returns the prefix it wrote, and
+// the peer reads the payload once, in order. Writing the whole slice again
+// after a partial write repeated the prefix in the stream.
+func TestHostInetConnKeepsPartialWrites(t *testing.T) {
+	ctx := context.Background()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair: %v", err)
+	}
+	if err := unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096); err != nil {
+		t.Fatalf("setting SO_SNDBUF: %v", err)
+	}
+	if err := unix.SetNonblock(fds[0], true); err != nil {
+		t.Fatalf("unix.SetNonblock: %v", err)
+	}
+	conn := &hostInetConn{fd: fileDescriptor.New(fds[0])}
+	if err := fdnotifier.AddFD(int32(fds[0]), &conn.wq); err != nil {
+		t.Fatalf("fdnotifier.AddFD: %v", err)
+	}
+	peer := os.NewFile(uintptr(fds[1]), "peer")
+	defer peer.Close()
+	payload := make([]byte, 4<<20)
+	for i := range payload {
+		payload[i] = byte(i*7 + i>>12)
+	}
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(peer)
+		got <- b
+	}()
+	cancel := make(chan struct{})
+	writes := 0
+	for written := 0; written < len(payload); writes++ {
+		n, err := conn.Write(ctx, payload[written:], cancel)
+		if err != nil {
+			t.Fatalf("Write after %d of %d bytes: %v", written, len(payload), err)
+		}
+		written += n
+	}
+	conn.Close(ctx)
+	if b := <-got; !bytes.Equal(b, payload) {
+		t.Fatalf("peer read %d bytes, want the %d written, each once, in order", len(b), len(payload))
+	}
+	if writes < 2 {
+		t.Errorf("payload went in %d write, want it split by the full queue", writes)
 	}
 }

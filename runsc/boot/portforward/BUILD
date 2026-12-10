@@ -57,6 +57,8 @@ go_test(
         "//pkg/buffer",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/fd",
+        "//pkg/fdnotifier",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/vfs",
         "//pkg/tcpip",
@@ -64,5 +66,6 @@ go_test(
         "//pkg/usermem",
         "//pkg/waiter",
         "@org_golang_x_sync//errgroup:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

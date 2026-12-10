@@ -136,6 +136,12 @@ func (s *hostInetConn) Write(ctx context.Context, buf []byte, cancel <-chan stru
 	var e waiter.Entry
 	n, err := s.fd.Write(buf)
 	for ctx.Err() == nil && isHostWouldBlock(err) {
+		// The write may have made progress before the socket's queue filled,
+		// as fileDescriptionConn's may: return the prefix written, which the
+		// caller follows with the rest, rather than write buf again whole.
+		if n > 0 {
+			return n, nil
+		}
 		if ch == nil {
 			e, ch = waiter.NewTransientChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
 			// Register for when the endpoint is writable or disconnected.
