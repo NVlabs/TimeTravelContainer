@@ -1921,15 +1921,25 @@ func (fs *filesystem) listXattr(ctx context.Context, d *dentry, size uint64) ([]
 		return nil, err
 	}
 
-	// Filter out all overlay attributes.
+	// Filter out all overlay attributes, and list the POSIX ACLs that getXattr
+	// reads, d's, by their names: a layer that has no ACLs, as a gofer, can
+	// list the xattrs that hold them in an image, which getxattr(2) of them
+	// then failed, ENODATA.
 	n := 0
 	for _, name := range names {
-		if !fs.isOverlayXattr(name) {
+		if !fs.isOverlayXattr(name) && name != linux.XATTR_NAME_POSIX_ACL_ACCESS && name != linux.XATTR_NAME_POSIX_ACL_DEFAULT {
 			names[n] = name
 			n++
 		}
 	}
-	return names[:n], err
+	names = names[:n]
+	if d.accessACL.Load() != nil {
+		names = append(names, linux.XATTR_NAME_POSIX_ACL_ACCESS)
+	}
+	if d.defaultACL.Load() != nil {
+		names = append(names, linux.XATTR_NAME_POSIX_ACL_DEFAULT)
+	}
+	return names, nil
 }
 
 // GetXattrAt implements vfs.FilesystemImpl.GetXattrAt.
