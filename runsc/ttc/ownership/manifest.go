@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -25,6 +27,10 @@ const (
 	ManifestName = "ownership.json"
 
 	currentVersion = 1
+	// bytesVersion is the version of a manifest that holds some of its paths
+	// as bytes (see Manifest.Bytes). Builds before it refuse such a manifest
+	// rather than misread it.
+	bytesVersion = 2
 )
 
 // AnnotationValue returns the rootfs ownership annotation.
@@ -49,6 +55,111 @@ type Manifest struct {
 	// serve them. Presence in this map is significant: mode 0000 is valid.
 	Modes  map[string]uint32            `json:"modes,omitempty"`
 	Xattrs map[string]map[string][]byte `json:"xattrs,omitempty"`
+	// Bytes is how Write writes the entry, mode and xattrs of a path that is
+	// not valid UTF-8, or that has an xattr whose name is not: encoding/json
+	// writes such a string with U+FFFD in place of what is not, and such a
+	// path lost its owner, mode and xattrs, and such a name was another.
+	// ReadFrom moves them back into the maps, and Bytes is empty otherwise.
+	// Manifests without such paths are written as they were.
+	Bytes []bytesEntry `json:"bytes,omitempty"`
+}
+
+// bytesEntry is a path's entry, mode and xattrs in Manifest.Bytes.
+type bytesEntry struct {
+	Path   []byte       `json:"path"`
+	Owner  Owner        `json:"owner"`
+	Mode   *uint32      `json:"mode,omitempty"`
+	Xattrs []bytesXattr `json:"xattrs,omitempty"`
+}
+
+// bytesXattr is an extended attribute in a bytesEntry.
+type bytesXattr struct {
+	Name  []byte `json:"name"`
+	Value []byte `json:"value"`
+}
+
+// withBytes returns m as Write writes it: m, or, if a path of it or an xattr
+// name of one is not valid UTF-8, a copy of bytesVersion that holds such a
+// path's entry, mode and xattrs in Bytes.
+func (m *Manifest) withBytes() *Manifest {
+	var paths []string
+	for name := range m.Entries {
+		valid := utf8.ValidString(name)
+		for attribute := range m.Xattrs[name] {
+			valid = valid && utf8.ValidString(attribute)
+		}
+		if !valid {
+			paths = append(paths, name)
+		}
+	}
+	if len(paths) == 0 {
+		return m
+	}
+	sort.Strings(paths)
+	encoded := &Manifest{
+		Version: bytesVersion,
+		Entries: maps.Clone(m.Entries),
+		Modes:   maps.Clone(m.Modes),
+		Xattrs:  maps.Clone(m.Xattrs),
+		Bytes:   make([]bytesEntry, 0, len(paths)),
+	}
+	for _, name := range paths {
+		entry := bytesEntry{Path: []byte(name), Owner: m.Entries[name]}
+		if mode, ok := m.Modes[name]; ok {
+			entry.Mode = &mode
+		}
+		attributes := m.Xattrs[name]
+		for _, attribute := range sortedKeys(attributes) {
+			entry.Xattrs = append(entry.Xattrs, bytesXattr{Name: []byte(attribute), Value: attributes[attribute]})
+		}
+		delete(encoded.Entries, name)
+		delete(encoded.Modes, name)
+		delete(encoded.Xattrs, name)
+		encoded.Bytes = append(encoded.Bytes, entry)
+	}
+	return encoded
+}
+
+// restoreBytes moves the entries of m.Bytes into its maps.
+func (m *Manifest) restoreBytes() error {
+	for _, entry := range m.Bytes {
+		name := string(entry.Path)
+		if _, ok := m.Entries[name]; ok {
+			return fmt.Errorf("path %q is described twice", name)
+		}
+		m.Entries[name] = entry.Owner
+		if entry.Mode != nil {
+			if m.Modes == nil {
+				m.Modes = make(map[string]uint32)
+			}
+			m.Modes[name] = *entry.Mode
+		}
+		if len(entry.Xattrs) == 0 {
+			continue
+		}
+		attributes := make(map[string][]byte, len(entry.Xattrs))
+		for _, xattr := range entry.Xattrs {
+			if _, ok := attributes[string(xattr.Name)]; ok {
+				return fmt.Errorf("path %q has xattr %q twice", name, xattr.Name)
+			}
+			attributes[string(xattr.Name)] = xattr.Value
+		}
+		if m.Xattrs == nil {
+			m.Xattrs = make(map[string]map[string][]byte)
+		}
+		m.Xattrs[name] = attributes
+	}
+	m.Bytes = nil
+	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 // NewManifest returns an empty manifest using the current format version.
@@ -214,11 +325,14 @@ func ReadFrom(name string, r io.Reader) (*Manifest, error) {
 			return nil, fmt.Errorf("decoding ownership manifest %q: %w", name, err)
 		}
 	}
-	if manifest.Version != currentVersion {
-		return nil, fmt.Errorf("ownership manifest %q has version %d, want %d", name, manifest.Version, currentVersion)
+	if manifest.Version != currentVersion && manifest.Version != bytesVersion {
+		return nil, fmt.Errorf("ownership manifest %q has version %d, want %d or %d", name, manifest.Version, currentVersion, bytesVersion)
 	}
 	if manifest.Entries == nil {
 		return nil, fmt.Errorf("ownership manifest %q has no entries", name)
+	}
+	if err := manifest.restoreBytes(); err != nil {
+		return nil, fmt.Errorf("invalid ownership manifest %q: %w", name, err)
 	}
 	for entry := range manifest.Entries {
 		if canonical(entry) {
@@ -278,7 +392,7 @@ func Write(name string, manifest *Manifest) error {
 		return fmt.Errorf("ownership manifest must not be nil")
 	}
 	manifest.Version = currentVersion
-	data, err := json.MarshalIndent(manifest, "", "  ")
+	data, err := json.MarshalIndent(manifest.withBytes(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("encoding ownership manifest: %w", err)
 	}

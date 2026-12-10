@@ -38,13 +38,13 @@ func readAll(r io.Reader) ([]byte, error) {
 }
 
 // decodeManifest decodes data into m, which is empty, if data is a manifest
-// as Write writes one: an object of the version, the entries, and the modes
-// and extended attributes if there are any, whose keys have no other names or
-// cases, and whose owners are each an object of a decimal uid and gid. It
-// reports false for any other data, which encoding/json then decodes as
-// before, with m left as it was. A gofer decodes its image's manifest each
-// time a sandbox starts, and for the 2.8 MB manifest of an image of 29,000
-// paths, encoding/json took 39 ms of it.
+// as Write writes one: an object of the version, the entries, and the modes,
+// extended attributes and paths held as bytes if there are any, whose keys
+// have no other names or cases, and whose owners are each an object of a
+// decimal uid and gid. It reports false for any other data, which
+// encoding/json then decodes as before, with m left as it was. A gofer
+// decodes its image's manifest each time a sandbox starts, and for the 2.8 MB
+// manifest of an image of 29,000 paths, encoding/json took 39 ms of it.
 //
 // Each path is a substring of data, copied once into a string, and the map of
 // the entries is made as large as the manifest's count of them: a string of
@@ -88,6 +88,12 @@ func decodeManifest(data []byte, m *Manifest) bool {
 				// Few images have any: encoding/json decodes them.
 				raw, ok := d.value()
 				if !ok || json.Unmarshal([]byte(raw), &decoded.Xattrs) != nil {
+					return false
+				}
+			case "bytes":
+				// Fewer still have any of these.
+				raw, ok := d.value()
+				if !ok || json.Unmarshal([]byte(raw), &decoded.Bytes) != nil {
 					return false
 				}
 			default:

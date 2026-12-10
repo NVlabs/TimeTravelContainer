@@ -41,6 +41,19 @@ func sampleManifest() *Manifest {
 	return m
 }
 
+// bytesManifest returns a manifest that Write writes some paths of as bytes.
+func bytesManifest() *Manifest {
+	m := sampleManifest()
+	m.Entries["a\xffb"] = Owner{UID: 1000, GID: 1000}
+	m.Modes["a\xffb"] = 0
+	m.Xattrs["a\xffb"] = map[string][]byte{"user.a": {1}, "user.\xfe": {0xff}}
+	// What encoding/json wrote of the path above.
+	m.Entries["a\ufffdb"] = Owner{UID: 7, GID: 8}
+	m.Entries["etc/\xc3"] = Owner{UID: 4, GID: 5}
+	m.Xattrs["etc"] = map[string][]byte{"user.\xff": {}, "user.b": {2}}
+	return m
+}
+
 // TestDecodeManifestIsEncodingJSONs checks that what decodeManifest decodes,
 // encoding/json decodes the same, and that it decodes what Write writes.
 func TestDecodeManifestIsEncodingJSONs(t *testing.T) {
@@ -76,6 +89,11 @@ func TestDecodeManifestIsEncodingJSONs(t *testing.T) {
 		"escaped path":              {data: `{"version":1,"entries":{"a&b\n\"c\"\\\/":{"uid":1}}}`, fast: true},
 		"path not UTF-8":            {data: "{\"version\":1,\"entries\":{\"a\xffb\":{\"uid\":1}}}", fast: true},
 		"version 0":                 {data: `{"version":0,"entries":{".":{}}}`, fast: true},
+		"written, with bytes":       {data: string(written(t, bytesManifest())), fast: true},
+		"bytes":                     {data: `{"version":2,"entries":{".":{}},"bytes":[{"path":"Yf9i","owner":{"uid":1,"gid":2},"mode":420,"xattrs":[{"name":"dXNlci7/","value":"AQ=="}]}]}`, fast: true},
+		"bytes first":               {data: `{"bytes":[{"path":"YQ==","owner":{}}],"version":2,"entries":{".":{}}}`, fast: true},
+		"null bytes":                {data: `{"version":2,"entries":{".":{}},"bytes":null}`, fast: true},
+		"empty bytes":               {data: `{"version":2,"entries":{".":{}},"bytes":[]}`, fast: true},
 		"null modes":                {data: `{"version":1,"entries":{".":{}},"modes":null}`},
 		"null entries":              {data: `{"version":1,"entries":null}`},
 		"null owner":                {data: `{"version":1,"entries":{".":null}}`},
@@ -99,6 +117,8 @@ func TestDecodeManifestIsEncodingJSONs(t *testing.T) {
 		"array":                     {data: `[]`},
 		"nothing":                   {data: ``},
 		"bad xattr value":           {data: `{"version":1,"entries":{".":{}},"xattrs":{".":{"user.a":"not base64!"}}}`},
+		"bad bytes path":            {data: `{"version":2,"entries":{".":{}},"bytes":[{"path":"not base64!","owner":{}}]}`},
+		"bytes not an array":        {data: `{"version":2,"entries":{".":{}},"bytes":{}}`},
 	} {
 		var want Manifest
 		wantErr := json.Unmarshal([]byte(c.data), &want)
@@ -129,11 +149,14 @@ func readFromJSON(name string, data []byte) (*Manifest, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, fmt.Errorf("decoding ownership manifest %q: %w", name, err)
 	}
-	if manifest.Version != currentVersion {
-		return nil, fmt.Errorf("ownership manifest %q has version %d, want %d", name, manifest.Version, currentVersion)
+	if manifest.Version != currentVersion && manifest.Version != bytesVersion {
+		return nil, fmt.Errorf("ownership manifest %q has version %d, want %d or %d", name, manifest.Version, currentVersion, bytesVersion)
 	}
 	if manifest.Entries == nil {
 		return nil, fmt.Errorf("ownership manifest %q has no entries", name)
+	}
+	if err := manifest.restoreBytes(); err != nil {
+		return nil, fmt.Errorf("invalid ownership manifest %q: %w", name, err)
 	}
 	for entry := range manifest.Entries {
 		clean, err := CleanPath(entry)
@@ -200,6 +223,15 @@ func TestReadFromIsAsItWas(t *testing.T) {
 	inputs["mode of an unknown path"] = `{"version":1,"entries":{".":{}},"modes":{"a":420}}`
 	inputs["mode out of range"] = `{"version":1,"entries":{".":{}},"modes":{".":65535}}`
 	inputs["version 2"] = `{"version":2,"entries":{".":{}}}`
+	inputs["version 3"] = `{"version":3,"entries":{".":{}}}`
+	inputs["written, with bytes"] = string(written(t, bytesManifest()))
+	inputs["path in bytes and entries"] = `{"version":2,"entries":{".":{},"a":{}},"bytes":[{"path":"YQ==","owner":{}}]}`
+	inputs["path in bytes twice"] = `{"version":2,"entries":{".":{}},"bytes":[{"path":"YQ==","owner":{}},{"path":"YQ==","owner":{}}]}`
+	inputs["xattr in bytes twice"] = `{"version":2,"entries":{".":{}},"bytes":[{"path":"YQ==","owner":{},"xattrs":[{"name":"dXNlci5h","value":""},{"name":"dXNlci5h","value":""}]}]}`
+	inputs["escape in bytes"] = `{"version":2,"entries":{".":{}},"bytes":[{"path":"Li4vYQ==","owner":{}}]}`
+	inputs["mode in bytes out of range"] = `{"version":2,"entries":{".":{}},"bytes":[{"path":"YQ==","owner":{},"mode":65535}]}`
+	inputs["xattr in bytes without a name"] = `{"version":2,"entries":{".":{}},"bytes":[{"path":"YQ==","owner":{},"xattrs":[{"name":"","value":""}]}]}`
+	inputs["root in bytes"] = `{"version":2,"entries":{},"bytes":[{"path":"Lg==","owner":{"uid":3}}]}`
 	inputs["no entries"] = `{"version":1}`
 	inputs["xattrs of an unknown path"] = `{"version":1,"entries":{".":{}},"xattrs":{"a":{"user.a":""}}}`
 	inputs["xattr without a name"] = `{"version":1,"entries":{".":{}},"xattrs":{".":{"":""}}}`

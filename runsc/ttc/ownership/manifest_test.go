@@ -5,8 +5,10 @@ package ownership
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -35,6 +37,51 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if names := got.ListXattrs("var/lib/app"); len(names) != 1 || names[0] != "security.capability" {
 		t.Fatalf("ListXattrs: %v", names)
+	}
+}
+
+// TestManifestKeepsPathsThatAreNotUTF8 checks that Read reads paths and xattr
+// names that are not valid UTF-8 as Write was given them, and that Write
+// writes a manifest without any as it did before there was Manifest.Bytes.
+func TestManifestKeepsPathsThatAreNotUTF8(t *testing.T) {
+	want := bytesManifest()
+	given := bytesManifest()
+	data := written(t, given)
+	if !reflect.DeepEqual(given, want) {
+		t.Errorf("Write changed the manifest it wrote to\n%+v\nfrom\n%+v", given, want)
+	}
+	if !bytes.Contains(data, []byte(`"version": 2,`)) {
+		t.Errorf("Write wrote a manifest with paths that are not UTF-8 without version 2:\n%s", data)
+	}
+	got, err := ReadFrom("m", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !reflect.DeepEqual(got.Entries, want.Entries) || !reflect.DeepEqual(got.Modes, want.Modes) || !reflect.DeepEqual(got.Xattrs, want.Xattrs) || got.Bytes != nil {
+		t.Errorf("ReadFrom read\n%+v\nwant\n%+v", got, want)
+	}
+	if owner, ok := got.Lookup("a\xffb"); !ok || owner != (Owner{UID: 1000, GID: 1000}) {
+		t.Errorf("Lookup: owner=%+v, ok=%t", owner, ok)
+	}
+	if mode, ok := got.LookupMode("a\xffb"); !ok || mode != 0 {
+		t.Errorf("LookupMode: mode=%#o, ok=%t", mode, ok)
+	}
+	if value, ok := got.LookupXattr("etc", "user.\xff"); !ok || len(value) != 0 {
+		t.Errorf("LookupXattr: value=%v, ok=%t", value, ok)
+	}
+	if names := got.ListXattrs("a\xffb"); !reflect.DeepEqual(names, []string{"user.a", "user.\xfe"}) {
+		t.Errorf("ListXattrs: %q", names)
+	}
+
+	// Without such paths, what Write writes is what it wrote before.
+	clean := sampleManifest()
+	clean.Version = currentVersion
+	before, err := json.MarshalIndent(clean, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data := written(t, sampleManifest()); !bytes.Equal(data, append(before, '\n')) || bytes.Contains(data, []byte(`"bytes"`)) {
+		t.Errorf("Write wrote\n%s\nwant\n%s", data, before)
 	}
 }
 
