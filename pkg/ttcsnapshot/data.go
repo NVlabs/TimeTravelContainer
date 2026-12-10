@@ -704,7 +704,10 @@ func (store *LocalDataStore) InstallEmptyDeferred(id ObjectID) (bool, error) {
 // incomplete placeholder for id. It is intentionally non-durable: distributed
 // cache contents are disposable and can be fetched again after a crash.
 // Authoritative callers must continue using Install or InstallDeferred, whose
-// create-if-absent semantics protect immutable objects from replacement.
+// create-if-absent semantics protect immutable objects from replacement. Like
+// Install, it leaves a hole for each page of zeros: a remote source sends a
+// sparse file's holes as zeros, and a sparse file of 1 GiB that a remote fork
+// pulled took 1 GiB of the host's disk.
 func (store *LocalDataStore) ReplaceDeferred(id ObjectID, source io.Reader, length int64) error {
 	if err := store.replaceDeferred(id, source, length); err != nil {
 		return err
@@ -734,7 +737,7 @@ func (store *LocalDataStore) replaceDeferred(id ObjectID, source io.Reader, leng
 			return err
 		}
 		defer unix.Unlinkat(int(store.rootFD.Fd()), temporaryName, 0)
-		written, copyErr := io.CopyN(temporary, source, length)
+		written, copyErr := copySparse(temporary, source, length)
 		closeErr := temporary.Close()
 		if copyErr != nil || closeErr != nil {
 			return fmt.Errorf("writing TTC replacement object after %d bytes: %w", written, errors.Join(copyErr, closeErr))
@@ -754,7 +757,7 @@ func (store *LocalDataStore) replaceDeferred(id ObjectID, source io.Reader, leng
 	}
 	temporaryPath := temporary.Name()
 	defer os.Remove(temporaryPath)
-	written, copyErr := io.CopyN(temporary, source, length)
+	written, copyErr := copySparse(temporary, source, length)
 	closeErr := temporary.Close()
 	if copyErr != nil || closeErr != nil {
 		return fmt.Errorf("writing TTC replacement object after %d bytes: %w", written, errors.Join(copyErr, closeErr))

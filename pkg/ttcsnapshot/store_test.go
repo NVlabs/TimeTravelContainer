@@ -3189,6 +3189,56 @@ func TestLocalDataStoreReplaceDeferredIsAtomic(t *testing.T) {
 	}
 }
 
+// ReplaceDeferred, by a store's path or a descriptor of its directory, leaves
+// a hole for each page of zeros, as Install does: a remote source sends a
+// sparse file's holes as zeros.
+func TestLocalDataStoreReplaceDeferredLeavesZeroPagesAsHoles(t *testing.T) {
+	for _, descriptor := range []bool{false, true} {
+		root := filepath.Join(t.TempDir(), "objects")
+		data, err := OpenLocalDataStore(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if descriptor {
+			data.Close()
+			directory, err := os.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if data, err = OpenLocalDataStoreFD(directory); err != nil {
+				t.Fatal(err)
+			}
+			directory.Close()
+		}
+		// Two pages with data among 1024 zero ones, and a partial zero page at
+		// the end.
+		contents := make([]byte, 1024*sparsePageSize+100)
+		copy(contents[5*sparsePageSize:], bytes.Repeat([]byte("x"), sparsePageSize))
+		copy(contents[700*sparsePageSize+17:], "middle")
+		id := ObjectID{Snapshot: 1, Kind: ObjectKindFile, Ordinal: 1}
+		if err := data.ReplaceDeferred(id, bytes.NewReader(contents), int64(len(contents))); err != nil {
+			t.Fatal(err)
+		}
+		file, err := data.Open(id, int64(len(contents)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(file)
+		if err != nil || !bytes.Equal(got, contents) {
+			t.Fatalf("descriptor %t: replaced object does not read back as written: %d bytes, %v", descriptor, len(got), err)
+		}
+		info, err := file.Stat()
+		file.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if allocated := info.Sys().(*syscall.Stat_t).Blocks * 512; allocated > 64*sparsePageSize {
+			t.Errorf("descriptor %t: object of %d bytes with 2 pages of data has %d allocated, want its zero pages left as holes", descriptor, len(contents), allocated)
+		}
+		data.Close()
+	}
+}
+
 // A store, by its path or by a descriptor of its directory, finds an object
 // present as Open would open it: absent if it has no file, and an error if
 // its file is not a regular file of the length asked for.
