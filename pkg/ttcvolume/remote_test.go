@@ -18,9 +18,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
@@ -263,6 +265,133 @@ func TestRemoteDescriptorFetchesWholeFileAndPrivatizesWrites(t *testing.T) {
 		t.Fatal("target write changed source")
 	}
 	finishTestRemote(t, target, serverErr)
+}
+
+// countingConn counts the bytes a client reads from its source.
+type countingConn struct {
+	net.Conn
+	read atomic.Int64
+}
+
+func (c *countingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.read.Add(int64(n))
+	return n, err
+}
+
+// A sparse file crosses to a client without its zeros from a source that
+// says it answers a range of zeros with none, and with them, as before,
+// from a source of an earlier release, which does not say so.
+func TestRemoteSparseFileCrossesWithoutItsZeros(t *testing.T) {
+	for _, zeroRanges := range []bool{true, false} {
+		t.Run(fmt.Sprintf("zeroRanges=%t", zeroRanges), func(t *testing.T) {
+			defer func(served bool) { remoteServesZeroRanges = served }(remoteServesZeroRanges)
+			remoteServesZeroRanges = zeroRanges
+			source, err := openTestManager(t).Create("source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			ino, err := source.CreateRegular(MainBranch, RootInode, "sparse", 0644, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Data in three of a file's nine ranges: the first, the fourth,
+			// across two of its pages, and the last, partial.
+			want := make([]byte, 8*remoteExtentBytes+100)
+			for _, data := range []struct {
+				offset int
+				value  string
+			}{{0, "the first page"}, {3*remoteExtentBytes + 4090, "across two pages"}, {len(want) - 100, strings.Repeat("e", 100)}} {
+				copy(want[data.offset:], data.value)
+				write(t, source, MainBranch, ino, data.value, int64(data.offset))
+			}
+			if err := source.Fork(MainBranch, "sealed"); err != nil {
+				t.Fatal(err)
+			}
+			descriptor, err := source.DescribeRemoteSnapshot("sealed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetManager := openTestManager(t)
+			target, err := targetManager.ImportPrivateRemoteDescriptor(filepath.Join(targetManager.root, "target"), "target", descriptor, "imported")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+			server, client := net.Pipe()
+			var token RemoteToken
+			copy(token[:], []byte("sparse-file-tokn"))
+			key := RemoteSourceKey(sha256.Sum256([]byte("rootfs-upper")))
+			serverErr := make(chan error, 1)
+			go func() {
+				serverErr <- ServeRemoteObjects(server, token, []RemoteObjectSource{{Key: key, Repository: source, Branch: "sealed"}})
+			}()
+			counted := &countingConn{Conn: client}
+			if err := target.AttachRemoteObjectSource(counted, token, key, "imported"); err != nil {
+				t.Fatal(err)
+			}
+			if got := readAll(t, target, "imported", ino); got != string(want) {
+				t.Fatalf("the file read %d bytes, not the %d it has, or other bytes", len(got), len(want))
+			}
+			read := counted.read.Load()
+			if zeroRanges && read > 3*remoteExtentBytes+64<<10 {
+				t.Errorf("the client read %d bytes for 3 ranges of data", read)
+			}
+			if !zeroRanges && read < int64(len(want)) {
+				t.Errorf("the client read %d bytes of a source of an earlier release, for a file of %d", read, len(want))
+			}
+			finishTestRemote(t, target, serverErr)
+		})
+	}
+}
+
+// A repository's source tells a range in a hole of a file without reading
+// it, and reads one with data.
+func TestRepositoryReaderTellsHolesUnread(t *testing.T) {
+	source, err := openTestManager(t).Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(MainBranch, RootInode, "sparse", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, source, MainBranch, ino, "data", 3*remoteExtentBytes)
+	if err := source.Fork(MainBranch, "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	objects, err := source.BranchObjects("sealed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object string
+	for name, size := range objects {
+		if size == 3*remoteExtentBytes+4 {
+			object = name
+		}
+	}
+	file, err := source.openObject(object, os.O_RDONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := unix.Seek(int(file.Fd()), 0, unix.SEEK_DATA)
+	file.Close()
+	if err != nil || data == 0 {
+		t.Skipf("the host tells no hole of the file (%d, %v)", data, err)
+	}
+	reader := repositoryObjectReader{repository: source}
+	buffer := bytes.Repeat([]byte{0xff}, remoteExtentBytes)
+	if n, zeros, err := reader.readObjectRangeOrZeros(object, buffer, remoteExtentBytes); err != nil || n != len(buffer) || !zeros {
+		t.Fatalf("a range of the hole: %d, zeros %t, %v", n, zeros, err)
+	}
+	if !bytes.Equal(buffer, bytes.Repeat([]byte{0xff}, remoteExtentBytes)) {
+		t.Error("the range of the hole was read")
+	}
+	if n, zeros, err := reader.readObjectRangeOrZeros(object, buffer[:4], 3*remoteExtentBytes); err != nil || n != 4 || zeros || string(buffer[:4]) != "data" {
+		t.Fatalf("the range of data: %q, zeros %t, %v", buffer[:n], zeros, err)
+	}
 }
 
 // A repository holds a remote fork's import, whose provider serves it only

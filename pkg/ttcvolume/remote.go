@@ -4,6 +4,7 @@
 package ttcvolume
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
@@ -42,7 +43,40 @@ const (
 	remoteData
 	remoteError
 	remoteMetadataPull
+	// remoteZeroPull is remotePull from a client that takes remoteZero for an
+	// answer, which it sends once a metadata reply says the server gives it:
+	// a server of an earlier release neither says so nor knows the request.
+	remoteZeroPull
+	// remoteZero answers remoteZeroPull for a range that holds only zeros,
+	// with no payload.
+	remoteZero
 )
+
+// remoteObjectMetadata is a metadata reply: the object, and what the server
+// answers beyond the replies of an earlier release, which a client of one
+// does not decode.
+type remoteObjectMetadata struct {
+	ttcsnapshot.Object
+	ZeroRanges bool `json:",omitempty"`
+}
+
+// remoteServesZeroRanges is whether a server says it answers remoteZeroPull,
+// and does. Tests clear it to serve as a server of an earlier release.
+var remoteServesZeroRanges = true
+
+// remoteZeroPage is a page of zeros, against which allZeros compares data.
+var remoteZeroPage [4096]byte
+
+func allZeros(data []byte) bool {
+	for len(data) != 0 {
+		n := min(len(data), len(remoteZeroPage))
+		if !bytes.Equal(data[:n], remoteZeroPage[:n]) {
+			return false
+		}
+		data = data[n:]
+	}
+	return true
+}
 
 type remoteHeader struct {
 	type_     remoteMessageType
@@ -318,6 +352,35 @@ func (r repositoryObjectReader) ReadObjectRange(object string, destination []byt
 	return n, closeErr
 }
 
+// readObjectRangeOrZeros is ReadObjectRange, which instead reports a range
+// that lies in a hole of the object, unread: a client that takes an answer
+// of zeros need not wait for them to be read.
+func (r repositoryObjectReader) readObjectRangeOrZeros(object string, destination []byte, offset int64) (int, bool, error) {
+	if r.repository == nil {
+		return 0, false, os.ErrInvalid
+	}
+	file, err := r.repository.openObject(object, os.O_RDONLY)
+	if err != nil {
+		return 0, false, err
+	}
+	end := offset + int64(len(destination))
+	var stat unix.Stat_t
+	if unix.Fstat(int(file.Fd()), &stat) == nil && end <= stat.Size {
+		// No data at the range's start or after, or none before its end. A
+		// file system that cannot tell holes has none.
+		data, err := unix.Seek(int(file.Fd()), offset, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) || (err == nil && data >= end) {
+			return len(destination), true, file.Close()
+		}
+	}
+	n, readErr := file.ReadAt(destination, offset)
+	closeErr := file.Close()
+	if readErr != nil && !(errors.Is(readErr, io.EOF) && n == len(destination)) {
+		return n, false, errors.Join(readErr, closeErr)
+	}
+	return n, false, closeErr
+}
+
 // ServeRemoteObjects serves range requests until conn closes. The token and
 // each source's catalog fence a client to one captured fork generation.
 func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []RemoteObjectSource) error {
@@ -342,6 +405,8 @@ func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []Re
 		}
 		byKey[source.Key] = source
 	}
+	// buffer holds each range a client pulls, as it is sent.
+	var buffer []byte
 	for {
 		request, err := readRemoteHeader(conn)
 		if err != nil {
@@ -364,7 +429,7 @@ func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []Re
 			if err != nil {
 				return writeRemoteFailure(conn, request, err.Error())
 			}
-			payload, err := json.Marshal(metadata)
+			payload, err := json.Marshal(remoteObjectMetadata{Object: metadata, ZeroRanges: remoteServesZeroRanges})
 			if err != nil || len(payload) > remoteMaxMetadataBytes {
 				return writeRemoteFailure(conn, request, "filesystem metadata response is too large")
 			}
@@ -375,7 +440,8 @@ func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []Re
 			}
 			continue
 		}
-		if request.type_ != remotePull || request.length == 0 || request.length > remoteExtentBytes || request.offset%remoteExtentBytes != 0 || id.Kind != ttcsnapshot.ObjectKindFile {
+		pull := request.type_ == remotePull || (request.type_ == remoteZeroPull && remoteServesZeroRanges)
+		if !pull || request.length == 0 || request.length > remoteExtentBytes || request.offset%remoteExtentBytes != 0 || id.Kind != ttcsnapshot.ObjectKindFile {
 			return writeRemoteFailure(conn, request, "invalid or unauthorized filesystem range request")
 		}
 		var size int64
@@ -387,13 +453,23 @@ func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []Re
 		if !allowed || request.offset >= uint64(size) || uint64(request.length) > uint64(size)-request.offset {
 			return writeRemoteFailure(conn, request, "filesystem object or range is outside the captured generation")
 		}
-		payload := make([]byte, request.length)
+		if buffer == nil {
+			buffer = make([]byte, remoteExtentBytes)
+		}
+		payload := buffer[:request.length]
 		if source.Repository != nil {
 			if err := source.Repository.ensureObjectRange(object, size, int64(request.offset), int64(request.length)); err != nil {
 				return writeRemoteFailure(conn, request, err.Error())
 			}
 		}
-		n, readErr := source.Reader.ReadObjectRange(object, payload, int64(request.offset))
+		var n int
+		var zeros bool
+		var readErr error
+		if reader, ok := source.Reader.(repositoryObjectReader); ok && request.type_ == remoteZeroPull {
+			n, zeros, readErr = reader.readObjectRangeOrZeros(object, payload, int64(request.offset))
+		} else {
+			n, readErr = source.Reader.ReadObjectRange(object, payload, int64(request.offset))
+		}
 		if readErr != nil && !(errors.Is(readErr, io.EOF) && n == len(payload)) {
 			return writeRemoteFailure(conn, request, readErr.Error())
 		}
@@ -402,6 +478,9 @@ func ServeRemoteObjects(conn io.ReadWriteCloser, token RemoteToken, sources []Re
 		}
 		response := request
 		response.type_ = remoteData
+		if request.type_ == remoteZeroPull && (zeros || allZeros(payload)) {
+			response.type_, payload = remoteZero, nil
+		}
 		if err := writeRemoteMessage(conn, response, payload); err != nil {
 			return err
 		}
@@ -446,6 +525,9 @@ type remoteObjectClient struct {
 	// catalog not an image of the shared store: its provider serves it only
 	// while the fork's transaction lasts.
 	transaction bool
+	// zeroRanges is whether the source answers a range of zeros with no
+	// payload, once a metadata reply has said: zeroRangesUnknown until then.
+	zeroRanges zeroRanges
 }
 
 // HoldsTransactionSources reports whether a source still attached to r
@@ -1320,19 +1402,30 @@ func (c *remoteObjectClient) ensure(object string, size, offset, length int64) e
 	return nil
 }
 
+type zeroRanges uint8
+
+const (
+	zeroRangesUnknown zeroRanges = iota
+	zeroRangesNo
+	zeroRangesYes
+)
+
 type remoteWholeFileReader struct {
 	client *remoteObjectClient
 	object string
 	size   uint64
 	offset uint64
 	buffer []byte
+	// zeros is how many zeros the reader has yet to give of a range that
+	// the source said held only zeros.
+	zeros int
 }
 
 func (reader *remoteWholeFileReader) Read(destination []byte) (int, error) {
 	if len(destination) == 0 {
 		return 0, nil
 	}
-	if len(reader.buffer) == 0 {
+	if len(reader.buffer) == 0 && reader.zeros == 0 {
 		if reader.offset == reader.size {
 			return 0, io.EOF
 		}
@@ -1340,11 +1433,22 @@ func (reader *remoteWholeFileReader) Read(destination []byte) (int, error) {
 		if remaining := reader.size - reader.offset; want > remaining {
 			want = remaining
 		}
-		data, err := reader.client.pull(reader.object, reader.offset, uint32(want))
+		data, zero, err := reader.client.pull(reader.object, reader.offset, uint32(want))
 		if err != nil {
 			return 0, err
 		}
-		reader.buffer = data
+		if zero {
+			reader.zeros = int(want)
+		} else {
+			reader.buffer = data
+		}
+	}
+	if reader.zeros != 0 {
+		n := min(len(destination), reader.zeros)
+		clear(destination[:n])
+		reader.zeros -= n
+		reader.offset += uint64(n)
+		return n, nil
 	}
 	n := copy(destination, reader.buffer)
 	reader.buffer = reader.buffer[n:]
@@ -1352,7 +1456,9 @@ func (reader *remoteWholeFileReader) Read(destination []byte) (int, error) {
 	return n, nil
 }
 
-func (c *remoteObjectClient) pull(object string, offset uint64, length uint32) ([]byte, error) {
+// pull returns length bytes of object at offset, or that they are all zeros.
+// The caller holds c.mu.
+func (c *remoteObjectClient) pull(object string, offset uint64, length uint32) ([]byte, bool, error) {
 	// sources is populated while deferred graph nodes are expanded. Those
 	// expansions may run concurrently with a first data read for another file.
 	// The repository remote lock protects the per-client object/source maps;
@@ -1361,20 +1467,38 @@ func (c *remoteObjectClient) pull(object string, offset uint64, length uint32) (
 	remoteObject := c.sources[object]
 	c.repository.remoteMu.Unlock()
 	if !validObjectID(remoteObject) || len(remoteObject) > 40 {
-		return nil, fmt.Errorf("invalid object ID %q", object)
+		return nil, false, fmt.Errorf("invalid object ID %q", object)
 	}
 	if c.local != nil {
 		payload := make([]byte, length)
 		n, err := c.local.Reader.ReadObjectRange(remoteObject, payload, int64(offset))
 		if err != nil && !(errors.Is(err, io.EOF) && n == len(payload)) {
-			return nil, err
+			return nil, false, err
 		}
 		if n != len(payload) {
-			return nil, fmt.Errorf("short filesystem object read: %d/%d", n, len(payload))
+			return nil, false, fmt.Errorf("short filesystem object read: %d/%d", n, len(payload))
 		}
-		return payload, nil
+		return payload, false, nil
 	}
-	return c.request(remotePull, remoteObject, offset, length)
+	if c.zeroRanges == zeroRangesUnknown {
+		// The object's metadata says whether the source answers a range of
+		// zeros with none: a sparse file's holes need not cross the network.
+		payload, err := c.request(remoteMetadataPull, remoteObject, 0, 0)
+		if err != nil {
+			return nil, false, err
+		}
+		var reply struct{ ZeroRanges bool }
+		c.zeroRanges = zeroRangesNo
+		if json.Unmarshal(payload, &reply) == nil && reply.ZeroRanges {
+			c.zeroRanges = zeroRangesYes
+		}
+	}
+	if c.zeroRanges == zeroRangesNo {
+		payload, err := c.request(remotePull, remoteObject, offset, length)
+		return payload, false, err
+	}
+	payload, err := c.request(remoteZeroPull, remoteObject, offset, length)
+	return payload, err == nil && len(payload) == 0, err
 }
 
 func (c *remoteObjectClient) request(kind remoteMessageType, object string, offset uint64, length uint32) ([]byte, error) {
@@ -1417,7 +1541,12 @@ func (c *remoteObjectClient) request(kind remoteMessageType, object string, offs
 	if response.type_ == remoteError {
 		return fail(errors.New(string(payload)))
 	}
-	if response.type_ != remoteData || (kind == remotePull && response.length != length) {
+	if response.type_ == remoteZero && kind == remoteZeroPull && response.length == 0 {
+		// The range holds only zeros: an empty payload says so, as a pull
+		// asks for at least a byte.
+		return payload, nil
+	}
+	if response.type_ != remoteData || ((kind == remotePull || kind == remoteZeroPull) && response.length != length) {
 		return fail(errors.New("invalid remote filesystem data response"))
 	}
 	return payload, nil
