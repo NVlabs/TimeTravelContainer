@@ -651,6 +651,13 @@ func (h *handshake) resendSynLocked() {
 	// the connection with another ACK or data (as ACKs are never
 	// retransmitted on their own).
 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
+		// Each SYN carries the time it is sent, as Linux's do: a peer in
+		// TIME_WAIT that dropped the first, sent in the millisecond its last
+		// connection with us ended, takes it by its newer timestamp.
+		synOpts := h.sendSYNOpts
+		if synOpts.TS {
+			synOpts.TSVal = e.tsValNow()
+		}
 		e.sendSynTCP(e.route, tcpFields{
 			id:        e.TransportEndpointInfo.ID,
 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
@@ -661,7 +668,7 @@ func (h *handshake) resendSynLocked() {
 			rcvWnd:    h.rcvWnd,
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(e.route),
-		}, h.sendSYNOpts)
+		}, synOpts)
 		// If we have ever retransmitted the SYN-ACK or
 		// SYN segment, we should only measure RTT if
 		// TS option is present.

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tcp
 
 import (
@@ -527,6 +530,22 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 	return false, nil
 }
 
+// newerSyn returns whether SYN s, received in TIME_WAIT, opens a new
+// connection by its timestamp, as Linux's tcp_timewait_state_process has
+// it: the connection used timestamps, and s carries one newer than any the
+// connection saw. A peer's sequence numbers start from a clock of 64 ns
+// ticks, so a new connection's falls behind an old one's that carried more
+// bytes than the clock ticked since, 1 GiB in 69 s: its SYN, dropped until
+// TIME_WAIT ends, connected only after 63 s of retransmissions. Its
+// timestamps go on from the old connection's, kept by the pair of
+// addresses (RFC 7323, section 5.4).
+//
+// +checklocks:r.ep.mu
+func (r *receiver) newerSyn(s *segment) bool {
+	return !s.flags.Contains(header.TCPFlagAck) && r.ep.SendTSOk && s.parsedOptions.TS &&
+		seqnum.Value(r.ep.recentTimestamp()).LessThan(seqnum.Value(s.parsedOptions.TSVal))
+}
+
 // handleTimeWaitSegment handles inbound segments received when the endpoint
 // has entered the TIME_WAIT state.
 // +checklocks:r.ep.mu
@@ -564,7 +583,7 @@ func (r *receiver) handleTimeWaitSegment(s *segment) (resetTimeWait bool, newSyn
 
 	//    (2) returns to TIME-WAIT state if the SYN turns out
 	//      to be an old duplicate".
-	if s.flags.Contains(header.TCPFlagSyn) && r.RcvNxt.LessThan(segSeq) {
+	if s.flags.Contains(header.TCPFlagSyn) && (r.RcvNxt.LessThan(segSeq) || r.newerSyn(s)) {
 		return false, true
 	}
 

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tcp_test
 
 import (
@@ -7394,6 +7397,37 @@ func TestSYNRetransmit(t *testing.T) {
 	}
 }
 
+// TestTCPSynRetransmitCarriesItsTime tests that a retransmitted SYN carries
+// the time it is sent in its timestamp, not the first SYN's.
+func TestTCPSynRetransmitCarriesItsTime(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+	})
+	defer c.Cleanup()
+
+	c.Create(-1)
+	if err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort}); !cmp.Equal(err, &tcpip.ErrConnectStarted{}) {
+		t.Fatalf("Connect = %v, want %s", err, &tcpip.ErrConnectStarted{})
+	}
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(
+		checker.TCPFlags(header.TCPFlagSyn),
+		checker.TCPTimestampChecker(true, 0, 0)))
+	first := header.TCP(header.IPv4(syn.AsSlice()).Payload())
+
+	clock.Advance(tcp.InitialRTO)
+	again := c.GetPacket()
+	defer again.Release()
+	checker.IPv4(t, again, checker.TCP(
+		checker.TCPFlags(header.TCPFlagSyn),
+		checker.TCPSeqNum(first.SequenceNumber()),
+		checker.TCPTimestampChecker(true, first.ParsedOptions().TSVal+uint32(tcp.InitialRTO.Milliseconds()), 0)))
+}
+
 func TestSynRcvdBadSeqNumber(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
@@ -8537,6 +8571,128 @@ func TestTCPTimeWaitNewSyn(t *testing.T) {
 			t.Fatalf("Timed out waiting for accept")
 		}
 	}
+}
+
+// TestTCPTimeWaitNewSynNewerTimestamp tests that a connection in TIME_WAIT
+// that used timestamps takes a SYN whose sequence number is not higher than
+// any it saw as a new connection when the SYN's timestamp is newer, and
+// drops it when the timestamp is not.
+func TestTCPTimeWaitNewSynNewerTimestamp(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	wq := &waiter.Queue{}
+	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %s", err)
+	}
+	if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind failed: %s", err)
+	}
+	if err := ep.Listen(10); err != nil {
+		t.Fatalf("Listen failed: %s", err)
+	}
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+
+	tsOptions := func(tsVal, tsEcr uint32) []byte {
+		opts := []byte{header.TCPOptionNOP, header.TCPOptionNOP, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+		header.EncodeTSOption(tsVal, tsEcr, opts[2:])
+		return opts
+	}
+	// connect opens a connection from sequence number iss with timestamp
+	// tsVal, and accepts it.
+	connect := func(iss seqnum.Value, tsVal uint32) {
+		t.Helper()
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   header.TCPFlagSyn,
+			SeqNum:  iss,
+			RcvWnd:  30000,
+			TCPOpts: tsOptions(tsVal, 0),
+		})
+		b := c.GetPacket()
+		defer b.Release()
+		checker.IPv4(t, b, checker.TCP(
+			checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck),
+			checker.TCPAckNum(uint32(iss)+1),
+			checker.TCPTimestampChecker(true, 0, tsVal)))
+		tcpHdr := header.TCP(header.IPv4(b.AsSlice()).Payload())
+		c.IRS = seqnum.Value(tcpHdr.SequenceNumber())
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  iss + 1,
+			AckNum:  c.IRS + 1,
+			RcvWnd:  30000,
+			TCPOpts: tsOptions(tsVal, tcpHdr.ParsedOptions().TSVal),
+		})
+		c.EP, _, err = ep.Accept(nil)
+		if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
+			select {
+			case <-ch:
+				c.EP, _, err = ep.Accept(nil)
+			case <-time.After(1 * time.Second):
+				t.Fatalf("Timed out waiting for accept")
+			}
+		}
+		if err != nil {
+			t.Fatalf("Accept failed: %s", err)
+		}
+	}
+
+	iss := seqnum.Value(context.TestInitialSequenceNumber)
+	connect(iss, 100)
+
+	// Close first, so that the connection ends in TIME_WAIT.
+	c.EP.Close()
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(
+		checker.TCPSeqNum(uint32(c.IRS+1)),
+		checker.TCPAckNum(uint32(iss)+1),
+		checker.TCPFlags(header.TCPFlagFin|header.TCPFlagAck)))
+	stackTS := header.TCP(header.IPv4(v.AsSlice()).Payload()).ParsedOptions().TSVal
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagAck | header.TCPFlagFin,
+		SeqNum:  iss + 1,
+		AckNum:  c.IRS + 2,
+		RcvWnd:  30000,
+		TCPOpts: tsOptions(101, stackTS),
+	})
+	v = c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(
+		checker.TCPSeqNum(uint32(c.IRS+2)),
+		checker.TCPAckNum(uint32(iss)+2),
+		checker.TCPFlags(header.TCPFlagAck)))
+
+	select {
+	case <-ch:
+	default:
+	}
+
+	// A SYN with the same sequence number as before and a timestamp no
+	// newer than the last one is dropped.
+	for _, tsVal := range []uint32{50, 101} {
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   header.TCPFlagSyn,
+			SeqNum:  iss,
+			RcvWnd:  30000,
+			TCPOpts: tsOptions(tsVal, 0),
+		})
+		c.CheckNoPacketTimeout(fmt.Sprintf("unexpected packet received in response to a SYN with timestamp %d", tsVal), 1*time.Second)
+	}
+
+	// With a newer timestamp, it opens a new connection.
+	connect(iss, 102)
 }
 
 func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
