@@ -54,12 +54,33 @@ type taskRunState interface {
 	execute(*Task) taskRunState
 }
 
+// taskStackFrame is the frame growTaskStack puts on a new task goroutine's
+// stack, which makes the stack 8 KiB: what a task that has made a few system
+// calls holds anyway. More would cost memory for every sleeping task.
+const taskStackFrame = 4 << 10
+
+// growTaskStack grows the task goroutine's stack while it holds Task.run's
+// frame alone. A goroutine's stack starts at 2 KiB and doubles when a call
+// overflows it, copying the stack and adjusting each of its frames, which is
+// costly deep in a task's first system call, fault or switch; here, there are
+// two frames to adjust.
+//
+//go:noinline
+func growTaskStack() {
+	var frame [taskStackFrame]byte
+	useTaskStack(frame[:])
+}
+
+//go:noinline
+func useTaskStack([]byte) {}
+
 // run runs the task goroutine.
 //
 // threadID a dummy value set to the task's TID in the root PID namespace to
 // make it visible in stack dumps. A goroutine for a given task can be identified
 // searching for Task.run()'s argument value.
 func (t *Task) run(threadID uintptr) {
+	growTaskStack()
 	t.goid.Store(goid.Get())
 
 	refs.CleanupSync.Add(1)
