@@ -15,13 +15,19 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
 const (
-	snapshotFormatVersion       = 2
+	snapshotFormatVersion = 2
+	// snapshotBytesFormatVersion is the format of a snapshot whose
+	// metadata.json holds some strings as bytes (see snapshotMetadata).
+	// Builds before it refuse such a snapshot rather than restore it
+	// corrupted.
+	snapshotBytesFormatVersion  = 3
 	remoteSnapshotFormatVersion = 6
 )
 
@@ -36,14 +42,118 @@ type SnapshotInfo struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+// snapshotMetadata is a snapshot's metadata.json.
+//
+// A file name, a symlink target and an extended attribute's name and value
+// are arbitrary bytes, but encoding/json replaces invalid UTF-8 in a string
+// with U+FFFD: a restore renamed such files and corrupted such attributes. An
+// inode or entry with such a string holds its strings in base64 byte fields
+// instead (see holdAsBytes), and the snapshot is of
+// snapshotBytesFormatVersion. Records whose strings are all valid UTF-8 keep
+// their encoding byte for byte, as pkg/ttcsnapshot's records do.
 type snapshotMetadata struct {
-	Inodes  []Inode                  `json:"inodes"`
+	Inodes  []snapshotInode          `json:"inodes"`
 	Entries []snapshotDirectoryEntry `json:"entries"`
+}
+
+type snapshotInode struct {
+	Inode
+	// TargetBytes is Target, if it is not valid UTF-8.
+	TargetBytes []byte `json:"target_bytes,omitempty"`
+	// XattrList is Xattrs, if a name or value of it is not valid UTF-8.
+	XattrList []snapshotXattr `json:"xattr_list,omitempty"`
+}
+
+type snapshotXattr struct {
+	Name  []byte `json:"name"`
+	Value []byte `json:"value"`
 }
 
 type snapshotDirectoryEntry struct {
 	Parent uint64 `json:"parent"`
 	DirectoryEntry
+	// NameBytes is Name, if it is not valid UTF-8.
+	NameBytes []byte `json:"name_bytes,omitempty"`
+}
+
+// holdAsBytes moves each string of metadata that is not valid UTF-8 to its
+// byte field, and returns whether it moved any.
+func (metadata *snapshotMetadata) holdAsBytes() bool {
+	moved := false
+	for i := range metadata.Inodes {
+		inode := &metadata.Inodes[i]
+		if !utf8.ValidString(inode.Target) {
+			inode.TargetBytes = []byte(inode.Target)
+			inode.Target = ""
+			moved = true
+		}
+		valid := true
+		for name, value := range inode.Xattrs {
+			valid = valid && utf8.ValidString(name) && utf8.ValidString(value)
+		}
+		if !valid {
+			names := make([]string, 0, len(inode.Xattrs))
+			for name := range inode.Xattrs {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			inode.XattrList = make([]snapshotXattr, 0, len(names))
+			for _, name := range names {
+				inode.XattrList = append(inode.XattrList, snapshotXattr{Name: []byte(name), Value: []byte(inode.Xattrs[name])})
+			}
+			inode.Xattrs = nil
+			moved = true
+		}
+	}
+	for i := range metadata.Entries {
+		entry := &metadata.Entries[i]
+		if !utf8.ValidString(entry.Name) {
+			entry.NameBytes = []byte(entry.Name)
+			entry.Name = ""
+			moved = true
+		}
+	}
+	return moved
+}
+
+// restoreFromBytes moves each string that holdAsBytes moved to its byte field
+// back.
+func (metadata *snapshotMetadata) restoreFromBytes() error {
+	for i := range metadata.Inodes {
+		inode := &metadata.Inodes[i]
+		if inode.TargetBytes != nil {
+			if inode.Target != "" {
+				return fmt.Errorf("snapshot inode %d has both a target and target bytes", inode.Number)
+			}
+			inode.Target = string(inode.TargetBytes)
+			inode.TargetBytes = nil
+		}
+		if inode.XattrList != nil {
+			if inode.Xattrs != nil {
+				return fmt.Errorf("snapshot inode %d has both xattrs and an xattr list", inode.Number)
+			}
+			inode.Xattrs = make(map[string]string, len(inode.XattrList))
+			for _, xattr := range inode.XattrList {
+				name := string(xattr.Name)
+				if _, ok := inode.Xattrs[name]; ok || name == "" {
+					return fmt.Errorf("snapshot inode %d has an empty or duplicate xattr name %q", inode.Number, name)
+				}
+				inode.Xattrs[name] = string(xattr.Value)
+			}
+			inode.XattrList = nil
+		}
+	}
+	for i := range metadata.Entries {
+		entry := &metadata.Entries[i]
+		if entry.NameBytes != nil {
+			if entry.Name != "" {
+				return fmt.Errorf("snapshot directory entry %d/%q has both a name and name bytes", entry.Parent, entry.Name)
+			}
+			entry.Name = string(entry.NameBytes)
+			entry.NameBytes = nil
+		}
+	}
+	return nil
 }
 
 // RemoteSnapshotDescriptor is the bounded, path-free metadata needed to
@@ -316,12 +426,12 @@ func (r *Repository) exportSnapshot(branchID, destination string) (SnapshotInfo,
 	state.mu.RLock()
 	defer state.mu.RUnlock()
 	metadata := snapshotMetadata{
-		Inodes:  make([]Inode, 0, len(state.inodes)),
+		Inodes:  make([]snapshotInode, 0, len(state.inodes)),
 		Entries: make([]snapshotDirectoryEntry, 0, len(state.entries)),
 	}
 	objects := make(map[string]int64)
 	for _, inode := range state.inodes {
-		metadata.Inodes = append(metadata.Inodes, inode)
+		metadata.Inodes = append(metadata.Inodes, snapshotInode{Inode: inode})
 		if inode.Object != "" {
 			if !validObjectID(inode.Object) {
 				return SnapshotInfo{}, fmt.Errorf("inode %d has invalid object ID %q", inode.Number, inode.Object)
@@ -339,6 +449,9 @@ func (r *Repository) exportSnapshot(branchID, destination string) (SnapshotInfo,
 		}
 		return metadata.Entries[i].Name < metadata.Entries[j].Name
 	})
+	if metadata.holdAsBytes() {
+		snapshot.FormatVersion = snapshotBytesFormatVersion
+	}
 	if err := writeJSONAtomic(destination, filepath.Join(destination, "metadata.json"), metadata); err != nil {
 		return SnapshotInfo{}, err
 	}
@@ -617,7 +730,7 @@ func (r *Repository) importPortableSnapshotMode(source, targetBranch string) (Sn
 	if err := readJSON(snapshotPath, &snapshot); err != nil {
 		return SnapshotInfo{}, err
 	}
-	if snapshot.FormatVersion != snapshotFormatVersion || !validID(snapshot.RepositoryID) || snapshot.Root == "" || snapshot.NextInode <= rootInode {
+	if (snapshot.FormatVersion != snapshotFormatVersion && snapshot.FormatVersion != snapshotBytesFormatVersion) || !validID(snapshot.RepositoryID) || snapshot.Root == "" || snapshot.NextInode <= rootInode {
 		return SnapshotInfo{}, fmt.Errorf("invalid TTC volume snapshot metadata %+v", snapshot)
 	}
 	metadataPath := filepath.Join(source, "metadata.json")
@@ -628,16 +741,19 @@ func (r *Repository) importPortableSnapshotMode(source, targetBranch string) (Sn
 	if err := readJSON(metadataPath, &metadata); err != nil {
 		return SnapshotInfo{}, err
 	}
+	if err := metadata.restoreFromBytes(); err != nil {
+		return SnapshotInfo{}, err
+	}
 	inodes := make(map[uint64]Inode, len(metadata.Inodes))
 	objects := make(map[string]int64)
 	for _, inode := range metadata.Inodes {
 		if inode.Number == 0 || inode.Type == "" {
-			return SnapshotInfo{}, fmt.Errorf("invalid snapshot inode %+v", inode)
+			return SnapshotInfo{}, fmt.Errorf("invalid snapshot inode %+v", inode.Inode)
 		}
 		if _, exists := inodes[inode.Number]; exists {
 			return SnapshotInfo{}, fmt.Errorf("duplicate snapshot inode %d", inode.Number)
 		}
-		inodes[inode.Number] = inode
+		inodes[inode.Number] = inode.Inode
 		if inode.Object != "" {
 			if !validObjectID(inode.Object) {
 				return SnapshotInfo{}, fmt.Errorf("inode %d has invalid object ID %q", inode.Number, inode.Object)
@@ -703,7 +819,7 @@ func (r *Repository) importPortableSnapshotMode(source, targetBranch string) (Sn
 		return nil
 	}
 	for i := range metadata.Inodes {
-		ops = append(ops, metadataOp{Kind: metadataSetInode, Inode: &metadata.Inodes[i]})
+		ops = append(ops, metadataOp{Kind: metadataSetInode, Inode: &metadata.Inodes[i].Inode})
 		if len(ops) == cap(ops) {
 			if err := flush(); err != nil {
 				return SnapshotInfo{}, err

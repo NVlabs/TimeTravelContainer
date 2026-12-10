@@ -41,6 +41,7 @@ go_test(
         "punch_hole_test.go",
         "remote_test.go",
         "repository_test.go",
+        "snapshot_test.go",
         "sync_test.go",
     ],
     library = ":ttcvolume",
