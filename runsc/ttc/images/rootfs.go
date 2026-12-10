@@ -107,8 +107,10 @@ func materializeRootFSRecord(ctx context.Context, opts RootFSOptions, store *nat
 	}
 
 	owners := newOwnershipState()
+	// The root is empty: no directory of it is restrictive yet.
+	restrictive := make(layerDirectoryModes)
 	for index, layer := range manifest.Layers {
-		if err := applyContentLayer(ctx, store.content, opts.Root, layer, owners, opts.Progress, index+1, len(manifest.Layers)); err != nil {
+		if err := applyContentLayer(ctx, store.content, opts.Root, layer, owners, restrictive, opts.Progress, index+1, len(manifest.Layers)); err != nil {
 			return RootFSInfo{}, fmt.Errorf("applying layer %s: %w", layer.Digest, err)
 		}
 	}
@@ -153,7 +155,7 @@ func prepareEmptyRoot(root string) error {
 	return nil
 }
 
-func applyContentLayer(ctx context.Context, store content.Store, root string, layer ocispec.Descriptor, owners *ownershipState, progress ProgressFunc, index, count int) error {
+func applyContentLayer(ctx context.Context, store content.Store, root string, layer ocispec.Descriptor, owners *ownershipState, restrictive layerDirectoryModes, progress ProgressFunc, index, count int) error {
 	readerAt, err := store.ReaderAt(ctx, layer)
 	if err != nil {
 		return err
@@ -164,7 +166,7 @@ func applyContentLayer(ctx context.Context, store content.Store, root string, la
 		progress(ProgressEvent{Phase: ProgressExtracting, Descriptor: layer, Total: layer.Size, Index: index, Count: count})
 		reader = &progressReader{reader: reader, desc: layer, progress: progress, index: index, count: count}
 	}
-	if err := applyLayerWithOwnership(ctx, root, reader, owners); err != nil {
+	if err := applyLayerWithOwnership(ctx, root, reader, owners, restrictive); err != nil {
 		return err
 	}
 	if progress != nil {
@@ -192,10 +194,16 @@ func (r *progressReader) Read(dst []byte) (int, error) {
 }
 
 func applyLayer(ctx context.Context, root string, compressed io.Reader) error {
-	return applyLayerWithOwnership(ctx, root, compressed, nil)
+	return applyLayerWithOwnership(ctx, root, compressed, nil, nil)
 }
 
-func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Reader, owners *ownershipState) error {
+// applyLayerWithOwnership extracts a layer into root. restrictive, unless
+// nil, holds the directories of root whose modes deny their owner a
+// permission, which it relaxes for the layer's extraction alone, and updates:
+// root started empty and gained its directories from the layers that
+// updated restrictive, the only ones whose modes can deny a permission. With
+// restrictive nil, it relaxes what a walk of root finds.
+func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Reader, owners *ownershipState, restrictive layerDirectoryModes) error {
 	stream, err := compression.DecompressStream(compressed)
 	if err != nil {
 		return fmt.Errorf("decompressing layer: %w", err)
@@ -209,7 +217,11 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 	// access to existing and newly declared directories, then restore the
 	// image's exact modes after the complete layer has been applied.
 	directoryModes := make(layerDirectoryModes)
-	if err := directoryModes.relaxExisting(root); err != nil {
+	relax := directoryModes.relaxExisting
+	if restrictive != nil {
+		relax = func(root string) error { return directoryModes.relaxRestrictive(root, restrictive) }
+	}
+	if err := relax(root); err != nil {
 		return fmt.Errorf("preparing layer directories: %w", err)
 	}
 	filter := func(header *tar.Header) (bool, error) {
@@ -242,7 +254,7 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 		strings.Contains(applyErr.Error(), "failed call to UtimesNanoAt for ") {
 		applyErr = nil
 	}
-	restoreErr := directoryModes.restore(root)
+	restoreErr := directoryModes.restore(root, restrictive)
 	if applyErr != nil {
 		if restoreErr != nil {
 			return fmt.Errorf("extracting layer: %w (also restoring directory modes: %v)", applyErr, restoreErr)
@@ -283,10 +295,71 @@ func (m layerDirectoryModes) relaxExisting(root string) (retErr error) {
 	if err == nil {
 		return nil
 	}
-	if restoreErr := m.restore(root); restoreErr != nil {
+	if restoreErr := m.restore(root, nil); restoreErr != nil {
 		return fmt.Errorf("%w (also rolling back directory modes: %v)", err, restoreErr)
 	}
 	return err
+}
+
+// relaxRestrictive is relaxExisting of the directories restrictive holds,
+// with the modes it holds for them, parents first. It opens none of them, as
+// their modes may deny reading them, but their parents, beneath root.
+func (m layerDirectoryModes) relaxRestrictive(root string, restrictive layerDirectoryModes) (retErr error) {
+	paths := make([]string, 0, len(restrictive))
+	for relative := range restrictive {
+		paths = append(paths, relative)
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		if di, dj := directoryDepth(paths[i]), directoryDepth(paths[j]); di != dj {
+			return di < dj
+		}
+		return paths[i] < paths[j]
+	})
+	defer func() {
+		if retErr != nil {
+			if restoreErr := m.restore(root, nil); restoreErr != nil {
+				retErr = fmt.Errorf("%w (also rolling back directory modes: %v)", retErr, restoreErr)
+			}
+		}
+	}()
+	var rootDir *os.File
+	defer func() {
+		if rootDir != nil {
+			rootDir.Close()
+		}
+	}()
+	for _, relative := range paths {
+		mode := restrictive[relative]
+		if relative != "." {
+			if rootDir == nil {
+				var err error
+				if rootDir, err = os.Open(root); err != nil {
+					return err
+				}
+			}
+			parent, err := openDirectoryBeneath(rootDir, path.Dir(relative))
+			if err != nil {
+				return err
+			}
+			if parent == nil {
+				continue
+			}
+			var stat unix.Stat_t
+			err = unix.Fstatat(int(parent.Fd()), path.Base(relative), &stat, unix.AT_SYMLINK_NOFOLLOW)
+			parent.Close()
+			if errors.Is(err, unix.ENOENT) || (err == nil && stat.Mode&unix.S_IFMT != unix.S_IFDIR) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("finding %q: %w", relative, err)
+			}
+		}
+		m[relative] = mode
+		if err := os.Chmod(filepath.Join(root, relative), mode|0700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m layerDirectoryModes) record(header *tar.Header) (bool, error) {
@@ -302,27 +375,32 @@ func (m layerDirectoryModes) record(header *tar.Header) (bool, error) {
 	return true, nil
 }
 
-func (m layerDirectoryModes) restore(root string) error {
+func directoryDepth(relative string) int {
+	if relative == "." {
+		return 0
+	}
+	return strings.Count(relative, "/") + 1
+}
+
+// restore gives each directory of m that is still there its mode, and,
+// unless restrictive is nil, makes restrictive hold those whose modes deny
+// their owner a permission.
+func (m layerDirectoryModes) restore(root string, restrictive layerDirectoryModes) error {
 	paths := make([]string, 0, len(m))
 	for relative := range m {
 		paths = append(paths, relative)
 	}
 	// Restore children before parents so a final non-searchable parent cannot
 	// prevent restoration of entries beneath it.
-	depth := func(relative string) int {
-		if relative == "." {
-			return 0
-		}
-		return strings.Count(relative, "/") + 1
-	}
 	sort.Slice(paths, func(i, j int) bool {
-		iDepth := depth(paths[i])
-		jDepth := depth(paths[j])
+		iDepth := directoryDepth(paths[i])
+		jDepth := directoryDepth(paths[j])
 		if iDepth != jDepth {
 			return iDepth > jDepth
 		}
 		return paths[i] < paths[j]
 	})
+	clear(restrictive)
 	rootDir, err := os.Open(root)
 	if err != nil {
 		return err
@@ -340,6 +418,9 @@ func (m layerDirectoryModes) restore(root string) error {
 		dir.Close()
 		if err != nil {
 			return err
+		}
+		if restrictive != nil && m[relative].Perm()&0700 != 0700 {
+			restrictive[relative] = m[relative]
 		}
 	}
 	return nil

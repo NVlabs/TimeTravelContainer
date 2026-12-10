@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -79,19 +80,41 @@ func TestApplyLayerAllowsLaterWhiteoutOfDeclaredDirectory(t *testing.T) {
 	}
 }
 
+// layerApplier applies layers to root in turn: with its restrictive
+// directories carried from layer to layer if tracked, as preparing an image
+// does, or found by a walk of root before each.
+func layerApplier(root string, tracked bool) func([]byte) error {
+	var restrictive layerDirectoryModes
+	if tracked {
+		restrictive = make(layerDirectoryModes)
+	}
+	return func(layer []byte) error {
+		return applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), nil, restrictive)
+	}
+}
+
 func TestApplyLayerDefersRestrictiveDirectoryModes(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tracked=%t", tracked), func(t *testing.T) {
+			testApplyLayerDefersRestrictiveDirectoryModes(t, tracked)
+		})
+	}
+}
+
+func testApplyLayerDefersRestrictiveDirectoryModes(t *testing.T, tracked bool) {
 	root := t.TempDir()
 	t.Cleanup(func() {
 		// testing.TempDir cleanup is intentionally unprivileged too.
 		_ = os.Chmod(filepath.Join(root, "root"), 0700)
 		_ = os.Chmod(filepath.Join(root, "lower"), 0700)
 	})
+	apply := layerApplier(root, tracked)
 	base := makeLayer(t, false, []tarEntry{
 		{name: "root/", mode: 0550},
 		{name: "root/.bash_logout", body: "logout", mode: 0644},
 		{name: "lower/", mode: 0500},
 	})
-	if err := applyLayer(context.Background(), root, bytes.NewReader(base)); err != nil {
+	if err := apply(base); err != nil {
 		t.Fatalf("applying restrictive base layer: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(root, "root", ".bash_logout")); err != nil || string(got) != "logout" {
@@ -106,7 +129,7 @@ func TestApplyLayerDefersRestrictiveDirectoryModes(t *testing.T) {
 	upper := makeLayer(t, false, []tarEntry{
 		{name: "lower/from-upper", body: "upper", mode: 0644},
 	})
-	if err := applyLayer(context.Background(), root, bytes.NewReader(upper)); err != nil {
+	if err := apply(upper); err != nil {
 		t.Fatalf("applying into restrictive directory from an earlier layer: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(root, "lower", "from-upper")); err != nil || string(got) != "upper" {
@@ -124,10 +147,15 @@ func TestApplyLayerDefersRestrictiveDirectoryModes(t *testing.T) {
 // for the directory beneath it reaches no directory through the link.
 func TestApplyLayerRestoresNoModeThroughSymlinks(t *testing.T) {
 	host := t.TempDir()
-	for _, name := range []string{"absolute", "relative"} {
-		t.Run(name, func(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		tracked bool
+	}{{"absolute", false}, {"relative", false}, {"absolute", true}, {"relative", true}} {
+		name := test.name
+		t.Run(fmt.Sprintf("%s/tracked=%t", name, test.tracked), func(t *testing.T) {
 			root := t.TempDir()
-			outside := filepath.Join(host, name)
+			apply := layerApplier(root, test.tracked)
+			outside := filepath.Join(host, fmt.Sprintf("%s-%t", name, test.tracked))
 			if err := os.MkdirAll(filepath.Join(outside, "target"), 0755); err != nil {
 				t.Fatal(err)
 			}
@@ -141,14 +169,14 @@ func TestApplyLayerRestoresNoModeThroughSymlinks(t *testing.T) {
 				{name: "elsewhere/", mode: 0755},
 				{name: "elsewhere/target/", mode: 0751},
 			})
-			if err := applyLayer(context.Background(), root, bytes.NewReader(base)); err != nil {
+			if err := apply(base); err != nil {
 				t.Fatal(err)
 			}
 			upper := makeLayer(t, false, []tarEntry{
 				{name: ".wh.pivot", mode: 0644},
 				{name: "pivot", typeflag: tar.TypeSymlink, linkname: target, mode: 0777},
 			})
-			if err := applyLayer(context.Background(), root, bytes.NewReader(upper)); err != nil {
+			if err := apply(upper); err != nil {
 				t.Fatal(err)
 			}
 			for path, want := range map[string]os.FileMode{
@@ -162,6 +190,90 @@ func TestApplyLayerRestoresNoModeThroughSymlinks(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Preparing an image carries its restrictive directories from layer to
+// layer: a later layer writes beneath a restrictive directory inside
+// another, a directory declared again with a mode that denies nothing, or
+// removed, is restrictive no longer, and the walk that found them before
+// each layer would have found the same.
+func TestApplyLayerTracksRestrictiveDirectories(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				_ = os.Chmod(path, 0700)
+			}
+			return nil
+		})
+	})
+	restrictive := make(layerDirectoryModes)
+	apply := func(entries []tarEntry) {
+		t.Helper()
+		if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(makeLayer(t, false, entries)), nil, restrictive); err != nil {
+			t.Fatal(err)
+		}
+		walked := make(layerDirectoryModes)
+		if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if err != nil && entry != nil && entry.IsDir() {
+				// A directory its mode keeps unread, found already.
+				return filepath.SkipDir
+			}
+			if err != nil || !entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if relative, _ := filepath.Rel(root, path); info.Mode().Perm()&0700 != 0700 {
+				walked[relative] = info.Mode()
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(walked, restrictive) {
+			t.Fatalf("restrictive directories %v, a walk finds %v", restrictive, walked)
+		}
+	}
+	apply([]tarEntry{
+		{name: "outer/", mode: 0500},
+		{name: "outer/inner/", mode: 0550},
+		{name: "outer/inner/file", body: "first", mode: 0644},
+		{name: "relaxed/", mode: 0555},
+		{name: "gone/", mode: 0500},
+		{name: "open/", mode: 0755},
+	})
+	if len(restrictive) != 4 {
+		t.Fatalf("restrictive directories %v, want outer, outer/inner, relaxed and gone", restrictive)
+	}
+	apply([]tarEntry{
+		{name: "outer/inner/second", body: "second", mode: 0644},
+		{name: "relaxed/", mode: 0755},
+		{name: ".wh.gone", mode: 0644},
+	})
+	if len(restrictive) != 2 {
+		t.Fatalf("restrictive directories %v, want outer and outer/inner", restrictive)
+	}
+	apply([]tarEntry{
+		{name: "relaxed/file", body: "third", mode: 0644},
+		{name: "gone", body: "a file now", mode: 0644},
+		{name: "open/", mode: 0},
+	})
+	if len(restrictive) != 3 {
+		t.Fatalf("restrictive directories %v, want outer, outer/inner and open", restrictive)
+	}
+	for _, path := range []string{"outer", "outer/inner"} {
+		if err := os.Chmod(filepath.Join(root, path), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string]string{"outer/inner/file": "first", "outer/inner/second": "second", "relaxed/file": "third", "gone": "a file now"} {
+		if got, err := os.ReadFile(filepath.Join(root, path)); err != nil || string(got) != want {
+			t.Errorf("%s: %q, %v, want %q", path, got, err, want)
+		}
 	}
 }
 
@@ -200,14 +312,14 @@ func TestApplyLayerVirtualizesXattrs(t *testing.T) {
 			xattrs: map[string]string{"security.capability": "removed-capability"},
 		},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
 		t.Fatalf("applying layer with privileged xattr: %v", err)
 	}
 	replacement := makeLayer(t, false, []tarEntry{
 		{name: "replace/", mode: 0755},
 		{name: "replace/child", body: "child", mode: 0644},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(replacement), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(replacement), owners, nil); err != nil {
 		t.Fatalf("replacing capable file with a directory: %v", err)
 	}
 	manifest, err := owners.finalize(root)
@@ -241,7 +353,7 @@ func TestApplyLayerSkipsHostDeviceCreation(t *testing.T) {
 		{name: "dev/image-device", mode: 0600, typeflag: tar.TypeChar},
 		{name: "payload", body: "ok", mode: 0644},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
 		t.Fatalf("applying layer containing a device node: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "dev/image-device")); !os.IsNotExist(err) {
@@ -266,7 +378,7 @@ func TestFinalizeMakesRestrictiveImageFilesHostReadable(t *testing.T) {
 		{name: "private/", mode: 0000},
 		{name: "private/value", body: "value", mode: 0000},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
 		t.Fatalf("applying restrictive image layer: %v", err)
 	}
 	manifest, err := owners.finalize(root)
@@ -329,7 +441,7 @@ func TestOwnershipStateTracksLayersAndAllFileTypes(t *testing.T) {
 		{name: "opaque/", mode: 0755, uid: 70, gid: 71},
 		{name: "opaque/lower", body: "lower", mode: 0644, uid: 72, gid: 73},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(base), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(base), owners, nil); err != nil {
 		t.Fatalf("applying base layer: %v", err)
 	}
 	upper := makeLayer(t, false, []tarEntry{
@@ -339,11 +451,11 @@ func TestOwnershipStateTracksLayersAndAllFileTypes(t *testing.T) {
 		{name: "opaque/.wh..wh..opq", mode: 0600},
 		{name: "opaque/upper", body: "upper", mode: 0644, uid: 80, gid: 81},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(upper), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(upper), owners, nil); err != nil {
 		t.Fatalf("applying upper layer: %v", err)
 	}
 	removeLink := makeLayer(t, false, []tarEntry{{name: ".wh.hard-copy", mode: 0600}})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(removeLink), owners); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(removeLink), owners, nil); err != nil {
 		t.Fatalf("removing hardlink in later layer: %v", err)
 	}
 	manifest, err := owners.finalize(root)
