@@ -178,6 +178,7 @@ go_test(
     srcs = [
         "advise_test.go",
         "atime_test.go",
+        "ctime_test.go",
         "disk_acl_test.go",
         "disk_io_concurrency_test.go",
         "disk_read_test.go",

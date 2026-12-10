@@ -1497,6 +1497,9 @@ func (i *inode) setXattr(creds *auth.Credentials, opts *vfs.SetXattrOptions) err
 	if err := i.xattrs.SetXattr(creds, mode, kuid, kgid, opts); err != nil {
 		return err
 	}
+	// Changing an xattr changes the inode, as in Linux's
+	// shmem_xattr_handler_set: persistDiskMetadata stores both.
+	i.ctime.Store(i.fs.clock.Now().Nanoseconds())
 	return i.fs.persistDiskMetadata(i)
 }
 
@@ -1526,6 +1529,7 @@ func (i *inode) removeXattr(creds *auth.Credentials, name string) error {
 	if err := i.xattrs.RemoveXattr(creds, mode, kuid, name); err != nil {
 		return err
 	}
+	i.ctime.Store(i.fs.clock.Now().Nanoseconds())
 	return i.fs.persistDiskMetadata(i)
 }
 
