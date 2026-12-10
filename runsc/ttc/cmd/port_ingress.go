@@ -18,6 +18,10 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/container"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 )
@@ -586,6 +590,9 @@ func (b *runtimeBackend) openGuestPortStream(ctx context.Context, target selecto
 	if state != "running" && state != "paused" {
 		return nil, fmt.Errorf("branch %q is %s", resolved.branch, state)
 	}
+	if embeddedRuntime(b.runsc) {
+		return embeddedGuestPortStream(b.root, info.ID, resolved.branch, port)
+	}
 	// Keep this short-lived rendezvous socket with the daemon's other sockets,
 	// whose short names fit the Unix socket path limit.
 	file, err := os.CreateTemp(daemonRunDir(), "p")
@@ -625,6 +632,44 @@ func (b *runtimeBackend) openGuestPortStream(ctx context.Context, target selecto
 	}
 	return guest, nil
 }
+
+// embeddedGuestPortStream opens a stream to port of the guest of branch in
+// the family id, in ttcd's own process: it gives one end of a socket pair
+// to the family's Sentry, which connects it to the port, and returns the
+// other. The runtime's port-forward command, which did this before, cost a
+// copy of ttcd started for each connection: 7.5 ms of the 11.5 to 12 ms a
+// connection through a cluster's published port took.
+func embeddedGuestPortStream(root, id, branch string, port uint16) (net.Conn, error) {
+	c, err := loadEmbeddedContainer(root, id, container.LoadOpts{SkipCheck: true})
+	if err != nil {
+		return nil, fmt.Errorf("loading container: %v", err)
+	}
+	fds, err := cloexecStreamSocketpair()
+	if err != nil {
+		return nil, fmt.Errorf("opening guest port stream: %w", err)
+	}
+	local := os.NewFile(uintptr(fds[0]), "port-stream")
+	defer local.Close()
+	donated := os.NewFile(uintptr(fds[1]), "port-stream")
+	defer donated.Close()
+	// The end the Sentry writes takes the buffer the runtime's port-forward
+	// command gives the end it donates.
+	if err := unix.SetsockoptInt(fds[1], unix.SOL_SOCKET, unix.SO_SNDBUF, portStreamBufferSize); err != nil {
+		return nil, fmt.Errorf("setting guest port stream buffer: %w", err)
+	}
+	if err := c.PortForward(&sentryapi.PortForwardOpts{
+		Port:                  port,
+		BranchID:              branch,
+		AllowStoppedContainer: true,
+		FilePayload:           urpc.FilePayload{Files: []*os.File{donated}},
+	}); err != nil {
+		return nil, fmt.Errorf("opening guest port stream: %w", err)
+	}
+	return net.FileConn(local)
+}
+
+// portStreamBufferSize is runsc's portForwardSocketBufferSize.
+const portStreamBufferSize = 1 << 20
 
 func bridgePortStreams(ctx context.Context, a, b net.Conn) error {
 	done := make(chan error, 2)
