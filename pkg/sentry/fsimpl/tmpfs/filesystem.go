@@ -371,7 +371,9 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 			if err != nil {
 				return diskVolumeError("read created directory metadata", err)
 			}
-			fs.applyDiskMetadata(&childDir.inode, meta)
+			if err := fs.applyCreatedDiskMetadata(&childDir.inode, meta); err != nil {
+				return err
+			}
 			childDir.diskComplete = true
 		}
 		parentDir.inode.incLinksLocked() // from child's ".."
@@ -439,7 +441,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 			if err != nil {
 				return diskVolumeError("read created inode metadata", err)
 			}
-			fs.applyDiskMetadata(childInode, meta)
+			if err := fs.applyCreatedDiskMetadata(childInode, meta); err != nil {
+				return err
+			}
 		}
 		child := fs.newDentry(childInode)
 		parentDir.insertChildLocked(child, name)
@@ -551,7 +555,9 @@ afterTrailingSymlink:
 				childInode.decLinksLocked(ctx)
 				return nil, diskVolumeError("create regular file", err)
 			}
-			fs.applyDiskMetadata(childInode, meta)
+			if err := fs.applyCreatedDiskMetadata(childInode, meta); err != nil {
+				return nil, err
+			}
 		}
 		child := fs.newDentry(childInode)
 		parentDir.insertChildLocked(child, name)

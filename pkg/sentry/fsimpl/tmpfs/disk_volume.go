@@ -515,13 +515,98 @@ func (fs *filesystem) applyDiskMetadata(node *inode, meta ttcvolume.Inode) {
 	node.btime.Store(meta.BtimeNsec)
 	node.ctime.Store(meta.CtimeNsec)
 	node.mtime.Store(meta.MtimeNsec)
-	node.xattrs.SetRawXattrs(meta.Xattrs)
+	// The record's ACLs are the inode's, or none: an inode loaded into a
+	// directory with a default ACL inherited it, as a new one does (see
+	// newInode).
+	access, def, xattrs := takeDiskACLs(meta.Number, meta.Xattrs)
+	node.accessACL.Store(access)
+	node.defaultACL.Store(def)
+	node.xattrs.SetRawXattrs(xattrs)
 	fs.diskInodesMu.Lock()
 	if fs.diskInodes == nil {
 		fs.diskInodes = make(map[uint64]*inode)
 	}
 	fs.diskInodes[meta.Number] = node
 	fs.diskInodesMu.Unlock()
+}
+
+// applyCreatedDiskMetadata is applyDiskMetadata for node, which the volume
+// has just made, from meta, its new record. node keeps the ACLs it inherited
+// from its directory's default ACL (see newInode), which the record, made of a
+// mode and an owner, lacks: the record takes them too.
+func (fs *filesystem) applyCreatedDiskMetadata(node *inode, meta ttcvolume.Inode) error {
+	access, def := node.accessACL.Load(), node.defaultACL.Load()
+	fs.applyDiskMetadata(node, meta)
+	if access == nil && def == nil {
+		return nil
+	}
+	if access != nil {
+		node.accessACL.Store(access)
+	}
+	if def != nil {
+		node.defaultACL.Store(def)
+	}
+	return fs.persistDiskMetadata(node)
+}
+
+// diskXattrs returns the extended attributes of the inode's volume record:
+// its own, and its POSIX ACLs, by their names and in their format in Linux's
+// xattr interface, as Linux file systems store them. A record held no ACLs,
+// and every rehydration, fork, restart, checkpoint and commit lost them.
+func (i *inode) diskXattrs() map[string]string {
+	xattrs := i.xattrs.RawXattrs()
+	access, def := i.accessACL.Load(), i.defaultACL.Load()
+	if access == nil && def == nil {
+		return xattrs
+	}
+	if xattrs == nil {
+		xattrs = make(map[string]string, 2)
+	}
+	// An ACL's IDs are KUIDs and KGIDs, as the record's owner is.
+	userns := auth.NewRootUserNamespace()
+	if access != nil {
+		xattrs[linux.XATTR_NAME_POSIX_ACL_ACCESS] = string(access.Serialize(userns))
+	}
+	if def != nil {
+		xattrs[linux.XATTR_NAME_POSIX_ACL_DEFAULT] = string(def.Serialize(userns))
+	}
+	return xattrs
+}
+
+// takeDiskACLs returns the POSIX ACLs that xattrs, the extended attributes of
+// inode ino's volume record, hold (see diskXattrs), and its other attributes,
+// leaving xattrs as it is. An ACL that does not parse is dropped.
+func takeDiskACLs(ino uint64, xattrs map[string]string) (access, def *vfs.PosixACL, rest map[string]string) {
+	accessValue, hasAccess := xattrs[linux.XATTR_NAME_POSIX_ACL_ACCESS]
+	defaultValue, hasDefault := xattrs[linux.XATTR_NAME_POSIX_ACL_DEFAULT]
+	if !hasAccess && !hasDefault {
+		return nil, nil, xattrs
+	}
+	for name, value := range xattrs {
+		if name == linux.XATTR_NAME_POSIX_ACL_ACCESS || name == linux.XATTR_NAME_POSIX_ACL_DEFAULT {
+			continue
+		}
+		if rest == nil {
+			rest = make(map[string]string, len(xattrs))
+		}
+		rest[name] = value
+	}
+	userns := auth.NewRootUserNamespace()
+	parse := func(name, value string) *vfs.PosixACL {
+		acl, err := vfs.ParsePosixACL([]byte(value), userns)
+		if err != nil {
+			log.Warningf("tmpfs: volume inode %d has an invalid %s, dropped: %v", ino, name, err)
+			return nil
+		}
+		return acl
+	}
+	if hasAccess {
+		access = parse(linux.XATTR_NAME_POSIX_ACL_ACCESS, accessValue)
+	}
+	if hasDefault {
+		def = parse(linux.XATTR_NAME_POSIX_ACL_DEFAULT, defaultValue)
+	}
+	return access, def, rest
 }
 
 func (fs *filesystem) rebuildDiskInodeCache() {
@@ -665,7 +750,7 @@ func (fs *filesystem) diskMetadata(inode *inode) ttcvolume.Inode {
 		BtimeNsec: inode.btime.Load(),
 		CtimeNsec: inode.ctime.Load(),
 		MtimeNsec: inode.mtime.Load(),
-		Xattrs:    inode.xattrs.RawXattrs(),
+		Xattrs:    inode.diskXattrs(),
 	}
 	switch impl := inode.impl.(type) {
 	case *regularFile:

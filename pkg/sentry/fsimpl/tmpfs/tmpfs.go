@@ -1529,7 +1529,20 @@ func (i *inode) removeXattr(creds *auth.Credentials, name string) error {
 	return i.fs.persistDiskMetadata(i)
 }
 
+// setPosixACL is setPosixACLInMemory, and stores the change in the inode's
+// volume record, as setStat does (see diskXattrs).
 func (i *inode) setPosixACL(creds *auth.Credentials, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
+	newACL, mode, err := i.setPosixACLInMemory(creds, t, acl, clearSGID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := i.fs.persistDiskMetadata(i); err != nil {
+		return nil, 0, err
+	}
+	return newACL, mode, nil
+}
+
+func (i *inode) setPosixACLInMemory(creds *auth.Credentials, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
 	kuid := auth.KUID(i.uid.Load())
 	kgid := auth.KGID(i.gid.Load())
 	mode := linux.FileMode(i.mode.Load())
