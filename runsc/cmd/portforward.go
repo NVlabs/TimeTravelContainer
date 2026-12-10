@@ -242,12 +242,20 @@ func localForward(ctx context.Context, c *container.Container, branch string, al
 			// Dispatch a new goroutine to handle the new connection.
 			go func() {
 				defer localConn.Close()
-				fmt.Println("Forwarding new connection...")
+				// A published port's listener, which readyFD marks, prints to
+				// a log that lasts as long as it runs: a line or two for each
+				// connection grew it without bound.
+				interactive := readyFD < 0
+				if interactive {
+					fmt.Println("Forwarding new connection...")
+				}
 				err := portCopy(ctx, c, branch, allowStoppedSandbox, localConn, containerPort)
 				if err != nil {
 					log.Warningf("port forwarding: %v", err)
 				}
-				fmt.Println("Finished forwarding connection...")
+				if interactive {
+					fmt.Println("Finished forwarding connection...")
+				}
 			}()
 		}
 	}
