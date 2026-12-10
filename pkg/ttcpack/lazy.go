@@ -120,6 +120,7 @@ func ReadLazyDescriptor(rootfs string) (LazyDescriptor, error) {
 // been populated in the local skeleton.
 type FileMetadata struct {
 	Size int64
+	// Mode is the file's permissions, as chmod(2) takes them.
 	Mode uint32
 }
 
@@ -270,7 +271,7 @@ func openLazyDirectory(pack *os.File, rootFD, stateFD int, prefix string, lockSt
 			if end := entry.FileOffset + entry.Length; end > metadata.Size {
 				metadata.Size = end
 			}
-			metadata.Mode = entry.Mode
+			metadata.Mode = unixPermissions(entry.Mode)
 			d.metadata[path] = metadata
 			d.canonical[path] = path
 		case "hardlink":
@@ -813,7 +814,7 @@ func (d *LazyDirectory) write(f *lazyFile, span *lazySpan) error {
 	if err := unix.Ftruncate(f.targetFD, size); err != nil {
 		return err
 	}
-	if err := unix.Fchmod(f.targetFD, f.entries[0].Mode&07777); err != nil {
+	if err := unix.Fchmod(f.targetFD, unixPermissions(f.entries[0].Mode)); err != nil {
 		return err
 	}
 	startWriteback(f.targetFD)

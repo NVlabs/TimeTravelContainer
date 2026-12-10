@@ -836,7 +836,7 @@ func materialize(repository string, id ID, destination string, eager map[string]
 		return err
 	}
 	created := make(map[string]bool)
-	finalModes := make(map[string]os.FileMode)
+	finalModes := make(map[string]uint32)
 	buffer := make([]byte, MaxDataExtent)
 	// A pack holds a path's xattrs before the path: they are set once every
 	// path is there.
@@ -865,7 +865,7 @@ func materialize(repository string, id ID, destination string, eager map[string]
 			if err := os.Chmod(path, 0700); err != nil {
 				return err
 			}
-			finalModes[path] = os.FileMode(entry.Mode).Perm()
+			finalModes[path] = unixPermissions(entry.Mode)
 		case "file":
 			lazy := eager != nil && !eager[entry.Path]
 			flags := os.O_WRONLY
@@ -889,29 +889,29 @@ func materialize(repository string, id ID, destination string, eager map[string]
 			}
 			created[entry.Path] = true
 			if !lazy {
-				finalModes[path] = os.FileMode(entry.Mode).Perm()
+				finalModes[path] = unixPermissions(entry.Mode)
 			}
 		case "hardlink":
 			if err := os.Link(filepath.Join(destination, filepath.FromSlash(entry.Hardlink)), path); err != nil {
 				return err
 			}
 			if eager == nil || eager[entry.Hardlink] {
-				finalModes[path] = os.FileMode(entry.Mode).Perm()
+				finalModes[path] = unixPermissions(entry.Mode)
 			}
 		case "symlink":
 			if err := os.Symlink(entry.Link, path); err != nil {
 				return err
 			}
 		case "fifo":
-			if err := unix.Mkfifo(path, entry.Mode&07777); err != nil {
+			if err := unix.Mkfifo(path, unixPermissions(entry.Mode)); err != nil {
 				return err
 			}
-			finalModes[path] = os.FileMode(entry.Mode).Perm()
+			finalModes[path] = unixPermissions(entry.Mode)
 		case "device":
 			if err := unix.Mknod(path, entry.Mode, int(entry.Device)); err != nil {
 				return err
 			}
-			finalModes[path] = os.FileMode(entry.Mode).Perm()
+			finalModes[path] = unixPermissions(entry.Mode)
 		case "xattr":
 			xattrs = append(xattrs, entry)
 		default:
@@ -945,9 +945,28 @@ func materialize(repository string, id ID, destination string, eager map[string]
 		return strings.Count(paths[i], string(filepath.Separator)) > strings.Count(paths[j], string(filepath.Separator))
 	})
 	for _, path := range paths {
-		if err := os.Chmod(path, finalModes[path]); err != nil {
-			return err
+		if err := unix.Chmod(path, finalModes[path]); err != nil {
+			return &os.PathError{Op: "chmod", Path: path, Err: err}
 		}
 	}
 	return nil
+}
+
+// unixPermissions returns the permissions of mode, an os.FileMode as a pack
+// holds it, as chmod(2) takes them. An os.FileMode keeps its set-user-ID,
+// set-group-ID and sticky bits apart from Perm, and a mask of 07777 does not
+// find them either.
+func unixPermissions(mode uint32) uint32 {
+	fileMode := os.FileMode(mode)
+	permissions := uint32(fileMode.Perm())
+	if fileMode&os.ModeSetuid != 0 {
+		permissions |= unix.S_ISUID
+	}
+	if fileMode&os.ModeSetgid != 0 {
+		permissions |= unix.S_ISGID
+	}
+	if fileMode&os.ModeSticky != 0 {
+		permissions |= unix.S_ISVTX
+	}
+	return permissions
 }

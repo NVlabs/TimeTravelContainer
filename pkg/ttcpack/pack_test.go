@@ -800,3 +800,63 @@ func TestPackKeepsNamesThatAreNotUTF8(t *testing.T) {
 		t.Error("a record with its path twice was read")
 	}
 }
+
+// TestPackKeepsSpecialModeBits checks that a pack keeps the set-user-ID,
+// set-group-ID and sticky bits of files and directories, which os.FileMode
+// keeps apart from Perm, both materialized and on demand.
+func TestPackKeepsSpecialModeBits(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	modes := map[string]uint32{"tmp": 01777, "shared": 02775, "setuid": 04751, "setgid": 02755, "plain": 0644}
+	check(os.MkdirAll(filepath.Join(source, "tmp"), 0755))
+	check(os.MkdirAll(filepath.Join(source, "shared"), 0755))
+	for _, name := range []string{"setuid", "setgid", "plain"} {
+		check(os.WriteFile(filepath.Join(source, name), []byte("#!/bin/sh\n"), 0644))
+	}
+	for name, mode := range modes {
+		check(unix.Chmod(filepath.Join(source, name), mode))
+		var stat unix.Stat_t
+		check(unix.Stat(filepath.Join(source, name), &stat))
+		if stat.Mode&07777 != mode {
+			t.Skipf("%q has mode %#o here, not %#o", name, stat.Mode&07777, mode)
+		}
+	}
+	repository := filepath.Join(root, "repository")
+	id, err := WriteDirectory(source, repository, IDForKey("test", t.Name()))
+	check(err)
+	for _, lazy := range []bool{false, true} {
+		// A lazy directory keeps its state beside its root.
+		destination := filepath.Join(root, fmt.Sprintf("lazy-%t", lazy), "rootfs")
+		if !lazy {
+			check(Materialize(repository, id, destination))
+		} else {
+			check(MaterializeSkeleton(repository, id, destination, nil))
+			check(WriteLazyDescriptor(destination, repository, id, ""))
+			descriptor, err := ReadLazyDescriptor(destination)
+			check(err)
+			directory, err := OpenLazyDirectory(destination, descriptor)
+			check(err)
+			for _, name := range []string{"setuid", "setgid", "plain"} {
+				// What the gofer reports of a file before it is there.
+				if _, mode, ok := directory.Metadata(name); !ok || mode != modes[name] {
+					t.Errorf("Metadata(%q) has mode %#o, %t; want %#o", name, mode, ok, modes[name])
+				}
+				check(directory.Ensure(name))
+			}
+			check(directory.Close())
+		}
+		for name, want := range modes {
+			var stat unix.Stat_t
+			check(unix.Stat(filepath.Join(destination, name), &stat))
+			if got := stat.Mode & 07777; got != want {
+				t.Errorf("lazy %t: %q has mode %#o, want %#o", lazy, name, got, want)
+			}
+		}
+	}
+}
