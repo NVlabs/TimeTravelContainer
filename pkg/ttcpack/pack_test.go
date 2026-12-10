@@ -891,6 +891,15 @@ func TestPackKeepsTimes(t *testing.T) {
 	repository := filepath.Join(root, "repository")
 	id, err := WriteDirectory(source, repository, IDForKey("test", t.Name()))
 	check(err)
+	// Writing the pack read every file, and changed no access time: one no
+	// later than the modification time is one a read changes.
+	for _, name := range []string{"d/f", "big", "h1"} {
+		var stat unix.Stat_t
+		check(unix.Lstat(filepath.Join(source, name), &stat))
+		if got := stat.Atim.Nano(); got != times[name] {
+			t.Errorf("writing the pack changed the access time of %q to %v", name, time.Unix(0, got).UTC())
+		}
+	}
 	compare := func(destination, when string) {
 		t.Helper()
 		for name, want := range times {

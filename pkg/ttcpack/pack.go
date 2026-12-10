@@ -410,7 +410,7 @@ func (w *writer) walk(root string) error {
 }
 
 func (w *writer) regular(path string, metadata Entry) error {
-	file, err := os.Open(path)
+	file, err := openForReading(path)
 	if err != nil {
 		return err
 	}
