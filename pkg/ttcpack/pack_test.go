@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -675,4 +676,127 @@ func TestPackFormats(t *testing.T) {
 		t.Errorf("pack of %d bytes of data is %d bytes, over %d", total, sizes[formatVersion], limit)
 	}
 	t.Logf("%d bytes of data pack into %d bytes, and took %d padded", total, sizes[formatVersion], sizes[paddedFormatVersion])
+}
+
+// TestPackKeepsNamesThatAreNotUTF8 checks that a pack keeps names that are
+// not valid UTF-8, which encoding/json writes with U+FFFD in place of what is
+// not: of files and directories, of what symbolic and hard links point to,
+// and of xattrs, both materialized and on demand; that it keeps xattrs at
+// all; and that a pack without such names is of the format it was.
+func TestPackKeepsNamesThatAreNotUTF8(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(filepath.Join(source, "d\xfd"), 0755))
+	files := map[string]string{"a\xffb": "latin", "a\ufffdb": "replacement", "d\xfd/f": "inside", "h\xfe1": "linked", "x": "xattrs"}
+	for name, data := range files {
+		check(os.WriteFile(filepath.Join(source, name), []byte(data), 0644))
+	}
+	check(os.Link(filepath.Join(source, "h\xfe1"), filepath.Join(source, "h\xfe2")))
+	files["h\xfe2"] = files["h\xfe1"]
+	check(os.Symlink("tar\xffget", filepath.Join(source, "l")))
+	check(os.Symlink("x", filepath.Join(source, "l\xfe")))
+	xattrs := map[string]string{"user.\xffname": "\xfe\x80", "user.plain": "v"}
+	for name, value := range xattrs {
+		if err := unix.Setxattr(filepath.Join(source, "x"), name, []byte(value), 0); err != nil {
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+				t.Logf("no user xattrs here: %v", err)
+				xattrs = nil
+				break
+			}
+			t.Fatal(err)
+		}
+	}
+	repository := filepath.Join(root, "repository")
+	id, err := WriteDirectory(source, repository, IDForKey("test", t.Name()))
+	check(err)
+	data, err := os.ReadFile(Path(repository, id))
+	check(err)
+	if want := fmt.Sprintf(`{"magic":%q,"version":%d}`, bytesHeaderMagic, bytesFormatVersion); !bytes.HasPrefix(data, []byte(want)) {
+		t.Errorf("a pack of names that are not UTF-8 begins %q, want %q", data[:len(want)], want)
+	}
+	for _, lazy := range []bool{false, true} {
+		// A lazy directory keeps its state beside its root.
+		destination := filepath.Join(root, fmt.Sprintf("lazy-%t", lazy), "rootfs")
+		if !lazy {
+			check(Materialize(repository, id, destination))
+		} else {
+			check(MaterializeSkeleton(repository, id, destination, nil))
+			check(WriteLazyDescriptor(destination, repository, id, ""))
+			descriptor, err := ReadLazyDescriptor(destination)
+			check(err)
+			directory, err := OpenLazyDirectory(destination, descriptor)
+			check(err)
+			for name := range files {
+				if err := directory.Ensure(name); err != nil {
+					t.Errorf("Ensure(%q): %v", name, err)
+				}
+			}
+			check(directory.Close())
+		}
+		var names []string
+		for _, dir := range []string{destination, filepath.Join(destination, "d\xfd")} {
+			entries, err := os.ReadDir(dir)
+			check(err)
+			for _, entry := range entries {
+				rel, err := filepath.Rel(destination, filepath.Join(dir, entry.Name()))
+				check(err)
+				names = append(names, rel)
+			}
+		}
+		if want := []string{"a\ufffdb", "a\xffb", "d\xfd", "h\xfe1", "h\xfe2", "l", "l\xfe", "x", "d\xfd/f"}; !reflect.DeepEqual(names, want) {
+			t.Errorf("lazy %t: names %q, want %q", lazy, names, want)
+		}
+		for name, want := range files {
+			if got, err := os.ReadFile(filepath.Join(destination, name)); err != nil || string(got) != want {
+				t.Errorf("lazy %t: %q has %q, %v; want %q", lazy, name, got, err, want)
+			}
+		}
+		for name, want := range map[string]string{"l": "tar\xffget", "l\xfe": "x"} {
+			if got, err := os.Readlink(filepath.Join(destination, name)); err != nil || got != want {
+				t.Errorf("lazy %t: %q links to %q, %v; want %q", lazy, name, got, err, want)
+			}
+		}
+		first, err1 := os.Stat(filepath.Join(destination, "h\xfe1"))
+		second, err2 := os.Stat(filepath.Join(destination, "h\xfe2"))
+		if err1 != nil || err2 != nil || !os.SameFile(first, second) {
+			t.Errorf("lazy %t: h\\xfe2 is not a link of h\\xfe1: %v, %v", lazy, err1, err2)
+		}
+		got := make(map[string]string)
+		for name := range xattrs {
+			value := make([]byte, 64)
+			n, err := unix.Getxattr(filepath.Join(destination, "x"), name, value)
+			if err != nil {
+				t.Errorf("lazy %t: xattr %q: %v", lazy, name, err)
+				continue
+			}
+			got[name] = string(value[:n])
+		}
+		if len(xattrs) != 0 && !reflect.DeepEqual(got, xattrs) {
+			t.Errorf("lazy %t: xattrs %q, want %q", lazy, got, xattrs)
+		}
+	}
+
+	// Without such names, a pack is of the format before.
+	clean := filepath.Join(root, "clean")
+	check(os.MkdirAll(filepath.Join(clean, "dir"), 0755))
+	check(os.WriteFile(filepath.Join(clean, "dir", "ü"), []byte("utf-8"), 0644))
+	check(os.Symlink("dir/ü", filepath.Join(clean, "link")))
+	id, err = WriteDirectory(clean, repository, IDForKey("test", t.Name(), "clean"))
+	check(err)
+	data, err = os.ReadFile(Path(repository, id))
+	check(err)
+	if want := fmt.Sprintf(`{"magic":%q,"version":%d}`, headerMagic, formatVersion); !bytes.HasPrefix(data, []byte(want)) || bytes.Contains(data, []byte("_bytes")) {
+		t.Errorf("a pack of UTF-8 names begins %q, want %q", data[:len(want)], want)
+	}
+
+	// A record does not hold a name both ways.
+	if _, err := (&indexEntry{Entry: Entry{Path: "a"}, PathBytes: []byte("a\xff")}).entry(); err == nil {
+		t.Error("a record with its path twice was read")
+	}
 }

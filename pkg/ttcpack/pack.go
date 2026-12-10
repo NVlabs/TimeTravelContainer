@@ -23,6 +23,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,6 +44,13 @@ const (
 	paddedHeaderMagic   = "TTCPACK2"
 	paddedRecordMagic   = "TTCREC02"
 	paddedTrailerMagic  = "TTCIDX02"
+	// A pack of bytesFormatVersion is one of formatVersion whose index
+	// holds names that are not valid UTF-8 as bytes (see indexEntry). A pack
+	// is of it only when it has such names: builds before it refuse it
+	// rather than misread it.
+	bytesFormatVersion = 4
+	bytesHeaderMagic   = "TTCPACK4"
+	bytesTrailerMagic  = "TTCIDX04"
 )
 
 // ID is the stable logical identity of a committed pack. It is derived from
@@ -129,6 +137,73 @@ type Index struct {
 	Entries []Entry `json:"entries"`
 }
 
+// indexEntry is an Entry as the index of a pack of bytesFormatVersion holds
+// it: each of its Path, Link (a symbolic link's target, or an xattr's name)
+// and Hardlink that is not valid UTF-8 in bytes, and as an empty string.
+// encoding/json writes a string that is not valid UTF-8 with U+FFFD in place
+// of each byte that is not: such a file was renamed, such a link pointed
+// elsewhere, and such an xattr was another, in every copy of the pack.
+type indexEntry struct {
+	Entry
+	PathBytes     []byte `json:"path_bytes,omitempty"`
+	LinkBytes     []byte `json:"link_bytes,omitempty"`
+	HardlinkBytes []byte `json:"hardlink_bytes,omitempty"`
+}
+
+// bytesIndex is the index of a pack of bytesFormatVersion.
+type bytesIndex struct {
+	Entries []indexEntry `json:"entries"`
+}
+
+// namesAreUTF8 reports whether every Path, Link and Hardlink of entries is
+// valid UTF-8, as a pack of formatVersion holds them.
+func namesAreUTF8(entries []Entry) bool {
+	for i := range entries {
+		entry := &entries[i]
+		if !utf8.ValidString(entry.Path) || !utf8.ValidString(entry.Link) || !utf8.ValidString(entry.Hardlink) {
+			return false
+		}
+	}
+	return true
+}
+
+// newBytesIndex returns the index of a pack of bytesFormatVersion of entries.
+func newBytesIndex(entries []Entry) bytesIndex {
+	index := bytesIndex{Entries: make([]indexEntry, len(entries))}
+	for i := range entries {
+		encoded := &index.Entries[i]
+		encoded.Entry = entries[i]
+		for _, name := range []struct {
+			value *string
+			bytes *[]byte
+		}{{&encoded.Path, &encoded.PathBytes}, {&encoded.Link, &encoded.LinkBytes}, {&encoded.Hardlink, &encoded.HardlinkBytes}} {
+			if !utf8.ValidString(*name.value) {
+				*name.bytes, *name.value = []byte(*name.value), ""
+			}
+		}
+	}
+	return index
+}
+
+// entry returns the Entry that e holds.
+func (e *indexEntry) entry() (Entry, error) {
+	entry := e.Entry
+	for _, name := range []struct {
+		field string
+		value *string
+		bytes []byte
+	}{{"path", &entry.Path, e.PathBytes}, {"link", &entry.Link, e.LinkBytes}, {"hardlink", &entry.Hardlink, e.HardlinkBytes}} {
+		if name.bytes == nil {
+			continue
+		}
+		if *name.value != "" {
+			return Entry{}, fmt.Errorf("pack record %q has its %s twice", *name.value, name.field)
+		}
+		*name.value = string(name.bytes)
+	}
+	return entry, nil
+}
+
 // WriteDirectory writes source as the immutable pack id in repository/packs.
 // An existing structurally valid pack with the same transaction-fenced ID is
 // reused, making publication retries idempotent.
@@ -170,7 +245,19 @@ func writeDirectory(source, repository string, id ID, version int) (ID, error) {
 		return ID{}, err
 	}
 	indexOffset := writer.offset
-	indexData, err := json.Marshal(Index{Entries: writer.entries})
+	var index any = Index{Entries: writer.entries}
+	if version == formatVersion && !namesAreUTF8(writer.entries) {
+		version, magic, tailMagic = bytesFormatVersion, bytesHeaderMagic, bytesTrailerMagic
+		index = newBytesIndex(writer.entries)
+		block, err := encodeBlock(packHeader{Magic: magic, Version: version})
+		if err != nil {
+			return ID{}, err
+		}
+		if _, err := temporary.WriteAt(block, 0); err != nil {
+			return ID{}, err
+		}
+	}
+	indexData, err := json.Marshal(index)
 	if err != nil {
 		return ID{}, err
 	}
@@ -392,17 +479,26 @@ func (w *writer) record(entry Entry, data []byte) error {
 }
 
 func (w *writer) writeBlock(value any) error {
-	data, err := json.Marshal(value)
+	block, err := encodeBlock(value)
 	if err != nil {
 		return err
 	}
+	return w.writeBytes(block)
+}
+
+// encodeBlock returns the block of a pack that holds value.
+func encodeBlock(value any) ([]byte, error) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
 	if int64(len(data)+1) > Alignment {
-		return errors.New("pack metadata record exceeds 4 KiB")
+		return nil, errors.New("pack metadata record exceeds 4 KiB")
 	}
 	block := make([]byte, Alignment)
 	copy(block, data)
 	block[len(data)] = '\n'
-	return w.writeBytes(block)
+	return block, nil
 }
 
 func (w *writer) writeBytes(data []byte) error {
@@ -554,6 +650,8 @@ func ReadIndex(file *os.File) (Index, error) {
 	tailMagic := trailerMagic
 	switch {
 	case header.Magic == headerMagic && header.Version == formatVersion:
+	case header.Magic == bytesHeaderMagic && header.Version == bytesFormatVersion:
+		tailMagic = bytesTrailerMagic
 	case header.Magic == paddedHeaderMagic && header.Version == paddedFormatVersion:
 		tailMagic = paddedTrailerMagic
 	default:
@@ -575,7 +673,18 @@ func ReadIndex(file *os.File) (Index, error) {
 		return Index{}, err
 	}
 	var index Index
-	if err := json.Unmarshal(indexData, &index); err != nil {
+	if header.Version == bytesFormatVersion {
+		var encoded bytesIndex
+		if err := json.Unmarshal(indexData, &encoded); err != nil {
+			return Index{}, err
+		}
+		index.Entries = make([]Entry, len(encoded.Entries))
+		for i := range encoded.Entries {
+			if index.Entries[i], err = encoded.Entries[i].entry(); err != nil {
+				return Index{}, err
+			}
+		}
+	} else if err := json.Unmarshal(indexData, &index); err != nil {
 		return Index{}, err
 	}
 	if len(index.Entries) != tail.RecordCount {
@@ -729,6 +838,9 @@ func materialize(repository string, id ID, destination string, eager map[string]
 	created := make(map[string]bool)
 	finalModes := make(map[string]os.FileMode)
 	buffer := make([]byte, MaxDataExtent)
+	// A pack holds a path's xattrs before the path: they are set once every
+	// path is there.
+	var xattrs []Entry
 	for _, entry := range index.Entries {
 		if err := validateRelative(entry.Path); err != nil {
 			return err
@@ -801,13 +913,7 @@ func materialize(repository string, id ID, destination string, eager map[string]
 			}
 			finalModes[path] = os.FileMode(entry.Mode).Perm()
 		case "xattr":
-			n, err := ReadEntry(file, entry, buffer)
-			if err != nil {
-				return err
-			}
-			if err := unix.Lsetxattr(path, entry.Link, buffer[:n], 0); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
-				return err
-			}
+			xattrs = append(xattrs, entry)
 		default:
 			return fmt.Errorf("unknown pack entry kind %q", entry.Kind)
 		}
@@ -817,6 +923,16 @@ func materialize(repository string, id ID, destination string, eager map[string]
 					return err
 				}
 			}
+		}
+	}
+	for _, entry := range xattrs {
+		path := filepath.Join(destination, filepath.FromSlash(entry.Path))
+		n, err := ReadEntry(file, entry, buffer)
+		if err != nil {
+			return err
+		}
+		if err := unix.Lsetxattr(path, entry.Link, buffer[:n], 0); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
+			return err
 		}
 	}
 	// Restore children before directories so restrictive parent permissions do
