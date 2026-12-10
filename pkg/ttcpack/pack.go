@@ -935,6 +935,15 @@ func materialize(repository string, id ID, destination string, eager map[string]
 			return err
 		}
 	}
+	// So are a path's times, as making a path changes its directory's.
+	for _, entry := range index.Entries {
+		if entry.Kind == "xattr" || entry.Kind == "file" && entry.FileOffset != 0 {
+			continue
+		}
+		if err := setTimes(unix.AT_FDCWD, filepath.Join(destination, filepath.FromSlash(entry.Path)), entry.MtimeNS); err != nil {
+			return err
+		}
+	}
 	// Restore children before directories so restrictive parent permissions do
 	// not prevent metadata restoration below them.
 	paths := make([]string, 0, len(finalModes))
@@ -948,6 +957,17 @@ func materialize(repository string, id ID, destination string, eager map[string]
 		if err := unix.Chmod(path, finalModes[path]); err != nil {
 			return &os.PathError{Op: "chmod", Path: path, Err: err}
 		}
+	}
+	return nil
+}
+
+// setTimes sets the access and modification times of path, relative to
+// dirFD and not followed if a symbolic link, to mtimeNS, as a pack holds no
+// access time. A filesystem that keeps no times keeps none.
+func setTimes(dirFD int, path string, mtimeNS int64) error {
+	times := []unix.Timespec{unix.NsecToTimespec(mtimeNS), unix.NsecToTimespec(mtimeNS)}
+	if err := unix.UtimesNanoAt(dirFD, path, times, unix.AT_SYMLINK_NOFOLLOW); err != nil && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) {
+		return &os.PathError{Op: "utimensat", Path: path, Err: err}
 	}
 	return nil
 }

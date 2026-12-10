@@ -530,6 +530,10 @@ func EvictLazyCache(rootfs string, targetBytes uint64) (LazyCacheUsage, LazyCach
 		if err := unix.Close(targetFD); err != nil {
 			return usage, evicted, err
 		}
+		// Its data gone, its times are still the pack's.
+		if err := setTimes(rootFD, item.path, directory.files[item.path][0].MtimeNS); err != nil {
+			return usage, evicted, err
+		}
 		usage.CompleteFiles--
 		usage.CompleteBytes -= item.size
 		evicted.Files++
@@ -815,6 +819,10 @@ func (d *LazyDirectory) write(f *lazyFile, span *lazySpan) error {
 		return err
 	}
 	if err := unix.Fchmod(f.targetFD, unixPermissions(f.entries[0].Mode)); err != nil {
+		return err
+	}
+	// Writing the file made its modification time now: it is the pack's.
+	if err := setTimes(d.rootFD, f.canonical, f.entries[0].MtimeNS); err != nil {
 		return err
 	}
 	startWriteback(f.targetFD)

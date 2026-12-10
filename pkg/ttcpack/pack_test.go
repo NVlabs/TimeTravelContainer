@@ -860,3 +860,67 @@ func TestPackKeepsSpecialModeBits(t *testing.T) {
 		}
 	}
 }
+
+// TestPackKeepsTimes checks that a pack keeps the modification times of
+// files, of a file of more than one record, of hard and symbolic links and of
+// directories, the root among them, to the nanosecond: materialized, and on
+// demand before a file is there, once it is, and once it is evicted.
+func TestPackKeepsTimes(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(os.MkdirAll(filepath.Join(source, "d"), 0755))
+	check(os.WriteFile(filepath.Join(source, "d", "f"), []byte("data"), 0644))
+	check(os.WriteFile(filepath.Join(source, "big"), bytes.Repeat([]byte("b"), int(MaxDataExtent)+100), 0644))
+	check(os.WriteFile(filepath.Join(source, "h1"), []byte("linked"), 0644))
+	check(os.Link(filepath.Join(source, "h1"), filepath.Join(source, "h2")))
+	check(os.Symlink("d/f", filepath.Join(source, "l")))
+	// Children before their directories, whose times making them changes.
+	times := map[string]int64{"d/f": 1, "big": 2, "h1": 3, "h2": 3, "l": 4, "d": 5, "": 6}
+	for _, name := range []string{"d/f", "big", "h1", "l", "d", ""} {
+		times[name] = time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC).UnixNano() + times[name]*int64(time.Hour) + 123456789
+		ts := unix.NsecToTimespec(times[name])
+		check(unix.UtimesNanoAt(unix.AT_FDCWD, filepath.Join(source, name), []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW))
+	}
+	times["h2"] = times["h1"]
+	repository := filepath.Join(root, "repository")
+	id, err := WriteDirectory(source, repository, IDForKey("test", t.Name()))
+	check(err)
+	compare := func(destination, when string) {
+		t.Helper()
+		for name, want := range times {
+			var stat unix.Stat_t
+			check(unix.Lstat(filepath.Join(destination, name), &stat))
+			if got := stat.Mtim.Nano(); got != want {
+				t.Errorf("%s: %q was modified at %v, want %v", when, name, time.Unix(0, got).UTC(), time.Unix(0, want).UTC())
+			}
+		}
+	}
+	destination := filepath.Join(root, "eager", "rootfs")
+	check(Materialize(repository, id, destination))
+	compare(destination, "materialized")
+
+	// A lazy directory keeps its state beside its root.
+	destination = filepath.Join(root, "lazy", "rootfs")
+	check(MaterializeSkeleton(repository, id, destination, nil))
+	compare(destination, "before its files are there")
+	check(WriteLazyDescriptor(destination, repository, id, ""))
+	descriptor, err := ReadLazyDescriptor(destination)
+	check(err)
+	directory, err := OpenLazyDirectory(destination, descriptor)
+	check(err)
+	for _, name := range []string{"d/f", "big", "h1"} {
+		check(directory.Ensure(name))
+	}
+	check(directory.Close())
+	compare(destination, "once its files are there")
+	if _, evicted, err := EvictLazyCache(destination, 0); err != nil || evicted.Files != 3 {
+		t.Fatalf("EvictLazyCache: %d files, %v; want 3", evicted.Files, err)
+	}
+	compare(destination, "once its files are evicted")
+}
