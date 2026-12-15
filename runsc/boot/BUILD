@@ -46,6 +46,7 @@ go_library(
         "timetravel_network_host_linux.go",
         "tpuproxy.go",
         "vfs.go",
+        "warnings.go",
     ],
     visibility = [
         "//pkg/test:__subpackages__",
@@ -221,6 +222,7 @@ go_test(
         "restore_test.go",
         "seccomp_test.go",
         "vfs_test.go",
+        "warnings_test.go",
     ] + select_system(linux = [
         # These inherited tests depend on Linux host capabilities, abstract
         # Unix sockets, and host eventfd. Native Darwin lifecycle coverage is

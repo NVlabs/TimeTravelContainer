@@ -114,6 +114,11 @@ type LoadArgs struct {
 	// StartupTimeline tracks this load as part of overall sandbox startup.
 	// Only set when loading the initial task image of the root container.
 	StartupTimeline *timing.Timeline
+
+	// SelfHashed, if not nil, is called with the executable's name when it is
+	// an ELF file that keeps a hash of its own code to check at start (see
+	// SelfHashSection).
+	SelfHashed func(name string)
 }
 
 // openPath opens args.Filename and checks that it is valid for loading.

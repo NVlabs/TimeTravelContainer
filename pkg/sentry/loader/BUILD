@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -11,6 +11,7 @@ go_library(
         "elf.go",
         "interpreter.go",
         "loader.go",
+        "selfhash.go",
         "vdso.go",
         "vdso_state.go",
     ],
@@ -42,6 +43,17 @@ go_library(
         "//pkg/sentry/vfs",
         "//pkg/syserr",
         "//pkg/timing",
+        "//pkg/usermem",
+    ],
+)
+
+go_test(
+    name = "loader_test",
+    size = "small",
+    srcs = ["selfhash_test.go"],
+    embed = [":loader"],
+    deps = [
+        "//pkg/context",
         "//pkg/usermem",
     ],
 )

@@ -594,6 +594,9 @@ type Args struct {
 	TotalHostMem uint64
 	// UserLogFD is the file descriptor to write user logs to.
 	UserLogFD int
+	// WarningLogFD, if positive, is the file descriptor to append the
+	// warnings that the sandbox's user should see to, a line each.
+	WarningLogFD int
 	// ProductName is the value to show in
 	// /sys/devices/virtual/dmi/id/product_name.
 	ProductName string
@@ -1292,6 +1295,7 @@ func New(args Args) (*Loader, error) {
 	if err := initCompatLogs(args.UserLogFD); err != nil {
 		return nil, fmt.Errorf("initializing compat logs: %w", err)
 	}
+	initWarningLog(args.WarningLogFD, warningContainerName(args.Spec, args.ID))
 	args.StartupTimer.Reached("compat logs initialized")
 
 	l.mountHints, err = sentryapi.NewPodMountHints(args.Spec)

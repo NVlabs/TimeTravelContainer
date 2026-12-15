@@ -183,6 +183,10 @@ type Boot struct {
 	// userLogFD is the file descriptor to write user logs to.
 	userLogFD int
 
+	// warningLogFD is the file descriptor to append the warnings that the
+	// sandbox's user should see to, or 0.
+	warningLogFD int
+
 	// mountsFD is the file descriptor to read list of mounts after they have
 	// been resolved (direct paths, no symlinks). They are resolved outside the
 	// sandbox (e.g. gofer) and sent through this FD. When mountsFD is not
@@ -340,6 +344,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.Var(&b.mountTarOnExitReadyFDs, "mount-tar-on-exit-ready-fds", "ordered completion marker FDs for final shared mount tar outputs")
 	f.Var(&b.goferMountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured.")
 	f.IntVar(&b.userLogFD, "user-log-fd", 0, "file descriptor to write user logs to. 0 means no logging.")
+	f.IntVar(&b.warningLogFD, "warning-log-fd", 0, "file descriptor to append warnings for the sandbox's user to, a line each. 0 means none.")
 	f.IntVar(&b.mountsFD, "mounts-fd", -1, "mountsFD is an optional file descriptor to read list of mounts after they have been resolved (direct paths, no symlinks).")
 	f.IntVar(&b.podInitConfigFD, "pod-init-config-fd", -1, "file descriptor to the pod init configuration file.")
 	f.Var(&b.sinkFDs, "sink-fds", "ordered list of file descriptors to be used by the sinks defined in --pod-init-config.")
@@ -758,6 +763,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		TotalMem:            b.totalMem,
 		TotalHostMem:        b.totalHostMem,
 		UserLogFD:           b.userLogFD,
+		WarningLogFD:        b.warningLogFD,
 		RDMASysfs:           rdmaSnap,
 		ProductName:         b.productName,
 		PodInitConfigFD:     b.podInitConfigFD,

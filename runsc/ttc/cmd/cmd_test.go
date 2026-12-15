@@ -2098,7 +2098,7 @@ func TestRunParsesDockerStyleOptions(t *testing.T) {
 	containerID := strings.Repeat("a", 64)
 	b := &fakeBackend{containerID: containerID}
 	var stdout, stderr bytes.Buffer
-	args := []string{"run", "--name", "demo", "-dit", "--rm", "--read-only", "--stop-signal", "SIGUSR2", "--stop-timeout", "7", "--pids-limit", "23", "-m", "128m", "--cpus", "1.5", "--cpu-shares", "512", "--shm-size", "32m", "--group-add", "wheel", "--group-add", "4242", "--cap-add", "sys_admin", "--cap-drop", "cap_net_raw", "--ulimit", "nofile=64:128", "--ulimit", "core=0", "--pull", "never", "--network", "host", "--waive-live-fork", "-e", "A=1", "--label", "suite=fast", "--workdir", "/work", "--user", "123:456", "-h", "demo-host", "--entrypoint", "/entry", "--log-driver", "json-file", "--log-opt", "max-size=1.5m", "--log-opt", "max-file=4", "--log-opt", "env=A", "--log-opt", "labels=suite", "-v", "/host/a:/host-data:ro", "--mount", "type=bind,src=/host/b,dst=/config,readonly,immutable-source", "--tmpfs", "/scratch:mode=0700,size=1m", "--mount", "type=tmpfs,target=/worktmp,tmpfs-size=2097152,tmpfs-mode=0750", "--mount", "type=proc,target=/alt-proc,readonly", "--mount", "type=sysfs,target=/alt-sys", "busybox:1.36", "echo", "ok"}
+	args := []string{"run", "--name", "demo", "-dit", "--rm", "--read-only", "--stop-signal", "SIGUSR2", "--stop-timeout", "7", "--pids-limit", "23", "-m", "128m", "--cpus", "1.5", "--cpu-shares", "512", "--shm-size", "32m", "--group-add", "wheel", "--group-add", "4242", "--cap-add", "sys_admin", "--cap-drop", "cap_net_raw", "--ulimit", "nofile=64:128", "--ulimit", "core=0", "--pull", "never", "--network", "host", "--waive-live-fork", "--no-syscall-patching", "-e", "A=1", "--label", "suite=fast", "--workdir", "/work", "--user", "123:456", "-h", "demo-host", "--entrypoint", "/entry", "--log-driver", "json-file", "--log-opt", "max-size=1.5m", "--log-opt", "max-file=4", "--log-opt", "env=A", "--log-opt", "labels=suite", "-v", "/host/a:/host-data:ro", "--mount", "type=bind,src=/host/b,dst=/config,readonly,immutable-source", "--tmpfs", "/scratch:mode=0700,size=1m", "--mount", "type=tmpfs,target=/worktmp,tmpfs-size=2097152,tmpfs-mode=0750", "--mount", "type=proc,target=/alt-proc,readonly", "--mount", "type=sysfs,target=/alt-sys", "busybox:1.36", "echo", "ok"}
 	if status := runCommand(args, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("run status=%d, stderr=%q", status, stderr.String())
 	}
@@ -2107,6 +2107,9 @@ func TestRunParsesDockerStyleOptions(t *testing.T) {
 	}
 	if b.runRequest.name != "demo" || b.runRequest.reference != "busybox:1.36" || !b.runRequest.detach || !b.runRequest.interactive || !b.runRequest.terminal || !b.runRequest.autoRemove || !b.runRequest.readonlyRootfs || b.runRequest.cwd != "/work" || b.runRequest.user != "123:456" || b.runRequest.hostname != "demo-host" || b.runRequest.networkMode != "host" || b.runRequest.liveForkEligible || b.runRequest.liveForkWaiver == "" || b.runRequest.pullPolicy != "never" || b.runRequest.stopSignal != "SIGUSR2" || b.runRequest.stopTimeout != 7 {
 		t.Errorf("run request=%+v", b.runRequest)
+	}
+	if !b.runRequest.noSyscallPatching {
+		t.Error("run --no-syscall-patching asked for syscall patching")
 	}
 	if b.runRequest.pidsLimit == nil || *b.runRequest.pidsLimit != 23 {
 		t.Errorf("pids limit=%v, want 23", b.runRequest.pidsLimit)
@@ -4887,6 +4890,27 @@ func TestUnsafeNoHostIsolationRequiresExplicitOptIn(t *testing.T) {
 	}
 	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "kvm", disableSyscallPatching: true}).configuredRunscArgs(); !reflect.DeepEqual(got, wantKVM) {
 		t.Errorf("KVM runsc args without syscall patching=%q, want %q", got, wantKVM)
+	}
+	// A family run with --no-syscall-patching runs systrap without them,
+	// once whatever the daemon's choice, and KVM as ever.
+	unpatched := ttcbundle.ContainerInfo{NetworkMode: "none", NoSyscallPatching: true}
+	for _, b := range []*runtimeBackend{
+		{root: "/runtime", runtimePlatform: "systrap"},
+		{root: "/runtime", runtimePlatform: "systrap", disableSyscallPatching: true},
+	} {
+		if got := b.familyRunscArgs(unpatched); !reflect.DeepEqual(got, wantUnpatched) {
+			t.Errorf("runsc args of a family without syscall patching, of a daemon disabling them %t=%q, want %q", b.disableSyscallPatching, got, wantUnpatched)
+		}
+	}
+	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "kvm"}).familyRunscArgs(unpatched); !reflect.DeepEqual(got, wantKVM) {
+		t.Errorf("KVM runsc args of a family without syscall patching=%q, want %q", got, wantKVM)
+	}
+	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "systrap"}).familyRunscArgs(ttcbundle.ContainerInfo{NetworkMode: "none"}); slices.Contains(got, "--systrap-disable-syscall-patching=true") {
+		t.Errorf("runsc args of a family with syscall patching=%q", got)
+	}
+	// A daemon's sandboxes write the warnings of their users into its log.
+	if got := (&runtimeBackend{root: "/runtime", daemonSocket: "/data/ttcd.sock"}).configuredRunscArgs(); !slices.Contains(got, "--warning-log=/data/ttcd.log") {
+		t.Errorf("runsc args of a daemon's sandboxes=%q, want its log for their warnings", got)
 	}
 }
 

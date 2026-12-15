@@ -455,6 +455,20 @@ Use `ttc ls --tree` for human-readable branch lineage and `ttc ls --json` for
 the stable machine-readable form. Each non-root branch carries `parent`. Use
 `ttc top web@test` for the processes in one branch.
 
+On the systrap platform, TTC rewrites the instructions of a program's frequent
+system calls into faster calls into TTC, as gVisor does. A program that checks
+a hash of its own code sees the rewritten code and may refuse to run. When an
+executed program has the ELF section `.clickhouse.hash` of such a check,
+ClickHouse's, TTC writes a warning to `ttcd.log`, once for each program name
+in a family's runtime. Configure the program to skip the check
+(`skip_binary_checksum_checks` for ClickHouse), or create the container with
+`--no-syscall-patching`, which runs its programs without the rewrite at a
+cost to the speed of their system calls: a patchable system call took 4.1 µs
+instead of 1.1 µs on an AMD EPYC 7003 (Milan) host. The option is fixed when
+the container is created, and every branch of the family keeps it, as do its
+forks, dehydrations, checkpoints, and remote forks. `ttc inspect` shows it as
+`no_syscall_patching`. The KVM platform does not rewrite system calls.
+
 ## Live fork, pause, and resume
 
 Live-fork eligibility is immutable for a container family. A normal `ttc run`

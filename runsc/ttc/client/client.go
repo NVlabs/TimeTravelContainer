@@ -714,7 +714,10 @@ choose a compute node. Important options:
   --gfx-fork, --nvproxy-fork device-lost|snapshot
                               What a live fork does with the GPU while it is in
                               use; without one, the family must waive live forks
-  --waive-live-fork           Permit a non-forkable configuration (default: false)`,
+  --waive-live-fork           Permit a non-forkable configuration (default: false)
+  --no-syscall-patching       Run programs without systrap's syscall patches,
+                              for one that checks a hash of its own code; their
+                              system calls are slower (default: false)`,
 	"create": `Usage: ttc create [OPTIONS] IMAGE [COMMAND] [ARG...]
 
 Create but do not start a container. It accepts the same configuration options
@@ -1123,7 +1126,7 @@ func startDaemon(socket string, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	logPath := protocol.DaemonLog(filepath.Dir(socket))
-	log, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	log, err := protocol.CreateDaemonLog(filepath.Dir(socket))
 	if err != nil {
 		return err
 	}

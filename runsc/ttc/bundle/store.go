@@ -591,6 +591,9 @@ type PrepareOptions struct {
 	WaiveLiveFork      bool
 	LiveForkWaiver     string
 	Progress           images.ProgressFunc
+	// NoSyscallPatching runs the family's programs without systrap's
+	// syscall patches (see ContainerInfo.NoSyscallPatching).
+	NoSyscallPatching bool
 	// GPUOptions are the family's GPU devices.
 	GPUOptions
 	// DeviceMounts are read-only mounts of the guest's side of the family's
@@ -955,6 +958,12 @@ type ContainerInfo struct {
 	// still exist in the authority. Such a record intentionally has no local branches;
 	// user-visible branch inventory is synthesized from placement authority.
 	DistributedCatalogOnly bool `json:"distributed_catalog_only,omitempty"`
+	// NoSyscallPatching runs the family's programs without the syscall
+	// patches of the systrap platform (ttc run --no-syscall-patching), at a
+	// cost to the speed of their syscalls: a program that checks a hash of
+	// its own code, as ClickHouse does at start, finds the patched code
+	// changed.
+	NoSyscallPatching bool `json:"no_syscall_patching,omitempty"`
 	// GPUOptions are the family's GPU devices.
 	GPUOptions
 	// RecordToken is the token of the record's snapshot, which its
@@ -1854,6 +1863,7 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 		NetworkMode:         networkMode,
 		LiveForkEligible:    liveForkEligible,
 		LiveForkWaiver:      opts.LiveForkWaiver,
+		NoSyscallPatching:   opts.NoSyscallPatching,
 		NetworkNAT:          opts.NetworkNAT,
 		NetworkIP:           opts.NetworkIP,
 		NetworkMAC:          opts.NetworkMAC,

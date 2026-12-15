@@ -23,6 +23,12 @@ non-forkable for its entire lifetime.
   apply its Seatbelt sandbox, as inside another sandbox.
 - Containers use the host CPU architecture. TTC does not provide
   cross-architecture CPU emulation.
+- On the systrap platform, a program can read the rewritten instructions of
+  its patched system calls, and one that checks a hash of its own code may
+  refuse to run. TTC warns in `ttcd.log` of a program with ClickHouse's
+  `.clickhouse.hash` section; others are not detected. Such a program needs
+  its check turned off or a container created with `--no-syscall-patching`,
+  whose system calls are slower.
 - On macOS, TTC needs Apple Silicon and macOS 15.0 or newer, and runs on the
   `hvf` platform. `--network=host`, hard memory and CPU limits, and
   `--nvproxy` are unavailable there.

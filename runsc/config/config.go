@@ -89,6 +89,10 @@ type Config struct {
 	// PanicLog is the path to log GO's runtime messages, if not empty.
 	PanicLog string `flag:"panic-log"`
 
+	// WarningLog is the path of a log to which a sandbox appends the
+	// warnings its user should see, a line each, if not empty.
+	WarningLog string `flag:"warning-log"`
+
 	// CoverageReport is the path to write Go coverage information, if not empty.
 	CoverageReport string `flag:"coverage-report"`
 

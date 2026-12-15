@@ -656,6 +656,9 @@ func loadELF(ctx context.Context, args LoadArgs, wds *wouldDumpState) (loadedELF
 		ctx.Infof("Error loading binary: %v", err)
 		return loadedELF{}, nil, err
 	}
+	if args.SelfHashed != nil && hasSectionNamed(ctx, args.File, SelfHashSection) {
+		args.SelfHashed(args.Filename)
+	}
 
 	var interp loadedELF
 	if bin.interpreter != "" {

@@ -4,11 +4,44 @@
 package kernel
 
 import (
+	"sync"
+
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/loader"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
+
+// SelfHashedExecutableWarning is called, if not nil, once for each
+// executable that keeps a hash of its own code to check at start (see
+// loader.SelfHashSection) and that a task execs where the platform patches
+// the syscall instructions of the programs it runs, which changes that code.
+// The sandbox sets it to tell its user what to do about it.
+var SelfHashedExecutableWarning func(name string)
+
+// selfHashedWarned holds the names of the executables that warnSelfHashed
+// warned of.
+var selfHashedWarned sync.Map
+
+// warnSelfHashed warns, once for each name, that the executable name checks
+// a hash of its own code, which the syscall patches change.
+func warnSelfHashed(name string) {
+	if _, warned := selfHashedWarned.LoadOrStore(name, struct{}{}); warned {
+		return
+	}
+	log.Warningf("%s checks a hash of its own code (ELF section %s), which the syscall patches change", name, loader.SelfHashSection)
+	if warn := SelfHashedExecutableWarning; warn != nil {
+		warn(name)
+	}
+}
+
+// runsSyscallPatches reports whether k's platform patches the syscall
+// instructions of the programs it runs.
+func (k *Kernel) runsSyscallPatches() bool {
+	runner, ok := k.Platform.(platform.SyscallPatchRunner)
+	return ok && runner.RunsSyscallPatches()
+}
 
 // retireForeignSyscallPatches restores, before any task runs, the syscall
 // instructions that systrap patched in k's address spaces, unless k's
@@ -20,7 +53,7 @@ import (
 //
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) retireForeignSyscallPatches() {
-	if runner, ok := k.Platform.(platform.SyscallPatchRunner); ok && runner.RunsSyscallPatches() {
+	if k.runsSyscallPatches() {
 		return
 	}
 	threads := make(map[*mm.MemoryManager][]*arch.Context64)

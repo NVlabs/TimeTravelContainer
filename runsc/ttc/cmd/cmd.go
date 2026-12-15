@@ -1847,6 +1847,7 @@ type runRequest struct {
 	networkMode        string
 	liveForkEligible   bool
 	liveForkWaiver     string
+	noSyscallPatching  bool
 	gpu                ttcbundle.GPUOptions
 	networkNAT         bool
 	networkIP          string
@@ -2005,6 +2006,7 @@ func runContainer(args []string, stdout, stderr io.Writer, backend backend) erro
 	fs.StringVar(hostname, "h", "", "container hostname")
 	networkModeValue := fs.String("network", "none", "network mode: none, host, or ttc")
 	waiveLiveFork := fs.Bool("waive-live-fork", false, "explicitly create a family that is not eligible for live fork")
+	noSyscallPatching := fs.Bool("no-syscall-patching", false, "run the container's programs without systrap's syscall patches, as a program that checks a hash of its own code needs, at a cost to the speed of their syscalls")
 	gpu := addGPUFlags(fs)
 	networkNAT := fs.Bool("nat", false, "allow outbound host networking from a ttc virtual NIC")
 	networkIP := fs.String("ip", "", "IPv4 address for the ttc virtual NIC")
@@ -2209,6 +2211,7 @@ func runContainer(args []string, stdout, stderr io.Writer, backend backend) erro
 		networkMode:        networkMode,
 		liveForkEligible:   !*waiveLiveFork,
 		liveForkWaiver:     liveForkWaiverReason(*waiveLiveFork, networkMode, gpuOptions, parsedMounts.host),
+		noSyscallPatching:  *noSyscallPatching,
 		gpu:                gpuOptions,
 		networkNAT:         *networkNAT,
 		networkIP:          *networkIP,
@@ -2298,6 +2301,7 @@ func runCreate(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs.StringVar(hostname, "h", "", "container hostname")
 	networkModeValue := fs.String("network", "none", "network mode: none, host, or ttc")
 	waiveLiveFork := fs.Bool("waive-live-fork", false, "explicitly create a family that is not eligible for live fork")
+	noSyscallPatching := fs.Bool("no-syscall-patching", false, "run the container's programs without systrap's syscall patches, as a program that checks a hash of its own code needs, at a cost to the speed of their syscalls")
 	gpu := addGPUFlags(fs)
 	networkNAT := fs.Bool("nat", false, "allow outbound host networking from a ttc virtual NIC")
 	networkIP := fs.String("ip", "", "IPv4 address for the ttc virtual NIC")
@@ -2502,6 +2506,7 @@ func runCreate(args []string, stdout, stderr io.Writer, backend backend) error {
 		networkMode:        networkMode,
 		liveForkEligible:   !*waiveLiveFork,
 		liveForkWaiver:     liveForkWaiverReason(*waiveLiveFork, networkMode, gpuOptions, parsedMounts.host),
+		noSyscallPatching:  *noSyscallPatching,
 		gpu:                gpuOptions,
 		networkNAT:         *networkNAT,
 		networkIP:          *networkIP,
@@ -8745,6 +8750,7 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 		PublishedPorts:          persistedPorts,
 		WaiveLiveFork:           !request.liveForkEligible,
 		LiveForkWaiver:          request.liveForkWaiver,
+		NoSyscallPatching:       request.noSyscallPatching,
 		GPUOptions:              request.gpu,
 		DeviceMounts:            deviceMounts,
 		DeviceEnv:               deviceEnv,
@@ -8926,6 +8932,7 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 		PublishedPorts:     request.publishedPorts,
 		WaiveLiveFork:      !request.liveForkEligible,
 		LiveForkWaiver:     request.liveForkWaiver,
+		NoSyscallPatching:  request.noSyscallPatching,
 		GPUOptions:         request.gpu,
 		DeviceMounts:       deviceMounts,
 		DeviceEnv:          deviceEnv,
@@ -12568,6 +12575,11 @@ func (b *runtimeBackend) configuredRunscArgsForNetworkConfig(networkMode string,
 	if b.disableSyscallPatching && runtimePlatform == "systrap" {
 		args = append(args, "--systrap-disable-syscall-patching=true")
 	}
+	if b.daemonSocket != "" {
+		// The sandboxes write the warnings that their users should see into
+		// the daemon's log, as the daemon writes its own.
+		args = append(args, "--warning-log="+protocol.DaemonLog(filepath.Dir(b.daemonSocket)))
+	}
 	if networkMode == "ttc" {
 		args = append(args, "--ttc-network-nat="+strconv.FormatBool(networkNAT))
 		if networkIP != "" {
@@ -12647,8 +12659,22 @@ func (b *runtimeBackend) runtimeDiagnosticSince(containerID string, since time.T
 	return ""
 }
 
-func (b *runtimeBackend) configuredRunscArgsForBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) ([]string, error) {
+// familyRunscArgs returns the runsc arguments of the sandboxes of info's
+// family: the daemon's, for the family's network, and the family's own.
+func (b *runtimeBackend) familyRunscArgs(info ttcbundle.ContainerInfo) []string {
 	args := b.configuredRunscArgsForNetworkConfig(info.NetworkMode, info.NetworkNAT, info.NetworkIP, info.NetworkMAC, info.TTCNetworkInterface())
+	runtimePlatform := b.runtimePlatform
+	if runtimePlatform == "" {
+		runtimePlatform = defaultRuntimePlatform
+	}
+	if info.NoSyscallPatching && !b.disableSyscallPatching && runtimePlatform == "systrap" {
+		args = append(args, "--systrap-disable-syscall-patching=true")
+	}
+	return args
+}
+
+func (b *runtimeBackend) configuredRunscArgsForBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) ([]string, error) {
+	args := b.familyRunscArgs(info)
 	if branch.Quarantined {
 		args = append(args, "--ttc-network-quarantine=true")
 	}
@@ -13162,7 +13188,7 @@ func (b *runtimeBackend) ensurePublishedPort(info ttcbundle.ContainerInfo, bindi
 	}
 	defer readyReader.Close()
 	endpoint := fmt.Sprintf("%s:%d:%d", binding.HostIP, binding.HostPort, binding.ContainerPort)
-	args := b.configuredRunscArgsForNetworkConfig(info.NetworkMode, info.NetworkNAT, info.NetworkIP, info.NetworkMAC, info.TTCNetworkInterface())
+	args := b.familyRunscArgs(info)
 	args = append(args, "port-forward", "--ttc-allow-stopped-sandbox", "--branch="+binding.Branch(), "--ready-fd=4", info.ID, endpoint)
 	command := runscCommand(b.runsc, args...)
 	command.Stdout = errorFile
@@ -19469,7 +19495,7 @@ func (b *runtimeBackend) rehydrateCold(target selector, info ttcbundle.Container
 		return fmt.Errorf("preparing dehydration restore bundle: %w", err)
 	}
 	defer cleanupBundle()
-	configured := b.configuredRunscArgsForNetworkConfig(info.NetworkMode, info.NetworkNAT, info.NetworkIP, info.NetworkMAC, info.TTCNetworkInterface())
+	configured := b.familyRunscArgs(info)
 	configured, err = b.withRuntimeDiagnostics(configured, info.ID)
 	if err != nil {
 		return err

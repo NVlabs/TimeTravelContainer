@@ -1284,6 +1284,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if err := donations.DonateLogFile("user-log-fd", args.UserLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, lfOpts); err != nil {
 		return err
 	}
+	// A flag of the boot command, as the user log is.
+	if err := donations.DonateLogFile("warning-log-fd", conf.WarningLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, &log.DefaultFileOpts{}); err != nil {
+		return fmt.Errorf("donating warning log file %q: %w", conf.WarningLog, err)
+	}
 	if err := profile.DonateProfileFDs(conf, &donations, false /* isGofer */, lfOpts); err != nil {
 		return fmt.Errorf("donating profile FDs: %w", err)
 	}

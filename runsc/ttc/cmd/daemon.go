@@ -1416,7 +1416,7 @@ func (r *daemonTargetRuntime) Prepare(ctx context.Context, tx *cluster.Transacti
 		restoreArgs.PrefetchBehindBytes = (windowPages / 2) * tx.Negotiated.PagingPolicy.PageSize
 		restoreArgs.PrefetchBytes = (windowPages - windowPages/2) * tx.Negotiated.PagingPolicy.PageSize
 	}
-	configured := r.backend.configuredRunscArgsForNetworkConfig(info.NetworkMode, info.NetworkNAT, info.NetworkIP, info.NetworkMAC, info.TTCNetworkInterface())
+	configured := r.backend.familyRunscArgs(info)
 	configured, err = r.backend.withRuntimeDiagnostics(configured, info.ID)
 	if err != nil {
 		return err
@@ -10014,7 +10014,7 @@ func startDaemonProcess(socket, runtimePlatform string, unsafeNoHostIsolation bo
 	}
 	defer devNull.Close()
 	logPath := protocol.DaemonLog(filepath.Dir(socket))
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	logFile, err := protocol.CreateDaemonLog(filepath.Dir(socket))
 	if err != nil {
 		return "", nil, fmt.Errorf("opening ttcd log %q: %w", logPath, err)
 	}

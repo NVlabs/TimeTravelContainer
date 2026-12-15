@@ -6,6 +6,7 @@ package protocol
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -47,4 +48,12 @@ func DaemonSocket(root string) string {
 // DaemonLog returns the path of the log of the daemon whose root is root.
 func DaemonLog(root string) string {
 	return filepath.Join(root, LogName)
+}
+
+// CreateDaemonLog empties or creates the log of the daemon whose root is
+// root, for the daemon to write. The daemon appends to it, as its sandboxes
+// do with the warnings for their users, so that none overwrites the lines of
+// another.
+func CreateDaemonLog(root string) (*os.File, error) {
+	return os.OpenFile(DaemonLog(root), os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_APPEND, 0600)
 }
