@@ -353,12 +353,16 @@ func (store *SharedPackStore) publish(ctx context.Context, graph *Store, snapsho
 				temporary.Close()
 				return fmt.Errorf("fetching %s for publication: %w", object.ID.key(), err)
 			}
-			if length != object.BulkLength {
+			// A file's object is the first BulkLength bytes of its host
+			// file, which may hold more: what a sandbox that died wrote past
+			// the size that its volume had recorded. Its publication failed.
+			longer := length > object.BulkLength && object.ID.Kind == ObjectKindFile
+			if length != object.BulkLength && !longer {
 				reader.Close()
 				temporary.Close()
 				return fmt.Errorf("object %s source length is %d, want %d", object.ID.key(), length, object.BulkLength)
 			}
-			remaining := int64(length)
+			remaining := int64(object.BulkLength)
 			for remaining != 0 {
 				amount := min(remaining, sharedPackExtent)
 				offset := appender.offset
@@ -377,7 +381,7 @@ func (store *SharedPackStore) publish(ctx context.Context, graph *Store, snapsho
 				remaining -= int64(n)
 				appender.pad()
 			}
-			if extra := make([]byte, 1); true {
+			if extra := make([]byte, 1); !longer {
 				n, readErr := reader.Read(extra)
 				if n != 0 || (readErr != nil && !errors.Is(readErr, io.EOF)) {
 					reader.Close()

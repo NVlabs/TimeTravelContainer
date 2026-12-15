@@ -1904,6 +1904,62 @@ func TestOriginHandoffUsesRepositoryWriterFence(t *testing.T) {
 	}
 }
 
+// A sandbox that died after writing past the size that its volume had
+// recorded leaves the file's object longer than the file, and a fork seals
+// the object as it is. Its publication takes the file's bytes; it failed,
+// "source length is 29, want 7", on the object's others.
+func TestOriginHandoffPublishesTheFileOfALongerObject(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.CreateWithOrigin("handoff-tail", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	ino, err := repository.CreateRegular(MainBranch, RootInode, "payload", 0600, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := repository.WriteAt(MainBranch, ino, []byte("payload"), 0); err != nil {
+		t.Fatal(err)
+	}
+	file, inode, _, err := repository.OpenDataFile(MainBranch, ino, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteAt([]byte("left by a dead sandbox"), 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ForkWithOrigins(MainBranch, "peer", 101, 102); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.PublishOriginHandoff(context.Background(), shared, 100); err != nil {
+		t.Fatal(err)
+	}
+	id, err := ttcsnapshot.ParseObjectID(inode.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, length, err := shared.Fetch(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if length != 7 || string(got) != "payload" {
+		t.Fatalf("published object = %d bytes %q, want 7 bytes %q", length, got, "payload")
+	}
+}
+
 // A frozen handoff is listed until it completes, so that a restarted daemon
 // finds it to complete.
 func TestFrozenOriginHandoffsAreListedUntilComplete(t *testing.T) {
