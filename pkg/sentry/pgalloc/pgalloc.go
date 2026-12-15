@@ -189,14 +189,28 @@ type MemoryFile struct {
 	// of it (sparseResidentChunk.Parts). It is protected by mu.
 	sparseParts map[SparseChunkObjectID]int `state:"nosave"`
 
-	// reclaimedSparseChunks has the sparse chunks ReclaimUnusedSparseChunks
-	// released, since they were last installed: no user of the file held any
-	// of their pages. It is protected by mu.
+	// reclaimedSparseChunks has the sparse chunks released, by the releaser or
+	// ReclaimUnusedSparseChunks, since they were last installed: no user of
+	// the file held any of their pages. It is protected by mu.
 	reclaimedSparseChunks map[SparseChunkObjectID]struct{} `state:"nosave"`
 
 	// sparseInstalling counts, by unit, the installations that install or
 	// reuse it and are not yet committed or aborted. It is protected by mu.
 	sparseInstalling map[SparseChunkObjectID]int `state:"nosave"`
+
+	// sparseUnitStarts maps the index of each SparseChunkBytes of the file in
+	// which a unit of sparseChunks starts to that unit: one starts in each at
+	// most, as units are that long or longer and do not overlap. It is
+	// protected by mu.
+	sparseUnitStarts map[uint64]SparseChunkObjectID `state:"nosave"`
+
+	// sparseUnused holds the units that the cache was found to hold alone,
+	// once the last of their users' references went, for the releaser to
+	// release; sparseDeferred, those found so while an installation still
+	// installed them, which it queues once it is done. They are protected by
+	// mu.
+	sparseUnused   []SparseChunkObjectID            `state:"nosave"`
+	sparseDeferred map[SparseChunkObjectID]struct{} `state:"nosave"`
 
 	// subreleased maps hugepage-aligned file offsets to the number of
 	// sub-released small pages within the hugepage beginning at that offset.
@@ -2042,10 +2056,13 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 	defer f.mu.Unlock()
 
 	haveWaste := false
+	// The pages left with one reference, which is the cache's for those of
+	// residency units.
+	var unique memmap.FileRange
 	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
 		if chunk.isHome() {
 			// Home waste is recycled only into its slots.
-			if f.decRefHomeLocked(chunkFR) {
+			if f.decRefHomeLocked(chunkFR, &unique) {
 				haveWaste = true
 			}
 			return true
@@ -2062,6 +2079,9 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 				panic(fmt.Sprintf("DecRef(%v) called with %d references on pages %v", fr, uf.refs, ufseg.Range()))
 			}
 			uf.refs--
+			if uf.refs == 1 && len(f.sparseUnitStarts) != 0 {
+				unique = coverRange(unique, ufseg.Range())
+			}
 			if uf.refs == 0 {
 				// Mark these pages as waste. A 2 MiB page that is freed
 				// in part splits into base pages, as Linux splits a huge
@@ -2090,12 +2110,25 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 		return true
 	})
 
+	if unique.Length() != 0 {
+		f.queueUnusedSparseChunksLocked(unique)
+	}
+
 	// Wake the releaser if we marked any pages as waste. Leave this until just
 	// before unlocking f.mu.
 	if haveWaste && !f.haveWaste {
 		f.haveWaste = true
 		f.releaseCond.Signal()
 	}
+}
+
+// coverRange returns the smallest range that covers both cover, if it is not
+// empty, and fr.
+func coverRange(cover, fr memmap.FileRange) memmap.FileRange {
+	if cover.Length() == 0 {
+		return fr
+	}
+	return memmap.FileRange{Start: min(cover.Start, fr.Start), End: max(cover.End, fr.End)}
 }
 
 // cancelWasteLoadsLocked cancels any pending async load of fr, pages that have
@@ -2128,6 +2161,9 @@ func (f *MemoryFile) releaserMain() {
 				}
 				return
 			}
+			if len(f.sparseUnused) != 0 && f.releaserHolds == 0 {
+				break
+			}
 			if f.haveWaste {
 				if f.releaserHolds == 0 {
 					break
@@ -2138,6 +2174,11 @@ func (f *MemoryFile) releaserMain() {
 				f.startEvictionsLocked()
 			}
 			f.releaseCond.Wait() // releases f.mu while waiting
+		}
+		if len(f.sparseUnused) != 0 {
+			// Their pages become waste, released next.
+			f.releaseUnusedSparseChunksLocked()
+			continue
 		}
 		if fr, kind, ok := f.nextReleaseLocked(); ok {
 			f.releasing = true
@@ -2227,7 +2268,7 @@ func (f *MemoryFile) holdReleaserLocked() {
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) unholdReleaserLocked() {
 	f.releaserHolds--
-	if f.releaserHolds == 0 && f.haveWaste {
+	if f.releaserHolds == 0 && (f.haveWaste || len(f.sparseUnused) != 0) {
 		f.releaseCond.Signal()
 	}
 }

@@ -433,20 +433,28 @@ func (i *SparseChunkInstallation) Commit() error {
 		return fmt.Errorf("sparse chunk installation is unavailable")
 	}
 	i.done = true
-	i.finish()
+	i.mf.mu.Lock()
+	i.finishLocked()
+	i.mf.mu.Unlock()
 	i.releasePageLoads()
 	return nil
 }
 
-// finish lets ReclaimUnusedSparseChunks consider the installation's units.
-func (i *SparseChunkInstallation) finish() {
-	i.mf.mu.Lock()
-	defer i.mf.mu.Unlock()
+// finishLocked lets the file release the installation's units once the cache
+// holds them alone, and queues those that the last of their other users left
+// to it meanwhile.
+//
+// Preconditions: i.mf.mu is locked.
+func (i *SparseChunkInstallation) finishLocked() {
 	for _, object := range i.objects {
-		if i.mf.sparseInstalling[object] <= 1 {
-			delete(i.mf.sparseInstalling, object)
-		} else {
+		if i.mf.sparseInstalling[object] > 1 {
 			i.mf.sparseInstalling[object]--
+			continue
+		}
+		delete(i.mf.sparseInstalling, object)
+		if _, ok := i.mf.sparseDeferred[object]; ok {
+			delete(i.mf.sparseDeferred, object)
+			i.mf.queueSparseChunkLocked(object)
 		}
 	}
 }
@@ -457,12 +465,18 @@ func (i *SparseChunkInstallation) Abort() error {
 		return nil
 	}
 	i.done = true
-	i.finish()
-	i.releasePageLoads()
+	// The units it installed are forgotten before they may be released, so
+	// that only it releases them.
+	i.mf.mu.Lock()
 	for object, fr := range i.newRanges {
-		i.mf.mu.Lock()
-		i.mf.deleteSparseChunkLocked(object)
-		i.mf.mu.Unlock()
+		if current, ok := i.mf.sparseChunks[object]; ok && current.Range == fr {
+			i.mf.deleteSparseChunkLocked(object)
+		}
+	}
+	i.finishLocked()
+	i.mf.mu.Unlock()
+	i.releasePageLoads()
+	for _, fr := range i.newRanges {
 		i.mf.DecRef(fr)
 	}
 	return nil
@@ -721,6 +735,10 @@ func (f *MemoryFile) InstallSparseChunks(installs []SparseChunkInstall) (*Sparse
 				}
 			}
 			f.sparseChunks[install.Object] = resident
+			if f.sparseUnitStarts == nil {
+				f.sparseUnitStarts = make(map[uint64]SparseChunkObjectID)
+			}
+			f.sparseUnitStarts[fr.Start/SparseChunkBytes] = install.Object
 			delete(f.reclaimedSparseChunks, install.Object)
 			for _, part := range resident.Parts {
 				if f.sparseParts == nil {
@@ -795,9 +813,9 @@ func (f *MemoryFile) SparseChunkRange(object SparseChunkObjectID) (memmap.FileRa
 	return chunk.Range, ok
 }
 
-// ReclaimedSparseChunks returns the sparse chunks ReclaimUnusedSparseChunks
-// has released since they were last installed, in no order: every page of
-// them was since freed or rewritten by all of the file's users.
+// ReclaimedSparseChunks returns the sparse chunks released, by the releaser or
+// ReclaimUnusedSparseChunks, since they were last installed, in no order:
+// every page of them was since freed or rewritten by all of the file's users.
 func (f *MemoryFile) ReclaimedSparseChunks() []SparseChunkObjectID {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -833,12 +851,19 @@ func (f *MemoryFile) sparseChunkUsedLocked(object SparseChunkObjectID) bool {
 //
 // Preconditions: f.mu is locked.
 func (f *MemoryFile) deleteSparseChunkLocked(object SparseChunkObjectID) {
-	for _, part := range f.sparseChunks[object].Parts {
+	resident, ok := f.sparseChunks[object]
+	if !ok {
+		return
+	}
+	for _, part := range resident.Parts {
 		if f.sparseParts[part] <= 1 {
 			delete(f.sparseParts, part)
 		} else {
 			f.sparseParts[part]--
 		}
+	}
+	if start := resident.Range.Start / SparseChunkBytes; f.sparseUnitStarts[start] == object {
+		delete(f.sparseUnitStarts, start)
 	}
 	delete(f.sparseChunks, object)
 }
@@ -850,35 +875,55 @@ func (f *MemoryFile) deleteSparseChunkLocked(object SparseChunkObjectID) {
 // not yet loaded, the loader of a rehydration that loads only what is
 // touched: no user will await them, and the loader forgets them, so that it
 // can finish.
+//
+// The releaser releases a unit itself once the last of its users' references
+// goes (see queueUnusedSparseChunksLocked): this finds those that had none.
 func (f *MemoryFile) ReclaimUnusedSparseChunks() int {
 	var release []memmap.FileRange
 	f.mu.Lock()
-	for object, resident := range f.sparseChunks {
-		if f.sparseInstalling[object] != 0 {
-			continue
-		}
-		// A page being loaded or awaited has a reference of its loader or
-		// its waiter besides the cache's.
-		if f.hasUniqueRefLocked(resident.Range) {
-			f.deleteSparseChunkLocked(object)
-			if f.reclaimedSparseChunks == nil {
-				f.reclaimedSparseChunks = make(map[SparseChunkObjectID]struct{})
-			}
-			// What another unit is made of is in use still.
-			if !f.sparseChunkUsedLocked(object) {
-				f.reclaimedSparseChunks[object] = struct{}{}
-			}
-			for _, part := range resident.Parts {
-				if !f.sparseChunkUsedLocked(part) {
-					f.reclaimedSparseChunks[part] = struct{}{}
-				}
-			}
-			release = append(release, resident.Range)
+	for object := range f.sparseChunks {
+		if fr, ok := f.reclaimSparseChunkLocked(object); ok {
+			release = append(release, fr)
 		}
 	}
 	f.mu.Unlock()
+	f.releaseSparseChunks(release)
+	return len(release)
+}
+
+// reclaimSparseChunkLocked forgets object's unit, and returns its range, if
+// the cache holds the only reference on each of its pages and no installation
+// installs it. The caller then releases the range (see releaseSparseChunks).
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) reclaimSparseChunkLocked(object SparseChunkObjectID) (memmap.FileRange, bool) {
+	resident, ok := f.sparseChunks[object]
+	// A page being loaded or awaited has a reference of its loader or its
+	// waiter besides the cache's.
+	if !ok || f.sparseInstalling[object] != 0 || !f.hasUniqueRefLocked(resident.Range) {
+		return memmap.FileRange{}, false
+	}
+	f.deleteSparseChunkLocked(object)
+	if f.reclaimedSparseChunks == nil {
+		f.reclaimedSparseChunks = make(map[SparseChunkObjectID]struct{})
+	}
+	// What another unit is made of is in use still.
+	if !f.sparseChunkUsedLocked(object) {
+		f.reclaimedSparseChunks[object] = struct{}{}
+	}
+	for _, part := range resident.Parts {
+		if !f.sparseChunkUsedLocked(part) {
+			f.reclaimedSparseChunks[part] = struct{}{}
+		}
+	}
+	return resident.Range, true
+}
+
+// releaseSparseChunks releases the cache references on the ranges of units
+// that reclaimSparseChunkLocked forgot.
+func (f *MemoryFile) releaseSparseChunks(release []memmap.FileRange) {
 	if len(release) == 0 {
-		return 0
+		return
 	}
 	// Before the pages are released, and may be reused.
 	if loads := f.sparseAsyncLoads.Load(); loads != nil {
@@ -889,5 +934,81 @@ func (f *MemoryFile) ReclaimUnusedSparseChunks() int {
 	for _, fr := range release {
 		f.DecRef(fr)
 	}
-	return len(release)
+}
+
+// queueUnusedSparseChunksLocked queues for the releaser the units that fr
+// overlaps of which the cache now holds the only reference: DecRef has just
+// left fr's pages with one reference each, which for a unit's is the cache's.
+// The pages of a unit that a program rewrote, each copied as it was written,
+// are then released as soon as it is done with them, rather than held at
+// twice its size until a reclaim. A unit an installation installs is left to
+// it (see SparseChunkInstallation.finishLocked).
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) queueUnusedSparseChunksLocked(fr memmap.FileRange) {
+	check := func(object SparseChunkObjectID) {
+		resident := f.sparseChunks[object]
+		if !resident.Range.Overlaps(fr) {
+			return
+		}
+		if f.sparseInstalling[object] != 0 {
+			if f.sparseDeferred == nil {
+				f.sparseDeferred = make(map[SparseChunkObjectID]struct{})
+			}
+			f.sparseDeferred[object] = struct{}{}
+			return
+		}
+		// Most of the time a page of the unit still has a user, and the
+		// check stops there.
+		if f.hasUniqueRefLocked(resident.Range) {
+			f.queueSparseChunkLocked(object)
+		}
+	}
+	// A unit that overlaps fr starts no more than a 2 MiB unit's length
+	// before fr does.
+	first, last := fr.Start/SparseChunkBytes, (fr.End-1)/SparseChunkBytes
+	first -= min(first, hostarch.HugePageSize/SparseChunkBytes)
+	if last-first >= uint64(len(f.sparseUnitStarts)) {
+		for _, object := range f.sparseUnitStarts {
+			check(object)
+		}
+		return
+	}
+	for i := first; i <= last; i++ {
+		if object, ok := f.sparseUnitStarts[i]; ok {
+			check(object)
+		}
+	}
+}
+
+// queueSparseChunkLocked queues object's unit for the releaser, which
+// releases it if the cache still holds it alone (see reclaimSparseChunkLocked).
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) queueSparseChunkLocked(object SparseChunkObjectID) {
+	if len(f.sparseUnused) == 0 {
+		f.releaseCond.Signal()
+	}
+	f.sparseUnused = append(f.sparseUnused, object)
+}
+
+// releaseUnusedSparseChunksLocked releases the units queued by
+// queueSparseChunkLocked that the cache still holds alone.
+//
+// Preconditions: f.mu is locked; it is unlocked and locked again.
+func (f *MemoryFile) releaseUnusedSparseChunksLocked() {
+	queued := f.sparseUnused
+	f.sparseUnused = nil
+	var release []memmap.FileRange
+	for _, object := range queued {
+		if fr, ok := f.reclaimSparseChunkLocked(object); ok {
+			release = append(release, fr)
+		}
+	}
+	if len(release) == 0 {
+		return
+	}
+	f.mu.Unlock()
+	f.releaseSparseChunks(release)
+	f.mu.Lock()
 }

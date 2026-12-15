@@ -522,10 +522,11 @@ func (f *MemoryFile) incRefHomeLocked(fr memmap.FileRange) {
 
 // decRefHomeLocked drops a reference to each page of fr, in one home chunk:
 // as DecRef does, the pages left with none become waste. It returns true if
-// any did.
+// any did. It extends unique to cover the pages left with one, while the file
+// has residency units.
 //
 // Preconditions: f.mu must be locked.
-func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange) bool {
+func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange, unique *memmap.FileRange) bool {
 	// The runs of pages that become waste, with the contexts they had.
 	var wasted []homeRun
 	var lastCtx, lastWaste uint32
@@ -534,6 +535,9 @@ func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange) bool {
 			panic(fmt.Sprintf("DecRef(%v) called with 0 references on pages %#x+%d", fr, off, n))
 		}
 		ps.refs--
+		if ps.refs == 1 && len(f.sparseUnitStarts) != 0 {
+			*unique = coverRange(*unique, memmap.FileRange{Start: off, End: off + n*hostarch.PageSize})
+		}
 		if ps.refs != 0 {
 			return ps
 		}

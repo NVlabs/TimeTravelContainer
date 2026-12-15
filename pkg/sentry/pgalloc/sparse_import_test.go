@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"slices"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -401,10 +402,13 @@ func TestSparseReferenceTransactionCommitAndAbort(t *testing.T) {
 	if mf.HasUniqueRef(page) {
 		t.Fatal("committed reference transaction did not add the graph reference")
 	}
+	// The releaser would release the unit once the cache holds it alone.
+	unhold := holdReleaser(mf)
 	mf.DecRef(page)
 	if !mf.HasUniqueRef(page) {
 		t.Fatal("released graph reference did not leave the cache reference")
 	}
+	unhold()
 
 	abortedRange, err := mf.Allocate(hostarch.PageSize, AllocOpts{Mode: AllocateAndCommit})
 	if err != nil {
@@ -458,10 +462,13 @@ func TestReclaimUnusedSparseChunks(t *testing.T) {
 	if got := mf.ReclaimUnusedSparseChunks(); got != 0 {
 		t.Fatalf("reclaimed %d chunks while a branch reference remained", got)
 	}
+	// The releaser would release the unit once its user goes.
+	unhold := holdReleaser(mf)
 	mf.DecRef(pageRange)
 	if got := mf.ReclaimUnusedSparseChunks(); got != 1 {
 		t.Fatalf("reclaimed %d chunks, want 1", got)
 	}
+	unhold()
 	if _, ok := mf.SparseChunkRange(install.Object); ok {
 		t.Fatal("reclaimed chunk remains in residency map")
 	}
@@ -515,6 +522,8 @@ func TestReclaimUnusedSparseChunksReportsParts(t *testing.T) {
 		slices.SortFunc(reclaimed, func(a, b SparseChunkObjectID) int { return bytes.Compare(a[:], b[:]) })
 		return reclaimed
 	}
+	// The releaser would release a unit once its user goes.
+	defer holdReleaser(mf)()
 	install()
 	hugeRange, ok := mf.SparseChunkRange(unit)
 	if !ok {
@@ -752,5 +761,253 @@ func TestReclaimUnusedSparseChunksSparesAnInstallationInProgress(t *testing.T) {
 	}
 	if got := mf.ReclaimUnusedSparseChunks(); got != 1 {
 		t.Fatalf("reclaimed %d chunks once the installation committed, want 1", got)
+	}
+}
+
+// holdReleaser holds mf's releaser, which then releases neither waste nor the
+// units the cache holds alone, until the function it returns is called.
+func holdReleaser(mf *MemoryFile) func() {
+	mf.mu.Lock()
+	mf.holdReleaserLocked()
+	mf.mu.Unlock()
+	return func() {
+		mf.mu.Lock()
+		mf.unholdReleaserLocked()
+		mf.mu.Unlock()
+	}
+}
+
+// queuedSparseChunks returns the units queued for the releaser.
+func queuedSparseChunks(mf *MemoryFile) []SparseChunkObjectID {
+	mf.mu.Lock()
+	defer mf.mu.Unlock()
+	return slices.Clone(mf.sparseUnused)
+}
+
+// waitForSparseChunkRelease waits for the releaser to release object's unit,
+// at unit: to forget it and drop the cache's references on its pages.
+func waitForSparseChunkRelease(t *testing.T, mf *MemoryFile, object SparseChunkObjectID, unit memmap.FileRange) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mf.mu.Lock()
+		_, resident := mf.sparseChunks[object]
+		used := false
+		// Released pages are gaps of the sets.
+		mf.forEachChunk(unit, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+			if chunk.isHome() {
+				mf.homeRefsLocked(chunkFR, func(_ memmap.FileRange, refs uint64) bool {
+					used = used || refs != 0
+					return !used
+				})
+				return !used
+			}
+			unfree := &mf.unfreeSmall
+			if chunk.huge {
+				unfree = &mf.unfreeHuge
+			}
+			unfree.VisitRange(chunkFR, func(seg unfreeIterator) bool {
+				used = used || seg.ValuePtr().refs != 0
+				return !used
+			})
+			return !used
+		})
+		mf.mu.Unlock()
+		if !resident && !used {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unit %x was never released", object[:1])
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A unit is released once the last of its users' references goes, without a
+// reclaim: a program that rewrites its restored memory, each page copied as it
+// is written, does not hold it twice until then.
+func TestDecRefReleasesAnUnusedSparseChunk(t *testing.T) {
+	mf := newEmptyRemoteTestMemoryFile(t)
+	defer mf.Destroy()
+	install := sparseTestInstall(1)
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	unit, ok := mf.SparseChunkRange(install.Object)
+	if !ok {
+		t.Fatal("installed chunk is not resident")
+	}
+	page := func(i uint64) memmap.FileRange {
+		return memmap.FileRange{Start: unit.Start + i*hostarch.PageSize, End: unit.Start + (i+1)*hostarch.PageSize}
+	}
+	// Two users, and one of them a loader's, which goes once it has loaded.
+	mf.IncRef(page(3), 0)
+	mf.IncRef(page(4), 0)
+	mf.IncRef(page(4), 0)
+	unhold := holdReleaser(mf)
+	mf.DecRef(page(4))
+	mf.DecRef(page(3))
+	if got := queuedSparseChunks(mf); len(got) != 0 {
+		t.Fatalf("units %x are queued while one of their pages is used", got)
+	}
+	mf.DecRef(page(4))
+	if got := queuedSparseChunks(mf); len(got) != 1 || got[0] != install.Object {
+		t.Fatalf("queued units are %x, want only the unit its last user left", got)
+	}
+	unhold()
+	waitForSparseChunkRelease(t, mf, install.Object, unit)
+	if reclaimed := mf.ReclaimedSparseChunks(); len(reclaimed) != 1 || reclaimed[0] != install.Object {
+		t.Fatalf("reclaimed chunks are %x, want only %x", reclaimed, install.Object)
+	}
+	waitForRelease(t, mf)
+	if mf.HasWaste() {
+		t.Error("the released unit's pages are waste still")
+	}
+	if got := mf.ReclaimUnusedSparseChunks(); got != 0 {
+		t.Errorf("a reclaim found %d units after the releaser released the last", got)
+	}
+}
+
+// DecRef finds the units of the pages it leaves to the cache, wherever they
+// start: a range over several, and a 2 MiB unit from its second half on.
+func TestDecRefFindsTheUnitsOfItsPages(t *testing.T) {
+	mf := newHugeRemoteTestMemoryFile(t)
+	defer mf.Destroy()
+	var allocator LogicalAllocatorID
+	allocator[0] = 1
+	var hugeObject SparseChunkObjectID
+	hugeObject[0] = 9
+	huge := SparseChunkInstall{
+		Object: hugeObject, Kind: usage.Anonymous, Huge: true,
+		Runs: []SparseChunkRun{{
+			Position: 0, Pages: 2 * logicalPagesPerChunk,
+			Page: LogicalPageID{Allocator: allocator, Sequence: 16 * logicalPagesPerChunk}, Version: PageVersionID{Allocator: allocator, Sequence: 64 * logicalPagesPerChunk},
+		}},
+	}
+	installs := []SparseChunkInstall{sparseTestInstall(1), sparseTestInstall(2), huge}
+	installation, err := mf.InstallSparseChunks(installs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	unit := func(object SparseChunkObjectID) memmap.FileRange {
+		t.Helper()
+		fr, ok := mf.SparseChunkRange(object)
+		if !ok {
+			t.Fatalf("unit %x is not resident", object[:1])
+		}
+		return fr
+	}
+	first, second, hugeRange := unit(installs[0].Object), unit(installs[1].Object), unit(hugeObject)
+	defer holdReleaser(mf)()
+	// The last page of the 2 MiB unit, alone.
+	last := memmap.FileRange{Start: hugeRange.End - hostarch.PageSize, End: hugeRange.End}
+	mf.IncRef(hugeRange, 0)
+	mf.DecRef(memmap.FileRange{Start: hugeRange.Start, End: last.Start})
+	if got := queuedSparseChunks(mf); len(got) != 0 {
+		t.Fatalf("units %x are queued while the last page of the 2 MiB unit is used", got)
+	}
+	mf.DecRef(last)
+	if got := queuedSparseChunks(mf); len(got) != 1 || got[0] != hugeObject {
+		t.Fatalf("queued units are %x, want the 2 MiB unit", got)
+	}
+	// Each page of both small units, in one DecRef where they are adjacent.
+	for _, fr := range []memmap.FileRange{first, second} {
+		mf.IncRef(fr, 0)
+	}
+	if first.End == second.Start {
+		mf.DecRef(memmap.FileRange{Start: first.Start, End: second.End})
+	} else {
+		mf.DecRef(first)
+		mf.DecRef(second)
+	}
+	got := queuedSparseChunks(mf)
+	slices.SortFunc(got, func(a, b SparseChunkObjectID) int { return bytes.Compare(a[:], b[:]) })
+	if want := []SparseChunkObjectID{installs[0].Object, installs[1].Object, hugeObject}; !slices.Equal(got, want) {
+		t.Fatalf("queued units are %x, want %x", got, want)
+	}
+}
+
+// A unit whose last user goes while an installation reuses it is left to the
+// installation, whose owners may take references yet; if it ends without
+// them, the unit is released then.
+func TestSparseChunkLeftWhileInstalledIsReleasedAfter(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		mf := newEmptyRemoteTestMemoryFile(t)
+		install := sparseTestInstall(1)
+		first, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		unit, _ := mf.SparseChunkRange(install.Object)
+		page := memmap.FileRange{Start: unit.Start, End: unit.Start + hostarch.PageSize}
+		mf.IncRef(page, 0)
+		second, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+		if err != nil {
+			t.Fatal(err)
+		}
+		unhold := holdReleaser(mf)
+		mf.DecRef(page)
+		if got := queuedSparseChunks(mf); len(got) != 0 {
+			t.Fatalf("units %x are queued while an installation reuses them", got)
+		}
+		if commit {
+			err = second.Commit()
+		} else {
+			err = second.Abort()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := queuedSparseChunks(mf); len(got) != 1 || got[0] != install.Object {
+			t.Fatalf("commit %t: queued units are %x, want the unit", commit, got)
+		}
+		unhold()
+		waitForSparseChunkRelease(t, mf, install.Object, unit)
+		mf.Destroy()
+	}
+}
+
+// An installation that is aborted releases the units it installed itself,
+// once, though their pages were left to the cache while it installed them.
+func TestAbortedInstallationReleasesItsUnitsOnce(t *testing.T) {
+	mf := newEmptyRemoteTestMemoryFile(t)
+	defer mf.Destroy()
+	install := sparseTestInstall(1)
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit := installation.NewRanges()[install.Object]
+	page := memmap.FileRange{Start: unit.Start, End: unit.Start + hostarch.PageSize}
+	// A loader's reference, which goes as it finishes.
+	mf.IncRef(page, 0)
+	mf.DecRef(page)
+	if err := installation.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mf.SparseChunkRange(install.Object); ok {
+		t.Fatal("the aborted installation's unit is resident")
+	}
+	waitForRelease(t, mf)
+	// Nothing is left of it to release, and the unit queued, which the
+	// releaser skips, was not released twice.
+	mf.mu.Lock()
+	queued := len(mf.sparseUnused)
+	mf.mu.Unlock()
+	if queued != 0 {
+		t.Errorf("%d units are queued after the releaser ran", queued)
+	}
+	if got := mf.ReclaimUnusedSparseChunks(); got != 0 {
+		t.Errorf("a reclaim found %d units after the installation was aborted", got)
 	}
 }
