@@ -22,6 +22,7 @@ import (
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/runsc/ttc/bundle"
 )
 
@@ -372,7 +373,7 @@ func (a *Archive) Finish(root string) error {
 		for nextPrefetch < limit {
 			entry := &entries[nextPrefetch]
 			nextPrefetch++
-			if !entry.info.Mode().IsRegular() || entry.info.Size() > maxPrefetchFileSize {
+			if !entry.info.Mode().IsRegular() || entry.info.Size() > maxPrefetchFileSize || sparsefile.MayHaveHoles(entry.info) {
 				continue
 			}
 			entry.prefetched = make(chan packReadResult, 1)
@@ -391,6 +392,16 @@ func (a *Archive) Finish(root string) error {
 		header.Name = filepath.ToSlash(entry.relative)
 		header.Uid = 0
 		header.Gid = 0
+		if sparsefile.MayHaveHoles(entry.info) {
+			// A sparse file's member holds its data alone: three files of
+			// 1 GiB with 12 KiB of data each made a checkpoint of 3.1 GB,
+			// written in 40 s.
+			if err := a.writeSparse(writer, header, filepath.Join(root, entry.relative), entry.info); err != nil {
+				writer.Close()
+				return err
+			}
+			continue
+		}
 		if err := writer.WriteHeader(header); err != nil {
 			writer.Close()
 			return err
@@ -438,6 +449,18 @@ func (a *Archive) Finish(root string) error {
 	a.end = end
 	a.finished = true
 	return nil
+}
+
+// writeSparse writes the regular file at path, of header and info, which may
+// have holes, to the archive that writer writes: as a sparse member, if it
+// has, which older builds read too, its holes as zeros.
+func (a *Archive) writeSparse(writer *tar.Writer, header *tar.Header, path string, info fs.FileInfo) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return sparsefile.WriteTar(writer, a.file, header, file, info)
 }
 
 // Contents returns the finished archive, to be read from its start.
@@ -539,6 +562,11 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 			}
 		case tar.TypeReg:
 			if slices.Contains(leave, header.Name) {
+				if sparsefile.IsTarSparse(header) {
+					// Its content in the archive is its map and its data,
+					// not the file.
+					return nil, fmt.Errorf("checkpoint archive member %s is sparse", header.Name)
+				}
 				// tar reads no further than a header: the member's content
 				// begins where the archive is read to.
 				offset, err := contents.Seek(0, io.SeekCurrent)
@@ -559,7 +587,13 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 			if err != nil {
 				return nil, err
 			}
-			_, copyErr := io.CopyN(output, reader, header.Size)
+			var copyErr error
+			if sparsefile.IsTarSparse(header) {
+				// The reader reads its holes as zeros, which stay holes.
+				_, copyErr = sparsefile.Copy(output, reader, header.Size)
+			} else {
+				_, copyErr = io.CopyN(output, reader, header.Size)
+			}
 			closeErr := output.Close()
 			if copyErr != nil {
 				return nil, copyErr

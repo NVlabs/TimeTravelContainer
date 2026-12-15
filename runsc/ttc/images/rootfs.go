@@ -5,11 +5,13 @@ package images
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -17,13 +19,16 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	containerdimages "github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
+	continuityfs "github.com/containerd/continuity/fs"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
 
@@ -109,8 +114,9 @@ func materializeRootFSRecord(ctx context.Context, opts RootFSOptions, store *nat
 	owners := newOwnershipState()
 	// The root is empty: no directory of it is restrictive yet.
 	restrictive := make(layerDirectoryModes)
+	committed := committedLayers(imageConfig, len(manifest.Layers))
 	for index, layer := range manifest.Layers {
-		if err := applyContentLayer(ctx, store.content, opts.Root, layer, owners, restrictive, opts.Progress, index+1, len(manifest.Layers)); err != nil {
+		if err := applyContentLayer(ctx, store.content, opts.Root, layer, committed[index], owners, restrictive, opts.Progress, index+1, len(manifest.Layers)); err != nil {
 			return RootFSInfo{}, fmt.Errorf("applying layer %s: %w", layer.Digest, err)
 		}
 	}
@@ -129,6 +135,30 @@ func materializeRootFSRecord(ctx context.Context, opts RootFSOptions, store *nat
 		LayerCount:   len(manifest.Layers),
 		Image:        imageConfig,
 	}, nil
+}
+
+// commitCreatedBy is how an image's history names the layers that ttc commit
+// wrote.
+const commitCreatedBy = "ttc commit"
+
+// committedLayers reports which of an image's count layers ttc commit wrote,
+// as config's history tells, which may hold sparse members: no layer if the
+// history does not name each layer.
+func committedLayers(config ocispec.Image, count int) []bool {
+	committed := make([]bool, count)
+	var layers []ocispec.History
+	for _, entry := range config.History {
+		if !entry.EmptyLayer {
+			layers = append(layers, entry)
+		}
+	}
+	if len(layers) != count {
+		return committed
+	}
+	for index, entry := range layers {
+		committed[index] = entry.CreatedBy == commitCreatedBy
+	}
+	return committed
 }
 
 func prepareEmptyRoot(root string) error {
@@ -155,7 +185,7 @@ func prepareEmptyRoot(root string) error {
 	return nil
 }
 
-func applyContentLayer(ctx context.Context, store content.Store, root string, layer ocispec.Descriptor, owners *ownershipState, restrictive layerDirectoryModes, progress ProgressFunc, index, count int) error {
+func applyContentLayer(ctx context.Context, store content.Store, root string, layer ocispec.Descriptor, committed bool, owners *ownershipState, restrictive layerDirectoryModes, progress ProgressFunc, index, count int) error {
 	readerAt, err := store.ReaderAt(ctx, layer)
 	if err != nil {
 		return err
@@ -166,7 +196,7 @@ func applyContentLayer(ctx context.Context, store content.Store, root string, la
 		progress(ProgressEvent{Phase: ProgressExtracting, Descriptor: layer, Total: layer.Size, Index: index, Count: count})
 		reader = &progressReader{reader: reader, desc: layer, progress: progress, index: index, count: count}
 	}
-	if err := applyLayerWithOwnership(ctx, root, reader, owners, restrictive); err != nil {
+	if err := applyLayerWithOwnership(ctx, root, reader, committed, owners, restrictive); err != nil {
 		return err
 	}
 	if progress != nil {
@@ -194,16 +224,18 @@ func (r *progressReader) Read(dst []byte) (int, error) {
 }
 
 func applyLayer(ctx context.Context, root string, compressed io.Reader) error {
-	return applyLayerWithOwnership(ctx, root, compressed, nil, nil)
+	return applyLayerWithOwnership(ctx, root, compressed, false, nil, nil)
 }
 
-// applyLayerWithOwnership extracts a layer into root. restrictive, unless
-// nil, holds the directories of root whose modes deny their owner a
-// permission, which it relaxes for the layer's extraction alone, and updates:
-// root started empty and gained its directories from the layers that
-// updated restrictive, the only ones whose modes can deny a permission. With
-// restrictive nil, it relaxes what a walk of root finds.
-func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Reader, owners *ownershipState, restrictive layerDirectoryModes) error {
+// applyLayerWithOwnership extracts a layer into root. committed reports
+// whether ttc commit wrote the layer, whose sparse members a sparseFiller
+// extracts. restrictive, unless nil, holds the directories of root whose
+// modes deny their owner a permission, which it relaxes for the layer's
+// extraction alone, and updates: root started empty and gained its
+// directories from the layers that updated restrictive, the only ones whose
+// modes can deny a permission. With restrictive nil, it relaxes what a walk
+// of root finds.
+func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Reader, committed bool, owners *ownershipState, restrictive layerDirectoryModes) error {
 	stream, err := compression.DecompressStream(compressed)
 	if err != nil {
 		return fmt.Errorf("decompressing layer: %w", err)
@@ -224,7 +256,20 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 	if err := relax(root); err != nil {
 		return fmt.Errorf("preparing layer directories: %w", err)
 	}
+	// The regular files that the layer holds as sparse members, which
+	// containerd writes whole, unless a sparseFiller extracts them.
+	var sparse []string
+	layer := io.Reader(stream)
+	var filler *sparseFiller
+	if committed {
+		filler, layer = newSparseFiller(root, stream)
+	}
 	filter := func(header *tar.Header) (bool, error) {
+		if filler != nil {
+			if fill, err := filler.filter(header); fill || err != nil {
+				return false, err
+			}
+		}
 		// containerd skips device nodes only when it detects that extraction is
 		// running inside a host user namespace. TTC is rootless in both daemon
 		// isolation modes, so unsafe-no-host-isolation would otherwise attempt a
@@ -239,9 +284,17 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 				return accepted, err
 			}
 		}
-		return directoryModes.record(header)
+		accepted, err := directoryModes.record(header)
+		if accepted && err == nil {
+			if filler != nil {
+				filler.accepted(header)
+			} else if header.Typeflag == tar.TypeReg && sparsefile.IsTarSparse(header) {
+				sparse = append(sparse, header.Name)
+			}
+		}
+		return accepted, err
 	}
-	_, applyErr := archive.Apply(ctx, root, stream, archive.WithNoSameOwner(), archive.WithFilter(filter))
+	_, applyErr := archive.Apply(ctx, root, layer, archive.WithNoSameOwner(), archive.WithFilter(filter))
 	// containerd defers directory timestamps until the complete tar stream has
 	// been applied. A valid diff may declare a directory and then remove it with
 	// a later whiteout (dpkg-generated TTC layers do this for transient
@@ -254,6 +307,14 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 		strings.Contains(applyErr.Error(), "failed call to UtimesNanoAt for ") {
 		applyErr = nil
 	}
+	if filler != nil {
+		if err := filler.stop(); err != nil && applyErr == nil {
+			applyErr = err
+		}
+	}
+	if applyErr == nil {
+		holeSparseMembers(root, sparse)
+	}
 	restoreErr := directoryModes.restore(root, restrictive)
 	if applyErr != nil {
 		if restoreErr != nil {
@@ -265,6 +326,292 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 		return fmt.Errorf("restoring layer directory modes: %w", restoreErr)
 	}
 	return nil
+}
+
+// holeSparseMembers makes holes again of the pages of zeros of the regular
+// files that a layer held as sparse members, named names, which containerd
+// wrote whole: of a layer that ttc commit did not write, which no
+// sparseFiller reads. It is best effort: a file it cannot make holes of
+// keeps its zeros, the same content.
+func holeSparseMembers(root string, names []string) {
+	for _, name := range names {
+		target, err := extractedPath(root, name)
+		if err != nil {
+			continue
+		}
+		_ = holeZeros(target)
+	}
+}
+
+// extractedPath returns where beneath root containerd extracts the member
+// named name, as containerd resolves the name: through the symbolic links of
+// its directories, beneath root.
+func extractedPath(root, name string) (string, error) {
+	parent, base := filepath.Split(name)
+	parent, err := continuityfs.RootPath(root, parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(parent, filepath.Join("/", base)), nil
+}
+
+// holeZeros makes a hole of each page of zeros of the regular file at path,
+// which keeps its mode and its times.
+func holeZeros(path string) error {
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return err
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil
+	}
+	mode := uint32(stat.Mode & 07777)
+	if mode&0600 != 0600 {
+		if err := unix.Chmod(path, mode|0600); err != nil {
+			return err
+		}
+	}
+	// A write, as punching a hole is, may clear set-user-ID and
+	// set-group-ID bits, which the mode gets back too.
+	defer unix.Chmod(path, mode)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	_, punchErr := sparsefile.PunchZeros(file, stat.Size)
+	closeErr := file.Close()
+	// Punching holes set the modification time: the layer's stays.
+	timesErr := unix.UtimesNanoAt(unix.AT_FDCWD, path, []unix.Timespec{stat.Atim, stat.Mtim}, unix.AT_SYMLINK_NOFOLLOW)
+	return errors.Join(punchErr, closeErr, timesErr)
+}
+
+// sparseRecord is the PAX record that marks the members a sparseFiller puts
+// in a sparse member's place, its value sparsePlaceholder or sparseFill.
+const (
+	sparseRecord      = "TTC.sparse"
+	sparsePlaceholder = "placeholder"
+	sparseFill        = "fill"
+)
+
+// sparseFillerBuffer is how much of a layer a sparseFiller buffers on each
+// side of its pipe to containerd.
+const sparseFillerBuffer = 1 << 20
+
+// errExtractionStopped stops a sparseFiller whose extraction stopped.
+var errExtractionStopped = errors.New("layer extraction stopped")
+
+// sparseFiller extracts the sparse members of a layer that containerd
+// extracts, holes and all: containerd writes each zero of a sparse member to
+// the host's disk, which took a container of an image committed with two
+// sparse files of 1 GiB 2 s longer to start, and punching the holes again
+// afterwards took longer still.
+//
+// It reads the layer and gives containerd, in each sparse member's place, an
+// empty placeholder member, which containerd makes as it would the member,
+// with its mode, times and extended attributes, and right after it a fill
+// member, which containerd's filter skips: by the time the filter gets the
+// fill member, containerd made the placeholder, and containerd then waits for
+// the rest of the layer while the filler writes the member's content into the
+// file the filter found.
+type sparseFiller struct {
+	root string
+	// pending is the name of the placeholder that containerd's filter
+	// accepted last, until the filter gets the next member.
+	pending string
+	// targets passes the file of each placeholder from the filter to the
+	// filler: "" if containerd made none.
+	targets chan string
+	// stopped is closed once containerd's extraction stopped.
+	stopped chan struct{}
+	reader  *io.PipeReader
+	result  chan error
+}
+
+// newSparseFiller returns a sparseFiller of the layer that stream reads, and
+// the layer it gives containerd to extract beneath root.
+func newSparseFiller(root string, stream io.Reader) (*sparseFiller, io.Reader) {
+	reader, writer := io.Pipe()
+	f := &sparseFiller{
+		root:    filepath.Clean(root),
+		targets: make(chan string, 1),
+		stopped: make(chan struct{}),
+		reader:  reader,
+		result:  make(chan error, 1),
+	}
+	go func() {
+		err := f.copy(stream, writer)
+		writer.CloseWithError(err)
+		f.result <- err
+	}()
+	return f, bufio.NewReaderSize(reader, sparseFillerBuffer)
+}
+
+// copy copies the layer that stream reads to output, and fills each sparse
+// member once containerd made its placeholder.
+func (f *sparseFiller) copy(stream io.Reader, output io.Writer) error {
+	buffered := bufio.NewWriterSize(output, sparseFillerBuffer)
+	reader := tar.NewReader(stream)
+	writer := tar.NewWriter(buffered)
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			if err := writer.Close(); err != nil {
+				return err
+			}
+			return buffered.Flush()
+		}
+		if err != nil {
+			return err
+		}
+		// Only the filler marks members.
+		delete(header.PAXRecords, sparseRecord)
+		if header.Typeflag != tar.TypeReg || !sparsefile.IsTarSparse(header) || strings.HasPrefix(path.Base(header.Name), ".wh.") {
+			if err := writer.WriteHeader(header); err != nil {
+				return err
+			}
+			if _, err := io.Copy(writer, reader); err != nil {
+				return err
+			}
+			continue
+		}
+		placeholder := *header
+		placeholder.Size = 0
+		placeholder.PAXRecords = maps.Clone(header.PAXRecords)
+		if placeholder.PAXRecords == nil {
+			placeholder.PAXRecords = make(map[string]string)
+		}
+		placeholder.PAXRecords[sparseRecord] = sparsePlaceholder
+		placeholder.Format = tar.FormatPAX
+		fill := tar.Header{
+			Typeflag:   tar.TypeReg,
+			Name:       header.Name,
+			Mode:       0600,
+			ModTime:    time.Unix(0, 0),
+			PAXRecords: map[string]string{sparseRecord: sparseFill},
+			Format:     tar.FormatPAX,
+		}
+		if err := writer.WriteHeader(&placeholder); err != nil {
+			return err
+		}
+		if err := writer.WriteHeader(&fill); err != nil {
+			return err
+		}
+		if err := buffered.Flush(); err != nil {
+			return err
+		}
+		var target string
+		select {
+		case target = <-f.targets:
+		case <-f.stopped:
+			return errExtractionStopped
+		}
+		if target == "" {
+			// containerd made no file of the member, whose content
+			// Next skips.
+			continue
+		}
+		if err := fillSparse(target, reader, header.Size); err != nil {
+			return fmt.Errorf("extracting sparse member %q: %w", header.Name, err)
+		}
+	}
+}
+
+// filter handles, from containerd's filter, a member that containerd is
+// about to extract: it reports whether the member is a fill member, which
+// containerd must skip.
+func (f *sparseFiller) filter(header *tar.Header) (bool, error) {
+	pending := f.pending
+	f.pending = ""
+	if header.PAXRecords[sparseRecord] != sparseFill {
+		return false, nil
+	}
+	target := ""
+	if pending != "" {
+		var err error
+		if target, err = extractedPath(f.root, pending); err != nil {
+			return true, err
+		}
+		if target == f.root {
+			// containerd ignores such a member.
+			target = ""
+		}
+	}
+	select {
+	case f.targets <- target:
+		return true, nil
+	default:
+		return true, fmt.Errorf("fill member %q follows another", header.Name)
+	}
+}
+
+// accepted notes, from containerd's filter, a member that containerd will
+// extract.
+func (f *sparseFiller) accepted(header *tar.Header) {
+	if header.PAXRecords[sparseRecord] == sparsePlaceholder {
+		f.pending = header.Name
+	}
+}
+
+// stop stops the filler, once containerd's extraction stopped, and returns
+// its error.
+func (f *sparseFiller) stop() error {
+	close(f.stopped)
+	f.reader.CloseWithError(errExtractionStopped)
+	if err := <-f.result; !errors.Is(err, errExtractionStopped) {
+		return err
+	}
+	return nil
+}
+
+// fillSparse writes size bytes of content, holes and all, into the empty
+// regular file at path, which keeps its mode and its times.
+func fillSparse(path string, content io.Reader, size int64) error {
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		return err
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Size != 0 {
+		return fmt.Errorf("%s is not the empty file of the member", path)
+	}
+	mode := uint32(stat.Mode & 07777)
+	if mode&0200 == 0 {
+		if err := unix.Chmod(path, mode|0200); err != nil {
+			return err
+		}
+	}
+	err := writeSparse(path, content, size, stat.Ino)
+	timesErr := unix.UtimesNanoAt(unix.AT_FDCWD, path, []unix.Timespec{stat.Atim, stat.Mtim}, unix.AT_SYMLINK_NOFOLLOW)
+	// A write may clear set-user-ID and set-group-ID bits, which the mode
+	// gets back too.
+	return errors.Join(err, timesErr, unix.Chmod(path, mode))
+}
+
+// writeSparse writes size bytes of content, holes and all, into the empty
+// regular file at path, of inode ino.
+func writeSparse(path string, content io.Reader, size int64, ino uint64) error {
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return err
+	}
+	if stat.Ino != ino || stat.Size != 0 {
+		return fmt.Errorf("%s changed", path)
+	}
+	// A size beyond the file system's fails before its holes are read, which
+	// Go's tar.Reader yields as zeros.
+	if err := file.Truncate(size); err != nil {
+		return err
+	}
+	if _, err := sparsefile.Copy(file, content, size); err != nil {
+		return err
+	}
+	return file.Close()
 }
 
 type layerDirectoryModes map[string]os.FileMode

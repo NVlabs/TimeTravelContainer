@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
@@ -3611,6 +3612,103 @@ func TestForkPreservesSourceDiffParent(t *testing.T) {
 	}
 	if len(grandchild) != 0 {
 		t.Fatalf("new child diff=%+v, want empty fork-point delta", grandchild)
+	}
+}
+
+// A commit's layer holds a sparse file's data alone, as a sparse member, and
+// a checkpoint's export of the branch stages the file with its holes.
+func TestLayerAndExportKeepHoles(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("sparse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	ino, err := repository.CreateRegular(MainBranch, RootInode, "big", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 32<<20 + 5
+	want := make([]byte, size)
+	for _, at := range []int64{0, 16 << 20} {
+		write(t, repository, MainBranch, ino, "data", at)
+		copy(want[at:], "data")
+	}
+	if _, err := repository.Truncate(MainBranch, ino, size); err != nil {
+		t.Fatal(err)
+	}
+	if got := readAll(t, repository, MainBranch, ino); got != string(want) {
+		t.Fatal("the sparse file reads back differently")
+	}
+
+	var layer bytes.Buffer
+	if err := repository.WriteLayerTar(MainBranch, &layer); err != nil {
+		t.Fatal(err)
+	}
+	if layer.Len() > 1<<20 {
+		t.Errorf("the layer of a sparse file of %d bytes has %d", size, layer.Len())
+	}
+	reader := tar.NewReader(&layer)
+	found := false
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if header.Name != "big" {
+			continue
+		}
+		found = true
+		if !sparsefile.IsTarSparse(header) || header.Size != size || header.Mode != 0644 {
+			t.Errorf("the sparse file's member is %+v", header)
+		}
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, want) {
+			t.Error("the sparse file's member reads differently")
+		}
+	}
+	if !found {
+		t.Fatal("the layer has no member for the sparse file")
+	}
+
+	snapshotDir := filepath.Join(t.TempDir(), "snapshot")
+	if _, err := repository.ExportSnapshot(MainBranch, snapshotDir); err != nil {
+		t.Fatal(err)
+	}
+	var allocated int64
+	if err := filepath.WalkDir(filepath.Join(snapshotDir, "objects"), func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		allocated += info.Sys().(*syscall.Stat_t).Blocks * 512
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if allocated > 1<<20 {
+		t.Errorf("the export allocated %d bytes for a sparse file of %d", allocated, size)
+	}
+	restored, _, err := manager.ImportPrivateSnapshot(filepath.Join(manager.root, "restored"), "restored", snapshotDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	restoredIno, err := restored.Lookup(MainBranch, RootInode, "big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readAll(t, restored, MainBranch, restoredIno); got != string(want) {
+		t.Fatal("the restored sparse file reads differently")
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
@@ -498,7 +499,8 @@ func (r *Repository) exportPendingObject(source string, size int64, destination 
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(file, io.NewSectionReader(objectRangeReaderAt{reader: r.pendingReader, object: source}, 0, size))
+	// The source sends a sparse file's holes as zeros, which stay holes.
+	_, copyErr := sparsefile.Copy(file, io.NewSectionReader(objectRangeReaderAt{reader: r.pendingReader, object: source}, 0, size), size)
 	if closeErr := file.Close(); copyErr == nil {
 		copyErr = closeErr
 	}
@@ -963,7 +965,18 @@ func snapshotCopyFile(source, destination string, reflink, durable bool) error {
 			}
 		}
 	}
-	if _, err := io.Copy(dst, src); err != nil {
+	// io.Copy copies within the kernel, but writes a hole's zeros: a
+	// checkpoint staged each sparse file of a volume at its full size.
+	info, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if sparsefile.MayHaveHoles(info) {
+		err = sparsefile.CopyFile(dst, src, info.Size())
+	} else {
+		_, err = io.Copy(dst, src)
+	}
+	if err != nil {
 		return err
 	}
 	if durable {

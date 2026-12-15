@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostthread"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
@@ -4984,6 +4985,9 @@ func (r *Repository) WriteLayerTar(branchID string, output io.Writer) error {
 		default:
 			return fmt.Errorf("inode %d has unsupported layer type %q", inode.Number, inode.Type)
 		}
+		if inode.Type == "regular" && !whiteout && header.Typeflag != tar.TypeLink {
+			return r.writeLayerFile(writer, output, header, name, inode)
+		}
 		if err := writer.WriteHeader(header); err != nil {
 			return err
 		}
@@ -5001,24 +5005,6 @@ func (r *Repository) WriteLayerTar(branchID string, output io.Writer) error {
 			}
 			if err := writer.WriteHeader(opaqueHeader); err != nil {
 				return err
-			}
-		}
-		if inode.Type == "regular" && !whiteout && header.Typeflag != tar.TypeLink {
-			// A file of a lazy import is local only once it is read. Opened
-			// as it was, a commit of a branch rehydrated from its durable
-			// image failed at its first file not yet read, "no such file or
-			// directory".
-			file, err := r.objectContent(inode.Object, inode.Size)
-			if err != nil {
-				return fmt.Errorf("reading %s: %w", name, err)
-			}
-			_, copyErr := io.CopyN(writer, file, inode.Size)
-			closeErr := file.Close()
-			if copyErr != nil {
-				return copyErr
-			}
-			if closeErr != nil {
-				return closeErr
 			}
 		}
 		return nil
@@ -5063,6 +5049,33 @@ func (r *Repository) WriteLayerTar(branchID string, output io.Writer) error {
 		return err
 	}
 	return writer.Close()
+}
+
+// writeLayerFile writes the regular file inode, named name and of header, to
+// the layer that writer writes to output: as a sparse member, which holds its
+// data alone, if it has holes. A commit wrote a sparse file of 1 GiB whole,
+// and the layer's extraction then wrote its zeros to the host's disk.
+func (r *Repository) writeLayerFile(writer *tar.Writer, output io.Writer, header *tar.Header, name string, inode Inode) error {
+	// A file of a lazy import is local only once it is read. Opened as it
+	// was, a commit of a branch rehydrated from its durable image failed at
+	// its first file not yet read, "no such file or directory".
+	file, err := r.objectContent(inode.Object, inode.Size)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", name, err)
+	}
+	defer file.Close()
+	if local, ok := file.(*os.File); ok {
+		info, err := local.Stat()
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", name, err)
+		}
+		return sparsefile.WriteTar(writer, output, header, local, info)
+	}
+	if err := writer.WriteHeader(header); err != nil {
+		return err
+	}
+	_, err = io.CopyN(writer, file, inode.Size)
+	return err
 }
 
 func whiteoutArchiveName(name string) string {

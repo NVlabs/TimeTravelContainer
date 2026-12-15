@@ -13,6 +13,7 @@ go_library(
     srcs = ["checkpoint.go"],
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/sparsefile",
         "//runsc/ttc/bundle",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
     ],
@@ -23,4 +24,5 @@ go_test(
     size = "small",
     srcs = ["checkpoint_test.go"],
     library = ":checkpoint",
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
 )

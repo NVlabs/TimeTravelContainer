@@ -19,6 +19,7 @@ go_library(
     ],
     visibility = ["//runsc/ttc:__subpackages__"],
     deps = [
+        "//pkg/sparsefile",
         "//runsc/ttc/ownership",
         "//runsc/ttc/pflate",
         "@com_github_containerd_containerd_v2//core/content",
@@ -30,6 +31,7 @@ go_library(
         "@com_github_containerd_containerd_v2//pkg/archive",
         "@com_github_containerd_containerd_v2//pkg/archive/compression",
         "@com_github_containerd_containerd_v2//plugins/content/local",
+        "@com_github_containerd_continuity//fs:go_default_library",
         "@com_github_containerd_platforms//:platforms",
         "@com_github_distribution_reference//:go_default_library",
         "@com_github_klauspost_compress//flate:go_default_library",
@@ -50,6 +52,7 @@ go_test(
     ],
     library = ":images",
     deps = [
+        "//pkg/sparsefile",
         "//pkg/ttcvolume",
         "@com_github_containerd_containerd_v2//core/content",
         "@com_github_containerd_containerd_v2//core/images",

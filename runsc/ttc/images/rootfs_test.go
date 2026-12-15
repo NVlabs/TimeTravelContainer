@@ -13,11 +13,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
 
@@ -89,7 +92,7 @@ func layerApplier(root string, tracked bool) func([]byte) error {
 		restrictive = make(layerDirectoryModes)
 	}
 	return func(layer []byte) error {
-		return applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), nil, restrictive)
+		return applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), false, nil, restrictive)
 	}
 }
 
@@ -211,7 +214,7 @@ func TestApplyLayerTracksRestrictiveDirectories(t *testing.T) {
 	restrictive := make(layerDirectoryModes)
 	apply := func(entries []tarEntry) {
 		t.Helper()
-		if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(makeLayer(t, false, entries)), nil, restrictive); err != nil {
+		if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(makeLayer(t, false, entries)), false, nil, restrictive); err != nil {
 			t.Fatal(err)
 		}
 		walked := make(layerDirectoryModes)
@@ -312,14 +315,14 @@ func TestApplyLayerVirtualizesXattrs(t *testing.T) {
 			xattrs: map[string]string{"security.capability": "removed-capability"},
 		},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), false, owners, nil); err != nil {
 		t.Fatalf("applying layer with privileged xattr: %v", err)
 	}
 	replacement := makeLayer(t, false, []tarEntry{
 		{name: "replace/", mode: 0755},
 		{name: "replace/child", body: "child", mode: 0644},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(replacement), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(replacement), false, owners, nil); err != nil {
 		t.Fatalf("replacing capable file with a directory: %v", err)
 	}
 	manifest, err := owners.finalize(root)
@@ -353,7 +356,7 @@ func TestApplyLayerSkipsHostDeviceCreation(t *testing.T) {
 		{name: "dev/image-device", mode: 0600, typeflag: tar.TypeChar},
 		{name: "payload", body: "ok", mode: 0644},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), false, owners, nil); err != nil {
 		t.Fatalf("applying layer containing a device node: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(root, "dev/image-device")); !os.IsNotExist(err) {
@@ -378,7 +381,7 @@ func TestFinalizeMakesRestrictiveImageFilesHostReadable(t *testing.T) {
 		{name: "private/", mode: 0000},
 		{name: "private/value", body: "value", mode: 0000},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), false, owners, nil); err != nil {
 		t.Fatalf("applying restrictive image layer: %v", err)
 	}
 	manifest, err := owners.finalize(root)
@@ -441,7 +444,7 @@ func TestOwnershipStateTracksLayersAndAllFileTypes(t *testing.T) {
 		{name: "opaque/", mode: 0755, uid: 70, gid: 71},
 		{name: "opaque/lower", body: "lower", mode: 0644, uid: 72, gid: 73},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(base), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(base), false, owners, nil); err != nil {
 		t.Fatalf("applying base layer: %v", err)
 	}
 	upper := makeLayer(t, false, []tarEntry{
@@ -451,11 +454,11 @@ func TestOwnershipStateTracksLayersAndAllFileTypes(t *testing.T) {
 		{name: "opaque/.wh..wh..opq", mode: 0600},
 		{name: "opaque/upper", body: "upper", mode: 0644, uid: 80, gid: 81},
 	})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(upper), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(upper), false, owners, nil); err != nil {
 		t.Fatalf("applying upper layer: %v", err)
 	}
 	removeLink := makeLayer(t, false, []tarEntry{{name: ".wh.hard-copy", mode: 0600}})
-	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(removeLink), owners, nil); err != nil {
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(removeLink), false, owners, nil); err != nil {
 		t.Fatalf("removing hardlink in later layer: %v", err)
 	}
 	manifest, err := owners.finalize(root)
@@ -546,6 +549,402 @@ func TestOwnershipStateScalesWithTheLayer(t *testing.T) {
 	}
 	if got, want := len(owners.entries), 200000-1000+1; got != want {
 		t.Errorf("%d paths recorded, want %d", got, want)
+	}
+}
+
+// sparseLayer returns a layer of the files of files, regular files of dir
+// named by their headers, written as a commit writes them: sparse members for
+// those with holes.
+func sparseLayer(t *testing.T, dir string, headers []*tar.Header) []byte {
+	t.Helper()
+	var output bytes.Buffer
+	writer := tar.NewWriter(&output)
+	for _, header := range headers {
+		if header.Typeflag != tar.TypeReg {
+			if err := writer.WriteHeader(header); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		file, err := os.Open(filepath.Join(dir, filepath.Base(header.Name)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		header.Size = info.Size()
+		if err := sparsefile.WriteTar(writer, &output, header, file, info); err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return output.Bytes()
+}
+
+func allocatedBytes(t *testing.T, path string) int64 {
+	t.Helper()
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
+		t.Fatal(err)
+	}
+	return int64(stat.Blocks) * 512
+}
+
+// A layer's sparse members are extracted with their holes, and keep their
+// modes and times, as their directory keeps its times; a member with a hard
+// link keeps it, and a member reached through a symbolic link stays beneath
+// the root, as containerd extracts it: holes punched again after containerd
+// wrote the zeros, and, of a committed layer, the sparse filler's.
+func TestApplyLayerKeepsHolesOfSparseMembers(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("committed=%t", committed), func(t *testing.T) {
+			testApplyLayerKeepsHolesOfSparseMembers(t, committed)
+		})
+	}
+}
+
+func testApplyLayerKeepsHolesOfSparseMembers(t *testing.T, committed bool) {
+	sources := t.TempDir()
+	const size = 8<<20 + 3
+	want := make([]byte, size)
+	copy(want[4<<20:], "data")
+	for _, name := range []string{"ro", "suid", "victim", "wo", "linked"} {
+		file, err := os.Create(filepath.Join(sources, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.WriteAt([]byte("data"), 4<<20); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	probe, err := os.Open(filepath.Join(sources, "ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extents, err := sparsefile.DataExtents(probe, size)
+	probe.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(extents) != 1 {
+		t.Skipf("the file system cannot tell holes: %v", extents)
+	}
+	// A file outside the root, all its zeros written, which the layer
+	// names through a link to its directory.
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "victim")
+	if err := os.WriteFile(victim, want, 0644); err != nil {
+		t.Fatal(err)
+	}
+	outsideAllocated := allocatedBytes(t, victim)
+	mtime := time.Unix(1600000000, 987654321)
+	layer := sparseLayer(t, sources, []*tar.Header{
+		{Typeflag: tar.TypeDir, Name: "dir/", Mode: 0755, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeReg, Name: "dir/ro", Mode: 0444, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeReg, Name: "dir/suid", Mode: 04755, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeReg, Name: "dir/wo", Mode: 0200, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeReg, Name: "dir/linked", Mode: 0644, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeLink, Name: "dir/alias", Linkname: "dir/linked", Mode: 0644, ModTime: mtime, Format: tar.FormatPAX},
+		{Typeflag: tar.TypeSymlink, Name: "out", Linkname: outside},
+		{Typeflag: tar.TypeReg, Name: "out/victim", Mode: 0644, ModTime: mtime, Format: tar.FormatPAX},
+	})
+	if len(layer) > 1<<20 {
+		t.Errorf("the layer has %d bytes", len(layer))
+	}
+	root := t.TempDir()
+	if err := applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), committed, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path string
+		mode os.FileMode
+	}{
+		{filepath.Join(root, "dir", "ro"), 0444},
+		{filepath.Join(root, "dir", "suid"), 0755 | os.ModeSetuid},
+		{filepath.Join(root, "dir", "wo"), 0200},
+		{filepath.Join(root, "dir", "linked"), 0644},
+		{filepath.Join(root, "dir", "alias"), 0644},
+		{filepath.Join(root, outside, "victim"), 0644},
+	} {
+		info, err := os.Lstat(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode() != tc.mode {
+			t.Errorf("%s: mode %v, want %v", tc.path, info.Mode(), tc.mode)
+		}
+		if !info.ModTime().Equal(mtime) {
+			t.Errorf("%s: mtime %v, want %v", tc.path, info.ModTime(), mtime)
+		}
+		if tc.mode&0400 == 0 {
+			// For the test to read it.
+			if err := os.Chmod(tc.path, tc.mode|0400); err != nil {
+				t.Fatal(err)
+			}
+		}
+		data, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, want) {
+			t.Errorf("%s: content differs", tc.path)
+		}
+		if got := allocatedBytes(t, tc.path); got > 64<<10 {
+			t.Errorf("%s: %d bytes allocated", tc.path, got)
+		}
+	}
+	linked, err := os.Stat(filepath.Join(root, "dir", "linked"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := os.Stat(filepath.Join(root, "dir", "alias"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(linked, alias) {
+		t.Errorf("dir/alias is no longer a hard link of dir/linked")
+	}
+	if dir, err := os.Stat(filepath.Join(root, "dir")); err != nil {
+		t.Fatal(err)
+	} else if !dir.ModTime().Equal(mtime) {
+		t.Errorf("dir: mtime %v, want %v", dir.ModTime(), mtime)
+	}
+	if got := allocatedBytes(t, victim); got != outsideAllocated {
+		t.Errorf("the file outside the root has %d bytes allocated, had %d", got, outsideAllocated)
+	}
+}
+
+// sparseContent is the content of a sparseSource file.
+func sparseContent() []byte {
+	content := make([]byte, 8<<20+3)
+	copy(content[4<<20:], "data")
+	return content
+}
+
+// sparseSource returns the path of a new file in dir, sparseContent with its
+// zeros left holes, and skips the test if the file system cannot tell them.
+func sparseSource(t *testing.T, dir, name string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	content := sparseContent()
+	if _, err := file.WriteAt(content[4<<20:4<<20+4], 4<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(int64(len(content))); err != nil {
+		t.Fatal(err)
+	}
+	extents, err := sparsefile.DataExtents(file, int64(len(content)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(extents) != 1 {
+		t.Skipf("the file system cannot tell holes: %v", extents)
+	}
+	return path
+}
+
+// fillerMember is a member of a layer for the sparse filler's tests: the
+// file at source, written as a commit writes it, if source is not "", or
+// body.
+type fillerMember struct {
+	header *tar.Header
+	body   string
+	source string
+}
+
+func fillerLayer(t *testing.T, members []fillerMember) []byte {
+	t.Helper()
+	var output bytes.Buffer
+	writer := tar.NewWriter(&output)
+	for _, member := range members {
+		header := *member.header
+		if member.source == "" {
+			header.Size = int64(len(member.body))
+			if err := writer.WriteHeader(&header); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write([]byte(member.body)); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		file, err := os.Open(member.source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		header.Size = info.Size()
+		if err := sparsefile.WriteTar(writer, &output, &header, file, info); err != nil {
+			t.Fatal(err)
+		}
+		file.Close()
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return output.Bytes()
+}
+
+// applyCommitted extracts layer, which ttc commit wrote, into root, and
+// fails the test if the extraction hangs.
+func applyCommitted(t *testing.T, root string, layer []byte, owners *ownershipState) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- applyLayerWithOwnership(context.Background(), root, bytes.NewReader(layer), true, owners, nil)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the extraction hangs")
+		return nil
+	}
+}
+
+// The sparse filler extracts a committed layer as containerd extracts it:
+// a later member that replaces or removes a sparse member replaces or
+// removes it, a sparse member keeps its owner and extended attributes, and
+// the filler's own marks in the layer mark nothing.
+func TestSparseFillerKeepsTheLayer(t *testing.T) {
+	source := sparseSource(t, t.TempDir(), "sparse")
+	want := sparseContent()
+	mtime := time.Unix(1600000000, 123456789)
+	layer := fillerLayer(t, []fillerMember{
+		{header: &tar.Header{Typeflag: tar.TypeDir, Name: "d/", Mode: 0755, ModTime: mtime}},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/replaced", Mode: 0644, ModTime: mtime, Format: tar.FormatPAX}, source: source},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/replaced", Mode: 0644, ModTime: mtime}, body: "later"},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/gone", Mode: 0644, ModTime: mtime, Format: tar.FormatPAX}, source: source},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/.wh.gone", Mode: 0644, ModTime: mtime}},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/fill", Mode: 0644, ModTime: mtime, PAXRecords: map[string]string{sparseRecord: sparseFill}}, body: "fill"},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/placeholder", Mode: 0644, ModTime: mtime, PAXRecords: map[string]string{sparseRecord: sparsePlaceholder}}, body: "placeholder"},
+		{header: &tar.Header{
+			Typeflag: tar.TypeReg, Name: "d/kept", Mode: 0640, Uid: 1000, Gid: 1001, ModTime: mtime, Format: tar.FormatPAX,
+			PAXRecords: map[string]string{"SCHILY.xattr.user.test": "value"},
+		}, source: source},
+		{header: &tar.Header{Typeflag: tar.TypeLink, Name: "d/kept-link", Linkname: "d/kept", Mode: 0640, Uid: 1000, Gid: 1001, ModTime: mtime, Format: tar.FormatPAX}},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "d/last", Mode: 0600, ModTime: mtime, Format: tar.FormatPAX}, source: source},
+	})
+	root := t.TempDir()
+	owners := newOwnershipState()
+	if err := applyCommitted(t, root, layer, owners); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"d/replaced": "later", "d/fill": "fill", "d/placeholder": "placeholder"} {
+		if data, err := os.ReadFile(filepath.Join(root, name)); err != nil || string(data) != body {
+			t.Errorf("%s: %q, %v; want %q", name, data, err, body)
+		}
+	}
+	for _, name := range []string{"d/gone", "d/.wh.gone"} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !os.IsNotExist(err) {
+			t.Errorf("%s: %v, want it removed", name, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{{"d/kept", 0640}, {"d/kept-link", 0640}, {"d/last", 0600}} {
+		path := filepath.Join(root, tc.name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode() != tc.mode || !info.ModTime().Equal(mtime) {
+			t.Errorf("%s: mode %v, mtime %v; want %v, %v", tc.name, info.Mode(), info.ModTime(), tc.mode, mtime)
+		}
+		if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, want) {
+			t.Errorf("%s: content differs (%v)", tc.name, err)
+		}
+		if got := allocatedBytes(t, path); got > 64<<10 {
+			t.Errorf("%s: %d bytes allocated", tc.name, got)
+		}
+	}
+	kept, err := os.Stat(filepath.Join(root, "d", "kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := os.Stat(filepath.Join(root, "d", "kept-link"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(kept, link) {
+		t.Errorf("d/kept-link is no longer a hard link of d/kept")
+	}
+	manifest, err := owners.finalize(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"d/kept", "d/kept-link"} {
+		if got, want := manifest.Entries[name], (ownership.Owner{UID: 1000, GID: 1001}); got != want {
+			t.Errorf("%s: owner %+v, want %+v", name, got, want)
+		}
+		if got := string(manifest.Xattrs[name]["user.test"]); got != "value" {
+			t.Errorf("%s: user.test %q, want %q", name, got, "value")
+		}
+	}
+	for _, name := range []string{"d/gone", "d/.wh.gone"} {
+		if _, ok := manifest.Entries[name]; ok {
+			t.Errorf("the manifest has %s", name)
+		}
+	}
+}
+
+// The sparse filler stops with the extraction, and the extraction fails: of
+// a layer cut short in a sparse member's content, and of a sparse member that
+// containerd fails to make.
+func TestSparseFillerStopsWithTheExtraction(t *testing.T) {
+	source := sparseSource(t, t.TempDir(), "sparse")
+	whole := fillerLayer(t, []fillerMember{
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "kept", Mode: 0644, Format: tar.FormatPAX}, source: source},
+	})
+	at := bytes.Index(whole, []byte("data"))
+	if at < 0 {
+		t.Fatal("the layer has no data")
+	}
+	if err := applyCommitted(t, t.TempDir(), whole[:at+2], nil); err == nil {
+		t.Errorf("extracting a layer cut short succeeded")
+	}
+	unmade := fillerLayer(t, []fillerMember{
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "file", Mode: 0644}, body: "file"},
+		{header: &tar.Header{Typeflag: tar.TypeReg, Name: "file/sparse", Mode: 0644, Format: tar.FormatPAX}, source: source},
+	})
+	if err := applyCommitted(t, t.TempDir(), unmade, nil); err == nil {
+		t.Errorf("extracting a member beneath a regular file succeeded")
+	}
+}
+
+// Of an image's layers, those that ttc commit wrote are the ones its history
+// names so, when it names each layer.
+func TestCommittedLayers(t *testing.T) {
+	config := ocispec.Image{History: []ocispec.History{
+		{CreatedBy: "ADD rootfs.tar /"},
+		{CreatedBy: "ENV A=B", EmptyLayer: true},
+		{CreatedBy: commitCreatedBy},
+		{CreatedBy: commitCreatedBy, EmptyLayer: true},
+		{CreatedBy: commitCreatedBy},
+	}}
+	if got, want := committedLayers(config, 3), []bool{false, true, true}; !slices.Equal(got, want) {
+		t.Errorf("committedLayers = %v, want %v", got, want)
+	}
+	if got := committedLayers(config, 4); len(got) != 4 || slices.Contains(got, true) {
+		t.Errorf("committedLayers of a history that names 3 of 4 layers = %v", got)
 	}
 }
 

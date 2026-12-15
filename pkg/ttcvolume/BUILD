@@ -24,6 +24,7 @@ go_library(
     deps = [
         "//pkg/hostarch",
         "//pkg/hostthread",
+        "//pkg/sparsefile",
         "//pkg/ttcsnapshot",
         "@org_golang_x_sys//unix:go_default_library",
     ],

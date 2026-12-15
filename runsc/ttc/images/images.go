@@ -892,7 +892,7 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	if comment == "" {
 		comment = "TimeTravelContainer branch commit"
 	}
-	config.History = append(config.History, ocispec.History{Created: &now, CreatedBy: "ttc commit", Author: opts.Author, Comment: comment})
+	config.History = append(config.History, ocispec.History{Created: &now, CreatedBy: commitCreatedBy, Author: opts.Author, Comment: comment})
 	encodedConfig, err := json.Marshal(&config)
 	if err != nil {
 		return Info{}, err

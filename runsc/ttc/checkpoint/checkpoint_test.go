@@ -6,12 +6,15 @@ package checkpoint
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/runsc/ttc/bundle"
 )
 
@@ -82,6 +85,185 @@ func TestPackUnpack(t *testing.T) {
 	}
 	if err := Pack(staging, archive); err == nil {
 		t.Fatal("Pack overwrote an existing checkpoint")
+	}
+}
+
+// dataExtents returns the [start, end) ranges of data of the file at path.
+func dataExtents(t *testing.T, path string) [][2]int64 {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var extents [][2]int64
+	for offset := int64(0); offset < info.Size(); {
+		data, err := unix.Seek(int(file.Fd()), offset, unix.SEEK_DATA)
+		if err != nil {
+			break
+		}
+		hole, err := unix.Seek(int(file.Fd()), data, unix.SEEK_HOLE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extents = append(extents, [2]int64{data, hole})
+		offset = hole
+	}
+	return extents
+}
+
+// A sparse file of a checkpoint takes the archive its data alone, and is
+// unpacked with its holes; an archive whose member holds the zeros, as older
+// builds wrote one, unpacks as it did.
+func TestPackUnpackSparseFile(t *testing.T) {
+	staging := t.TempDir()
+	objects := filepath.Join(staging, "repositories", "r", "objects")
+	if err := os.MkdirAll(objects, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const size = 64<<20 + 100
+	want := make([]byte, size)
+	sparse, err := os.Create(filepath.Join(objects, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int64{0, 32 << 20, size - 1} {
+		data := []byte(fmt.Sprintf("data at %d", offset))
+		data = data[:min(int64(len(data)), size-offset)]
+		if _, err := sparse.WriteAt(data, offset); err != nil {
+			t.Fatal(err)
+		}
+		copy(want[offset:], data)
+	}
+	if err := sparse.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := sparse.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sourceExtents := dataExtents(t, sparse.Name())
+	if len(sourceExtents) != 3 {
+		t.Skipf("the file system cannot tell holes: %v", sourceExtents)
+	}
+	if err := WriteManifest(staging, testManifest()); err != nil {
+		t.Fatal(err)
+	}
+	packed := filepath.Join(t.TempDir(), "sparse.ttc")
+	if err := Pack(staging, packed); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > 1<<20 {
+		t.Errorf("the archive of a sparse file of %d bytes has %d", size, info.Size())
+	}
+	extracted := filepath.Join(t.TempDir(), "extracted")
+	if _, err := unpack(packed, extracted); err != nil {
+		t.Fatal(err)
+	}
+	unpacked := filepath.Join(extracted, "repositories", "r", "objects", "sparse")
+	data, err := os.ReadFile(unpacked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatal("the unpacked sparse file differs")
+	}
+	if got := dataExtents(t, unpacked); len(got) != len(sourceExtents) {
+		t.Errorf("the unpacked file's extents of data are %v, want %v", got, sourceExtents)
+	}
+
+	// An archive of the file as a regular member, zeros and all.
+	dense := filepath.Join(t.TempDir(), "dense.ttc")
+	out, err := os.Create(dense)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(out)
+	manifest, err := os.ReadFile(filepath.Join(staging, ManifestName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, member := range []struct {
+		name string
+		data []byte
+	}{{ManifestName, manifest}, {"repositories/r/objects/sparse", want}} {
+		if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: member.name, Mode: 0600, Size: int64(len(member.data))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(member.data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	extractedDense := filepath.Join(t.TempDir(), "extracted")
+	if _, err := unpack(dense, extractedDense); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(filepath.Join(extractedDense, "repositories", "r", "objects", "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatal("the file unpacked from a regular member differs")
+	}
+}
+
+// Unpack refuses to leave a sparse member in its archive: its content there
+// is its map and its data, not the file.
+func TestUnpackLeavesNoSparseMember(t *testing.T) {
+	dir := t.TempDir()
+	file, err := os.Create(filepath.Join(dir, "memory"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteAt([]byte("data"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(8 << 20); err != nil {
+		t.Fatal(err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sparsefile.MayHaveHoles(info) {
+		t.Skip("the file system made no holes")
+	}
+	path := filepath.Join(dir, "sparse.ttc")
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(out)
+	if err := sparsefile.WriteTar(tw, out, &tar.Header{Typeflag: tar.TypeReg, Name: "state/memory", Mode: 0600, Size: info.Size()}, file, info); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if _, err := Unpack(archive, filepath.Join(dir, "unpacked"), "state/memory"); err == nil || !strings.Contains(err.Error(), "is sparse") {
+		t.Errorf("Unpack leaving a sparse member: %v, want an error that it is sparse", err)
 	}
 }
 
