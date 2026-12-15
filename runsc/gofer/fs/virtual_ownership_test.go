@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
@@ -102,6 +103,75 @@ func TestConnectionStatReportsPosixACLs(t *testing.T) {
 		}
 		if got := stat.Attributes&lisafs.StatxAttrPosixACL != 0; got != tc.want {
 			t.Errorf("%s: has an ACL = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// An image whose manifest has inodes shows each non-directory with its links
+// in the image and the root's change time, whatever other roots that link
+// its inode do to the host's; a directory, and an image without them, show
+// the host's.
+func TestConnectionStatVirtualizesSharedInodes(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"one", "linked"} {
+		if err := os.WriteFile(dir+"/"+name, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Other roots' links to the files.
+	for _, link := range [][2]string{{"one", "elsewhere1"}, {"linked", "elsewhere2"}, {"linked", "elsewhere3"}} {
+		if err := os.Link(dir+"/"+link[0], dir+"/"+link[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	manifest.Entries["one"] = ownership.Owner{}
+	manifest.Entries["linked"] = ownership.Owner{}
+	const ctime int64 = 1700000000123456789
+	manifest.Inodes = &ownership.Inodes{Ctime: ctime, Links: map[string]uint32{"linked": 2}}
+	image := &connectionImpl{config: &Config{VirtualOwners: manifest}}
+	old := &connectionImpl{config: &Config{VirtualOwners: ownership.NewManifest()}}
+	for _, tc := range []struct {
+		name      string
+		conn      *connectionImpl
+		path      string
+		wantLinks uint32
+		virtual   bool
+	}{
+		{name: "one link", conn: image, path: "one", wantLinks: 1, virtual: true},
+		{name: "hard links", conn: image, path: "linked", wantLinks: 2, virtual: true},
+		{name: "directory", conn: image, path: "."},
+		{name: "image without inodes", conn: old, path: "one"},
+	} {
+		hostFD, err := unix.Open(dir+"/"+tc.path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := fstatTo(hostFD)
+		if err != nil {
+			unix.Close(hostFD)
+			t.Fatal(err)
+		}
+		got, err := tc.conn.stat(hostFD, tc.path)
+		unix.Close(hostFD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !tc.virtual {
+			if got.Nlink != raw.Nlink || got.Ctime != raw.Ctime {
+				t.Errorf("%s: links %d, ctime %+v; want the host's %d, %+v", tc.name, got.Nlink, got.Ctime, raw.Nlink, raw.Ctime)
+			}
+			continue
+		}
+		if got.Nlink != tc.wantLinks {
+			t.Errorf("%s: %d links (host %d), want %d", tc.name, got.Nlink, raw.Nlink, tc.wantLinks)
+		}
+		if got.Ctime.Sec != ctime/1e9 || got.Ctime.Nsec != uint32(ctime%1e9) {
+			t.Errorf("%s: ctime %+v, want %d", tc.name, got.Ctime, ctime)
+		}
+		if want := uint32(linux.STATX_NLINK | linux.STATX_CTIME); got.Mask&want != want {
+			t.Errorf("%s: mask %#x lacks links or ctime", tc.name, got.Mask)
 		}
 	}
 }

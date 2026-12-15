@@ -13,6 +13,7 @@ go_library(
     srcs = [
         "images.go",
         "credentials.go",
+        "derive.go",
         "rootfs.go",
         "native_store.go",
         "registry_client.go",
@@ -44,6 +45,7 @@ go_test(
     name = "images_test",
     size = "small",
     srcs = [
+        "derive_test.go",
         "images_test.go",
         "registry_client_test.go",
         "rootfs_test.go",

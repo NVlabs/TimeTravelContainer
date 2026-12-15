@@ -178,6 +178,15 @@ func (i *connectionImpl) stat(hostFD int, virtualPath string) (lisafs.Statx, err
 		stat.Mask |= linux.STATX_MODE
 		stat.Mode = stat.Mode&unix.S_IFMT | uint16(mode)
 	}
+	// An image root may share its files' inodes with other roots, whose
+	// links the host's link counts and change times count.
+	if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if links, ctime, ok := i.config.VirtualOwners.LookupInode(virtualPath); ok {
+			stat.Mask |= linux.STATX_NLINK | linux.STATX_CTIME
+			stat.Nlink = links
+			stat.Ctime = lisafs.StatxTimestamp{Sec: ctime / 1e9, Nsec: uint32(ctime % 1e9)}
+		}
+	}
 	// The files with POSIX ACLs are those whose image gave them one, which
 	// GetXattr serves: the client fetches ACLs only for them.
 	stat.AttributesMask |= lisafs.StatxAttrPosixACL

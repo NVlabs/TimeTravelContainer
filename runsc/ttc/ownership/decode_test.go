@@ -119,6 +119,10 @@ func TestDecodeManifestIsEncodingJSONs(t *testing.T) {
 		"bad xattr value":           {data: `{"version":1,"entries":{".":{}},"xattrs":{".":{"user.a":"not base64!"}}}`},
 		"bad bytes path":            {data: `{"version":2,"entries":{".":{}},"bytes":[{"path":"not base64!","owner":{}}]}`},
 		"bytes not an array":        {data: `{"version":2,"entries":{".":{}},"bytes":{}}`},
+		"inodes":                    {data: `{"version":1,"entries":{".":{},"a":{}},"inodes":{"ctime":5,"links":{"a":2}}}`, fast: true},
+		"inodes first":              {data: `{"inodes":{"ctime":-1},"version":1,"entries":{".":{}}}`, fast: true},
+		"null inodes":               {data: `{"version":1,"entries":{".":{}},"inodes":null}`, fast: true},
+		"bad inodes":                {data: `{"version":1,"entries":{".":{}},"inodes":{"ctime":"5"}}`},
 	} {
 		var want Manifest
 		wantErr := json.Unmarshal([]byte(c.data), &want)

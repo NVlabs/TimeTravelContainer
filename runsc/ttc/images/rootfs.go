@@ -39,6 +39,8 @@ type RootFSOptions struct {
 	Platform  string
 	Root      string
 	Progress  ProgressFunc
+	// Bases are image roots that Root may be made from (see RootFSBase).
+	Bases []RootFSBase
 }
 
 // RootFSInfo describes a materialized immutable image root.
@@ -48,6 +50,10 @@ type RootFSInfo struct {
 	Platform     string        `json:"platform"`
 	LayerCount   int           `json:"layer_count"`
 	Image        ocispec.Image `json:"image"`
+	// Layers holds the digests of the blobs of the image's layers, which
+	// another root's may begin with (see RootFSBase). A root made by an
+	// older build has none.
+	Layers []string `json:"layers,omitempty"`
 }
 
 // MaterializeRootFS applies the selected image's layers directly to an empty
@@ -111,29 +117,35 @@ func materializeRootFSRecord(ctx context.Context, opts RootFSOptions, store *nat
 		return RootFSInfo{}, fmt.Errorf("image %q has unsupported OS %q", reference, imageConfig.OS)
 	}
 
-	owners := newOwnershipState()
-	// The root is empty: no directory of it is restrictive yet.
-	restrictive := make(layerDirectoryModes)
+	platform := strings.TrimSuffix(imageConfig.OS+"/"+imageConfig.Architecture+"/"+imageConfig.Variant, "/")
+	layers := layerDigests(manifest.Layers)
 	committed := committedLayers(imageConfig, len(manifest.Layers))
-	for index, layer := range manifest.Layers {
-		if err := applyContentLayer(ctx, store.content, opts.Root, layer, committed[index], owners, restrictive, opts.Progress, index+1, len(manifest.Layers)); err != nil {
-			return RootFSInfo{}, fmt.Errorf("applying layer %s: %w", layer.Digest, err)
+	base := selectBase(opts.Bases, platform, layers)
+	if base != nil && opts.Progress != nil {
+		for index, layer := range manifest.Layers[:base.layers] {
+			opts.Progress(ProgressEvent{Phase: ProgressExtracted, Descriptor: layer, Current: layer.Size, Total: layer.Size, Index: index + 1, Count: len(manifest.Layers)})
 		}
 	}
-	ownerManifest, err := owners.finalize(opts.Root)
+	ownerManifest, err := buildRootFS(ctx, opts.Root, len(manifest.Layers), base, func(index int, owners *ownershipState, restrictive layerDirectoryModes) error {
+		layer := manifest.Layers[index]
+		if err := applyContentLayer(ctx, store.content, opts.Root, layer, committed[index], owners, restrictive, opts.Progress, index+1, len(manifest.Layers)); err != nil {
+			return fmt.Errorf("applying layer %s: %w", layer.Digest, err)
+		}
+		return nil
+	})
 	if err != nil {
-		return RootFSInfo{}, fmt.Errorf("finalizing image ownership: %w", err)
+		return RootFSInfo{}, err
 	}
 	if err := ownership.Write(ownership.ManifestPath(opts.Root), ownerManifest); err != nil {
 		return RootFSInfo{}, fmt.Errorf("writing image ownership: %w", err)
 	}
-	platform := strings.TrimSuffix(imageConfig.OS+"/"+imageConfig.Architecture+"/"+imageConfig.Variant, "/")
 	return RootFSInfo{
 		Reference:    record.Info.Reference,
 		ConfigDigest: manifest.Config.Digest.String(),
 		Platform:     platform,
 		LayerCount:   len(manifest.Layers),
 		Image:        imageConfig,
+		Layers:       layers,
 	}, nil
 }
 
@@ -290,6 +302,13 @@ func applyLayerWithOwnership(ctx context.Context, root string, compressed io.Rea
 				filler.accepted(header)
 			} else if header.Typeflag == tar.TypeReg && sparsefile.IsTarSparse(header) {
 				sparse = append(sparse, header.Name)
+			}
+			// containerd gives the inode that a hard link links the link's
+			// mode and times.
+			if header.Typeflag == tar.TypeLink && owners != nil {
+				if err := owners.inherited.copyUp(root, header.Linkname); err != nil {
+					return false, fmt.Errorf("copying %q up from the base root: %w", header.Linkname, err)
+				}
 			}
 		}
 		return accepted, err
@@ -819,6 +838,9 @@ type ownershipState struct {
 	children  map[string]map[string]struct{}
 	sequence  uint64
 	nextGroup uint64
+	// inherited, unless nil, holds the inodes of the base that the root was
+	// made from (see linkBaseRoot).
+	inherited *inheritance
 }
 
 func newOwnershipState() *ownershipState {
@@ -1022,6 +1044,10 @@ type inodeOwners struct {
 
 func (s *ownershipState) finalize(root string) (*ownership.Manifest, error) {
 	manifest := ownership.NewManifest()
+	// The roots made from this one may link its files (see RootFSBase): its
+	// guests see the link counts and the change times that it alone gives
+	// its files.
+	manifest.Inodes = &ownership.Inodes{Ctime: time.Now().UnixNano()}
 	inodes := make(map[inodeKey]*inodeOwners)
 	// chmod(2) on one hard link changes every alias. Retain the first observed
 	// image mode so all aliases receive the same guest-visible mode even after
@@ -1057,35 +1083,48 @@ func (s *ownershipState) finalize(root string) (*ownership.Manifest, error) {
 			return fmt.Errorf("image path %q has unsupported stat metadata", name)
 		}
 		key := inodeKey{dev: uint64(stat.Dev), ino: stat.Ino}
+		inherited := s.inherited.holds(key)
 		guestMode, seenMode := inodeModes[key]
 		if !seenMode {
 			guestMode = uint32(stat.Mode) & 07777
+			if inherited {
+				// The base's finalize may have relaxed it.
+				mode, ok := s.inherited.guestMode(rel, key, uint32(stat.Mode))
+				if !ok {
+					return fmt.Errorf("image path %q changed a file of the base root", rel)
+				}
+				guestMode = mode
+			}
 			inodeModes[key] = guestMode
 		}
-		relaxedMode := info.Mode()
+		var relaxed os.FileMode
 		switch {
 		case entry.IsDir() && guestMode&0500 != 0500:
-			relaxedMode |= 0500
+			relaxed = 0500
 		case info.Mode().IsRegular() && guestMode&0400 == 0:
-			relaxedMode |= 0400
+			relaxed = 0400
 		}
-		if relaxedMode != info.Mode() {
+		hostMode := uint32(stat.Mode) & 07777
+		if info.Mode()|relaxed != info.Mode() {
+			if inherited {
+				return fmt.Errorf("image path %q would change a file of the base root", rel)
+			}
 			// The immutable image gofer is read-only, so these extra host bits
 			// provide backing access without granting guest writes. fsgofer
 			// reports guestMode from the manifest instead.
-			manifest.Modes[rel] = guestMode
-			if err := os.Chmod(name, relaxedMode); err != nil {
+			if err := os.Chmod(name, info.Mode()|relaxed); err != nil {
 				return fmt.Errorf("making immutable image path %q host-readable: %w", name, err)
 			}
-		} else if seenMode {
-			// A prior hard-link alias may already have relaxed the shared inode.
-			// Preserve the common pre-relaxation mode for this alias too.
-			actualMode := uint32(stat.Mode) & 07777
-			if actualMode != guestMode {
-				manifest.Modes[rel] = guestMode
-			}
+			hostMode |= uint32(relaxed)
 		}
-		if stat.Nlink < 2 || entry.IsDir() {
+		// A prior hard-link alias, or the base's finalize, may already have
+		// relaxed the shared inode: the common pre-relaxation mode stays.
+		if hostMode != guestMode {
+			manifest.Modes[rel] = guestMode
+		}
+		// No path but one links an inherited inode that one path linked:
+		// copyUp copies one up before a layer links it again.
+		if stat.Nlink < 2 || entry.IsDir() || s.inherited.alone(key) {
 			return nil
 		}
 		group := inodes[key]
@@ -1110,6 +1149,12 @@ func (s *ownershipState) finalize(root string) (*ownership.Manifest, error) {
 				manifest.Xattrs[rel] = mergeVirtualXattrs(nil, group.winner.virtualXattrs)
 			} else {
 				delete(manifest.Xattrs, rel)
+			}
+			if len(group.paths) > 1 {
+				if manifest.Inodes.Links == nil {
+					manifest.Inodes.Links = make(map[string]uint32)
+				}
+				manifest.Inodes.Links[rel] = uint32(len(group.paths))
 			}
 		}
 	}

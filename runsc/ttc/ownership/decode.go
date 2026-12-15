@@ -39,8 +39,8 @@ func readAll(r io.Reader) ([]byte, error) {
 
 // decodeManifest decodes data into m, which is empty, if data is a manifest
 // as Write writes one: an object of the version, the entries, and the modes,
-// extended attributes and paths held as bytes if there are any, whose keys
-// have no other names or cases, and whose owners are each an object of a
+// extended attributes, paths held as bytes and inodes if there are any, whose
+// keys have no other names or cases, and whose owners are each an object of a
 // decimal uid and gid. It reports false for any other data, which
 // encoding/json then decodes as before, with m left as it was. A gofer
 // decodes its image's manifest each time a sandbox starts, and for the 2.8 MB
@@ -94,6 +94,12 @@ func decodeManifest(data []byte, m *Manifest) bool {
 				// Fewer still have any of these.
 				raw, ok := d.value()
 				if !ok || json.Unmarshal([]byte(raw), &decoded.Bytes) != nil {
+					return false
+				}
+			case "inodes":
+				// A change time, and the few paths with hard links.
+				raw, ok := d.value()
+				if !ok || json.Unmarshal([]byte(raw), &decoded.Inodes) != nil {
 					return false
 				}
 			default:

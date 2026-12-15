@@ -1757,6 +1757,85 @@ func TestEnsureNetworkMountpoints(t *testing.T) {
 	}
 }
 
+// A symbolic link that a mountpoint replaces may have hard links, whose link
+// counts the guest sees from the manifest.
+func TestEnsureNetworkMountpointsDropsReplacedLinks(t *testing.T) {
+	rootfs := t.TempDir()
+	etc := filepath.Join(rootfs, "etc")
+	if err := os.Mkdir(etc, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, link := range []struct{ name, target string }{{"hosts", "../run/hosts"}, {"hostname", "../run/hostname"}} {
+		if err := os.Symlink(link.target, filepath.Join(etc, link.name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, alias := range []struct{ name, target string }{{"hosts-a", "hosts"}, {"hosts-b", "hosts"}, {"hostname-a", "hostname"}} {
+		if err := os.Link(filepath.Join(etc, alias.target), filepath.Join(etc, alias.name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := ownership.NewManifest()
+	for _, name := range []string{".", "etc", "etc/hosts", "etc/hosts-a", "etc/hosts-b", "etc/hostname", "etc/hostname-a"} {
+		manifest.Entries[name] = ownership.Owner{}
+	}
+	manifest.Inodes = &ownership.Inodes{Ctime: 1, Links: map[string]uint32{
+		"etc/hosts": 3, "etc/hosts-a": 3, "etc/hosts-b": 3,
+		"etc/hostname": 2, "etc/hostname-a": 2,
+	}}
+	if err := ownership.Write(ownership.ManifestPath(rootfs), manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureNetworkMountpoints(rootfs); err != nil {
+		t.Fatalf("ensureNetworkMountpoints: %v", err)
+	}
+	updated, err := ownership.Read(ownership.ManifestPath(rootfs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]uint32{"etc/hosts-a": 2, "etc/hosts-b": 2}; updated.Inodes == nil || !reflect.DeepEqual(updated.Inodes.Links, want) {
+		t.Errorf("inodes %+v, want links %v", updated.Inodes, want)
+	}
+	for _, name := range []string{"hosts-a", "hosts-b", "hostname-a"} {
+		if info, err := os.Lstat(filepath.Join(etc, name)); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s: info=%v err=%v, want the symbolic link", name, info, err)
+		}
+	}
+}
+
+// A new root may be made from the complete image roots made by builds that
+// record their layers.
+func TestImageRootBases(t *testing.T) {
+	imagesDir := t.TempDir()
+	digest := func(n int) string { return fmt.Sprintf("sha256:%064x", n) }
+	root := func(name string, layers []string, lazy bool) {
+		dir := filepath.Join(imagesDir, name)
+		if err := os.MkdirAll(filepath.Join(dir, "rootfs"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		info := ttcimages.RootFSInfo{Reference: name, Platform: "linux/amd64", LayerCount: len(layers), Layers: layers}
+		if err := writeJSON(filepath.Join(dir, "image.json"), &info); err != nil {
+			t.Fatal(err)
+		}
+		if lazy {
+			if err := os.WriteFile(ttcpack.LazyDescriptorPath(filepath.Join(dir, "rootfs")), []byte("{}"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	key := imageRootKey(digest(1), "linux/amd64")
+	root(key, []string{"sha256:a"}, false)
+	root(imageRootKey(digest(2), "linux/amd64"), []string{"sha256:a"}, false)
+	root(imageRootKey(digest(3), "linux/amd64"), nil, false)
+	root(imageRootKey(digest(4), "linux/amd64"), []string{"sha256:a"}, true)
+	root(imageRootKey(digest(5), "linux/amd64")+".tmp-1", []string{"sha256:a"}, false)
+	root("unrelated", []string{"sha256:a"}, false)
+	bases := imageRootBases(imagesDir, key)
+	if len(bases) != 1 || bases[0].Root != filepath.Join(imagesDir, imageRootKey(digest(2), "linux/amd64"), "rootfs") || !slices.Equal(bases[0].Info.Layers, []string{"sha256:a"}) {
+		t.Errorf("bases %+v, want the root of digest 2 alone", bases)
+	}
+}
+
 // Android's images link /etc to /system/etc.
 func TestEnsureNetworkMountpointsFollowsEtcLink(t *testing.T) {
 	rootfs := t.TempDir()

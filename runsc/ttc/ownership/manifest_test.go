@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -155,5 +156,57 @@ func TestManifestHasPosixACL(t *testing.T) {
 	var none *Manifest
 	if none.HasPosixACL("acl") {
 		t.Error("a nil manifest has an ACL")
+	}
+}
+
+// TestManifestInodes checks that Read reads a manifest's inodes as Write was
+// given them, paths that are not UTF-8 too, that LookupInode gives each
+// non-directory one link unless the manifest says more, and nothing for a
+// manifest without them.
+func TestManifestInodes(t *testing.T) {
+	want := bytesManifest()
+	want.Inodes = &Inodes{Ctime: 1700000000123456789, Links: map[string]uint32{"bin/sh": 2, "a\xffb": 3}}
+	given := bytesManifest()
+	given.Inodes = &Inodes{Ctime: want.Inodes.Ctime, Links: map[string]uint32{"bin/sh": 2, "a\xffb": 3}}
+	data := written(t, given)
+	if !reflect.DeepEqual(given, want) {
+		t.Errorf("Write changed the manifest it wrote to\n%+v\nfrom\n%+v", given, want)
+	}
+	got, err := ReadFrom("m", bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("ReadFrom: %v", err)
+	}
+	if !reflect.DeepEqual(got.Inodes, want.Inodes) {
+		t.Errorf("ReadFrom read inodes %+v, want %+v", got.Inodes, want.Inodes)
+	}
+	for _, tc := range []struct {
+		name  string
+		links uint32
+	}{{"./bin/sh", 2}, {"a\xffb", 3}, {"etc/a&b<c>", 1}, {"unknown", 1}} {
+		if links, ctime, ok := got.LookupInode(tc.name); !ok || links != tc.links || ctime != want.Inodes.Ctime {
+			t.Errorf("LookupInode(%q) = %d, %d, %t; want %d, %d, true", tc.name, links, ctime, ok, tc.links, want.Inodes.Ctime)
+		}
+	}
+	if _, _, ok := sampleManifest().LookupInode("bin/sh"); ok {
+		t.Errorf("LookupInode of a manifest without inodes found them")
+	}
+	var none *Manifest
+	if _, _, ok := none.LookupInode("bin/sh"); ok {
+		t.Errorf("LookupInode of no manifest found inodes")
+	}
+}
+
+// TestReadFromRefusesBadLinks checks that ReadFrom refuses links of a path the
+// manifest does not describe, of one that is not canonical, and none.
+func TestReadFromRefusesBadLinks(t *testing.T) {
+	for name, data := range map[string]string{
+		"unknown path":   `{"version":1,"entries":{".":{}},"inodes":{"ctime":1,"links":{"a":2}}}`,
+		"not canonical":  `{"version":1,"entries":{".":{},"a":{}},"inodes":{"ctime":1,"links":{"./a":2}}}`,
+		"no links":       `{"version":1,"entries":{".":{},"a":{}},"inodes":{"ctime":1,"links":{"a":0}}}`,
+		"bytes, no node": `{"version":2,"entries":{".":{}},"bytes":[{"path":"Yf9i","owner":{},"links":2}]}`,
+	} {
+		if _, err := ReadFrom("m", strings.NewReader(data)); err == nil {
+			t.Errorf("%s: ReadFrom read it", name)
+		}
 	}
 }

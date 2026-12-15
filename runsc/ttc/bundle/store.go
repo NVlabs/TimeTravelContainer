@@ -1212,6 +1212,9 @@ func ensureNetworkMountpoints(rootfs string) error {
 			manifest.Entries[filepath.ToSlash(filepath.Join(etcPath, base))] = ownership.Owner{}
 			continue
 		case info.Mode()&os.ModeSymlink != 0:
+			if err := dropLink(rootfs, manifest, filepath.ToSlash(filepath.Join(etcPath, base))); err != nil {
+				return fmt.Errorf("replacing rootfs /etc/%s symlink: %w", base, err)
+			}
 			if err := os.Remove(name); err != nil {
 				return fmt.Errorf("replacing rootfs /etc/%s symlink: %w", base, err)
 			}
@@ -1225,6 +1228,39 @@ func ensureNetworkMountpoints(rootfs string) error {
 	}
 	if err := ownership.Write(manifestName, manifest); err != nil {
 		return fmt.Errorf("updating rootfs ownership for network mountpoints: %w", err)
+	}
+	return nil
+}
+
+// dropLink takes the link at rel, which is about to be removed, out of the
+// link counts that manifest, the ownership manifest of rootfs, gives the
+// guest (see ownership.Inodes).
+func dropLink(rootfs string, manifest *ownership.Manifest, rel string) error {
+	if manifest.Inodes == nil {
+		return nil
+	}
+	links, ok := manifest.Inodes.Links[rel]
+	if !ok {
+		return nil
+	}
+	var removed unix.Stat_t
+	if err := unix.Lstat(filepath.Join(rootfs, rel), &removed); err != nil {
+		return err
+	}
+	delete(manifest.Inodes.Links, rel)
+	for other := range manifest.Inodes.Links {
+		var stat unix.Stat_t
+		if err := unix.Lstat(filepath.Join(rootfs, other), &stat); err != nil {
+			return err
+		}
+		if stat.Dev != removed.Dev || stat.Ino != removed.Ino {
+			continue
+		}
+		if links > 2 {
+			manifest.Inodes.Links[other] = links - 1
+		} else {
+			delete(manifest.Inodes.Links, other)
+		}
 	}
 	return nil
 }
@@ -7699,6 +7735,7 @@ func (s Store) prepareImageRootLocked(ctx context.Context, pulled images.Info, p
 		Platform:  platform,
 		Root:      rootfs,
 		Progress:  progress,
+		Bases:     imageRootBases(imagesDir, key),
 	}
 	var info images.RootFSInfo
 	if imported == nil {
@@ -7997,12 +8034,8 @@ func imageRootKey(digest, platform string) string {
 }
 
 func loadImageRoot(dir string) (images.RootFSInfo, error) {
-	data, err := readFileWithStaleRetry(filepath.Join(dir, "image.json"))
+	info, err := readImageRootInfo(dir)
 	if err != nil {
-		return images.RootFSInfo{}, err
-	}
-	var info images.RootFSInfo
-	if err := json.Unmarshal(data, &info); err != nil {
 		return images.RootFSInfo{}, err
 	}
 	rootfs := filepath.Join(dir, "rootfs")
@@ -8013,6 +8046,48 @@ func loadImageRoot(dir string) (images.RootFSInfo, error) {
 		return images.RootFSInfo{}, fmt.Errorf("cached rootfs ownership is invalid: %w", err)
 	}
 	return info, nil
+}
+
+// readImageRootInfo reads what materializing the image root at dir returned.
+func readImageRootInfo(dir string) (images.RootFSInfo, error) {
+	data, err := readFileWithStaleRetry(filepath.Join(dir, "image.json"))
+	if err != nil {
+		return images.RootFSInfo{}, err
+	}
+	var info images.RootFSInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		return images.RootFSInfo{}, err
+	}
+	return info, nil
+}
+
+// imageRootBases returns the image roots in imagesDir, but key's, that a new
+// root may be made from (see images.RootFSBase): complete ones, not the
+// node-local skeletons of shared image packs, whose files a cache evicts.
+// Its caller holds withImageRootLock, which keeps them.
+func imageRootBases(imagesDir, key string) []images.RootFSBase {
+	entries, err := readDirWithStaleRetry(imagesDir)
+	if err != nil {
+		return nil
+	}
+	var bases []images.RootFSBase
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == key || !entry.IsDir() || !imageRootDirectoryPattern.MatchString(name) || strings.Contains(name, ".tmp-") {
+			continue
+		}
+		dir := filepath.Join(imagesDir, name)
+		rootfs := filepath.Join(dir, "rootfs")
+		if _, err := os.Lstat(ttcpack.LazyDescriptorPath(rootfs)); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		info, err := readImageRootInfo(dir)
+		if err != nil || len(info.Layers) == 0 {
+			continue
+		}
+		bases = append(bases, images.RootFSBase{Root: rootfs, Info: info})
+	}
+	return bases
 }
 
 func writeJSON(path string, value any) error {

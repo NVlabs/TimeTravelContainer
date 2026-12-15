@@ -55,6 +55,12 @@ type Manifest struct {
 	// serve them. Presence in this map is significant: mode 0000 is valid.
 	Modes  map[string]uint32            `json:"modes,omitempty"`
 	Xattrs map[string]map[string][]byte `json:"xattrs,omitempty"`
+	// Inodes, unless nil, is what the guest sees of the image's
+	// non-directories beyond their owners, modes and xattrs, in place of what
+	// their host inodes show: an image root may share its files' inodes with
+	// the root it was made from and the roots made from it (see Inodes).
+	// Manifests written before have none, and their files show the host's.
+	Inodes *Inodes `json:"inodes,omitempty"`
 	// Bytes is how Write writes the entry, mode and xattrs of a path that is
 	// not valid UTF-8, or that has an xattr whose name is not: encoding/json
 	// writes such a string with U+FFFD in place of what is not, and such a
@@ -64,12 +70,26 @@ type Manifest struct {
 	Bytes []bytesEntry `json:"bytes,omitempty"`
 }
 
-// bytesEntry is a path's entry, mode and xattrs in Manifest.Bytes.
+// Inodes is what the guest sees of an image's non-directories that their host
+// inodes cannot show once other image roots link them too: their link counts,
+// which count the links of every root, and their change times, which each
+// link and unlink of another root moves.
+type Inodes struct {
+	// Ctime is each non-directory's change time, in nanoseconds since the
+	// epoch: when the root was made.
+	Ctime int64 `json:"ctime"`
+	// Links is the link count of each non-directory with more than one
+	// link in the image, its hard links; each other has one.
+	Links map[string]uint32 `json:"links,omitempty"`
+}
+
+// bytesEntry is a path's entry, mode, xattrs and links in Manifest.Bytes.
 type bytesEntry struct {
 	Path   []byte       `json:"path"`
 	Owner  Owner        `json:"owner"`
 	Mode   *uint32      `json:"mode,omitempty"`
 	Xattrs []bytesXattr `json:"xattrs,omitempty"`
+	Links  uint32       `json:"links,omitempty"`
 }
 
 // bytesXattr is an extended attribute in a bytesEntry.
@@ -80,7 +100,7 @@ type bytesXattr struct {
 
 // withBytes returns m as Write writes it: m, or, if a path of it or an xattr
 // name of one is not valid UTF-8, a copy of bytesVersion that holds such a
-// path's entry, mode and xattrs in Bytes.
+// path's entry, mode, xattrs and links in Bytes.
 func (m *Manifest) withBytes() *Manifest {
 	var paths []string
 	for name := range m.Entries {
@@ -103,6 +123,9 @@ func (m *Manifest) withBytes() *Manifest {
 		Xattrs:  maps.Clone(m.Xattrs),
 		Bytes:   make([]bytesEntry, 0, len(paths)),
 	}
+	if m.Inodes != nil {
+		encoded.Inodes = &Inodes{Ctime: m.Inodes.Ctime, Links: maps.Clone(m.Inodes.Links)}
+	}
 	for _, name := range paths {
 		entry := bytesEntry{Path: []byte(name), Owner: m.Entries[name]}
 		if mode, ok := m.Modes[name]; ok {
@@ -111,6 +134,10 @@ func (m *Manifest) withBytes() *Manifest {
 		attributes := m.Xattrs[name]
 		for _, attribute := range sortedKeys(attributes) {
 			entry.Xattrs = append(entry.Xattrs, bytesXattr{Name: []byte(attribute), Value: attributes[attribute]})
+		}
+		if m.Inodes != nil {
+			entry.Links = m.Inodes.Links[name]
+			delete(encoded.Inodes.Links, name)
 		}
 		delete(encoded.Entries, name)
 		delete(encoded.Modes, name)
@@ -133,6 +160,15 @@ func (m *Manifest) restoreBytes() error {
 				m.Modes = make(map[string]uint32)
 			}
 			m.Modes[name] = *entry.Mode
+		}
+		if entry.Links != 0 {
+			if m.Inodes == nil {
+				return fmt.Errorf("path %q has links, the manifest no inodes", name)
+			}
+			if m.Inodes.Links == nil {
+				m.Inodes.Links = make(map[string]uint32)
+			}
+			m.Inodes.Links[name] = entry.Links
 		}
 		if len(entry.Xattrs) == 0 {
 			continue
@@ -258,6 +294,24 @@ const (
 	posixACLAccess  = "system.posix_acl_access"
 	posixACLDefault = "system.posix_acl_default"
 )
+
+// LookupInode returns the link count and the change time, in nanoseconds since
+// the epoch, that the guest sees of the non-directory at name, if the manifest
+// has them (see Inodes).
+func (m *Manifest) LookupInode(name string) (uint32, int64, bool) {
+	if m == nil || m.Inodes == nil {
+		return 0, 0, false
+	}
+	links := uint32(1)
+	if len(m.Inodes.Links) != 0 {
+		if clean, err := CleanPath(name); err == nil {
+			if count, ok := m.Inodes.Links[clean]; ok {
+				links = count
+			}
+		}
+	}
+	return links, m.Inodes.Ctime, true
+}
 
 // ListXattrs returns the virtual extended-attribute names for name.
 func (m *Manifest) ListXattrs(name string) []string {
@@ -402,6 +456,25 @@ func ReadFrom(name string, r io.Reader) (*Manifest, error) {
 		for attribute := range attributes {
 			if attribute == "" || len(attribute) > 255 || strings.ContainsRune(attribute, 0) {
 				return nil, fmt.Errorf("ownership manifest %q contains invalid xattr name %q", name, attribute)
+			}
+		}
+	}
+	if manifest.Inodes != nil {
+		for entry, links := range manifest.Inodes.Links {
+			if !canonical(entry) {
+				clean, err := CleanPath(entry)
+				if err != nil {
+					return nil, fmt.Errorf("invalid ownership manifest %q links: %w", name, err)
+				}
+				if clean != entry {
+					return nil, fmt.Errorf("ownership manifest %q contains non-canonical link path %q", name, entry)
+				}
+			}
+			if _, ok := manifest.Entries[entry]; !ok {
+				return nil, fmt.Errorf("ownership manifest %q contains links for unknown path %q", name, entry)
+			}
+			if links == 0 {
+				return nil, fmt.Errorf("ownership manifest %q gives %q no links", name, entry)
 			}
 		}
 	}
