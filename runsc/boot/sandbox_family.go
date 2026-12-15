@@ -130,7 +130,11 @@ type ForkBranchArgs struct {
 	// connections are left up rather than reset, so nothing inside notices it
 	// is a copy; what it writes is accepted and dropped and what it reads never
 	// arrives, so nothing outside notices it exists.
-	Quarantine        bool
+	Quarantine bool
+	// WipeOnFork drops the new branch's pages of the memory that
+	// madvise(MADV_WIPEONFORK) marked, as fork(2) does. A fork a user asks
+	// for sets it; the copy a checkpoint saves does not.
+	WipeOnFork        bool
 	FilesystemOrigins []FilesystemOriginAssignment
 }
 
@@ -175,6 +179,9 @@ type ForkBranchesArgs struct {
 	Paused bool
 	// Quarantine cuts every new branch off from outside the sandbox.
 	Quarantine bool
+	// WipeOnFork drops every new branch's pages of the memory that
+	// madvise(MADV_WIPEONFORK) marked, as ForkBranchArgs.WipeOnFork does.
+	WipeOnFork bool
 	// FilesystemOrigins maps each persistent filesystem to
 	// [newSource,newChild] pairs in IDs order.
 	FilesystemOrigins []FilesystemOriginAssignment
@@ -337,6 +344,12 @@ type BranchDehydrateInfo struct {
 	FilesystemBranch string                        `json:"filesystem_branch"`
 	SnapshotID       uint64                        `json:"snapshot_id,omitempty"`
 	MemoryRoots      []BranchMemoryRoot            `json:"memory_roots,omitempty"`
+	// WipeOnFork is set in the capture that a fork of a dehydrated branch
+	// gives its new branch, whose first rehydration then drops the pages of
+	// its wipe-on-fork memory, as fork(2) gives a child none of them; the
+	// branch's own dehydrations capture it without. Captures from before it
+	// have none, and their forks keep those pages.
+	WipeOnFork bool `json:"wipe_on_fork,omitempty"`
 }
 
 // BranchMemoryRoot binds one captured MemoryFile to an ancestry-independent
@@ -1954,6 +1967,7 @@ func (f *SandboxFamily) Fork(args *ForkBranchArgs) (*BranchInfo, error) {
 		IDs:               []string{args.ID},
 		Paused:            args.Paused,
 		Quarantine:        args.Quarantine,
+		WipeOnFork:        args.WipeOnFork,
 		FilesystemOrigins: args.FilesystemOrigins,
 	})
 	if err != nil {
@@ -2116,6 +2130,7 @@ func (f *SandboxFamily) ForkMany(args *ForkBranchesArgs) ([]BranchInfo, error) {
 			AllowNetworkStack:              f.allowNetworkStack,
 			AllowSharedFilesystemResources: f.allowSharedFilesystemResources,
 			Quarantine:                     args.Quarantine,
+			WipeOnFork:                     args.WipeOnFork,
 			Metrics:                        &metrics[i].Kernel,
 			FilesystemOrigins:              originPlan,
 		}

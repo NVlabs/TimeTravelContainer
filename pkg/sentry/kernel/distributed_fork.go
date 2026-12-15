@@ -398,6 +398,11 @@ type DistributedForkLoadOptions struct {
 	// ConfigureNetwork recreates target-local link/NAT plumbing omitted from
 	// Kernel state. It is required when the captured Kernel has a netstack.
 	ConfigureNetwork func(*Kernel, inet.Stack) error
+
+	// WipeOnFork is set if the target is a fork's new branch, not a
+	// migrating one: it gets none of the pages of its wipe-on-fork memory, as
+	// a child of fork(2) gets none (see Kernel.WipeOnForkPages).
+	WipeOnFork bool
 }
 
 // LoadDistributedFork reconstructs a Kernel from portable metadata and a
@@ -514,6 +519,9 @@ func LoadDistributedFork(ctx context.Context, p platform.Platform, targetMF *pga
 	if err := child.vfs.CompleteRestore(loadCtx, &opts.RestoreOptions); err != nil {
 		child.Release()
 		return nil, vfs.PrependErrMsg("VFS distributed-fork restore failed", err)
+	}
+	if opts.WipeOnFork {
+		child.WipeOnForkPages()
 	}
 	child.Pause()
 	return child, nil
@@ -639,6 +647,9 @@ func loadRelocatedDistributedFork(p platform.Platform, targetMF *pgalloc.MemoryF
 	if err := child.vfs.CompleteRestore(loadCtx, &opts.RestoreOptions); err != nil {
 		child.Release()
 		return nil, vfs.PrependErrMsg("VFS relocated distributed-fork restore failed", err)
+	}
+	if opts.WipeOnFork {
+		child.WipeOnForkPages()
 	}
 	child.Pause()
 	return child, nil

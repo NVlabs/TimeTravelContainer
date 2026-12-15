@@ -15018,7 +15018,9 @@ func (b *runtimeBackend) forkManyNow(source selector, destinations []string, pau
 	if err := b.claimForkCatalogs(containerInfo, sourceRecord.FilesystemBranch); err != nil {
 		return nil, err
 	}
-	args := []string{"timetravel", "--source", source.branch}
+	// A fork drops its children's pages of wipe-on-fork memory, as fork(2)
+	// does; the copy a checkpoint saves keeps them.
+	args := []string{"timetravel", "--source", source.branch, "--wipe-on-fork"}
 	if paused {
 		args = append(args, "--paused")
 	}
@@ -15043,7 +15045,7 @@ func (b *runtimeBackend) forkManyNow(source selector, destinations []string, pau
 		if len(filesystemOrigins) == 0 {
 			output, err = b.command(args...)
 		} else if embeddedRuntime(b.runsc) {
-			output, err = embeddedFork(b.root, source.container, source.branch, destinations, paused, quarantine, filesystemOrigins)
+			output, err = embeddedFork(b.root, source.container, source.branch, destinations, paused, quarantine, true, filesystemOrigins)
 		} else {
 			originsReader, pipeErr := filesystemOriginAssignmentsPipe(filesystemOrigins)
 			if pipeErr != nil {
@@ -15442,6 +15444,9 @@ func (b *runtimeBackend) forkDehydratedMany(source selector, logicalParent strin
 		childCapture := capture
 		childCapture.FilesystemBranch = filesystemBranch
 		childCapture.Resume = capture.Resume && !paused
+		// The child's first rehydration drops its pages of wipe-on-fork
+		// memory, as a live fork's child has none of them.
+		childCapture.WipeOnFork = true
 		if len(graphRoots) != 0 {
 			if len(childCapture.MemoryRoots) != len(graphRoots) {
 				return nil, fmt.Errorf("dehydrated source has %d graph control roots and %d branch roots", len(childCapture.MemoryRoots), len(graphRoots))
@@ -19485,7 +19490,7 @@ func (b *runtimeBackend) rehydrateCold(target selector, info ttcbundle.Container
 	restoreArgs := boot.DurableDehydrationRestoreArgs{
 		ID: target.branch, ParentID: branch.ParentID, FilesystemBranch: capture.FilesystemBranch,
 		Resume: capture.Resume, ExecSessions: capture.ExecSessions, Quarantined: branch.Quarantined,
-		FilesystemRestoreIDs: restoreIDs,
+		FilesystemRestoreIDs: restoreIDs, WipeOnFork: capture.WipeOnFork,
 	}
 	if relays != nil {
 		restoreArgs.FilesystemConnections = len(relays.clients)
@@ -19842,6 +19847,7 @@ func (b *runtimeBackend) rehydrateColdPeer(target selector, info ttcbundle.Conta
 		ID: target.branch, ParentID: branch.ParentID, FilesystemBranch: capture.FilesystemBranch,
 		Resume: capture.Resume, ExecSessions: capture.ExecSessions, UseDonatedMemoryFiles: true,
 		ReusePeerApplicationMemoryFile: true, Quarantined: branch.Quarantined, FilesystemRestoreIDs: restoreIDs,
+		WipeOnFork: capture.WipeOnFork,
 	}
 	if relays != nil {
 		restoreArgs.FilesystemConnections = len(relays.clients)

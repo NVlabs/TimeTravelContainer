@@ -265,6 +265,46 @@ func (mm *MemoryManager) ClearLiveForkPMASnapshot() {
 	mm.activeMu.Unlock()
 }
 
+// WipeOnForkPages gives the vmas that madvise(MADV_WIPEONFORK) set in mm, a
+// memory manager of a live fork's new branch, none of their pages, so that the
+// branch reads zeroes there, as a child of fork(2) does (see Fork): a live
+// fork copies the whole sandbox, and the libraries that detect a fork by a
+// wipe-on-fork page reading zero, as BoringSSL and AWS-LC detect one to reseed
+// their random number generators, would otherwise draw the same numbers in
+// both branches. It returns how many bytes of pages it dropped.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) WipeOnForkPages() uint64 {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	var wiped uint64
+	for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
+		if !vseg.ValuePtr().wipeOnFork {
+			continue
+		}
+		vr := vseg.Range()
+		unmapped := false
+		pseg := mm.pmas.LowerBoundSegment(vr.Start)
+		for pseg.Ok() && pseg.Start() < vr.End {
+			pseg = mm.pmas.Isolate(pseg, vr)
+			if !unmapped {
+				// AddressSpace mappings must be removed before
+				// pma.file.DecRef().
+				mm.unmapASLocked(vr)
+				unmapped = true
+			}
+			pseg.ValuePtr().file.DecRef(pseg.fileRange())
+			mm.removeRSSLocked(pseg.Range())
+			wiped += uint64(pseg.Range().Length())
+			pseg = mm.pmas.Remove(pseg).NextSegment()
+		}
+	}
+	return wiped
+}
+
 // isolatePMAToVMALocked advances vseg to the vma containing pseg.Start(), and
 // splits pseg at that vma's boundaries so that it lies entirely within it. It
 // returns the updated iterators. If there is a remainder to the pma, it

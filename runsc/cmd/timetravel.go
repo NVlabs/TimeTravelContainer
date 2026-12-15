@@ -53,6 +53,7 @@ type TimeTravel struct {
 	source                        string
 	paused                        bool
 	quarantine                    bool
+	wipeOnFork                    bool
 	pid                           int
 	execID                        string
 	signal                        int
@@ -150,6 +151,7 @@ func (*TimeTravel) Usage() string {
 func (t *TimeTravel) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&t.source, "source", boot.DefaultBranchID, "source branch for fork")
 	f.BoolVar(&t.paused, "paused", false, "leave a forked branch paused")
+	f.BoolVar(&t.wipeOnFork, "wipe-on-fork", false, "drop a forked branch's pages of the memory that madvise(MADV_WIPEONFORK) marked, as fork(2) does")
 	f.BoolVar(&t.quarantine, "quarantine", false, "fork a branch that is cut off from outside the sandbox: connections stay up and go nowhere, and nothing outside can tell it exists")
 	f.IntVar(&t.pid, "pid", 0, "virtual process ID; 0 selects the container init")
 	f.StringVar(&t.execID, "exec-id", "", "stable branch-local exec session ID")
@@ -276,14 +278,14 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		if len(destinations) == 1 {
 			output, err = cont.Sandbox.ForkBranch(&boot.ForkBranchArgs{
 				Source: t.source, ID: destinations[0], Paused: t.paused, Quarantine: t.quarantine,
-				FilesystemOrigins: filesystemOrigins,
+				WipeOnFork: t.wipeOnFork, FilesystemOrigins: filesystemOrigins,
 			})
 		} else {
 			output, err = cont.Sandbox.ForkBranches(&boot.ForkBranchesArgs{
 				Source:     t.source,
 				IDs:        destinations,
 				Paused:     t.paused,
-				Quarantine: t.quarantine, FilesystemOrigins: filesystemOrigins,
+				Quarantine: t.quarantine, WipeOnFork: t.wipeOnFork, FilesystemOrigins: filesystemOrigins,
 			})
 		}
 	case "distributed-capture":

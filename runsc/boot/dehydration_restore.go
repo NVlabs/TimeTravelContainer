@@ -54,7 +54,11 @@ type DurableDehydrationRestoreArgs struct {
 	FilesystemBranch string
 	Quarantined      bool
 	Resume           bool
-	ExecSessions     []ExecSessionInfo
+	// WipeOnFork is set for the first load of a branch that a fork of a
+	// dehydrated branch made, which gets none of the pages of its wipe-on-fork
+	// memory (see BranchDehydrateInfo.WipeOnFork).
+	WipeOnFork   bool
+	ExecSessions []ExecSessionInfo
 	// NetworkArgs reconstructs target-local links after the saved netstack has
 	// been loaded. Cold restore runs before Loader.Run, so it cannot rely on
 	// SetNetworkArgs having reached the Loader yet.
@@ -231,7 +235,7 @@ func (l *Loader) restoreDurableDehydration(args *DurableDehydrationRestoreArgs) 
 	}
 	loadOptions := kernel.DurableDehydrationLoadOptions{
 		Clocks: l.newCalibratedClocks(), BranchID: args.FilesystemBranch,
-		Quarantined: args.Quarantined, OverrideQuarantine: true,
+		Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 		RestoreFilesystemResources: resources, RestoreFilesystemFDMap: restoreMnts.fdmap,
 		ConfigureNetwork: func(k *kernel.Kernel, stack inet.Stack) error {
 			return l.configureNetworkWithArgs(k, stack, args.NetworkArgs)
@@ -486,7 +490,7 @@ func (l *Loader) restoreDurableDehydrationPeer(args *DurableDehydrationRestoreAr
 		// second platform here can collide with the active platform's mappings.
 		loadOptions := kernel.DurableDehydrationLoadOptions{
 			Clocks: l.newCalibratedClocks(), BranchID: args.FilesystemBranch,
-			Quarantined: args.Quarantined, OverrideQuarantine: true,
+			Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 			FilesystemResources: resources, ConfigureNetwork: func(k *kernel.Kernel, stack inet.Stack) error {
 				return l.configureNetworkWithArgs(k, stack, args.NetworkArgs)
 			},

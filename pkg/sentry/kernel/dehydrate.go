@@ -111,6 +111,10 @@ type DurableDehydrationLoadOptions struct {
 	ConfigureNetwork           func(*Kernel, inet.Stack) error
 	MaxReadBytes               uint64
 	MaxParallel                int
+	// WipeOnFork is set if the branch loaded is a fork's new branch that has
+	// not run yet, which gets none of the pages of its wipe-on-fork memory,
+	// as a child of fork(2) gets none (see Kernel.WipeOnForkPages).
+	WipeOnFork bool
 }
 
 // WithDehydrationFilesystemResources exposes an active branch's process-local
@@ -969,6 +973,9 @@ func loadSparseDurableDehydration(ctx context.Context, p platform.Platform, imag
 		consumptionActivated = true
 	} else if source.markConsumed != nil {
 		source.markConsumed(installation.Objects)
+	}
+	if opts.WipeOnFork {
+		child.WipeOnForkPages()
 	}
 	child.Pause()
 	return child, nil

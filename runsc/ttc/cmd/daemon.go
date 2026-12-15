@@ -1370,6 +1370,10 @@ func (r *daemonTargetRuntime) Prepare(ctx context.Context, tx *cluster.Transacti
 		DurableDehydration:    session.DurableDehydration,
 		GraphSparse:           session.GraphArtifact != "",
 		ExecSessions:          bootExecSessions(session.ExecSessions, info.ID),
+		// A remote fork's branch has none of its source's pages of
+		// wipe-on-fork memory, as fork(2) gives a child none; a migration
+		// moves the branch whole.
+		WipeOnFork: !tx.Identity.Migration,
 	}
 	restoreArgs.FilesystemRestoreIDs, err = r.backend.filesystemRestoreIDs(info.ID)
 	if err != nil {

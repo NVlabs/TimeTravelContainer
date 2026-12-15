@@ -733,6 +733,85 @@ func TestLiveForkPrivateAnonymousMemoryCOW(t *testing.T) {
 	}
 }
 
+// A live fork's new branch reads zeroes in the memory that
+// madvise(MADV_WIPEONFORK) marked, as a child of fork(2) does, and keeps the
+// mark; it keeps the rest of its memory, and its source keeps all of it.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestWipeOnForkPagesEmptyOnlyTheNewBranchsMarkedMemory(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent := testMemoryManager(ctx, t)
+	defer parent.DecUsers(ctx)
+	const length = 4 * hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, parent, length)
+	data := bytes.Repeat([]byte{0xab}, length)
+	if n, err := parent.CopyOut(ctx, addr, data, usermem.IOOpts{}); err != nil || n != length {
+		t.Fatalf("parent.CopyOut: n=%d err=%v", n, err)
+	}
+	read := func(name string, memMgr *MemoryManager) []byte {
+		buf := make([]byte, length)
+		if n, err := memMgr.CopyIn(ctx, addr, buf, usermem.IOOpts{}); err != nil || n != length {
+			t.Fatalf("%s.CopyIn: n=%d err=%v", name, n, err)
+		}
+		return buf
+	}
+	// A fork of memory with nothing marked keeps all of it.
+	unmarked, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer unmarked.DecUsers(ctx)
+	if got := unmarked.WipeOnForkPages(); got != 0 {
+		t.Errorf("WipeOnForkPages() of unmarked memory = %d, want 0", got)
+	}
+	if got := read("unmarked", unmarked); !bytes.Equal(got, data) {
+		t.Errorf("a fork of unmarked memory reads %x, want %x", got, data)
+	}
+	// The middle two pages, which splits the vma.
+	marked := hostarch.AddrRange{Start: addr + hostarch.PageSize, End: addr + 3*hostarch.PageSize}
+	if err := parent.SetWipeOnFork(marked.Start, uint64(marked.Length()), true); err != nil {
+		t.Fatalf("SetWipeOnFork: %v", err)
+	}
+	wiped := append([]byte(nil), data...)
+	clear(wiped[hostarch.PageSize : 3*hostarch.PageSize])
+
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	if got := child.WipeOnForkPages(); got != uint64(marked.Length()) {
+		t.Errorf("child.WipeOnForkPages() = %d, want %d", got, marked.Length())
+	}
+	if got := read("child", child); !bytes.Equal(got, wiped) {
+		t.Errorf("child reads %x, want %x", got, wiped)
+	}
+	if got := read("parent", parent); !bytes.Equal(got, data) {
+		t.Errorf("parent reads %x after its fork, want %x", got, data)
+	}
+
+	// The mark stays: the child's own fork drops what the child wrote there.
+	if n, err := child.CopyOut(ctx, marked.Start, []byte{0xcd}, usermem.IOOpts{}); err != nil || n != 1 {
+		t.Fatalf("child.CopyOut: n=%d err=%v", n, err)
+	}
+	grandchild, err := cloneMemoryManagerMetadata(ctx, child)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata(child): %v", err)
+	}
+	defer grandchild.DecUsers(ctx)
+	if got := grandchild.WipeOnForkPages(); got == 0 {
+		t.Error("grandchild.WipeOnForkPages() dropped nothing")
+	}
+	if got := read("grandchild", grandchild); !bytes.Equal(got, wiped) {
+		t.Errorf("grandchild reads %x, want %x", got, wiped)
+	}
+	childData := append([]byte(nil), wiped...)
+	childData[hostarch.PageSize] = 0xcd
+	if got := read("child", child); !bytes.Equal(got, childData) {
+		t.Errorf("child reads %x after its fork, want %x", got, childData)
+	}
+}
+
 // populatedPrivateMapping maps length bytes of private anonymous memory in
 // memMgr and touches every page, so that all of it is resident.
 func populatedPrivateMapping(ctx context.Context, t testing.TB, memMgr *MemoryManager, length uint64) hostarch.Addr {

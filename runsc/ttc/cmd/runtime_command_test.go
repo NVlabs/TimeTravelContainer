@@ -78,6 +78,7 @@ func TestEmbeddedRuntimeCommandAnswersOnlyWhatItRuns(t *testing.T) {
 		{"timetravel", "--signal", "15", "--all", "missing", "signal", "main"},
 		{"timetravel", "--source", "main", "missing", "fork", "b1"},
 		{"timetravel", "--source", "main", "--paused", "--quarantine", "missing", "fork", "b1", "b2"},
+		{"timetravel", "--source", "main", "--wipe-on-fork", "--paused", "missing", "fork", "b1"},
 		{"timetravel", "--console", "c1", "--data-base64", "aGk=", "missing", "console-write", "main"},
 		{"timetravel", "--console", "c1", "--data-base64", "!!", "family", "console-write", "main"},
 		{"timetravel", "--console", "c1", "--wait-stdin", "--wait-timeout=1s", "missing", "console-wait", "main"},

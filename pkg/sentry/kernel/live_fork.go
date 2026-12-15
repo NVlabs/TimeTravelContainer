@@ -52,6 +52,12 @@ type LiveForkOptions struct {
 	// should not be able to tell that it is a copy — and nothing outside should
 	// be able to tell that it existed.
 	Quarantine bool
+	// WipeOnFork drops the child's pages of the memory that
+	// madvise(MADV_WIPEONFORK) marked, so that its processes read zeroes
+	// there, as fork(2) gives a child none of them. A fork of a branch sets
+	// it; a copy made to save the branch as it is, as a checkpoint's, does
+	// not.
+	WipeOnFork bool
 	// Clocks is the host clock source installed in the cloned Timekeeper.
 	Clocks sentrytime.Clocks
 
@@ -535,6 +541,9 @@ func (k *Kernel) LiveFork(ctx context.Context, opts LiveForkOptions) (*Kernel, e
 		if err := injectLiveForkFailure(opts, LiveForkStageVFSRestored); err != nil {
 			return err
 		}
+		if opts.WipeOnFork {
+			child.WipeOnForkPages()
+		}
 		child.Pause()
 		if opts.Metrics != nil {
 			opts.Metrics.ChildRestore = time.Since(restoreStarted)
@@ -897,6 +906,9 @@ func (k *Kernel) loadCapturedLiveForkChild(
 	if err := child.vfs.CompleteRestore(loadCtx, &opts.RestoreOptions); err != nil {
 		child.Release()
 		return nil, vfs.PrependErrMsg("VFS live-fork restore failed", err)
+	}
+	if opts.WipeOnFork {
+		child.WipeOnForkPages()
 	}
 	child.Pause()
 	if opts.Metrics != nil {
@@ -1477,6 +1489,39 @@ func (k *Kernel) prepareMemoryManagersForLiveFork() (mm.LiveForkPMASnapshots, fu
 		}
 	}
 	return snapshots, clear, nil
+}
+
+// WipeOnForkPages drops, in every memory manager of k, the pages of the vmas
+// that madvise(MADV_WIPEONFORK) set, so that their processes read zeroes there
+// (see mm.MemoryManager.WipeOnForkPages). k is a fork's new branch that has
+// not run yet: a live fork's child, or the first load of a branch that a
+// remote fork or a fork of a dehydrated branch made. It returns how many bytes
+// of pages it dropped.
+func (k *Kernel) WipeOnForkPages() uint64 {
+	seen := make(map[*mm.MemoryManager]struct{})
+	var wiped uint64
+	wipe := func(memMgr *mm.MemoryManager) {
+		if memMgr == nil {
+			return
+		}
+		if _, ok := seen[memMgr]; ok {
+			return
+		}
+		seen[memMgr] = struct{}{}
+		wiped += memMgr.WipeOnForkPages()
+	}
+	k.tasks.mu.RLock()
+	defer k.tasks.mu.RUnlock()
+	for t := range k.tasks.Root.tids {
+		wipe(t.image.MemoryManager)
+		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
+			wipe(r.image.MemoryManager)
+		}
+	}
+	if wiped != 0 {
+		log.Infof("Fork: dropped %d bytes of wipe-on-fork memory in the new branch", wiped)
+	}
+	return wiped
 }
 
 // LiveForkAddressSpaceCount returns how many address spaces a live fork's

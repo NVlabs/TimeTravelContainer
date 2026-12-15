@@ -93,6 +93,10 @@ type DistributedForkRestoreArgs struct {
 	// ExecSessions preserves branch-local control identities for exec task
 	// groups already present in the captured Kernel.
 	ExecSessions []ExecSessionInfo
+	// WipeOnFork is set if the target is a fork's new branch, not a
+	// migrating one: it gets none of the pages of its wipe-on-fork memory, as
+	// a child of fork(2) gets none.
+	WipeOnFork bool
 }
 
 // pinRemoteFilesystemRestore protects freshly attached lazy sources until the
@@ -430,7 +434,7 @@ func (l *Loader) restoreDistributedFork(args *DistributedForkRestoreArgs) (*Dist
 	fdmapOwned = false // Load/CompleteRestore owns or consumes these descriptors.
 	loadOpts := kernel.DistributedForkLoadOptions{
 		Clocks: l.newCalibratedClocks(), ChildBranchID: args.TargetBranchID,
-		Quarantined: args.Quarantined, OverrideQuarantine: true,
+		Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 		RestoreFilesystemResources: resources, RestoreFilesystemFDMap: fdmap,
 		DemandOnly: true, PrefetchBytes: args.PrefetchBytes, PrefetchBehindBytes: args.PrefetchBehindBytes,
 		LogicalChunkDemand: !args.GraphSparse, ConfigureNetwork: l.configureNetwork,
@@ -467,7 +471,7 @@ func (l *Loader) restoreDistributedFork(args *DistributedForkRestoreArgs) (*Dist
 		mfmapOwned = false    // LoadGraphDurableDehydration consumes all files.
 		durableOpts := kernel.DurableDehydrationLoadOptions{
 			Clocks: l.newCalibratedClocks(), BranchID: filesystemBranch,
-			Quarantined: args.Quarantined, OverrideQuarantine: true,
+			Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 			RestoreFilesystemResources: resources, RestoreFilesystemFDMap: fdmap,
 			ConfigureNetwork: l.configureNetwork,
 		}
@@ -775,7 +779,7 @@ func (l *Loader) restoreDistributedForkPeer(args *DistributedForkRestoreArgs) (_
 			// during an in-Sentry restore. TargetBranchID is the immutable remote
 			// transaction identity and is deliberately not a repository branch.
 			Clocks: l.newCalibratedClocks(), ChildBranchID: args.FilesystemBranch,
-			Quarantined: args.Quarantined, OverrideQuarantine: true,
+			Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 			FilesystemResources: resources, DemandOnly: true,
 			PrefetchBytes: args.PrefetchBytes, PrefetchBehindBytes: args.PrefetchBehindBytes,
 			LogicalChunkDemand: true, ConfigureNetwork: l.configureNetwork,
@@ -980,7 +984,7 @@ func (l *Loader) restoreDistributedDurablePeer(args *DistributedForkRestoreArgs)
 		}
 		loadOpts := kernel.DurableDehydrationLoadOptions{
 			Clocks: l.newCalibratedClocks(), BranchID: args.FilesystemBranch,
-			Quarantined: args.Quarantined, OverrideQuarantine: true,
+			Quarantined: args.Quarantined, OverrideQuarantine: true, WipeOnFork: args.WipeOnFork,
 			FilesystemResources: resources, ConfigureNetwork: l.configureNetwork,
 		}
 		consumed = true

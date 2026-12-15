@@ -465,13 +465,14 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 			return nil, true, fmt.Errorf("timetravel %s failed: %v", action, err)
 		}
 	case len(args) >= 5 && args[0] == "timetravel" && args[1] == "--source":
-		// timetravel --source BRANCH [--paused] [--quarantine] ID fork
-		// DESTINATION...
+		// timetravel --source BRANCH [--paused] [--quarantine]
+		// [--wipe-on-fork] ID fork DESTINATION...
 		source, rest := args[2], args[3:]
-		var paused, quarantine bool
-		for len(rest) != 0 && (rest[0] == "--paused" || rest[0] == "--quarantine") {
+		var paused, quarantine, wipeOnFork bool
+		for len(rest) != 0 && (rest[0] == "--paused" || rest[0] == "--quarantine" || rest[0] == "--wipe-on-fork") {
 			paused = paused || rest[0] == "--paused"
 			quarantine = quarantine || rest[0] == "--quarantine"
+			wipeOnFork = wipeOnFork || rest[0] == "--wipe-on-fork"
 			rest = rest[1:]
 		}
 		if len(rest) < 3 || rest[1] != "fork" {
@@ -483,9 +484,9 @@ func embeddedRuntimeCommand(root string, args []string) ([]byte, bool, error) {
 		}
 		destinations := rest[2:]
 		if len(destinations) == 1 {
-			output, err = c.Sandbox.ForkBranch(&boot.ForkBranchArgs{Source: source, ID: destinations[0], Paused: paused, Quarantine: quarantine})
+			output, err = c.Sandbox.ForkBranch(&boot.ForkBranchArgs{Source: source, ID: destinations[0], Paused: paused, Quarantine: quarantine, WipeOnFork: wipeOnFork})
 		} else {
-			output, err = c.Sandbox.ForkBranches(&boot.ForkBranchesArgs{Source: source, IDs: destinations, Paused: paused, Quarantine: quarantine})
+			output, err = c.Sandbox.ForkBranches(&boot.ForkBranchesArgs{Source: source, IDs: destinations, Paused: paused, Quarantine: quarantine, WipeOnFork: wipeOnFork})
 		}
 		if err != nil {
 			return nil, true, fmt.Errorf("timetravel fork failed: %v", err)
@@ -793,16 +794,16 @@ func embeddedRestoreArgs(files []*os.File, branch string, flag func(string, int)
 // snapshot origins the authority assigned the new branches, and returns what
 // runsc's fork prints. A copy of ttcd, which read them from a pipe, took
 // longer to start than the fork of a small branch takes its Sentry.
-func embeddedFork(root, id, source string, destinations []string, paused, quarantine bool, origins []boot.FilesystemOriginAssignment) ([]byte, error) {
+func embeddedFork(root, id, source string, destinations []string, paused, quarantine, wipeOnFork bool, origins []boot.FilesystemOriginAssignment) ([]byte, error) {
 	c, err := loadEmbeddedContainer(root, id, container.LoadOpts{SkipCheck: true})
 	if err != nil {
 		return nil, fmt.Errorf("loading container: %v", err)
 	}
 	var output any
 	if len(destinations) == 1 {
-		output, err = c.Sandbox.ForkBranch(&boot.ForkBranchArgs{Source: source, ID: destinations[0], Paused: paused, Quarantine: quarantine, FilesystemOrigins: origins})
+		output, err = c.Sandbox.ForkBranch(&boot.ForkBranchArgs{Source: source, ID: destinations[0], Paused: paused, Quarantine: quarantine, WipeOnFork: wipeOnFork, FilesystemOrigins: origins})
 	} else {
-		output, err = c.Sandbox.ForkBranches(&boot.ForkBranchesArgs{Source: source, IDs: destinations, Paused: paused, Quarantine: quarantine, FilesystemOrigins: origins})
+		output, err = c.Sandbox.ForkBranches(&boot.ForkBranchesArgs{Source: source, IDs: destinations, Paused: paused, Quarantine: quarantine, WipeOnFork: wipeOnFork, FilesystemOrigins: origins})
 	}
 	if err != nil {
 		return nil, fmt.Errorf("timetravel fork failed: %v", err)
