@@ -912,7 +912,7 @@ func (fs *filesystem) syncDiskData() error {
 		if !file.takeDiskMappedWrites() {
 			continue
 		}
-		if err := fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, file.inode.ino, false); err != nil && !diskInodeReaped(&file.inode, err) {
+		if err := fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, file.inode.ino); err != nil && !diskInodeReaped(&file.inode, err) {
 			// A later sync must take the file again.
 			file.diskMappedWrites.Store(true)
 			return diskVolumeError("sync regular-file data", err)

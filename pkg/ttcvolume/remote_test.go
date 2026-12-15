@@ -526,7 +526,7 @@ func TestSyncDataMaterializesRemoteWholeFile(t *testing.T) {
 
 	// No read, write, or mmap fault precedes this synchronization. This models
 	// SQLite recovery immediately fsyncing an inherited WAL after migration.
-	if err := target.SyncData("imported", ino, false); err != nil {
+	if err := target.SyncData("imported", ino); err != nil {
 		t.Fatalf("SyncData on untouched remote file: %v", err)
 	}
 	got := make([]byte, len(payload))

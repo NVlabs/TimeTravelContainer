@@ -1460,7 +1460,7 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	}
 	f.inode.mu.Lock()
 	defer f.inode.mu.Unlock()
-	if err := f.inode.fs.diskVolume.Repository.SyncData(f.inode.fs.diskVolume.Branch, f.inode.ino, opts.DataOnly); err != nil {
+	if err := f.inode.fs.diskVolume.Repository.SyncData(f.inode.fs.diskVolume.Branch, f.inode.ino); err != nil {
 		// Sync failures are never an expected pathname-control-flow result. Keep
 		// the repository cause even when it maps to a familiar errno such as
 		// ENOENT or EINVAL; applications such as SQLite collapse all of these to
@@ -2188,13 +2188,11 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		status := fd.vfsfd.StatusFlags()
 		if opts.Flags&(linux.RWF_DSYNC|linux.RWF_SYNC) != 0 || status&(linux.O_DSYNC|linux.O_SYNC) != 0 {
 			dataOnly := opts.Flags&linux.RWF_SYNC == 0 && status&linux.O_SYNC == 0
-			var err error
-			if dataOnly {
-				err = syncFileData(int(file.Fd()))
-			} else {
-				err = file.Sync()
-			}
-			if err != nil {
+			// The object's data, as fdatasync(2), for O_SYNC as for O_DSYNC:
+			// the file's times are the volume's metadata, which
+			// SyncInodeMetadata below makes durable, not the object's (see
+			// ttcvolume.Repository.SyncData).
+			if err := syncFileData(int(file.Fd())); err != nil {
 				return done, offset + done, err
 			}
 			// O_DSYNC, as fdatasync(2) (see regularFileFD.Sync).

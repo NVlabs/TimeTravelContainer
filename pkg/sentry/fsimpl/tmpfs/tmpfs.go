@@ -1681,7 +1681,7 @@ func (fd *fileDescription) SetPosixACL(ctx context.Context, t vfs.ACLType, acl *
 func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	if fs := fd.filesystem(); fs.diskVolume != nil {
 		if _, ok := fd.inode().impl.(*regularFile); ok {
-			return diskVolumeError("sync inode data", fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, fd.inode().ino, opts.DataOnly))
+			return diskVolumeError("sync inode data", fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, fd.inode().ino))
 		}
 		// A directory's fsync promises its entries, which are this branch's
 		// published namespace; no file's data rides along. They may be

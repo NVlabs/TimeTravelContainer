@@ -31,7 +31,7 @@ func TestBranchSyncLeavesOtherFilesDataToTheFullFence(t *testing.T) {
 	}
 	write(t, repo, MainBranch, small, "committed", 0)
 	write(t, repo, MainBranch, large, "not yet", 0)
-	if err := repo.SyncData(MainBranch, small, false); err != nil {
+	if err := repo.SyncData(MainBranch, small); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.SyncBranchMetadata(MainBranch); err != nil {
@@ -254,7 +254,7 @@ func TestBranchSyncIsRecoverableWithoutAFullFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, repo, MainBranch, ino, "journal page", 0)
-	if err := repo.SyncData(MainBranch, ino, false); err != nil {
+	if err := repo.SyncData(MainBranch, ino); err != nil {
 		t.Fatal(err)
 	}
 	if err := repo.SyncBranchMetadata(MainBranch); err != nil {

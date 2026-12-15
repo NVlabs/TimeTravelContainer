@@ -3866,8 +3866,14 @@ func (r *Repository) OpenSealedDataFile(branchID string, ino uint64) (*os.File, 
 	return file, inode, inode.DataGeneration != branch.WorkingSnapshot, nil
 }
 
-// SyncData makes the selected data object durable.
-func (r *Repository) SyncData(branchID string, ino uint64, dataOnly bool) error {
+// SyncData makes the data of the selected file's object durable, with what
+// reading it back needs, such as its size: fdatasync(2), for the file's
+// fsync(2) as for its fdatasync(2). The object's own times are no file's: a
+// file's times, as its size and its names, are the volume's metadata, which
+// SyncBranchMetadata makes durable. An fsync(2) of the object committed the
+// host's journal for the times of an object written in place, 2-3 ms, which
+// a guest's fsync paid on top of a flush of the data.
+func (r *Repository) SyncData(branchID string, ino uint64) error {
 	// A remotely restored application may synchronize an inherited file before
 	// issuing its first read, write, or mmap fault. Those ordinary data paths
 	// materialize lazy whole-file objects, but fsync(2) must not assume that one
@@ -3883,14 +3889,8 @@ func (r *Repository) SyncData(branchID string, ino uint64, dataOnly bool) error 
 		return fmt.Errorf("resolving branch %q inode %d for data sync: %w", branchID, ino, err)
 	}
 	defer file.Close()
-	if dataOnly {
-		if err := syncFileData(file); err != nil {
-			return fmt.Errorf("fdatasync branch %q inode %d: %w", branchID, ino, err)
-		}
-		return nil
-	}
-	if err := file.Sync(); err != nil {
-		return fmt.Errorf("fsync branch %q inode %d: %w", branchID, ino, err)
+	if err := syncFileData(file); err != nil {
+		return fmt.Errorf("fdatasync branch %q inode %d: %w", branchID, ino, err)
 	}
 	return nil
 }
