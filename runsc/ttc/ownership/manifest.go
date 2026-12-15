@@ -234,6 +234,31 @@ func (m *Manifest) LookupXattr(name, attribute string) ([]byte, bool) {
 	return append([]byte(nil), value...), true
 }
 
+// HasPosixACL returns whether name has a POSIX ACL among its virtual
+// extended attributes: an access ACL or a default one.
+func (m *Manifest) HasPosixACL(name string) bool {
+	if m == nil || len(m.Xattrs) == 0 {
+		return false
+	}
+	clean, err := CleanPath(name)
+	if err != nil {
+		return false
+	}
+	attributes := m.Xattrs[clean]
+	if attributes == nil {
+		return false
+	}
+	_, access := attributes[posixACLAccess]
+	_, dflt := attributes[posixACLDefault]
+	return access || dflt
+}
+
+// The extended attributes that hold a file's POSIX ACLs.
+const (
+	posixACLAccess  = "system.posix_acl_access"
+	posixACLDefault = "system.posix_acl_default"
+)
+
 // ListXattrs returns the virtual extended-attribute names for name.
 func (m *Manifest) ListXattrs(name string) []string {
 	if m == nil {

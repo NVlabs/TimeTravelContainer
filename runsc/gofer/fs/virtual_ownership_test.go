@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
 
@@ -64,5 +65,43 @@ func TestConnectionStatScopesVirtualOwnership(t *testing.T) {
 	}
 	if _, ok := hostBind.virtualXattr("file", "security.capability"); ok {
 		t.Fatal("host bind unexpectedly received image virtual xattr")
+	}
+}
+
+func TestConnectionStatReportsPosixACLs(t *testing.T) {
+	dir := t.TempDir()
+	hostFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(hostFD)
+	manifest := ownership.NewManifest()
+	manifest.Xattrs["access"] = map[string][]byte{"system.posix_acl_access": {2, 0, 0, 0}}
+	manifest.Xattrs["default"] = map[string][]byte{"system.posix_acl_default": {2, 0, 0, 0}}
+	manifest.Xattrs["cap"] = map[string][]byte{"security.capability": []byte("cap")}
+	image := &connectionImpl{config: &Config{VirtualOwners: manifest}}
+	hostBind := &connectionImpl{config: &Config{}}
+	for _, tc := range []struct {
+		name string
+		conn *connectionImpl
+		path string
+		want bool
+	}{
+		{name: "access ACL", conn: image, path: "access", want: true},
+		{name: "default ACL", conn: image, path: "default", want: true},
+		{name: "other xattr", conn: image, path: "cap"},
+		{name: "no xattr", conn: image, path: "none"},
+		{name: "host bind", conn: hostBind, path: "access"},
+	} {
+		stat, err := tc.conn.stat(hostFD, tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stat.AttributesMask&lisafs.StatxAttrPosixACL == 0 {
+			t.Errorf("%s: the gofer does not say which files have ACLs", tc.name)
+		}
+		if got := stat.Attributes&lisafs.StatxAttrPosixACL != 0; got != tc.want {
+			t.Errorf("%s: has an ACL = %t, want %t", tc.name, got, tc.want)
+		}
 	}
 }

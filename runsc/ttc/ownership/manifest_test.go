@@ -139,3 +139,21 @@ func TestValidateReadsEachVersionOfAManifestOnce(t *testing.T) {
 		t.Fatalf("Validate of a manifest written again: %v", err)
 	}
 }
+
+func TestManifestHasPosixACL(t *testing.T) {
+	manifest := NewManifest()
+	manifest.Xattrs["acl"] = map[string][]byte{"system.posix_acl_access": {2, 0, 0, 0}}
+	manifest.Xattrs["dir"] = map[string][]byte{"system.posix_acl_default": {2, 0, 0, 0}}
+	manifest.Xattrs["cap"] = map[string][]byte{"security.capability": []byte("cap")}
+	for name, want := range map[string]bool{
+		"acl": true, "./acl": true, "dir": true, "cap": false, "none": false, "../acl": false,
+	} {
+		if got := manifest.HasPosixACL(name); got != want {
+			t.Errorf("HasPosixACL(%q) = %t, want %t", name, got, want)
+		}
+	}
+	var none *Manifest
+	if none.HasPosixACL("acl") {
+		t.Error("a nil manifest has an ACL")
+	}
+}

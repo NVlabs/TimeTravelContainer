@@ -1972,9 +1972,16 @@ func (fs *filesystem) GetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, 
 	var ds *[]*dentry
 	fs.renameMu.RLock()
 	defer fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
-	// gofer does not currently support POSIX ACLs.
-	_, err := fs.resolveLocked(ctx, rp, &ds)
-	return nil, err
+	d, err := fs.resolveLocked(ctx, rp, &ds)
+	if err != nil {
+		return nil, err
+	}
+	// A gofer serves the POSIX ACLs that an image gives its files: see
+	// lisafs.StatxAttrPosixACL.
+	if it, ok := d.inode.impl.(*lisafsInode); ok {
+		return it.fetchPosixACL(ctx, t), nil
+	}
+	return nil, nil
 }
 
 // SetPosixACLAt implements vfs.FilesystemImpl.SetPosixACLAt.

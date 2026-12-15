@@ -178,6 +178,13 @@ func (i *connectionImpl) stat(hostFD int, virtualPath string) (lisafs.Statx, err
 		stat.Mask |= linux.STATX_MODE
 		stat.Mode = stat.Mode&unix.S_IFMT | uint16(mode)
 	}
+	// The files with POSIX ACLs are those whose image gave them one, which
+	// GetXattr serves: the client fetches ACLs only for them.
+	stat.AttributesMask |= lisafs.StatxAttrPosixACL
+	stat.Attributes &^= lisafs.StatxAttrPosixACL
+	if i.config.VirtualOwners.HasPosixACL(virtualPath) {
+		stat.Attributes |= lisafs.StatxAttrPosixACL
+	}
 	return stat, nil
 }
 

@@ -18,6 +18,7 @@
 package gofer
 
 import (
+	"encoding/base64"
 	"fmt"
 	"strings"
 
@@ -204,6 +205,7 @@ func (fs *filesystem) newLisafsDentry(ctx context.Context, ino *lisafs.Inode) (*
 					inode.nlink = atomicbitops.FromUint32(1)
 				}
 			}
+			inode.updatePosixACLFromStatx(&ino.Stat)
 			return inode
 		})
 	if cacheHit && !temp.d.inode.cachedMetadataAuthoritative() {
@@ -309,6 +311,7 @@ func (i *lisafsInode) updateMetadataFromStatxLocked(stat *lisafs.Statx) {
 			panic(fmt.Sprintf("lisafsInode file type changed from %#o to %#o", want, got))
 		}
 	}
+	i.inode.updatePosixACLFromStatx(stat)
 	if stat.Mask&linux.STATX_MODE != 0 {
 		i.inode.mode.Store(uint32(stat.Mode))
 	}
@@ -637,6 +640,60 @@ func flush(ctx context.Context, fd lisafs.ClientFD) error {
 	return nil
 }
 
+// updatePosixACLFromStatx records whether stat says that the file has a POSIX
+// ACL, if the gofer says which files have them; see lisafs.StatxAttrPosixACL.
+func (i *inode) updatePosixACLFromStatx(stat *lisafs.Statx) {
+	if stat.AttributesMask&lisafs.StatxAttrPosixACL != 0 {
+		i.posixACL.Store(stat.Attributes&lisafs.StatxAttrPosixACL != 0)
+	}
+}
+
+// fetchPosixACL returns the file's POSIX ACL of type t, which the gofer
+// serves as the extended attribute that Linux keeps it in, or nil if the
+// gofer said that it has none. An ACL that cannot be read is left out, with a
+// warning: the file's mode bits then govern it, as they did before gofers
+// served ACLs.
+func (i *lisafsInode) fetchPosixACL(ctx context.Context, t vfs.ACLType) *vfs.PosixACL {
+	if !i.inode.posixACL.Load() {
+		return nil
+	}
+	name := linux.XATTR_NAME_POSIX_ACL_ACCESS
+	if t == vfs.DefaultACL {
+		name = linux.XATTR_NAME_POSIX_ACL_DEFAULT
+	}
+	value, err := i.controlFD.GetXattr(ctx, name, linux.XATTR_SIZE_MAX)
+	if err != nil {
+		if !linuxerr.Equals(linuxerr.ENODATA, err) {
+			ctx.Warningf("gofer: reading %s of inode %d failed: %v", name, i.inode.ino, err)
+		}
+		return nil
+	}
+	acl, err := parseServedPosixACL([]byte(value))
+	if err != nil {
+		ctx.Warningf("gofer: ignoring the malformed %s of inode %d: %v", name, i.inode.ino, err)
+		return nil
+	}
+	return acl
+}
+
+// parseServedPosixACL parses a POSIX ACL as a gofer serves it from an image:
+// in the extended attribute's binary form, as tar and Docker store it, or in
+// base64, as gVisor's tar of a rootfs upper layer does (see
+// tmpfs.aclToPAXRecord). Its IDs are the image's, which are the sandbox's
+// own.
+func parseServedPosixACL(value []byte) (*vfs.PosixACL, error) {
+	userns := auth.NewRootUserNamespace()
+	acl, err := vfs.ParsePosixACL(value, userns)
+	if err == nil {
+		return acl, nil
+	}
+	decoded, decodeErr := base64.RawStdEncoding.DecodeString(string(value))
+	if decodeErr != nil {
+		return nil, err
+	}
+	return vfs.ParsePosixACL(decoded, userns)
+}
+
 func (i *lisafsInode) statfs(ctx context.Context) (linux.Statfs, error) {
 	var statFS lisafs.StatFS
 	if err := i.controlFD.StatFSTo(ctx, &statFS); err != nil {
@@ -674,6 +731,10 @@ func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opt
 		i.fs.inodeByKey[i.inoKey] = &i.inode
 		i.fs.inodeMu.Unlock()
 	}
+
+	// Whether the file has a POSIX ACL is not saved, and the gofer may not
+	// have said before the restore.
+	i.updatePosixACLFromStatx(&inode.Stat)
 
 	// Check metadata stability before updating metadata.
 	i.metadataMu.Lock()

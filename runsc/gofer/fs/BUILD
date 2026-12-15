@@ -88,6 +88,7 @@ go_test(
     srcs = ["virtual_ownership_test.go"],
     library = ":fs",
     deps = [
+        "//pkg/lisafs",
         "//runsc/ttc/ownership",
         "@org_golang_x_sys//unix:go_default_library",
     ],

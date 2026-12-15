@@ -148,13 +148,17 @@ go_library(
 
 go_test(
     name = "gofer_test",
-    srcs = ["gofer_test.go"],
+    srcs = [
+        "gofer_test.go",
+        "posix_acl_test.go",
+    ],
     embed = [":gofer"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/lisafs",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",

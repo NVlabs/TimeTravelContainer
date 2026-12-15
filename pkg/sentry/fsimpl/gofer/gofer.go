@@ -960,6 +960,11 @@ type inode struct {
 	// mask, so we cache that information here to avoid exposing a zero btime.
 	btimeValid atomicbitops.Bool
 
+	// posixACL is true if the gofer said that the file has a POSIX ACL
+	// (lisafs.StatxAttrPosixACL), which GetPosixACLAt then fetches. Each stat
+	// of the file sets it, as does the walk to it after a restore.
+	posixACL atomicbitops.Bool `state:"nosave"`
+
 	// File size, which differs from other metadata in two ways:
 	//
 	//	- We make a best-effort attempt to keep it up to date even if

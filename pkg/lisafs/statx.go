@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package lisafs
 
 import (
@@ -41,6 +44,14 @@ func (sxts StatxTimestamp) ToTime() time.Time {
 func (sxts StatxTimestamp) ToNsec() int64 {
 	return int64(sxts.Sec)*1e9 + int64(sxts.Nsec)
 }
+
+// StatxAttrPosixACL is a statx attribute of lisafs's own, at a bit that
+// Linux leaves unused. In a Statx's AttributesMask, it says that the server
+// reports which files have POSIX ACLs; in its Attributes, that this one has
+// one, which GetXattr returns under system.posix_acl_access or
+// system.posix_acl_default. A server that predates it sets neither, and its
+// clients see no ACLs on its files, as they did.
+const StatxAttrPosixACL = uint64(1) << 63
 
 // Statx represents struct statx. This is a protocol-stable version of
 // linux.Statx. It must not be changed, as it determines the lisafs wire
