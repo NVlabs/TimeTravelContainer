@@ -640,6 +640,11 @@ func ttcVolumeFilters() seccomp.SyscallRules {
 		unix.SYS_FDATASYNC: seccomp.PerArg{
 			seccomp.NonNegativeFD{},
 		},
+		// A durability fence of many objects syncs the host file system that
+		// holds them whole, as one syncfs(2) of the store's directory.
+		unix.SYS_SYNCFS: seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+		},
 		// posix_fadvise(2) advice about a volume file passes to its host
 		// object (tmpfs regularFileFD.Advise): its pages leave the host's
 		// page cache, or are read ahead.

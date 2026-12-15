@@ -79,3 +79,15 @@ func punchHole(file *os.File, offset, length int64) {
 	hole := darwinPunchhole{offset: start, length: end - start}
 	_, _, _ = unix.Syscall(unix.SYS_FCNTL, file.Fd(), unix.F_PUNCHHOLE, uintptr(unsafe.Pointer(&hole)))
 }
+
+// syncWholeFileSystem returns false: Darwin has no syncfs(2), and a fence
+// syncs each file and directory.
+func syncWholeFileSystem(int) (bool, error) {
+	return false, nil
+}
+
+// readHostDirtyBytes returns false: a fence never syncs a whole file system
+// here (see syncWholeFileSystem).
+func readHostDirtyBytes() (uint64, bool) {
+	return 0, false
+}

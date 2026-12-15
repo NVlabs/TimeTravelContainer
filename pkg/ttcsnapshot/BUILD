@@ -35,6 +35,7 @@ go_library(
     ],
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/hostos",
         "//pkg/hostthread",
         "@org_golang_x_sync//errgroup:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
@@ -55,6 +56,7 @@ go_test(
 		"hosttree_test.go",
 		"ledger_test.go",
 		"memory_bench_test.go",
+		"host_ops_linux_test.go",
 		"names_test.go",
         "pack_binary_test.go",
 		"pack_json_test.go",

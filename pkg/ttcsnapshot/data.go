@@ -34,6 +34,29 @@ import (
 // and 0.45 s 256 at a time.
 const syncParallelism = 64
 
+// syncfsMinObjects is the number of objects from which a fence of their
+// contents syncs the host file system that holds the store whole, with one
+// syncfs(2), rather than each object and directory (see syncFileSystem):
+// 6,000 small files written then synced on ext4 took 0.52 s 64 at a time,
+// and 0.12 s with one syncfs. A fence of their names alone syncs their few
+// directories, which takes less than writing out their contents.
+const syncfsMinObjects = 1000
+
+// syncfsMaxDirtyPerObject is how much data, for each object of a fence, the
+// host's file systems may hold to be written out for the fence to sync the
+// store's file system whole: syncfs writes out all of that file system's
+// dirty data, other programs' included, and a fence then waits for it, while
+// the fsync of each object writes out the object (ext4 and XFS allocate
+// other files' blocks only as they write them out). 1,000 small files on
+// ext4 took 0.10 s to fsync, and one syncfs 0.03 s with nothing else to
+// write, 0.075 s with 64 MiB and 0.13 s with 128 MiB; 6,000 took 0.6 s to
+// fsync, and 2.2 s with syncfs after an image load left 750 MiB.
+const syncfsMaxDirtyPerObject = 64 << 10
+
+// hostDirtyBytes returns how much data the host's file systems hold to be
+// written out, or false if it cannot tell. Tests replace it.
+var hostDirtyBytes = readHostDirtyBytes
+
 // removeParallelism bounds the files one sweep removes at once. One at a time,
 // the 6,144 chunk files of a 6 GiB branch's image took 0.32 s to remove from
 // ext4 on NVMe; 8 at a time 0.06 s, and 16 at a time 0.04 s.
@@ -1285,6 +1308,14 @@ func (store *LocalDataStore) syncObjects(ids []ObjectID, contents bool) error {
 		return nil
 	}
 	names := store.unsyncedNamesOf(ids)
+	if contents {
+		if synced, err := store.syncFileSystem(len(ids)); synced || err != nil {
+			if err == nil {
+				store.forgetSyncedNames(names)
+			}
+			return err
+		}
+	}
 	directories := make(map[string]struct{})
 	for _, id := range ids {
 		relative, err := objectRelativePath(id)
@@ -1369,6 +1400,29 @@ func (store *LocalDataStore) SyncObjectDirectories(ids []ObjectID) error {
 		directories["."] = struct{}{}
 	}
 	return store.syncDirectoriesDeepestFirst(directories)
+}
+
+// syncFileSystem syncs the host file system that holds the store whole, and
+// returns true, if a fence of the contents of n objects does so: if n is
+// syncfsMinObjects or more, the host holds at most syncfsMaxDirtyPerObject
+// for each to be written out, and the file system allows it (see
+// syncWholeFileSystem).
+func (store *LocalDataStore) syncFileSystem(n int) (bool, error) {
+	if n < syncfsMinObjects {
+		return false, nil
+	}
+	if dirty, ok := hostDirtyBytes(); !ok || dirty > uint64(n)*syncfsMaxDirtyPerObject {
+		return false, nil
+	}
+	if store.rootFD != nil {
+		return syncWholeFileSystem(int(store.rootFD.Fd()))
+	}
+	directory, err := os.Open(store.root)
+	if err != nil {
+		return false, err
+	}
+	defer directory.Close()
+	return syncWholeFileSystem(int(directory.Fd()))
 }
 
 // syncDirectoriesDeepestFirst syncs directories a level at a time, deepest
