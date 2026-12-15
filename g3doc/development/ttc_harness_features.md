@@ -125,8 +125,9 @@ workload-dependent validation failures are narrow and fail closed:
   descriptor without a live-fork implementation, a host-bound Unix socket, or
   another Unix endpoint implementation outside the Sentry-owned transport
   graph;
-- mapped legacy AIO rings, io_uring rings, `PACKET_MMAP` rings, or KCOV memory;
-  these mappings do not yet have branch-local backing; and
+- mapped io_uring rings, `PACKET_MMAP` rings, or KCOV memory; these mappings
+  do not yet have branch-local backing (legacy AIO rings, which gVisor keeps
+  zero and read-only, are shared by the branches); and
 - a network stack without TTC containment, branch-owned endpoint, save, and
   child-reset hooks.
 

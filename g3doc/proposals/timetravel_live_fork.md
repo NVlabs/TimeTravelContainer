@@ -473,7 +473,8 @@ bypassed its creation-time gate):
 | Host FD/device/external FUSE | Do not admit to an eligible family |
 | Virtual GPU (`--gfx`) or NVIDIA GPU (`--nvproxy`) | Admit only with `--gfx-fork`/`--nvproxy-fork` set to `device-lost` or `snapshot` (since 2026-09-30/10-02); otherwise require a family-level live-fork waiver |
 | In-sandbox `/dev/fuse` | Clone daemon, queues, filesystem state, and mmap cache |
-| AIO/io_uring/KCOV/packet mmap | Fail creation in an eligible family |
+| io_uring/KCOV/packet mmap | Fail creation in an eligible family |
+| Linux AIO | Drain in-flight requests at the pause; clone each context; share the always-zero, read-only ring page (since 2026-12-15) |
 | TTC-managed guest stdio | Clone |
 
 The validator must inspect reachable kernel/VFS objects, not only the numeric
@@ -625,15 +626,16 @@ branches, and recursive re-forking without copying untouched pages.
 
 VMA resource closure runs immediately after FD-graph validation and before any
 page-ownership mutation as an invariant check. Mappables provide an explicit
-live-fork validator; eligible kernels reject creation of AIO rings, io_uring
-SQ/CQ/SQE mappings, PACKET_MMAP rings, and KCOV before such mappings can enter
-the graph. A
+live-fork validator; eligible kernels reject creation of io_uring SQ/CQ/SQE
+mappings, PACKET_MMAP rings, and KCOV before such mappings can enter the graph
+(AIO rings were rejected the same way until 2026-12-15, report decision 1;
+their page is never written, so the branches share it). A
 fallback also rejects mappings whose retained VFS identity belongs to host,
 anonymous, dev, or devtmpfs filesystems, covering closed device FDs that
 remain reachable only through a VMA. In-sandbox FUSE mappings opt in after
 validating their `/dev/fuse` transport; external FUSE mappings reject. The
-real-loader gate creates an AIO ring, checks rejection, destroys it, and then
-forks the same parent successfully.
+real-loader gate forks a running parent with an AIO request in flight and a
+completion queued, and checks that each branch reaps both from its own context.
 
 The first Phase 6 slice admitted only canonical loopback. The current slice
 serializes TTC-only stack configuration, including Sentry-owned NICs, routes,

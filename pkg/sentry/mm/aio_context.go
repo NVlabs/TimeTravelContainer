@@ -18,8 +18,6 @@
 package mm
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -409,8 +407,18 @@ func (m *aioMappable) InvalidateUnsavable(ctx context.Context) error {
 }
 
 // ValidateLiveForkMapping implements memmap.LiveForkMappingValidator.
+//
+// A live fork's branches share the ring's page, as they share a vDSO's code:
+// no one changes it. The Sentry keeps it zero (see NewAIOContext), and the
+// mapping's maximum permissions are read-only, which even a forced write,
+// ptrace's or /proc/[pid]/mem's, cannot exceed. What changes is the
+// AIOContext, which each branch has its own of: a fork pauses its source,
+// which waits for every request in flight to complete (Kernel.Pause), and
+// the branches then reap the completions queued before the fork from their
+// own copies. Were the Sentry to write the ring, as Linux does (struct
+// aio_ring), each branch would need a copy of the page.
 func (*aioMappable) ValidateLiveForkMapping() error {
-	return fmt.Errorf("AIO ring mappings do not yet have branch-local backing")
+	return nil
 }
 
 // NewAIOContext creates a new context for asynchronous I/O.

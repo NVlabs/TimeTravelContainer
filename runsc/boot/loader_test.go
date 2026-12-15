@@ -59,6 +59,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/socket"
 	sentrynetstack "gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	unixsocket "gvisor.dev/gvisor/pkg/sentry/socket/unix"
@@ -1063,37 +1064,82 @@ func TestRunLiveForkNetworkNone(t *testing.T) {
 	}, &struct{}{}); err != nil {
 		t.Fatalf("configuring contained loopback network: %v", err)
 	}
-	aioID, err := parentTask.MemoryManager().NewAIOContext(parentTask, 1)
+	// A live fork of a running source waits for the AIO requests in flight,
+	// and each branch then reaps the completions from a context of its own.
+	aioID, err := parentTask.MemoryManager().NewAIOContext(parentTask, 3)
 	if err != nil {
-		t.Fatalf("creating AIO ring mapping: %v", err)
+		t.Fatalf("creating AIO context: %v", err)
 	}
+	parentAIO, ok := parentTask.MemoryManager().LookupAIOContext(parentTask, aioID)
+	if !ok {
+		t.Fatal("AIO context is missing")
+	}
+	for i := 0; i < 2; i++ {
+		if err := parentAIO.Prepare(); err != nil {
+			t.Fatalf("preparing AIO request %d: %v", i, err)
+		}
+	}
+	parentAIO.FinishRequest(&linux.IOEvent{Data: 1})
+	releaseAIO := make(chan struct{})
+	parentTask.QueueAIO(func(context.Context) {
+		<-releaseAIO
+		parentAIO.FinishRequest(&linux.IOEvent{Data: 2})
+	})
 	l.k.Unpause()
-	if _, err := l.family.Fork(&ForkBranchArgs{ID: "aio-ring"}); err == nil {
-		t.Fatal("live fork unexpectedly accepted an AIO ring mapping")
-	} else {
-		var resourceErr *kernel.LiveForkResourceError
-		if !errors.As(err, &resourceErr) {
-			t.Fatalf("AIO ring rejection is not a resource report: %v", err)
-		}
-		if len(resourceErr.Issues) != 1 {
-			t.Fatalf("AIO ring rejection issues: got %+v, want one", resourceErr.Issues)
-		}
-		issue := resourceErr.Issues[0]
-		if issue.PID != 1 || issue.FD != -1 || !strings.Contains(issue.Resource, "aioMappable") || !strings.Contains(issue.Reason, "virtual address range") {
-			t.Fatalf("AIO ring rejection issue: got %+v", issue)
-		}
+	time.AfterFunc(20*time.Millisecond, func() { close(releaseAIO) })
+	aioInfo, err := l.family.Fork(&ForkBranchArgs{ID: "aio"})
+	if err != nil {
+		t.Fatalf("live fork with an AIO context: %v", err)
 	}
 	if l.k.IsPaused() {
-		t.Fatal("running source remained paused after rejected live fork")
-	}
-	for _, branch := range l.family.List() {
-		if branch.ID == "aio-ring" {
-			t.Fatal("rejected live fork left a destination branch")
-		}
+		t.Fatal("running source remained paused after live fork")
 	}
 	l.k.Pause()
+	aioBranch, err := l.family.branch(aioInfo.ID)
+	if err != nil {
+		t.Fatalf("looking up AIO branch: %v", err)
+	}
+	aioBranchTask := aioBranch.k.GlobalInit().Leader()
+	branchAIOs := make(map[*kernel.Task]*mm.AIOContext)
+	for _, task := range []*kernel.Task{parentTask, aioBranchTask} {
+		aio, ok := task.MemoryManager().LookupAIOContext(task, aioID)
+		if !ok {
+			t.Fatalf("task %p: AIO context is missing after live fork", task)
+		}
+		branchAIOs[task] = aio
+		for want := uint64(1); want <= 2; want++ {
+			v, ok := aio.PopRequest()
+			if !ok {
+				t.Fatalf("task %p: AIO completion %d is missing after live fork", task, want)
+			}
+			if got := v.(*linux.IOEvent).Data; got != want {
+				t.Fatalf("task %p: AIO completion: got %d, want %d", task, got, want)
+			}
+		}
+		if v, ok := aio.PopRequest(); ok {
+			t.Fatalf("task %p: extra AIO completion %+v", task, v)
+		}
+		liveForkTestMMRead(t, task, hostarch.Addr(aioID), "\x00\x00\x00\x00")
+		// The branches share the ring's page, which no one may write.
+		if n, err := task.MemoryManager().CopyOut(task, hostarch.Addr(aioID), []byte{1}, usermem.IOOpts{IgnorePermissions: true}); err == nil || n != 0 {
+			t.Fatalf("task %p: forced write to the AIO ring: got (%d, %v), want an error", task, n, err)
+		}
+	}
+	if branchAIOs[parentTask] == branchAIOs[aioBranchTask] {
+		t.Fatal("the branches share an AIO context")
+	}
+	if err := branchAIOs[aioBranchTask].Prepare(); err != nil {
+		t.Fatalf("preparing AIO request in the branch: %v", err)
+	}
+	branchAIOs[aioBranchTask].FinishRequest(&linux.IOEvent{Data: 3})
+	if v, ok := parentAIO.PopRequest(); ok {
+		t.Fatalf("the source reaped the branch's AIO completion %+v", v)
+	}
+	if err := l.family.Destroy(aioInfo.ID); err != nil {
+		t.Fatalf("destroying AIO branch: %v", err)
+	}
 	if aio := parentTask.MemoryManager().DestroyAIOContext(parentTask, aioID); aio == nil {
-		t.Fatal("AIO ring mapping disappeared after rejected live fork")
+		t.Fatal("AIO context disappeared after live fork")
 	}
 	hostEventFD, err := createHostEventFDForTest()
 	if err != nil {

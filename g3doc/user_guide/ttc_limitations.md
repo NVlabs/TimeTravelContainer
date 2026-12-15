@@ -48,10 +48,13 @@ non-forkable for its entire lifetime.
   dehydrated.
 - `--network=host` is intentionally outside TTC's branchable resource graph and
   therefore requires `--waive-live-fork`. Unsupported host FD, device,
-  externally served FUSE, io_uring/AIO, packet-ring, KCOV, writable-sysfs, and
+  externally served FUSE, io_uring, packet-ring, KCOV, writable-sysfs, and
   nftables creation paths fail at creation in an eligible family rather than
   poisoning it later. FUSE filesystems served through the guest's `/dev/fuse`
-  are contained in the Sentry and are forkable.
+  are contained in the Sentry and are forkable, and so is Linux AIO
+  (`io_setup(2)`): a fork waits for the requests in flight, and each branch
+  reaps the completions queued before the fork from its own copy of the
+  context.
 - A `--gfx` or `--nvproxy` family is eligible only with `--gfx-fork` or
   `--nvproxy-fork`, which choose whether a fork of a GPU in use gives the child
   a lost device (`device-lost`) or a copy of the GPU's state (`snapshot`);

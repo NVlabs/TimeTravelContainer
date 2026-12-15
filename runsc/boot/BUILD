@@ -259,6 +259,7 @@ go_test(
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/shm",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
         "//pkg/sentry/seccheck",
         "//pkg/sentry/socket",
         "//pkg/sentry/socket/netstack",
