@@ -1130,6 +1130,55 @@ func (s *Store) FilesystemInode(rootID ObjectID, number uint64) (InodeRecord, bo
 	return record, ok, errors.Join(err, loadErr)
 }
 
+// FilesystemLastInode returns the highest inode number in the filesystem
+// rootID names, and false if it has none: no inode numbered higher, as every
+// one made after the root was, is in it.
+func (s *Store) FilesystemLastInode(rootID ObjectID) (uint64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var loadErr error
+	objectFor := func(id ObjectID) (Object, bool) {
+		object, found, resolveErr := s.resolveDeferredLocked(id)
+		if resolveErr != nil {
+			loadErr = errors.Join(loadErr, resolveErr)
+		}
+		return object, found && resolveErr == nil
+	}
+	rootObject, ok := objectFor(rootID)
+	if !ok {
+		return 0, false, errors.Join(fmt.Errorf("filesystem root %s is missing", rootID.key()), loadErr)
+	}
+	root, err := decodeFilesystemRoot(rootObject)
+	if err != nil {
+		return 0, false, err
+	}
+	// Each node's last entry not past the highest key leads to the last
+	// inode.
+	highest := InodeKey(math.MaxUint64)
+	current := root.inodes
+	for depth := 0; !current.IsZero(); depth++ {
+		if depth == bTreeMaxDepth {
+			return 0, false, errors.New("TTC B-tree exceeds maximum structural depth")
+		}
+		object, ok := objectFor(current)
+		if !ok {
+			return 0, false, errors.Join(fmt.Errorf("TTC B-tree node %s does not exist", current.key()), loadErr)
+		}
+		leaf, entry, child, err := searchBTreeNode(object, ObjectKindInodeNode, highest)
+		if err != nil {
+			return 0, false, err
+		}
+		if leaf {
+			if len(entry) != len(highest) {
+				return 0, false, fmt.Errorf("TTC inode tree node %s has a key of %d bytes", current.key(), len(entry))
+			}
+			return binary.BigEndian.Uint64(entry), true, nil
+		}
+		current = child
+	}
+	return 0, false, nil
+}
+
 // FilesystemBulkBytes returns the logical bytes in regular-file inodes in
 // constant time. Hard links are counted once because they share one inode.
 func (s *Store) FilesystemBulkBytes(rootID ObjectID) (uint64, error) {

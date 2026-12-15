@@ -11,6 +11,7 @@ package(
 go_library(
     name = "ttcvolume",
     srcs = [
+        "base.go",
         "gc.go",
         "host_ops_darwin.go",
         "inode_sync.go",

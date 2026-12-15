@@ -165,9 +165,11 @@ func (metadata *snapshotMetadata) restoreFromBytes() error {
 type RemoteSnapshotDescriptor struct {
 	Snapshot SnapshotInfo         `json:"snapshot"`
 	Root     ttcsnapshot.ObjectID `json:"root"`
-	// BaseRoot is the immutable branch-parent view used by diff. It is resolved
-	// lazily through the same catalog as Root and may be zero for a branch with
-	// no parent boundary.
+	// BaseRoot is the branch-parent view used by diff: its metadata, and the
+	// objects of the files that the branch has not changed since, and of the
+	// small ones it has (see hollowBaseFilesLocked). It is resolved lazily
+	// through the same catalog as Root and may be zero for a branch with no
+	// parent boundary.
 	BaseRoot ttcsnapshot.ObjectID `json:"base_root,omitempty"`
 	// Shared means that Root is an image of the shared store, as a durable
 	// publication's is: see Branch.RemoteShared.

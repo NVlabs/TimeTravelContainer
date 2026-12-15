@@ -50,6 +50,9 @@ type metadataBatch struct {
 	inodes      map[uint64]ttcsnapshot.FilesystemOperation
 	entries     map[metadataEntryKey]ttcsnapshot.FilesystemOperation
 	releasePins map[string]struct{}
+	// based are the inodes whose objects the batch replaces or deletes,
+	// which the branch's diff base may hold (see baseFileCandidates).
+	based map[uint64]struct{}
 }
 
 func (batch *metadataBatch) add(operations []ttcsnapshot.FilesystemOperation) {
@@ -185,6 +188,13 @@ func (r *Repository) metadataForBranch(branch Branch) (*branchMetadata, error) {
 	// graph root here makes the two-file publication appear atomically at the
 	// graph commit point, including to a reader in the small rename window.
 	branch.Root = root.String()
+	// So does a diff base that gave its files' objects up (see
+	// hollowBaseFilesLocked).
+	if branch.BaseRoot != "" {
+		if base, ok := r.graph.Root(graphBaseRootName(branch.ID)); ok {
+			branch.BaseRoot = base.String()
+		}
+	}
 	r.metadataMu.Lock()
 	defer r.metadataMu.Unlock()
 	if r.metadata == nil {
@@ -347,6 +357,7 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 		}
 	}
 	state.mu.Lock()
+	based := baseFileCandidates(state, ops)
 	if err := applyMetadataOps(state, ops); err != nil {
 		state.mu.Unlock()
 		return err
@@ -366,6 +377,12 @@ func (r *Repository) commitMetadata(branch *Branch, state *branchMetadata, ops [
 		r.pendingMetadata[branch.ID] = batch
 	}
 	batch.add(graphOps)
+	if len(based) != 0 && batch.based == nil {
+		batch.based = make(map[uint64]struct{}, len(based))
+	}
+	for _, number := range based {
+		batch.based[number] = struct{}{}
+	}
 	r.noteUnsyncedLocked(branch.ID, ops)
 	for pin := range releasePins {
 		batch.releasePins[pin] = struct{}{}
@@ -516,6 +533,22 @@ func (r *Repository) flushMetadataBatchLocked(branchID string) error {
 		r.pendingReclaims[id.String()] = id
 	}
 	r.dirtyMu.Unlock()
+	// The branch's diff base need not hold the objects that the batch
+	// stopped the branch holding.
+	if len(batch.based) != 0 {
+		keep := make(map[uint64]ttcsnapshot.ObjectID, len(batch.based))
+		for number := range batch.based {
+			operation, ok := batch.inodes[number]
+			switch {
+			case !ok:
+			case operation.PutInode != nil:
+				keep[number] = operation.PutInode.File
+			default:
+				keep[number] = ttcsnapshot.ObjectID{}
+			}
+		}
+		_ = r.hollowBaseFilesLocked(batch.branch, keep)
+	}
 	return nil
 }
 

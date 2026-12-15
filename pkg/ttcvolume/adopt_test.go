@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
@@ -167,11 +168,43 @@ func TestASmallFileLeftToOneBranchIsCopied(t *testing.T) {
 	}
 }
 
-// A fork that copied the file for its own write still holds the original
-// through its diff base, the fork point, so the source copies too. Once the
-// fork is gone, the source takes over its other files; each branch keeps its
-// own bytes throughout.
-func TestAForkHoldsWhatItCopiedThroughItsDiffBase(t *testing.T) {
+// diffOf returns what BranchDiff shows of branch, by path.
+func diffOf(t *testing.T, repo *Repository, branch string) map[string]PathChange {
+	t.Helper()
+	changes, err := repo.BranchDiff(branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := make(map[string]PathChange, len(changes))
+	for _, change := range changes {
+		byPath[change.Path] = change
+	}
+	return byPath
+}
+
+// baseFileOf returns the object that branch's diff base names for ino, ""
+// if none.
+func baseFileOf(t *testing.T, repo *Repository, branch string, ino uint64) string {
+	t.Helper()
+	base, ok := repo.graph.Root(graphBaseRootName(branch))
+	if !ok {
+		t.Fatalf("branch %q has no diff base", branch)
+	}
+	record, found, err := repo.graph.FilesystemInode(base, ino)
+	if err != nil || !found {
+		t.Fatalf("branch %q's diff base has no inode %d: %v", branch, ino, err)
+	}
+	if record.File.IsZero() {
+		return ""
+	}
+	return record.File.String()
+}
+
+// A fork that copied a file for its own write leaves the original to its
+// source: the fork's diff base, the fork point, keeps the file's metadata
+// and not its object, so the source takes the file over rather than copy
+// it. Each branch keeps its own bytes, and diff shows the fork's change.
+func TestAForkLeavesWhatItCopiedToItsSource(t *testing.T) {
 	manager := openTestManager(t)
 	repo, err := manager.Create("adopt-sibling")
 	if err != nil {
@@ -185,9 +218,20 @@ func TestAForkHoldsWhatItCopiedThroughItsDiffBase(t *testing.T) {
 	}
 	sealed := objectOf(t, repo, MainBranch, first)
 	write(t, repo, "child", first, "C", 0)
+	if sameHostFile(t, repo, sealed, objectOf(t, repo, "child", first)) {
+		t.Fatal("the fork took over a file its source still reads")
+	}
+	if got := baseFileOf(t, repo, "child", first); got != "" {
+		t.Fatalf("the fork's diff base still names %s, which the fork no longer holds", got)
+	}
+	// The fork's tree names its copy once its batch is published, as the
+	// guest's fsync or the metadata writeback publishes it.
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
 	write(t, repo, MainBranch, first, "M", 0)
-	if sameHostFile(t, repo, sealed, objectOf(t, repo, MainBranch, first)) {
-		t.Fatal("the source took over a file the fork's diff base holds")
+	if !sameHostFile(t, repo, sealed, objectOf(t, repo, MainBranch, first)) {
+		t.Fatal("the source copied a file that only it held")
 	}
 	if got := readAll(t, repo, "child", first); got != "C"+string(contents[1:]) {
 		t.Fatal("the fork saw its source's write")
@@ -195,26 +239,37 @@ func TestAForkHoldsWhatItCopiedThroughItsDiffBase(t *testing.T) {
 	if got := readAll(t, repo, MainBranch, first); got != "M"+string(contents[1:]) {
 		t.Fatal("the source lost its write")
 	}
-	if err := repo.RemoveBranch("child"); err != nil {
+	diff := diffOf(t, repo, "child")
+	if got := diff["/first"]; got.Kind != "modify" || got.Type != "regular" {
+		t.Fatalf("the fork's rewritten file is reported as %+v", got)
+	}
+	if got, ok := diff["/second"]; ok {
+		t.Fatalf("a file the fork did not change is reported as %+v", got)
+	}
+	// A file that the fork left alone, it shares with its source until the
+	// source writes it.
+	write(t, repo, MainBranch, second, "M", 0)
+	if got := baseFileOf(t, repo, "child", second); got == "" {
+		t.Fatal("the fork's diff base lost the object of a file the fork still holds")
+	}
+	if err := repo.SyncMetadata(); err != nil {
 		t.Fatal(err)
 	}
-	sealed = objectOf(t, repo, MainBranch, second)
-	write(t, repo, MainBranch, second, "M", 0)
-	if !sameHostFile(t, repo, sealed, objectOf(t, repo, MainBranch, second)) {
-		t.Fatal("the source copied a file the removed fork had shared")
+	if objectExists(t, repo, sealed) {
+		t.Fatal("the sealed name of the file taken over survived the fence that made its release durable")
 	}
 }
 
-// A fork keeps its fork point as its diff base, and that snapshot must not
-// change, so a fork copies a file it inherited even after its source is gone.
-func TestAForkCopiesWhatItsDiffBaseHolds(t *testing.T) {
+// A fork whose source is gone takes over a file it inherited: its diff base,
+// the fork point, keeps the file's metadata and not its object.
+func TestAForkTakesOverWhatItInheritedOnceItsSourceIsGone(t *testing.T) {
 	manager := openTestManager(t)
 	repo, err := manager.Create("adopt-base")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer repo.Close()
-	ino, _ := largeFile(t, repo, MainBranch, "big")
+	ino, contents := largeFile(t, repo, MainBranch, "big")
 	if err := repo.Fork(MainBranch, "child"); err != nil {
 		t.Fatal(err)
 	}
@@ -223,8 +278,103 @@ func TestAForkCopiesWhatItsDiffBaseHolds(t *testing.T) {
 	}
 	sealed := objectOf(t, repo, "child", ino)
 	write(t, repo, "child", ino, "X", 0)
-	if sameHostFile(t, repo, sealed, objectOf(t, repo, "child", ino)) {
-		t.Fatal("a fork took over a file its diff base still holds")
+	if !sameHostFile(t, repo, sealed, objectOf(t, repo, "child", ino)) {
+		t.Fatal("a fork copied a file that nothing but its diff base named besides it")
+	}
+	if got := readAll(t, repo, "child", ino); got != "X"+string(contents[1:]) {
+		t.Fatal("the fork lost its write")
+	}
+	if got := diffOf(t, repo, "child")["/big"]; got.Kind != "modify" || got.Type != "regular" {
+		t.Fatalf("the fork's rewritten file is reported as %+v", got)
+	}
+}
+
+// A file that a fork's source rewrote and the fork deleted leaves the host's
+// disk with the deletion: the fork's diff base keeps the file's metadata,
+// which diff shows deleted, and not its object. A file too small to be taken
+// over leaves all the same, and one under baseFileMinimumBytes stays in the
+// base.
+func TestAFileAForkDeletedLeavesItsDiffBase(t *testing.T) {
+	for _, test := range []struct {
+		size   int
+		leaves bool
+	}{
+		{size: baseFileMinimumBytes + 4096, leaves: true},
+		{size: baseFileMinimumBytes - 1, leaves: false},
+	} {
+		manager := openTestManager(t)
+		repo, err := manager.Create("base-delete")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ino, err := repo.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents := strings.Repeat("f", test.size)
+		write(t, repo, MainBranch, ino, contents, 0)
+		if err := repo.Fork(MainBranch, "child"); err != nil {
+			t.Fatal(err)
+		}
+		sealed := objectOf(t, repo, MainBranch, ino)
+		write(t, repo, MainBranch, ino, "S", 0)
+		if err := repo.Unlink("child", RootInode, "file"); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ReapOrphan("child", ino); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SyncMetadata(); err != nil {
+			t.Fatal(err)
+		}
+		if got := objectExists(t, repo, sealed); got == test.leaves {
+			t.Errorf("%d bytes: the fork point's object exists=%t after the last branch that held it left it", test.size, got)
+		}
+		if got := diffOf(t, repo, "child")["/file"]; got.Kind != "delete" || got.Type != "regular" {
+			t.Errorf("%d bytes: the fork's deleted file is reported as %+v", test.size, got)
+		}
+		if got := readAll(t, repo, MainBranch, ino); got != "S"+contents[1:] {
+			t.Errorf("%d bytes: the source lost its write after the fork deleted the file", test.size)
+		}
+		if err := repo.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A clustered repository's diff bases keep their objects: other nodes import
+// a branch's base with the branch.
+func TestAClusteredDiffBaseKeepsItsObjects(t *testing.T) {
+	manager := openTestManager(t)
+	repo, err := manager.CreateWithOrigin("base-clustered", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repo, MainBranch, ino, strings.Repeat("f", baseFileMinimumBytes+4096), 0)
+	if err := repo.ForkWithOrigins(MainBranch, "child", 101, 102); err != nil {
+		t.Fatal(err)
+	}
+	sealed := objectOf(t, repo, MainBranch, ino)
+	write(t, repo, MainBranch, ino, "S", 0)
+	if err := repo.Unlink("child", RootInode, "file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ReapOrphan("child", ino); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if got := baseFileOf(t, repo, "child", ino); got != sealed {
+		t.Fatalf("the clustered fork's diff base names %q, not %s", got, sealed)
+	}
+	if !objectExists(t, repo, sealed) {
+		t.Fatal("a clustered fork's diff base lost its object")
 	}
 }
 

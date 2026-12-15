@@ -380,6 +380,9 @@ type Repository struct {
 	// write after sealing the branches' working origins. Guarded by
 	// operationMu.
 	pendingPointers map[string]pendingPointer
+	// baseLimits holds, by branch, the highest inode number in the branch's
+	// diff base (see hollowBaseFilesLocked). Guarded by operationMu.
+	baseLimits map[string]baseInodeLimit
 
 	// metadata is the decoded view of each locally-used branch. The journal is
 	// authoritative and is replayed when a branch first becomes active.
@@ -2521,6 +2524,7 @@ func (r *Repository) RemoveBranch(id string) error {
 		if err := r.graph.DeleteRoots(roots); err != nil && !errors.Is(err, ttcsnapshot.ErrSnapshotLedgerFrozen) {
 			return err
 		}
+		delete(r.baseLimits, id)
 		r.dirtyMu.Lock()
 		delete(r.reservedFileIDs, branch.WorkingSnapshot)
 		delete(r.dirtyBranches, id)
@@ -3617,9 +3621,11 @@ const adoptFileMinimumBytes = 1 << 20
 //
 // A fork shares every file, and the first write to one in either branch
 // copies the whole file into that branch's generation. Once the other branch
-// is gone the file is the writer's alone, but its object still belongs to the
-// sealed generation, so it was copied anyway: a gigabyte for an appended
-// line. Taking it over gives the same host file a second name in the working
+// is gone, or has written the file too, the file is the writer's alone (a
+// diff base holds no object of a large file that its branch has changed: see
+// hollowBaseFilesLocked), but its object still belongs to the sealed
+// generation, so it was copied anyway: a gigabyte for an appended line.
+// Taking it over gives the same host file a second name in the working
 // generation, and the sealed name is reclaimed once the metadata that stops
 // using it is durable.
 func (r *Repository) adoptObject(branch *Branch, inode *Inode) (string, error) {
@@ -3632,6 +3638,12 @@ func (r *Repository) adoptObject(branch *Branch, inode *Inode) (string, error) {
 	if err := r.flushMetadataBatchLocked(branch.ID); err != nil {
 		return "", err
 	}
+	// The branch is about to stop holding the file's object, so its diff
+	// base need not either: a fork whose source is gone, or has rewritten
+	// the file, takes it over, and so does the source of a fork that has.
+	// A copy that fails below leaves the base without the object, and diff
+	// shows the file changed.
+	_ = r.hollowBaseFilesLocked(*branch, map[uint64]ttcsnapshot.ObjectID{inode.Number: {}})
 	source, exclusive, err := r.graph.ExclusiveFile(graphRootName(branch.ID), inode.Number)
 	if err != nil || !exclusive {
 		return "", err

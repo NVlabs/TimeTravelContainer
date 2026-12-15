@@ -2054,6 +2054,54 @@ func TestFilesystemJournalReplaysUnbalancedMutations(t *testing.T) {
 	}
 }
 
+// FilesystemLastInode finds the highest inode number of a tree of one leaf
+// and of one of several levels, and none of a filesystem without inodes.
+func TestFilesystemLastInode(t *testing.T) {
+	store := openTestStore(t)
+	origin, err := store.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "branch/main/filesystem"
+	apply := func(operations []FilesystemOperation) ObjectID {
+		t.Helper()
+		root, err := store.ApplyFilesystem(origin, name, operations)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return root
+	}
+	put := func(numbers ...uint64) ObjectID {
+		t.Helper()
+		operations := make([]FilesystemOperation, 0, len(numbers))
+		for _, number := range numbers {
+			inode := InodeRecord{Number: number, Type: "regular", Mode: 0644, Nlink: 1}
+			operations = append(operations, FilesystemOperation{PutInode: &inode})
+		}
+		return apply(operations)
+	}
+	expect := func(root ObjectID, want uint64, wantOK bool) {
+		t.Helper()
+		if got, ok, err := store.FilesystemLastInode(root); err != nil || got != want || ok != wantOK {
+			t.Fatalf("FilesystemLastInode = %d, %t, %v; want %d, %t", got, ok, err, want, wantOK)
+		}
+	}
+	expect(put(1, 7, 3), 7, true)
+	many := make([]uint64, 0, 4*bTreeMaxEntries)
+	for number := uint64(8); len(many) < cap(many); number += 3 {
+		many = append(many, number)
+	}
+	// More inodes than a leaf holds make a tree of several levels.
+	expect(put(many...), many[len(many)-1], true)
+	// A transaction leaves no filesystem empty: the last inode left is the
+	// first.
+	operations := make([]FilesystemOperation, 0, len(many)+2)
+	for _, number := range append([]uint64{3, 7}, many...) {
+		operations = append(operations, FilesystemOperation{DeleteInode: number})
+	}
+	expect(apply(operations), 1, true)
+}
+
 func TestFilesystemAtomicMetadataAndDeletion(t *testing.T) {
 	store := openTestStore(t)
 	origin, err := store.AllocateWorking()
