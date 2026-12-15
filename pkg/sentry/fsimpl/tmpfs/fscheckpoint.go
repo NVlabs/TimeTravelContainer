@@ -58,7 +58,7 @@ func CaptureMemoryFileRanges(vfsfs *vfs.Filesystem, capture *pgalloc.MemoryRange
 	defer fs.liveForkMu.Unlock()
 	for file := range fs.liveForkFiles {
 		file.dataMu.RLock()
-		for seg := file.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		for seg := file.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 			if err := capture.RecordOwned(file, fs.mf, seg.FileRange()); err != nil {
 				file.dataMu.RUnlock()
 				return err
@@ -114,7 +114,7 @@ func (cb *fsckptTarWriterCallbacks) checkpointRegularFile(rf *regularFile) *fsck
 		crf = &fsckptRegularFile{
 			size: rf.size.RacyLoad(),
 		}
-		for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 			crf.data = append(crf.data, fsckptRegularFileSegment{
 				Start: seg.Start(),
 				End:   seg.End(),
@@ -180,9 +180,12 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 		return fmt.Errorf("restored filesystem would exceed size limit of %d pages", cb.fs.maxSizeInPages)
 	}
 	rf.size.Store(size)
-	gap := rf.data.FirstGap()
-	for _, seg := range segs {
-		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
+	if len(segs) != 0 {
+		data := rf.dataSetForWrite()
+		gap := data.FirstGap()
+		for _, seg := range segs {
+			gap = data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
+		}
 	}
 	rf.addDataPagesLocked(n)
 	return nil

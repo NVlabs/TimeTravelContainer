@@ -1127,8 +1127,10 @@ func (i *inode) decRef(ctx context.Context) {
 			// Release memory used by regFile to store data. Since regFile is
 			// no longer usable, we don't need to grab any locks or update any
 			// metadata.
-			pagesDec := impl.data.DropAll(i.fs.mf)
-			impl.inode.fs.unaccountPages(pagesDec)
+			if impl.data != nil {
+				pagesDec := impl.data.DropAll(i.fs.mf)
+				impl.inode.fs.unaccountPages(pagesDec)
+			}
 		}
 
 		// Account for deletion of the inode itself

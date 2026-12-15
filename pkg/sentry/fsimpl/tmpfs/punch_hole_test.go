@@ -139,7 +139,7 @@ func TestPunchHoleKeepsSharedPages(t *testing.T) {
 	// The other branch's references keep the shared pages.
 	rf.dataMu.RLock()
 	var shared []memmap.FileRange
-	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		shared = append(shared, seg.FileRange())
 	}
 	rf.dataMu.RUnlock()

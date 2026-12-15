@@ -199,6 +199,7 @@ func TestDiskVolumeAfterLoadCountsWritableMappings(t *testing.T) {
 	// State restore reconstructs MappingSet directly instead of invoking
 	// regularFile.AddMapping. Model that here, including overlapping mappings
 	// of the same file range.
+	rf.mappings = &memmap.MappingSet{}
 	rf.mappings.AddMapping(firstMS, firstAR, 0, true)
 	rf.mappings.AddMapping(secondMS, secondAR, hostarch.PageSize, false)
 	rf.afterLoad(contexttest.Context(t))
@@ -347,7 +348,7 @@ func TestLiveForkCopyOnWriteAcrossDataSegments(t *testing.T) {
 	pages := func() [2]uint64 {
 		var offsets [2]uint64
 		for i := range offsets {
-			seg := rf.data.FindSegment(uint64(i) * hostarch.PageSize)
+			seg := rf.dataSet().FindSegment(uint64(i) * hostarch.PageSize)
 			offsets[i] = seg.FileRangeOf(memmap.MappableRange{Start: uint64(i) * hostarch.PageSize, End: uint64(i+1) * hostarch.PageSize}).Start
 		}
 		return offsets
@@ -679,6 +680,94 @@ func TestTruncate(t *testing.T) {
 	}
 }
 
+// A file makes the set of its data in memory and the set of its mappings
+// only when it first has some, and drops them once it has none again: an
+// empty set takes 200 bytes, most files are never mapped, and a file of a
+// TTC volume never has data in memory. What a file without them shows is
+// what an empty set shows.
+func TestRegularFileSetsAreLazy(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	const ps = hostarch.PageSize
+	sets := func(step string, data, mappings bool) {
+		t.Helper()
+		if got := rf.data != nil; got != data {
+			t.Errorf("%s: the file has a set of its data: %t, want %t", step, got, data)
+		}
+		if got := rf.mappings != nil; got != mappings {
+			t.Errorf("%s: the file has a set of its mappings: %t, want %t", step, got, mappings)
+		}
+		checkDataPages(t, step, rf)
+	}
+	zeroes := func(step string, n int) {
+		t.Helper()
+		if got := fileBytes(ctx, t, fd, n); !bytes.Equal(got, make([]byte, n)) {
+			t.Errorf("%s: the file reads %d bytes that are not zero, from %d", step, n-bytes.Count(got, []byte{0}), firstDiff(got, make([]byte, n)))
+		}
+	}
+	sets("made", false, false)
+
+	// Growing a file, reading it and seeking in it give it no data.
+	truncateTo(ctx, t, fd, 3*ps)
+	zeroes("grown", 3*ps)
+	checkSeeks(ctx, t, "grown", fd, []seekCase{
+		{linux.SEEK_DATA, 0, -1},
+		{linux.SEEK_HOLE, ps, ps},
+	})
+	if got := fileBlocks(ctx, t, fd); got != 0 {
+		t.Errorf("grown: the file has %d blocks, want 0", got)
+	}
+	sets("grown", false, false)
+
+	// A mapping's translation fills the file.
+	ms := &recordingMappingSpace{}
+	ar := hostarch.AddrRange{Start: 0x10000, End: 0x10000 + 2*ps}
+	if err := rf.AddMapping(ctx, ms, ar, 0, true); err != nil {
+		t.Fatalf("AddMapping: %v", err)
+	}
+	sets("mapped", false, true)
+	page := memmap.MappableRange{Start: ps, End: 2 * ps}
+	if ts, err := rf.Translate(ctx, page, page, hostarch.Write); err != nil || len(ts) == 0 {
+		t.Fatalf("Translate(%v): %v, %v", page, ts, err)
+	}
+	sets("translated", true, true)
+	rf.RemoveMapping(ctx, ms, ar, 0, true)
+	sets("unmapped", true, false)
+
+	// Punching out all of its data, and truncating it to nothing, leave the
+	// file none.
+	if err := fd.Allocate(ctx, punchMode, 0, 3*ps); err != nil {
+		t.Fatalf("punching the file's data out: %v", err)
+	}
+	sets("punched", false, false)
+	zeroes("punched", 3*ps)
+	pwriteAt(ctx, t, fd, []byte{1}, 2*ps)
+	sets("written", true, false)
+	truncateTo(ctx, t, fd, 0)
+	sets("emptied", false, false)
+	pwriteAt(ctx, t, fd, []byte{2}, 0)
+	if got := fileBytes(ctx, t, fd, 1); got[0] != 2 {
+		t.Errorf("rewritten: the file reads %v, want [2]", got)
+	}
+	sets("rewritten", true, false)
+
+	// Builds before saved both sets of every file: a file drops them as it
+	// loads if they are empty.
+	truncateTo(ctx, t, fd, 0)
+	rf.dataMu.Lock()
+	rf.dataSetForWrite()
+	rf.dataMu.Unlock()
+	rf.mappings = &memmap.MappingSet{}
+	rf.afterLoad(ctx)
+	sets("loaded", false, false)
+}
+
 func TestDiskVolumeLiveForkKeepsInheritedTranslationsTracked(t *testing.T) {
 	ctx := contexttest.Context(t)
 	fs := &filesystem{diskVolume: &diskVolumeState{}}
@@ -687,6 +776,7 @@ func TestDiskVolumeLiveForkKeepsInheritedTranslationsTracked(t *testing.T) {
 	ar := hostarch.AddrRange{Start: 0x10000, End: 0x10000 + hostarch.PageSize}
 	// A fork's child has its parent's mappings, and translations, without
 	// a mapping of the file's object of its own.
+	rf.mappings = &memmap.MappingSet{}
 	rf.mappings.AddMapping(ms, ar, 0, false)
 	rf.afterLoad(ctx)
 	if !mustPrepareLiveFork(t, rf, true /* share */) {

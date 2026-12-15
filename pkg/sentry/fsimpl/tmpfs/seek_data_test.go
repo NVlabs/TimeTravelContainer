@@ -74,7 +74,7 @@ func fileBlocks(ctx context.Context, t *testing.T, fd *vfs.FileDescription) uint
 func checkDataPages(t *testing.T, step string, rf *regularFile) {
 	t.Helper()
 	rf.dataMu.RLock()
-	want := rf.data.Span() >> hostarch.PageShift
+	want := rf.dataSet().Span() >> hostarch.PageShift
 	rf.dataMu.RUnlock()
 	if got := rf.dataPages.Load(); got != want {
 		t.Errorf("%s: dataPages = %d, but data has %d pages", step, got, want)

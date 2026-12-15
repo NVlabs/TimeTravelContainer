@@ -178,13 +178,13 @@ func (rf *regularFile) seekDataOrHole(ctx context.Context, offset int64, data bo
 		return 0, linuxerr.ENXIO
 	}
 	if data {
-		seg := rf.data.LowerBoundSegment(off)
+		seg := rf.dataSet().LowerBoundSegment(off)
 		if !seg.Ok() || seg.Start() >= size {
 			return 0, linuxerr.ENXIO
 		}
 		return int64(max(off, seg.Start())), nil
 	}
-	seg := rf.data.FindSegment(off)
+	seg := rf.dataSet().FindSegment(off)
 	if !seg.Ok() {
 		return offset, nil
 	}

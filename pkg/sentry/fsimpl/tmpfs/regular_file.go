@@ -57,10 +57,17 @@ type regularFile struct {
 	// mapsMu protects mappings.
 	mapsMu sync.Mutex `state:"nosave"`
 
-	// mappings tracks mappings of the file into memmap.MappingSpaces.
+	// mappings tracks mappings of the file into memmap.MappingSpaces. It is
+	// nil while nothing maps the file, as nothing maps most files: an empty
+	// set takes 200 bytes (see mappingSet). Builds before saved the set
+	// itself, which loads as a pointer to it.
+	//
+	// The file's set loads before its afterLoad, which reads it, as does
+	// each set below: a set that a field points to is an object of its own,
+	// which the file would not otherwise wait for.
 	//
 	// Protected by mapsMu.
-	mappings memmap.MappingSet
+	mappings *memmap.MappingSet `state:"wait"`
 
 	// writableMappingPages tracks how many pages of virtual memory are mapped
 	// as potentially writable from this file. If a page has multiple mappings,
@@ -83,10 +90,13 @@ type regularFile struct {
 	dataMu sync.RWMutex `state:"nosave"`
 
 	// data maps offsets into the file to offsets into memFile that store
-	// the file's data.
+	// the file's data. It is nil while the file has no data in memory, as a
+	// file of a TTC volume never has: an empty set takes 200 bytes (see
+	// dataSet). Builds before saved the set itself, which loads as a pointer
+	// to it.
 	//
 	// Protected by dataMu.
-	data fsutil.FileRangeSet
+	data *fsutil.FileRangeSet `state:"wait"`
 
 	// dataPages is the number of pages that data maps, which stat(2)
 	// reports as st_blocks (see statBlocks). It changes with data, with
@@ -98,14 +108,14 @@ type regularFile struct {
 	// is nil when it would be empty, as it is for most files: only a live
 	// fork of a file that has data in memory fills it.
 	// Protected by dataMu.
-	cow *fsutil.FileRangeSet
+	cow *fsutil.FileRangeSet `state:"wait"`
 
 	// forkCopies maps, while a live fork's children load, logical file
 	// ranges whose data devices' DMA uses, which the file keeps, to copies,
 	// which the children take instead. It owns a reference on each copy. It
 	// is nil when it would be empty.
 	// Protected by dataMu.
-	forkCopies *fsutil.FileRangeSet
+	forkCopies *fsutil.FileRangeSet `state:"wait"`
 
 	// seals represents file seals on this inode.
 	//
@@ -257,13 +267,73 @@ func (fs *filesystem) unregisterLiveForkFile(file *regularFile) {
 	fs.liveForkMu.Unlock()
 }
 
+// noData and noMappings are the data and the mappings of each file whose
+// data or mappings are nil: empty sets, which nothing changes.
+var (
+	noData     fsutil.FileRangeSet
+	noMappings memmap.MappingSet
+)
+
+// dataSet returns the file's data for its caller to read: rf.data, or an
+// empty set if that is nil. The caller must not change it; dataSetForWrite
+// returns the set to change.
+//
+// Preconditions: rf.dataMu is locked.
+func (rf *regularFile) dataSet() *fsutil.FileRangeSet {
+	if data := rf.data; data != nil {
+		return data
+	}
+	return &noData
+}
+
+// dataSetForWrite returns rf.data, which it first makes if the file has
+// none, for its caller to change.
+//
+// Preconditions: rf.dataMu is locked for writing.
+func (rf *regularFile) dataSetForWrite() *fsutil.FileRangeSet {
+	if rf.data == nil {
+		rf.data = &fsutil.FileRangeSet{}
+	}
+	return rf.data
+}
+
+// dropEmptyDataLocked drops rf.data if it is empty.
+//
+// Preconditions: rf.dataMu is locked for writing.
+func (rf *regularFile) dropEmptyDataLocked() {
+	if rf.data != nil && rf.data.IsEmpty() {
+		rf.data = nil
+	}
+}
+
+// mappingSet returns the file's mappings for its caller to read or
+// invalidate: rf.mappings, or an empty set if that is nil. The caller must
+// not change it; AddMapping and RemoveMapping change rf.mappings.
+//
+// Preconditions: rf.mapsMu is locked.
+func (rf *regularFile) mappingSet() *memmap.MappingSet {
+	if mappings := rf.mappings; mappings != nil {
+		return mappings
+	}
+	return &noMappings
+}
+
 // afterLoad is invoked by stateify.
 func (rf *regularFile) afterLoad(ctx goContext.Context) {
 	rf.inode.fs.registerLiveForkFile(rf)
-	if err := fsutil.RelocateFileRangeSet(ctx, rf.inode.fs.mf, &rf.data); err != nil {
-		panic(fmt.Sprintf("relocating tmpfs file data: %v", err))
+	// Builds before saved both sets of every file, most of them empty.
+	if rf.data != nil && rf.data.IsEmpty() {
+		rf.data = nil
 	}
-	rf.dataPages.Store(rf.data.Span() >> hostarch.PageShift)
+	if rf.mappings != nil && rf.mappings.IsEmpty() {
+		rf.mappings = nil
+	}
+	if rf.data != nil {
+		if err := fsutil.RelocateFileRangeSet(ctx, rf.inode.fs.mf, rf.data); err != nil {
+			panic(fmt.Sprintf("relocating tmpfs file data: %v", err))
+		}
+	}
+	rf.dataPages.Store(rf.dataSet().Span() >> hostarch.PageShift)
 	if rf.cow != nil {
 		if err := fsutil.RelocateFileRangeSet(ctx, rf.inode.fs.mf, rf.cow); err != nil {
 			panic(fmt.Sprintf("relocating tmpfs file CoW metadata: %v", err))
@@ -272,11 +342,13 @@ func (rf *regularFile) afterLoad(ctx goContext.Context) {
 	// A live fork's child takes copies of the pages that devices' DMA uses
 	// in its source, which keeps them (see prepareLiveFork).
 	if rf.forkCopies != nil {
+		data := rf.dataSet()
 		for seg := rf.forkCopies.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-			dataSeg := rf.data.FindSegment(seg.Start())
+			dataSeg := data.FindSegment(seg.Start())
 			if !dataSeg.Ok() || !dataSeg.Range().IsSupersetOf(seg.Range()) {
 				panic(fmt.Sprintf("tmpfs live-fork copy of %v has no data segment", seg.Range()))
 			}
+			// The segment is rf.data's: noData has none.
 			rf.data.Isolate(dataSeg, seg.Range()).SetValue(seg.Value())
 		}
 		rf.forkCopies = nil
@@ -293,14 +365,14 @@ func (rf *regularFile) afterLoad(ctx goContext.Context) {
 		// VMAs are restored from state, without AddMapping: count their
 		// writable mappings as it would have.
 		rf.writableMappingPages = 0
-		for seg := rf.mappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		for seg := rf.mappingSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 			for mapping := range seg.Value() {
 				if mapping.Writable {
 					rf.writableMappingPages += uint64(mapping.AddrRange.Length() / hostarch.PageSize)
 				}
 			}
 		}
-		if !rf.mappings.IsEmpty() {
+		if !rf.mappingSet().IsEmpty() {
 			rf.inode.fs.markDiskForkFile(rf)
 		}
 	}
@@ -308,7 +380,7 @@ func (rf *regularFile) afterLoad(ctx goContext.Context) {
 		return
 	}
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
-	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		pgalloc.AcquireRestoreRef(ctx, rf.inode.fs.mf, seg.FileRange(), memCgID)
 	}
 }
@@ -346,23 +418,23 @@ func (rf *regularFile) prepareLiveFork(share bool) (bool, error) {
 			rf.diskMapMu.Unlock()
 			// A fork's child maps what its parent's translations do, without
 			// a mapping of its own.
-			return rf.diskMap != nil || !rf.mappings.IsEmpty(), nil
+			return rf.diskMap != nil || !rf.mappingSet().IsEmpty(), nil
 		}
 		// A mapping of the branch's object would write the sealed object, or
 		// its translations could not leave the Sentry's process. The mapping
 		// is closed once nothing maps its pages.
 		rf.releaseDiskMapLocked()
 		rf.diskMapMu.Unlock()
-		rf.mappings.InvalidateAll(memmap.InvalidateOpts{})
+		rf.mappingSet().InvalidateAll(memmap.InvalidateOpts{})
 		return false, nil
 	}
-	rf.mappings.InvalidateAll(memmap.InvalidateOpts{})
+	rf.mappingSet().InvalidateAll(memmap.InvalidateOpts{})
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
 	rf.cow = nil
 	mf := rf.inode.fs.mf
 	dmaPinned := mf.AnyDMAPinned()
-	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		if dmaPinned && mf.DMAPinned(seg.FileRange()) {
 			// A device's DMA uses the pages, which a copy on write would
 			// take from the file (see pgalloc.MemoryFile.PinForDMA): the
@@ -539,7 +611,7 @@ func (rf *regularFile) releaseDiskMap() {
 // Preconditions: rf.mapsMu is locked. rf.diskMapMu is not.
 func (rf *regularFile) resetDiskMapLocked(opts memmap.InvalidateOpts) {
 	rf.releaseDiskMap()
-	rf.mappings.InvalidateAll(opts)
+	rf.mappingSet().InvalidateAll(opts)
 }
 
 // openDiskIOLocked returns a cached data object. A read-only descriptor is
@@ -733,7 +805,7 @@ func (rf *regularFile) copyOnWriteLocked(ctx context.Context, mr memmap.Mappable
 			continue
 		}
 		cowRange := cowSeg.Range().Intersect(mr)
-		dataSeg := rf.data.FindSegment(cowRange.Start)
+		dataSeg := rf.dataSet().FindSegment(cowRange.Start)
 		if !dataSeg.Ok() {
 			return fmt.Errorf("tmpfs live-fork CoW range %v has no data segment", cowRange)
 		}
@@ -931,7 +1003,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 			rf.resetDiskMapLocked(memmap.InvalidateOpts{})
 		}
 		if newSize < oldSize {
-			rf.mappings.Invalidate(memmap.MappableRange{offsetPageEnd(int64(newSize)), offsetPageEnd(int64(oldSize))}, memmap.InvalidateOpts{InvalidatePrivate: true})
+			rf.mappingSet().Invalidate(memmap.MappableRange{offsetPageEnd(int64(newSize)), offsetPageEnd(int64(oldSize))}, memmap.InvalidateOpts{InvalidatePrivate: true})
 		}
 		rf.mapsMu.Unlock()
 		return nil
@@ -966,7 +1038,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	newpgend := offsetPageEnd(int64(newSize))
 	if newpgend < oldpgend {
 		rf.mapsMu.Lock()
-		rf.mappings.Invalidate(memmap.MappableRange{newpgend, oldpgend}, memmap.InvalidateOpts{
+		rf.mappingSet().Invalidate(memmap.MappableRange{newpgend, oldpgend}, memmap.InvalidateOpts{
 			// Compare Linux's mm/shmem.c:shmem_setattr() =>
 			// mm/memory.c:unmap_mapping_range(evencows=1).
 			InvalidatePrivate: true,
@@ -983,7 +1055,11 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 			rf.cow = nil
 		}
 	}
-	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	var decPages uint64
+	if rf.data != nil {
+		decPages = rf.data.Truncate(newSize, rf.inode.fs.mf)
+		rf.dropEmptyDataLocked()
+	}
 	rf.subDataPagesLocked(decPages)
 	rf.dataMu.Unlock()
 	rf.inode.fs.unaccountPages(decPages)
@@ -998,12 +1074,23 @@ func (rf *regularFile) ValidateLiveForkMapping() error {
 	return nil
 }
 
+// addMappingLocked adds a mapping to rf.mappings, which it first makes if
+// nothing maps the file.
+//
+// Preconditions: rf.mapsMu is locked.
+func (rf *regularFile) addMappingLocked(ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	if rf.mappings == nil {
+		rf.mappings = &memmap.MappingSet{}
+	}
+	rf.mappings.AddMapping(ms, ar, offset, writable)
+}
+
 // AddMapping implements memmap.Mappable.AddMapping.
 func (rf *regularFile) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
 	rf.mapsMu.Lock()
 	defer rf.mapsMu.Unlock()
 	if rf.inode.fs.diskVolume != nil {
-		rf.mappings.AddMapping(ms, ar, offset, writable)
+		rf.addMappingLocked(ms, ar, offset, writable)
 		rf.inode.fs.markDiskForkFile(rf)
 		if !writable {
 			return nil
@@ -1025,7 +1112,7 @@ func (rf *regularFile) AddMapping(ctx context.Context, ms memmap.MappingSpace, a
 		}
 		rf.diskMapMu.Unlock()
 		if reset {
-			rf.mappings.InvalidateAll(memmap.InvalidateOpts{})
+			rf.mappingSet().InvalidateAll(memmap.InvalidateOpts{})
 		}
 		return nil
 	}
@@ -1037,7 +1124,7 @@ func (rf *regularFile) AddMapping(ctx context.Context, ms memmap.MappingSpace, a
 		return linuxerr.EPERM
 	}
 
-	rf.mappings.AddMapping(ms, ar, offset, writable)
+	rf.addMappingLocked(ms, ar, offset, writable)
 	if writable {
 		pagesBefore := rf.writableMappingPages
 
@@ -1057,7 +1144,12 @@ func (rf *regularFile) RemoveMapping(ctx context.Context, ms memmap.MappingSpace
 	rf.mapsMu.Lock()
 	defer rf.mapsMu.Unlock()
 
+	// Removing a mapping that AddMapping did not add panics, as
+	// MappingSet.RemoveMapping does.
 	rf.mappings.RemoveMapping(ms, ar, offset, writable)
+	if rf.mappings.IsEmpty() {
+		rf.mappings = nil
+	}
 	if rf.inode.fs.diskVolume != nil {
 		if writable {
 			// The mapping may have written since a sync took the file.
@@ -1169,12 +1261,12 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		return nil, &memmap.BusError{err}
 	}
 
-	pagesToFill := rf.data.PagesToFill(required, fillRange)
+	pagesToFill := rf.dataSet().PagesToFill(required, fillRange)
 	if !rf.inode.fs.accountPages(pagesToFill) {
 		// If we can not accommodate pagesToFill pages, then retry with just
 		// the required range. Because fillRange may be larger than required.
 		// Only error out if even the required range can not be allocated for.
-		pagesToFill = rf.data.PagesToFill(required, required)
+		pagesToFill = rf.dataSet().PagesToFill(required, required)
 		if !rf.inode.fs.accountPages(pagesToFill) {
 			return nil, &memmap.BusError{linuxerr.ENOSPC}
 		}
@@ -1188,7 +1280,8 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	if mayHuge && hostarch.IsHugePageAligned(fillRange.Start) && hostarch.IsHugePageAligned(fillRange.End) && pagesToFill<<hostarch.PageShift == fillRange.Length() {
 		allocMode = pgalloc.AllocateCallerIndirectCommit
 	}
-	pagesAlloced, cerr := rf.data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
+	data := rf.dataSetForWrite()
+	pagesAlloced, cerr := data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
 		Kind:    rf.memoryUsageKind,
 		MemCgID: memCgID,
 		Mode:    allocMode,
@@ -1217,7 +1310,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 
 	var ts []memmap.Translation
 	var translatedEnd uint64
-	for seg := rf.data.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
+	for seg := data.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
 		segMR := seg.Range().Intersect(translateRange)
 		ts = append(ts, memmap.Translation{
 			Source: segMR,
@@ -1449,7 +1542,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	// "After a successful call, subsequent writes into the range
 	// specified by offset and len are guaranteed not to fail because of
 	// lack of disk space."  - fallocate(2)
-	pagesToFill := rf.data.PagesToFill(required, required)
+	pagesToFill := rf.dataSet().PagesToFill(required, required)
 	if !rf.inode.fs.accountPages(pagesToFill) {
 		return linuxerr.ENOSPC
 	}
@@ -1465,7 +1558,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 		// faulting page-by-page when these pages are written to in the future.
 		allocMode = pgalloc.AllocateAndWritePopulate
 	}
-	pagesAlloced, err := rf.data.Fill(ctx, required, required, newSize, rf.inode.fs.mf, pgalloc.AllocOpts{
+	pagesAlloced, err := rf.dataSetForWrite().Fill(ctx, required, required, newSize, rf.inode.fs.mf, pgalloc.AllocOpts{
 		Kind:    rf.memoryUsageKind,
 		MemCgID: memCgID,
 		Mode:    allocMode,
@@ -1550,7 +1643,7 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 	// copyOnWriteLocked); its translations map the copy after.
 	var edgePages []memmap.MappableRange
 	for _, edge := range edges {
-		if edge.Length() == 0 || rf.data.IsEmptyRange(edge) {
+		if edge.Length() == 0 || rf.dataSet().IsEmptyRange(edge) {
 			continue
 		}
 		pageEnd, _ := hostarch.PageRoundUp(edge.End)
@@ -1562,7 +1655,7 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 	if len(edgePages) != 0 {
 		rf.dataMu.Unlock()
 		for _, page := range edgePages {
-			rf.mappings.Invalidate(page, memmap.InvalidateOpts{})
+			rf.mappingSet().Invalidate(page, memmap.InvalidateOpts{})
 		}
 		rf.dataMu.Lock()
 		for _, page := range edgePages {
@@ -1592,16 +1685,19 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 				rf.cow = nil
 			}
 		}
-		rf.data.RemoveRangeWith(whole, func(seg fsutil.FileRangeIterator) {
-			freed = append(freed, seg.FileRange())
-			rf.subDataPagesLocked(seg.Range().Length() >> hostarch.PageShift)
-		})
+		if rf.data != nil {
+			rf.data.RemoveRangeWith(whole, func(seg fsutil.FileRangeIterator) {
+				freed = append(freed, seg.FileRange())
+				rf.subDataPagesLocked(seg.Range().Length() >> hostarch.PageShift)
+			})
+			rf.dropEmptyDataLocked()
+		}
 	}
 	rf.dataMu.Unlock()
 	if whole.Length() != 0 {
 		// Compare Linux's mm/shmem.c:shmem_fallocate() =>
 		// mm/memory.c:unmap_mapping_range(even_cows=0).
-		rf.mappings.Invalidate(whole, memmap.InvalidateOpts{})
+		rf.mappingSet().Invalidate(whole, memmap.InvalidateOpts{})
 	}
 	var pages uint64
 	for _, fr := range freed {
@@ -1620,7 +1716,7 @@ func (rf *regularFile) punchHoleLocked(ctx context.Context, offset, end uint64) 
 //   - rf.dataMu is locked for writing.
 //   - rf's pages in mr are its own (see copyOnWriteLocked).
 func (rf *regularFile) zeroLocked(mr memmap.MappableRange) error {
-	for seg := rf.data.LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
+	for seg := rf.dataSet().LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
 		segMR := seg.Range().Intersect(mr)
 		if segMR.Length() == 0 {
 			continue
@@ -1902,7 +1998,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			// pages, the write must reach the copies too (see
 			// platform.FileCoherence). A shared mapping is of a sealed
 			// object, which the write does not change.
-			if err == nil && coherence != nil && !f.mappings.IsEmpty() {
+			if err == nil && coherence != nil && !f.mappingSet().IsEmpty() {
 				f.diskMapMu.Lock()
 				if m := f.diskMap; m != nil && !m.shared.Load() {
 					mapped = m
@@ -2236,7 +2332,7 @@ func (rw *regularFileReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, er
 	}
 
 	var done uint64
-	seg, gap := rw.file.data.Find(uint64(rw.off))
+	seg, gap := rw.file.dataSet().Find(uint64(rw.off))
 	for rw.off < end {
 		mr := memmap.MappableRange{uint64(rw.off), uint64(end)}
 		switch {
@@ -2305,7 +2401,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		// (copyOnWriteLocked), which its translations must map again. The
 		// copies that MAP_PRIVATE mappings made of its pages stay theirs, as
 		// on Linux.
-		rw.file.mappings.Invalidate(initialRange, memmap.InvalidateOpts{})
+		rw.file.mappingSet().Invalidate(initialRange, memmap.InvalidateOpts{})
 	}
 	rw.file.dataMu.Lock()
 	defer rw.file.dataMu.Unlock()
@@ -2354,7 +2450,8 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		done   uint64
 		retErr error
 	)
-	seg, gap := rw.file.data.Find(uint64(rw.off))
+	data := rw.file.dataSetForWrite()
+	seg, gap := data.Find(uint64(rw.off))
 	for rw.off < end {
 		mr := memmap.MappableRange{uint64(rw.off), uint64(end)}
 		switch {
@@ -2412,7 +2509,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 			}
 
 			// Write to that memory as usual.
-			seg, gap = rw.file.data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
+			seg, gap = data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
 			rw.file.addDataPagesLocked(gapMR.Length() >> hostarch.PageShift)
 		default:
 			panic("unreachable")
@@ -2424,6 +2521,8 @@ exitLoop:
 	if rw.off > rw.file.size.RacyLoad() {
 		rw.file.size.Store(rw.off)
 	}
+	// A write that failed before it filled a page leaves no data.
+	rw.file.dropEmptyDataLocked()
 
 	return done, retErr
 }

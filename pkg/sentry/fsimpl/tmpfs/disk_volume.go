@@ -292,7 +292,7 @@ func (fs *filesystem) invalidateMaterializedObject(object string) {
 		if mapped {
 			// Preserve already-private application pages while forcing clean
 			// translations to fault against the newly installed backing inode.
-			file.mappings.InvalidateAll(memmap.InvalidateOpts{})
+			file.mappingSet().InvalidateAll(memmap.InvalidateOpts{})
 		}
 		file.mapsMu.Unlock()
 	}
