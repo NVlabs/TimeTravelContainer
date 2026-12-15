@@ -3371,19 +3371,31 @@ func runRemove(args []string, stdout, stderr io.Writer, backend backend) error {
 				if *volumes {
 					return fmt.Errorf("--volumes applies only when removing a whole container family, not %q", value)
 				}
-				target, err := parseSelector(value)
+				target, err := parseRemovalSelector(value)
 				if err != nil {
 					return fmt.Errorf("invalid target %q: %w", value, err)
 				}
 				if !removed[target] {
 					if err := backend.destroy(target, *force); err != nil {
+						if *force && missingTarget(err) {
+							return nil
+						}
 						return err
 					}
 				}
 				fmt.Fprintln(stdout, target)
 				return nil
 			}
-			if err := backend.remove(value, *force, *volumes); err != nil {
+			// As docker rm does, the slashes around a name are not part of
+			// it, and the name is printed as given.
+			name := strings.Trim(value, "/")
+			if name == "" {
+				return errors.New("container name cannot be empty")
+			}
+			if err := backend.remove(name, *force, *volumes); err != nil {
+				if *force && missingTarget(err) {
+					return nil
+				}
 				return err
 			}
 			fmt.Fprintln(stdout, value)
@@ -3396,7 +3408,7 @@ func runRemove(args []string, stdout, stderr io.Writer, backend backend) error {
 			if !*volumes {
 				var targets []selector
 				for _, value := range fs.Args() {
-					if target, err := parseSelector(value); err == nil && strings.Contains(value, "@") {
+					if target, err := parseRemovalSelector(value); err == nil && strings.Contains(value, "@") {
 						targets = append(targets, target)
 					}
 				}
@@ -3409,6 +3421,41 @@ func runRemove(args []string, stdout, stderr io.Writer, backend backend) error {
 		})
 	}
 	return removeAll(nil)
+}
+
+// parseRemovalSelector is parseSelector of an operand of rm, whose container
+// name may have slashes around it, as docker rm's operands may.
+func parseRemovalSelector(value string) (selector, error) {
+	target, err := parseSelector(value)
+	if err != nil {
+		return selector{}, err
+	}
+	if target.container = strings.Trim(target.container, "/"); target.container == "" {
+		return selector{}, errors.New("container name must not be empty")
+	}
+	return target, nil
+}
+
+// noSuchBranchError is the error of a command that names a branch its family
+// does not have.
+type noSuchBranchError struct {
+	branch string
+}
+
+// Error implements error.Error.
+func (e noSuchBranchError) Error() string {
+	return fmt.Sprintf("branch %q does not exist", e.branch)
+}
+
+// missingTarget reports whether err is a removal's failure to find the
+// container or branch it was to remove, which rm --force ignores, without a
+// word, as docker rm --force does with a container that does not exist.
+func missingTarget(err error) bool {
+	switch err.(type) {
+	case *ttcbundle.NotFoundError, noSuchBranchError:
+		return true
+	}
+	return false
 }
 
 // removeWholeContainers removes, each at once, the containers of targets whose
@@ -12341,7 +12388,8 @@ func (b *runtimeBackend) removeRecordlessRuntime(identifier string, force bool) 
 		return false, nil
 	}
 	if len(matches) > 1 {
-		return true, fmt.Errorf("container ID prefix %q is ambiguous", identifier)
+		// Docker's words.
+		return true, fmt.Errorf("multiple IDs found with provided prefix: %s", identifier)
 	}
 	state := matches[0]
 	if _, err := b.containerStore().LoadRuntimeContainer(state.ID); err == nil {
@@ -19996,7 +20044,7 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		if corrupted {
 			return b.distributedSource.authority.RemoveCorruptedBranch(logicalFamily, requested.branch)
 		}
-		return fmt.Errorf("branch %q does not exist", target.branch)
+		return noSuchBranchError{branch: target.branch}
 	}
 	if !force && branchRemovalRequiresForce(recorded.State, corrupted) {
 		return fmt.Errorf("branch %s is %s; use -f to force removal", target, normalizeLifecycleState(recorded.State))

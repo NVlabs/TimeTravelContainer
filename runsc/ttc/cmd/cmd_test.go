@@ -1734,7 +1734,7 @@ type missingTargetsBackend struct {
 
 func (b *missingTargetsBackend) remove(name string, force, volumes bool) error {
 	if b.missing[name] {
-		return fmt.Errorf("container %q does not exist: %w", name, os.ErrNotExist)
+		return &ttcbundle.NotFoundError{Identifier: name}
 	}
 	b.removed = append(b.removed, name)
 	return nil
@@ -1742,7 +1742,10 @@ func (b *missingTargetsBackend) remove(name string, force, volumes bool) error {
 
 func (b *missingTargetsBackend) destroy(target selector, force bool) error {
 	if b.missing[target.container] {
-		return fmt.Errorf("container %q does not exist: %w", target.container, os.ErrNotExist)
+		return &ttcbundle.NotFoundError{Identifier: target.container}
+	}
+	if b.missing[target.String()] {
+		return noSuchBranchError{branch: target.branch}
 	}
 	b.removed = append(b.removed, target.String())
 	return nil
@@ -1766,7 +1769,7 @@ func TestCommandsOfSeveralTargetsTryEveryTarget(t *testing.T) {
 		want []string
 	}{
 		{
-			args: []string{"rm", "-f", "gone", "b1", "lost", "b2"},
+			args: []string{"rm", "gone", "b1", "lost", "b2"},
 			done: func(b *missingTargetsBackend) []string { return b.removed },
 			want: []string{"b1", "b2"},
 		},
@@ -1797,6 +1800,33 @@ func TestCommandsOfSeveralTargetsTryEveryTarget(t *testing.T) {
 				t.Errorf("%q: stderr=%q, want one %s", test.args, stderr.String(), want)
 			}
 		}
+	}
+}
+
+// As docker rm --force does, rm --force removes what exists of its targets,
+// prints them as given, and ignores, without a word, those that do not exist;
+// the slashes around a name are not part of it. A target it cannot remove for
+// another reason still fails it.
+func TestRemoveForceIgnoresMissingTargets(t *testing.T) {
+	b := &missingTargetsBackend{fakeBackend: &fakeBackend{}, missing: map[string]bool{"gone": true, "b1@lost": true}}
+	var stdout, stderr bytes.Buffer
+	args := []string{"rm", "-f", "gone", "/b1/", "gone@main", "b1@lost", "b2@child", "/b2@main"}
+	if status := runCommand(args, &stdout, &stderr, b); status != 0 {
+		t.Errorf("%q: status=%d, want 0; stderr=%q", args, status, stderr.String())
+	}
+	if want := []string{"b1", "b2@child", "b2@main"}; !slices.Equal(b.removed, want) {
+		t.Errorf("%q: removed %q, want %q", args, b.removed, want)
+	}
+	if got, want := stdout.String(), "/b1/\nb2@child\nb2@main\n"; got != want {
+		t.Errorf("%q: stdout=%q, want %q", args, got, want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("%q: stderr=%q, want nothing", args, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if status := runCommand([]string{"rm", "-f", "//"}, &stdout, &stderr, b); status != 1 || !strings.Contains(stderr.String(), "container name cannot be empty") {
+		t.Errorf("rm -f //: status=%d, stderr=%q, want an empty name refused", status, stderr.String())
 	}
 }
 
@@ -5616,8 +5646,8 @@ esac
 	}
 	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot}
 
-	if err := b.remove("2fee", false, false); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Errorf("removing by a prefix of both sandboxes: err=%v, want an ambiguous prefix", err)
+	if err := b.remove("2fee", false, false); err == nil || !strings.Contains(err.Error(), "multiple IDs found with provided prefix: 2fee") {
+		t.Errorf("removing by a prefix of both sandboxes: err=%v, want Docker's ambiguous prefix", err)
 	}
 	if err := b.remove(runningID, false, false); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Errorf("removing a running sandbox without --force: err=%v, want a request for --force", err)

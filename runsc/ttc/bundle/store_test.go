@@ -907,8 +907,19 @@ func TestLoadContainerByNameFollowsRemovalAndReuse(t *testing.T) {
 	write("id-three", "db")
 	want("db", "id-three")
 	want("id-t", "id-three")
-	if _, err := store.LoadContainer("id-"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+	if _, err := store.LoadContainer("id-"); err == nil || err.Error() != "multiple IDs found with provided prefix: id-" {
 		t.Fatalf("LoadContainer(%q) = %v, want an ambiguous ID prefix", "id-", err)
+	}
+	// As Docker's daemon does: a name may have the slash Docker's API puts
+	// before names; an exact name comes before an ID it is a prefix of; and
+	// the error of a container that does not exist is a NotFoundError.
+	want("/db", "id-three")
+	write("id-four", "id-th")
+	want("id-th", "id-four")
+	want("id-thr", "id-three")
+	var notFound *NotFoundError
+	if _, err := store.LoadContainer("nothing"); !errors.As(err, &notFound) || notFound.Identifier != "nothing" || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("LoadContainer(%q) = %v, want a NotFoundError", "nothing", err)
 	}
 }
 

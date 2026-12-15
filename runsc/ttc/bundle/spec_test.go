@@ -2991,8 +2991,8 @@ func TestContainerIdentityResolution(t *testing.T) {
 			t.Errorf("LoadContainer(%q).ID=%q, want %q", identifier, info.ID, wantID)
 		}
 	}
-	if _, err := store.LoadContainer("ab"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
-		t.Fatalf("ambiguous ID prefix error=%v", err)
+	if _, err := store.LoadContainer("ab"); err == nil || !strings.Contains(err.Error(), "multiple IDs found with provided prefix: ab") {
+		t.Fatalf("ambiguous ID prefix error=%v, want Docker's message", err)
 	}
 	if _, err := store.LoadContainer("missing"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing container error=%v, want os.ErrNotExist", err)

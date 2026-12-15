@@ -3170,7 +3170,7 @@ func TestDistributedFamilyMutationReportsMissingTargets(t *testing.T) {
 		dataRoot: root, clusterPlacements: placements, clusterStore: transactions,
 		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
 	}
-	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "gone", "lost@main"}})
+	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "gone", "lost@main"}})
 	if err != nil || !handled || status != 1 {
 		t.Fatalf("handled=%t status=%d err=%v, want a handled failure", handled, status, err)
 	}
@@ -3180,6 +3180,38 @@ func TestDistributedFamilyMutationReportsMissingTargets(t *testing.T) {
 	for _, name := range []string{"gone", "lost"} {
 		if want := fmt.Sprintf("container %q does not exist", name); strings.Count(string(stderr), want) != 1 {
 			t.Errorf("stderr=%q, want one %s", stderr, want)
+		}
+	}
+	// As docker rm --force does, rm --force ignores them without a word.
+	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "gone", "/lost/@main"}})
+	if err != nil || !handled || status != 0 || len(stdout) != 0 || len(stderr) != 0 {
+		t.Errorf("rm -f: handled=%t status=%d stdout=%q stderr=%q err=%v, want a handled success without a word", handled, status, stdout, stderr, err)
+	}
+}
+
+// A family is resolved from its placements as Docker's daemon resolves a
+// container: a full ID, then an exact name, then an ID that the identifier is
+// the only family's prefix of.
+func TestPlacementFamilyResolvesAsDocker(t *testing.T) {
+	records := []cluster.PlacementRecord{
+		{FamilyID: "c6047aa", FamilyName: "cd5", BranchID: "main"},
+		{FamilyID: "c6047aa", FamilyName: "cd5", BranchID: "child"},
+		{FamilyID: "d1234bb", FamilyName: "c6", BranchID: "main"},
+		{FamilyID: "c6111cc", FamilyName: "web", BranchID: "main"},
+	}
+	for identifier, want := range map[string]string{
+		"c6047aa": "c6047aa", "cd5": "c6047aa", "/cd5": "c6047aa", "c6": "d1234bb",
+		"c60": "c6047aa", "c61": "c6111cc", "d1": "d1234bb", "c": "", "zz": "", "": "",
+	} {
+		got, err := placementFamilyIn(records, identifier)
+		if want == "" {
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("placementFamilyIn(%q) = (%q, %v), want none", identifier, got, err)
+			}
+			continue
+		}
+		if err != nil || got != want {
+			t.Errorf("placementFamilyIn(%q) = (%q, %v), want %q", identifier, got, err, want)
 		}
 	}
 }
@@ -3218,7 +3250,7 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 		dataRoot: root, clusterPlacements: placements, clusterStore: transactions,
 		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
 	}
-	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "web@gone"}})
+	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "web@gone"}})
 	if err != nil || !handled || status != 1 {
 		t.Fatalf("handled=%t status=%d err=%v, want a handled failure", handled, status, err)
 	}
@@ -3230,6 +3262,16 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 	}
 	if placements.lookups != 0 || placements.listings != 1 {
 		t.Errorf("the removal made %d lookups and %d listings, want one listing", placements.lookups, placements.listings)
+	}
+	// As docker rm -f does, a forced removal of a missing branch succeeds
+	// silently, and it too reads the family once.
+	placements.lookups, placements.listings = 0, 0
+	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "web@gone"}})
+	if err != nil || !handled || status != 0 || len(stdout) != 0 || len(stderr) != 0 {
+		t.Fatalf("forced: handled=%t status=%d stdout=%q stderr=%q err=%v, want a silent success", handled, status, stdout, stderr, err)
+	}
+	if placements.lookups != 0 || placements.listings != 1 {
+		t.Errorf("the forced removal made %d lookups and %d listings, want one listing", placements.lookups, placements.listings)
 	}
 }
 

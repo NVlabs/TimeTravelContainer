@@ -665,13 +665,29 @@ func resolvePlacementFamily(placements cluster.PlacementCatalog, identifier stri
 	return placementFamilyIn(records, identifier)
 }
 
-// placementFamilyIn is resolvePlacementFamily of the placements in records.
+// placementFamilyIn is resolvePlacementFamily of the placements in records:
+// as Store.LoadContainer, a full ID, then an exact name, then an ID that
+// identifier is the only family's prefix of.
 func placementFamilyIn(records []cluster.PlacementRecord, identifier string) (string, error) {
-	matched := make(map[string]struct{})
+	identifier = strings.TrimPrefix(identifier, "/")
+	if identifier == "" {
+		return "", os.ErrNotExist
+	}
+	named := make(map[string]struct{})
+	prefixed := make(map[string]struct{})
 	for _, record := range records {
-		if record.FamilyID == identifier || record.FamilyName == identifier || strings.HasPrefix(record.FamilyID, identifier) {
-			matched[record.FamilyID] = struct{}{}
+		switch {
+		case record.FamilyID == identifier:
+			return record.FamilyID, nil
+		case record.FamilyName == identifier:
+			named[record.FamilyID] = struct{}{}
+		case strings.HasPrefix(record.FamilyID, identifier):
+			prefixed[record.FamilyID] = struct{}{}
 		}
+	}
+	matched := prefixed
+	if len(named) != 0 {
+		matched = named
 	}
 	if len(matched) != 1 {
 		return "", os.ErrNotExist
@@ -2759,6 +2775,9 @@ type distributedFamilyMutation struct {
 	prefix        []string
 	targets       []string
 	removeVolumes bool
+	// force is rm's --force, with which a target that does not exist is no
+	// error, as with docker rm --force.
+	force bool
 }
 
 // branchPrefix returns the command prefix for one physical branch. A
@@ -3056,7 +3075,7 @@ func parseDistributedFamilyMutation(args []string) (distributedFamilyMutation, b
 		return distributedFamilyMutation{}, false
 	}
 	i := 1
-	removeVolumes := false
+	removeVolumes, force := false, false
 	for i < len(args) && strings.HasPrefix(args[i], "-") && args[i] != "-" {
 		arg := args[i]
 		switch args[0] {
@@ -3066,6 +3085,9 @@ func parseDistributedFamilyMutation(args []string) (distributedFamilyMutation, b
 			}
 			if arg == "-v" || arg == "--volumes" || arg == "-fv" || arg == "-vf" {
 				removeVolumes = true
+			}
+			if arg == "-f" || arg == "--force" || arg == "-fv" || arg == "-vf" {
+				force = true
 			}
 		case "stop":
 			if strings.HasPrefix(arg, "--time=") || strings.HasPrefix(arg, "--timeout=") || strings.HasPrefix(arg, "-t=") {
@@ -3087,7 +3109,7 @@ func parseDistributedFamilyMutation(args []string) (distributedFamilyMutation, b
 		return distributedFamilyMutation{}, false
 	}
 	return distributedFamilyMutation{
-		prefix: append([]string(nil), args[:i]...), targets: append([]string(nil), args[i:]...), removeVolumes: removeVolumes,
+		prefix: append([]string(nil), args[:i]...), targets: append([]string(nil), args[i:]...), removeVolumes: removeVolumes, force: force,
 	}, true
 }
 
@@ -3453,11 +3475,19 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest) (
 		branchID := ""
 		if strings.Contains(operand, "@") {
 			selected, err := parseSelector(operand)
+			if request.Args[0] == "rm" {
+				selected, err = parseRemovalSelector(operand)
+			}
 			if err != nil {
 				return true, 1, nil, nil, fmt.Errorf("invalid target %q: %w", operand, err)
 			}
 			name = selected.container
 			branchID = selected.branch
+		} else if request.Args[0] == "rm" {
+			// As runRemove's: the slashes around a name are not part of it.
+			if name = strings.Trim(operand, "/"); name == "" {
+				return true, 1, nil, nil, errors.New("container name cannot be empty")
+			}
 		}
 		var info ttcbundle.ContainerInfo
 		if branchID != "" {
@@ -3650,6 +3680,9 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest) (
 	for _, operand := range present {
 		if strings.Contains(operand, "@") {
 			selected, err := parseSelector(operand)
+			if request.Args[0] == "rm" {
+				selected, err = parseRemovalSelector(operand)
+			}
 			if err != nil {
 				return true, 1, nil, nil, fmt.Errorf("invalid target %q: %w", operand, err)
 			}
@@ -3865,7 +3898,7 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest) (
 	for _, operand := range mutated {
 		fmt.Fprintln(&output, operand)
 	}
-	if len(missing) != 0 {
+	if len(missing) != 0 && !mutation.force {
 		var reported bytes.Buffer
 		for _, err := range missing {
 			fmt.Fprintf(&reported, "ttc: %v\n", err)

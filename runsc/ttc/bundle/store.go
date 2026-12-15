@@ -3437,7 +3437,28 @@ func samePortBinding(a, b PortBinding) bool {
 		a.ContainerPort == b.ContainerPort && a.Protocol == b.Protocol
 }
 
-// LoadContainer resolves an exact name, full ID, or unambiguous ID prefix.
+// NotFoundError is the error of a lookup of a container that does not
+// exist: none has the name or ID looked for, or an ID it is a prefix of. It
+// is os.ErrNotExist.
+type NotFoundError struct {
+	// Identifier is the name, ID or ID prefix looked for.
+	Identifier string
+}
+
+// Error implements error.Error.
+func (e *NotFoundError) Error() string {
+	return fmt.Sprintf("container %q does not exist: %v", e.Identifier, os.ErrNotExist)
+}
+
+// Unwrap returns os.ErrNotExist.
+func (e *NotFoundError) Unwrap() error {
+	return os.ErrNotExist
+}
+
+// LoadContainer resolves an identifier as Docker's daemon does: a full ID,
+// then an exact name, then an ID that the identifier is the only container's
+// prefix of. A name may be given with the slash that Docker's API puts before
+// names.
 func (s Store) LoadContainer(identifier string) (ContainerInfo, error) {
 	return s.loadContainer(identifier, false)
 }
@@ -3445,6 +3466,7 @@ func (s Store) LoadContainer(identifier string) (ContainerInfo, error) {
 // loadContainer is LoadContainer, which, if hidden is set, also returns the
 // hidden target whose ID is identifier.
 func (s Store) loadContainer(identifier string, hidden bool) (ContainerInfo, error) {
+	identifier = strings.TrimPrefix(identifier, "/")
 	if err := validateName(identifier); err != nil {
 		return ContainerInfo{}, err
 	}
@@ -3497,7 +3519,7 @@ func (s Store) loadContainer(identifier string, hidden bool) (ContainerInfo, err
 	found := func(id string) (ContainerInfo, error) {
 		info, err := s.loadContainerKey(id)
 		if errors.Is(err, os.ErrNotExist) {
-			return ContainerInfo{}, fmt.Errorf("container %q does not exist: %w", identifier, os.ErrNotExist)
+			return ContainerInfo{}, &NotFoundError{Identifier: identifier}
 		}
 		return info, err
 	}
@@ -3511,9 +3533,10 @@ func (s Store) loadContainer(identifier string, hidden bool) (ContainerInfo, err
 		return found(ids[0])
 	}
 	if len(ids) > 1 {
-		return ContainerInfo{}, fmt.Errorf("container ID prefix %q is ambiguous", identifier)
+		// Docker's words.
+		return ContainerInfo{}, fmt.Errorf("multiple IDs found with provided prefix: %s", identifier)
 	}
-	return ContainerInfo{}, fmt.Errorf("container %q does not exist: %w", identifier, os.ErrNotExist)
+	return ContainerInfo{}, &NotFoundError{Identifier: identifier}
 }
 
 // loadRuntimeContainer resolves ordinary containers and an exact hidden
