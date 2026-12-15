@@ -327,6 +327,14 @@ func (fs *filesystem) RootCgroup() kernel.Cgroup2 {
 	return fs.root.Inode().(*cgroup)
 }
 
+// NumCgroups implements kernel.Cgroup2FS.NumCgroups.
+func (fs *filesystem) NumCgroups() uint64 {
+	root := fs.root.Inode().(*cgroup)
+	root.fs.treeMu.RLock()
+	defer root.fs.treeMu.RUnlock()
+	return uint64(root.nrDescendants.Load()) + 1
+}
+
 // FindCgroup implements kernel.Cgroup2FS.FindCgroup.
 // It allows reading and writing to a cgroup from outside the sandbox.
 func (fs *filesystem) FindCgroup(ctx context.Context, path string) (kernel.Cgroup2, error) {

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package cgroup2fs
 
 import (
@@ -71,12 +74,97 @@ func (cs *cpuset) interfaceFiles() []interfaceFile {
 	return []interfaceFile{
 		{name: "cpuset.cpus", source: &cpusetCpus{cs: cs}, perm: 0644},
 		{name: "cpuset.mems", source: &cpusetMems{cs: cs}, perm: 0644},
+		{name: "cpuset.cpus.effective", source: &cpusetEffective{cs: cs, cpus: true}, perm: 0444, showAtRoot: true},
+		{name: "cpuset.mems.effective", source: &cpusetEffective{cs: cs}, perm: 0444, showAtRoot: true},
 	}
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (cs *cpuset) interfaceFileNames() []string {
-	return []string{"cpuset.cpus", "cpuset.mems"}
+	return []string{"cpuset.cpus", "cpuset.mems", "cpuset.cpus.effective", "cpuset.mems.effective"}
+}
+
+// cpusetEffective backs cpuset.cpus.effective, or with cpus false
+// cpuset.mems.effective: the CPUs (memory nodes) the cgroup's tasks may use.
+//
+// +stateify savable
+type cpusetEffective struct {
+	cs   *cpuset
+	cpus bool
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (ce *cpusetEffective) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	n := uint32(1) // The memory nodes; see cpusetMems.Write.
+	if ce.cpus {
+		k := kernel.KernelFromContext(ctx)
+		if k == nil {
+			return linuxerr.EINVAL
+		}
+		n = uint32(k.ApplicationCores())
+	}
+	eff := bitmap.New(n)
+	for _, i := range ce.cs.effective(ce.cpus, n) {
+		eff.Add(i)
+	}
+	fmt.Fprintf(buf, "%s\n", bitmap.FormatList(&eff))
+	return nil
+}
+
+// effective returns the cgroup's effective CPUs, or with cpus false memory
+// nodes, of the n the sandbox has, as in Linux: those of its cpuset.cpus
+// (cpuset.mems) that its parent's effective set has, or the parent's whole
+// set when that leaves none; the root's are all n.
+func (cs *cpuset) effective(cpus bool, n uint32) []uint32 {
+	var chain []*cpuset
+	for c := cs; c != nil; c = c.parent {
+		chain = append(chain, c)
+	}
+	eff := make([]uint32, n)
+	for i := range eff {
+		eff[i] = uint32(i)
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		if own := intersectSorted(chain[i].list(cpus), eff); len(own) != 0 {
+			eff = own
+		}
+	}
+	return eff
+}
+
+// list returns the cgroup's own cpuset.cpus, or with cpus false cpuset.mems,
+// in ascending order.
+//
+// +checklocksexclude:cs.mu
+func (cs *cpuset) list(cpus bool) []uint32 {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	b := cs.mems
+	if cpus {
+		b = cs.cpus
+	}
+	if b == nil {
+		return nil
+	}
+	return b.ToSlice()
+}
+
+// intersectSorted returns the elements that the ascending a and b share.
+func intersectSorted(a, b []uint32) []uint32 {
+	var both []uint32
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			both = append(both, a[i])
+			i++
+			j++
+		}
+	}
+	return both
 }
 
 // +stateify savable

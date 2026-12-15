@@ -679,6 +679,10 @@ func (b *runtimeBackend) runOfflineCopyHelper(resolved selector, info ttcbundle.
 	}
 	defer helper.Close()
 	args := b.configuredRunscArgsForNetwork("none")
+	if info.CgroupV2 {
+		// The container's spec mounts a cgroup v2.
+		args = append(args, "--in-sandbox-cgroup=v2")
+	}
 	args = append(args, "run", "--bundle", bundleDir, "--exec-fd", "3", runtimeID)
 	command := runscCommand(b.runsc, args...)
 	command.ExtraFiles = []*os.File{helper}

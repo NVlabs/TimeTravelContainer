@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -152,6 +155,10 @@ type Cgroup2FS interface {
 
 	// FindCgroup returns the cgroup v2 node at the specified root-relative path.
 	FindCgroup(ctx context.Context, path string) (Cgroup2, error)
+
+	// NumCgroups returns the number of cgroups in the hierarchy, its root
+	// included.
+	NumCgroups() uint64
 
 	// LockTree locks the cgroup2fs tree for writing.
 	LockTree()

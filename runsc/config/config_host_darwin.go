@@ -47,7 +47,9 @@ func validateHostConfig(c *Config) error {
 	if c.Rootless {
 		return fmt.Errorf("--rootless is a Linux host-isolation mode; use --unsafe-no-host-isolation on macOS")
 	}
-	if c.SystemdCgroup || c.InSandboxCgroup == InSandboxCgroupV2 {
+	// The in-sandbox cgroup v2 (--in-sandbox-cgroup=v2) is the Sentry's
+	// alone, and TTC gives one to every container it makes.
+	if c.SystemdCgroup {
 		return fmt.Errorf("native macOS does not support host cgroup configuration")
 	}
 	return nil

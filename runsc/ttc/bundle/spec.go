@@ -128,6 +128,10 @@ type SpecOptions struct {
 	RootfsUpperRepositoryPath string
 	RootfsUpperCopyMode       string
 	Ulimits                   []Ulimit
+	// CgroupV2 mounts the container's own cgroup of gVisor's in-sandbox
+	// cgroup v2 (runsc --in-sandbox-cgroup=v2) read-only at /sys/fs/cgroup,
+	// in a cgroup namespace of its own, as Docker does on a cgroup v2 host.
+	CgroupV2 bool
 }
 
 // ManagedVolume is one persistent TTC volume attachment. RepositoryPath is
@@ -719,6 +723,13 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		{Type: specs.UTSNamespace},
 		{Type: specs.MountNamespace},
 	}
+	if opts.CgroupV2 {
+		// A mount of the user's at /sys/fs/cgroup replaces Docker's.
+		if !userMountsAt(opts, cgroupMountPath) {
+			mounts = append(mounts, specs.Mount{Destination: cgroupMountPath, Type: "cgroup", Source: "cgroup", Options: []string{"ro", "nosuid", "noexec", "nodev", "relatime"}})
+		}
+		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.CgroupNamespace})
+	}
 	if networkMode == "none" {
 		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 	}
@@ -1090,6 +1101,30 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		Linux:       &specs.Linux{Namespaces: namespaces, Resources: resources, CgroupsPath: opts.CgroupsPath},
 		Annotations: annotations,
 	}, nil
+}
+
+// cgroupMountPath is where a container finds its cgroup.
+const cgroupMountPath = "/sys/fs/cgroup"
+
+// userMountsAt returns whether one of the mounts the user asked for is at
+// destination.
+func userMountsAt(opts SpecOptions, destination string) bool {
+	for _, mount := range opts.HostMounts {
+		if filepath.Clean(mount.Destination) == destination {
+			return true
+		}
+	}
+	for _, mount := range opts.FilesystemMounts {
+		if filepath.Clean(mount.Destination) == destination {
+			return true
+		}
+	}
+	for _, volume := range opts.ManagedVolumes {
+		if filepath.Clean(volume.Destination) == destination {
+			return true
+		}
+	}
+	return false
 }
 
 func filesystemMountOptions(mount FilesystemMount) ([]string, error) {

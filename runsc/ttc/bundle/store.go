@@ -964,6 +964,11 @@ type ContainerInfo struct {
 	// its own code, as ClickHouse does at start, finds the patched code
 	// changed.
 	NoSyscallPatching bool `json:"no_syscall_patching,omitempty"`
+	// CgroupV2 gives the family gVisor's in-sandbox cgroup v2, whose
+	// container cgroup its spec mounts at /sys/fs/cgroup (see
+	// SpecOptions.CgroupV2). A family made before it keeps the cgroup v1
+	// hierarchies, which nothing mounts in its containers.
+	CgroupV2 bool `json:"cgroup_v2,omitempty"`
 	// GPUOptions are the family's GPU devices.
 	GPUOptions
 	// RecordToken is the token of the record's snapshot, which its
@@ -1823,6 +1828,7 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 	if hasHardResourceLimits(opts.SpecOptions) {
 		opts.SpecOptions.CgroupsPath = filepath.Join("ttc", id)
 	}
+	opts.SpecOptions.CgroupV2 = true
 	spec, err := BuildSpec(imageInfo.Image, opts.SpecOptions)
 	if err != nil {
 		return Prepared{}, err
@@ -1864,6 +1870,7 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 		LiveForkEligible:    liveForkEligible,
 		LiveForkWaiver:      opts.LiveForkWaiver,
 		NoSyscallPatching:   opts.NoSyscallPatching,
+		CgroupV2:            opts.SpecOptions.CgroupV2,
 		NetworkNAT:          opts.NetworkNAT,
 		NetworkIP:           opts.NetworkIP,
 		NetworkMAC:          opts.NetworkMAC,

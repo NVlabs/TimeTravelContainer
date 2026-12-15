@@ -3697,6 +3697,16 @@ func TestBuildInspectInfo(t *testing.T) {
 	if !info.HostConfig.ReadonlyRootfs {
 		t.Error("inspect omitted read-only rootfs policy")
 	}
+	// A container made before cgroup v2 shares the sandbox's cgroup
+	// namespace; one made since has its own.
+	if got := info.HostConfig.CgroupnsMode; got != "host" {
+		t.Errorf("cgroup namespace mode of a cgroup v1 container=%q, want host", got)
+	}
+	cgroupV2 := container
+	cgroupV2.CgroupV2 = true
+	if got := buildInspectInfo(cgroupV2, spec, family, "").HostConfig.CgroupnsMode; got != "private" {
+		t.Errorf("cgroup namespace mode of a cgroup v2 container=%q, want private", got)
+	}
 	if info.Config.StopSignal != "SIGUSR1" || info.HostConfig.StopTimeout == nil || *info.HostConfig.StopTimeout != 4 {
 		t.Errorf("inspect stop policy=(%q, %v), want (SIGUSR1, 4)", info.Config.StopSignal, info.HostConfig.StopTimeout)
 	}
@@ -4907,6 +4917,14 @@ func TestUnsafeNoHostIsolationRequiresExplicitOptIn(t *testing.T) {
 	}
 	if got := (&runtimeBackend{root: "/runtime", runtimePlatform: "systrap"}).familyRunscArgs(ttcbundle.ContainerInfo{NetworkMode: "none"}); slices.Contains(got, "--systrap-disable-syscall-patching=true") {
 		t.Errorf("runsc args of a family with syscall patching=%q", got)
+	}
+	// A family made with cgroup v2 boots and restores with it; one made
+	// before keeps cgroup v1.
+	for _, cgroupV2 := range []bool{false, true} {
+		got := (&runtimeBackend{root: "/runtime"}).familyRunscArgs(ttcbundle.ContainerInfo{NetworkMode: "none", CgroupV2: cgroupV2})
+		if slices.Contains(got, "--in-sandbox-cgroup=v2") != cgroupV2 {
+			t.Errorf("runsc args of a family with cgroup v2 %t=%q", cgroupV2, got)
+		}
 	}
 	// A daemon's sandboxes write the warnings of their users into its log.
 	if got := (&runtimeBackend{root: "/runtime", daemonSocket: "/data/ttcd.sock"}).configuredRunscArgs(); !slices.Contains(got, "--warning-log=/data/ttcd.log") {

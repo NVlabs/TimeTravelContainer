@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package cgroup2fs
 
 import (
@@ -44,6 +47,31 @@ type memory struct {
 	// highBytes is the memory limit representing the memory.high limit.
 	// +checkatomic
 	highBytes atomicbitops.Int64
+
+	// countsSandbox makes memory.current count all of the sandbox's memory:
+	// see CountSandboxMemory.
+	countsSandbox atomicbitops.Bool
+}
+
+// CountSandboxMemory makes the memory.current of cg, a cgroup with the memory
+// controller, count all of the sandbox's memory, that charged to no cgroup
+// included: what the Sentry allocates for no task, and the pages that a
+// restore brings back, which it charges to none, as their cgroups are not
+// saved with them. All of it is the memory of a sandbox's only container, as
+// TTC's are, whose cgroup cg is.
+func CountSandboxMemory(cg kernel.Cgroup2) error {
+	c, ok := cg.(*cgroup)
+	if !ok {
+		return fmt.Errorf("%T is not a cgroup of cgroup2fs", cg)
+	}
+	c.fs.treeMu.RLock()
+	defer c.fs.treeMu.RUnlock()
+	mem, ok := c.ctrls[kernel.Cgroup2Memory].(*memory)
+	if !ok {
+		return fmt.Errorf("cgroup %q has no memory controller", c.path)
+	}
+	mem.countsSandbox.Store(true)
+	return nil
 }
 
 // canEnter implements controller.canEnter.
@@ -82,12 +110,13 @@ func (m *memory) interfaceFiles() []interfaceFile {
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
+		{name: "memory.stat", source: &memoryStat{m: m}, perm: 0444, showAtRoot: true},
 	}
 }
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.current", "memory.max", "memory.high"}
+	return []string{"memory.events", "memory.current", "memory.max", "memory.high", "memory.stat"}
 }
 
 // +stateify savable
@@ -139,9 +168,84 @@ func (mc *memoryCurrent) Generate(ctx context.Context, buf *bytes.Buffer) error 
 	collectMemCgIDs(mc.m.c, memCgIDs)
 	mc.m.c.fs.treeMu.RUnlock()
 
-	totalBytes := getUsage(k, memCgIDs)
+	var totalBytes uint64
+	if mc.m.countsSandbox.Load() {
+		// The pages charged to no cgroup, which ID 0 stands for, and those
+		// charged to the cgroup and its descendants, are all of the
+		// sandbox's.
+		memCgIDs[0] = struct{}{}
+		k.MemoryFile().UpdateUsage(memCgIDs)
+		_, totalBytes = usage.MemoryAccounting.CopyPerCg(0)
+	} else {
+		totalBytes = getUsage(k, memCgIDs)
+	}
 	fmt.Fprintf(buf, "%d\n", totalBytes)
 	return nil
+}
+
+// memoryStat backs memory.stat: the memory that memory.current counts, by
+// kind. As in Linux, the root has one too, which counts all of the
+// sandbox's memory.
+//
+// +stateify savable
+type memoryStat struct {
+	m *memory
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (ms *memoryStat) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	k := kernel.KernelFromContext(ctx)
+
+	memCgIDs := make(map[uint32]struct{})
+	ms.m.c.fs.treeMu.RLock()
+	collectMemCgIDs(ms.m.c, memCgIDs)
+	ms.m.c.fs.treeMu.RUnlock()
+
+	var stats usage.MemoryStats
+	var dirty, writeback uint64
+	if ms.m.countsSandbox.Load() || ms.m.parent == nil {
+		// As in memoryCurrent.Generate. Only the sandbox's dirty and
+		// writeback memory is counted, so only its cgroups have them.
+		memCgIDs[0] = struct{}{}
+		k.MemoryFile().UpdateUsage(memCgIDs)
+		stats, _ = usage.MemoryAccounting.CopyPerCg(0)
+		dirty, writeback = usage.DirtyMemoryAccounting.Copy()
+	} else {
+		k.MemoryFile().UpdateUsage(memCgIDs)
+		for id := range memCgIDs {
+			s, _ := usage.MemoryAccounting.CopyPerCg(id)
+			stats.System += s.System
+			stats.Anonymous += s.Anonymous
+			stats.PageCache += s.PageCache
+			stats.Tmpfs += s.Tmpfs
+			stats.Mapped += s.Mapped
+			stats.Ramdiskfs += s.Ramdiskfs
+		}
+	}
+	writeMemoryStat(buf, stats, dirty, writeback)
+	return nil
+}
+
+// writeMemoryStat writes memory.stat's keys that the Sentry's memory
+// accounting has, in Linux's order. Linux's file memory includes tmpfs
+// (shmem), and its anon and file LRUs, which the Sentry does not have, are
+// made up as /proc/meminfo makes them up: tmpfs is on the anon one, all of
+// which is active, and the other files' pages are split in halves.
+func writeMemoryStat(buf *bytes.Buffer, s usage.MemoryStats, dirty, writeback uint64) {
+	file := s.PageCache + s.Mapped + s.Ramdiskfs
+	activeFile := hostarch.PageRoundDown(file / 2)
+	fmt.Fprintf(buf, "anon %d\n", s.Anonymous)
+	fmt.Fprintf(buf, "file %d\n", file+s.Tmpfs)
+	fmt.Fprintf(buf, "kernel %d\n", s.System)
+	fmt.Fprintf(buf, "shmem %d\n", s.Tmpfs)
+	fmt.Fprintf(buf, "file_mapped %d\n", s.Mapped)
+	fmt.Fprintf(buf, "file_dirty %d\n", dirty)
+	fmt.Fprintf(buf, "file_writeback %d\n", writeback)
+	fmt.Fprintf(buf, "inactive_anon 0\n")
+	fmt.Fprintf(buf, "active_anon %d\n", s.Anonymous+s.Tmpfs)
+	fmt.Fprintf(buf, "inactive_file %d\n", file-activeFile)
+	fmt.Fprintf(buf, "active_file %d\n", activeFile)
+	fmt.Fprintf(buf, "unevictable 0\n")
 }
 
 // +stateify savable

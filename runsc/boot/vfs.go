@@ -1524,6 +1524,18 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 			vd.DecRef(ctx)
 			return nil, fmt.Errorf("container cgroup %q is not a cgroup", info.cid)
 		}
+		if err := setContainerCgroup2Limits(ctx, cg, info.spec); err != nil {
+			vd.DecRef(ctx)
+			return nil, err
+		}
+		if info.cid == l.sandboxID {
+			// The sandbox's memory is its first container's, whose
+			// memory.current then stays whole after a restore.
+			if err := cgroup2fs.CountSandboxMemory(cg); err != nil {
+				vd.DecRef(ctx)
+				return nil, err
+			}
+		}
 		info.procArgs.InitialCgroupV2 = cg
 	} else {
 		// No cgroup mount in the spec, no per-container cgroup.

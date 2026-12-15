@@ -12,6 +12,7 @@ go_library(
     name = "boot",
     srcs = [
         "autosave.go",
+        "cgroup2_limits.go",
         "compat.go",
         "cpu_topology.go",
         "compat_amd64.go",
@@ -213,6 +214,7 @@ go_test(
     name = "boot_test",
     size = "small",
     srcs = [
+        "cgroup2_limits_test.go",
         "compat_test.go",
         "distributed_fork_test.go",
         "fscheckpoint_test.go",

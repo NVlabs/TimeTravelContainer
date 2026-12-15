@@ -3143,6 +3143,10 @@ type InspectHostConfig struct {
 	Ulimits        []ttcbundle.Ulimit              `json:"Ulimits"`
 	Runtime        string                          `json:"Runtime"`
 	Tmpfs          map[string]string               `json:"Tmpfs,omitempty"`
+	// CgroupnsMode is "private" for a container with a cgroup namespace of
+	// its own, whose cgroup v2 it finds at /sys/fs/cgroup, and "host" for one
+	// made before, as Docker on a cgroup v2 and v1 host.
+	CgroupnsMode string `json:"CgroupnsMode"`
 }
 
 // InspectMount is a Docker-compatible user mount description.
@@ -3317,6 +3321,7 @@ func inspectHostConfigTemplateValues(config InspectHostConfig) map[string]any {
 		"Ulimits":        config.Ulimits,
 		"Runtime":        config.Runtime,
 		"Tmpfs":          config.Tmpfs,
+		"CgroupnsMode":   config.CgroupnsMode,
 	}
 }
 
@@ -11456,13 +11461,22 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			Image: container.Reference, Volumes: volumes, WorkingDir: process.Cwd, Entrypoint: entrypoint, Labels: labels, StopSignal: stopSignal,
 		},
 		HostConfig: InspectHostConfig{
-			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs,
+			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),
 		},
 		Mounts: mounts,
 		TTC: TTCInspectInfo{
 			Container: container, Runtime: family, Branches: branches, ExternalViews: externalViews, RuntimeError: runtimeErr,
 		},
 	}
+}
+
+// inspectCgroupnsMode returns Docker's HostConfig.CgroupnsMode of a
+// container.
+func inspectCgroupnsMode(container ttcbundle.ContainerInfo) string {
+	if container.CgroupV2 {
+		return "private"
+	}
+	return "host"
 }
 
 func (b *runtimeBackend) inspect(name string) (InspectInfo, error) {
@@ -12669,6 +12683,9 @@ func (b *runtimeBackend) familyRunscArgs(info ttcbundle.ContainerInfo) []string 
 	}
 	if info.NoSyscallPatching && !b.disableSyscallPatching && runtimePlatform == "systrap" {
 		args = append(args, "--systrap-disable-syscall-patching=true")
+	}
+	if info.CgroupV2 {
+		args = append(args, "--in-sandbox-cgroup=v2")
 	}
 	return args
 }

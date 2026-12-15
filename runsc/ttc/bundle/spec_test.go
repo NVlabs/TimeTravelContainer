@@ -1169,6 +1169,74 @@ func TestBuildSpecRecordsImmutableLiveForkEligibility(t *testing.T) {
 	}
 }
 
+// A container made with cgroup v2 finds its own cgroup at /sys/fs/cgroup,
+// read-only and in a cgroup namespace of its own, as under Docker on a cgroup
+// v2 host, unless the user mounts something there.
+func TestBuildSpecMountsCgroupV2(t *testing.T) {
+	image := ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"true"}}}
+	cgroupMount := specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup", Source: "cgroup", Options: []string{"ro", "nosuid", "noexec", "nodev", "relatime"}}
+	hasCgroupNamespace := func(spec *specs.Spec) bool {
+		for _, namespace := range spec.Linux.Namespaces {
+			if namespace.Type == specs.CgroupNamespace {
+				return namespace.Path == ""
+			}
+		}
+		return false
+	}
+	spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir(), CgroupV2: true})
+	if err != nil {
+		t.Fatalf("BuildSpec: %v", err)
+	}
+	sysAt, cgroupAt := -1, -1
+	for i, mount := range spec.Mounts {
+		switch mount.Destination {
+		case "/sys":
+			sysAt = i
+		case "/sys/fs/cgroup":
+			if cgroupAt != -1 || !reflect.DeepEqual(mount, cgroupMount) {
+				t.Errorf("cgroup mount %+v, want one %+v", mount, cgroupMount)
+			}
+			cgroupAt = i
+		}
+	}
+	if sysAt == -1 || cgroupAt < sysAt {
+		t.Errorf("/sys mount at %d and cgroup mount at %d, want the cgroup after /sys", sysAt, cgroupAt)
+	}
+	if !hasCgroupNamespace(spec) {
+		t.Errorf("namespaces %+v, want a new cgroup namespace", spec.Linux.Namespaces)
+	}
+
+	spec, err = BuildSpec(image, SpecOptions{RootFS: t.TempDir(), CgroupV2: true, FilesystemMounts: []FilesystemMount{{Type: "tmpfs", Destination: "/sys/fs/cgroup/"}}})
+	if err != nil {
+		t.Fatalf("BuildSpec with a tmpfs at /sys/fs/cgroup: %v", err)
+	}
+	var mounted []specs.Mount
+	for _, mount := range spec.Mounts {
+		if mount.Destination == "/sys/fs/cgroup" {
+			mounted = append(mounted, mount)
+		}
+	}
+	if len(mounted) != 1 || mounted[0].Type != "tmpfs" || !hasCgroupNamespace(spec) {
+		t.Errorf("mounts at /sys/fs/cgroup %+v and namespaces %+v, want the user's tmpfs alone and a new cgroup namespace", mounted, spec.Linux.Namespaces)
+	}
+
+	// A container made before keeps cgroup v1, which nothing mounts.
+	spec, err = BuildSpec(image, SpecOptions{RootFS: t.TempDir()})
+	if err != nil {
+		t.Fatalf("BuildSpec without cgroup v2: %v", err)
+	}
+	for _, mount := range spec.Mounts {
+		if mount.Type == "cgroup" {
+			t.Errorf("cgroup mount %+v without cgroup v2", mount)
+		}
+	}
+	for _, namespace := range spec.Linux.Namespaces {
+		if namespace.Type == specs.CgroupNamespace {
+			t.Errorf("cgroup namespace without cgroup v2")
+		}
+	}
+}
+
 func TestLoadRejectsLegacyHostNetworkMetadata(t *testing.T) {
 	root := t.TempDir()
 	containerDir := filepath.Join(root, "containers", "legacy-host")

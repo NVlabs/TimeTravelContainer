@@ -52,11 +52,16 @@ go_library(
 go_test(
     name = "cgroup2fs_test",
     size = "small",
-    srcs = ["cgroup_freeze_credit_test.go"],
+    srcs = [
+        "cgroup_freeze_credit_test.go",
+        "stat_files_test.go",
+    ],
     embed = [":cgroup2fs"],
     deps = [
+        "//pkg/bitmap",
         "//pkg/context",
         "//pkg/sentry/kernel",
+        "//pkg/sentry/usage",
     ],
 )
 

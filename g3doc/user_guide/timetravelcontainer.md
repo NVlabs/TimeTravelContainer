@@ -1378,6 +1378,21 @@ Hard CPU and memory limits require a writable delegated cgroup-v2 subtree,
 which macOS does not have; TTC fails before start when the requested
 enforcement is unavailable.
 
+A container finds its own cgroup at `/sys/fs/cgroup`, read-only and in a
+cgroup namespace of its own, as under Docker on a cgroup v2 host:
+`/proc/self/cgroup` reads `0::/`, and `memory.max`, `cpu.max`, `cpu.weight`
+and `pids.max` show the limits the container was run with, as runc writes
+them. `/proc/cgroups` lists the controllers on hierarchy 0, as Linux does
+under cgroup v2, which the JVM's container support looks for before it reads
+the limits. The cgroup is gVisor's, inside the sandbox, and is saved with it.
+`memory.current` and `memory.stat` count all of the sandbox's memory, which is
+the container's, so they stay whole across dehydrations and restores; a
+family's live forks, which share their sandbox's memory and its limit, count it
+together.
+`pids.max` is enforced in the sandbox, the memory and CPU limits by the host's
+cgroup. A container made before TTC mounted it keeps the cgroup v1 hierarchies
+it had, which nothing mounts: its `/sys/fs/cgroup` stays empty.
+
 ## Daemon operation and recovery
 
 Normal commands use the versioned per-user `ttcd` API. Start it once before

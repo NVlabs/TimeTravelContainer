@@ -18,4 +18,12 @@ func init() {
 		Fields: []string{"InodeAttrs", "InodeDirectoryNoNewChildren", "InodeNoopRefCount", "InodeNotAnonymous", "InodeNotSymlink", "InodeWatches", "OrderedChildren", "InodeFSOwned", "implStatFS", "locks", "fs", "parent", "eventsFile", "path", "level", "deleted", "children", "subtreeCtrls", "tasks", "tasksCount", "ctrls", "closestCtrls", "nrPopulatedChildren", "maxDescendants", "maxDepth", "nrDescendants", "killSeq", "xattrs", "bpf"},
 		Zero:   []string{"freezeRequested", "nrFreezeCredits", "nrChildrenWithCredits"},
 	})
+	// Older builds, those since the merge too, counted the sandbox's memory
+	// in no cgroup's memory.current, but each cgroup's own: TTC's containers
+	// had cgroup v1 hierarchies, which nothing mounted, and no cgroup v2.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/fsimpl/cgroup2fs.memory",
+		Fields: []string{"c", "parent", "id", "detached", "maxBytes", "highBytes"},
+		Zero:   []string{"countsSandbox"},
+	})
 }

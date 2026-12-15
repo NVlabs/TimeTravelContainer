@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -631,14 +634,32 @@ func (r *CgroupRegistry) computeInitialGroups(inherit map[Cgroup]struct{}) map[C
 
 // GenerateProcCgroups writes the contents of /proc/cgroups to buf.
 func (r *CgroupRegistry) GenerateProcCgroups(buf *bytes.Buffer) {
+	// As in Linux, a controller that no v1 hierarchy binds is on the cgroup
+	// v2 hierarchy, whose ID is 0 and whose cgroups it counts. Programs that
+	// look for their limits (the JVM's container support, for one) find the
+	// controllers of a cgroup v2 here. The v2 tree's lock must be taken
+	// before r.mu, so its cgroups are counted first.
+	v2Cgroups := uint64(0)
+	if r.v2fs != nil {
+		if c2fs := r.v2fs.Impl().(Cgroup2FS); c2fs.EverMounted() {
+			v2Cgroups = c2fs.NumCgroups()
+		}
+	}
 	r.mu.Lock()
-	entries := make([]string, 0, len(r.controllers))
+	entries := make([]string, 0, len(CgroupCtrls))
 	for _, c := range r.controllers {
 		en := 0
 		if c.Enabled() {
 			en = 1
 		}
 		entries = append(entries, fmt.Sprintf("%s\t%d\t%d\t%d\n", c.Type(), c.HierarchyID(), c.NumCgroups(), en))
+	}
+	if v2Cgroups != 0 {
+		for _, ctype := range CgroupCtrls {
+			if _, ok := r.controllers[ctype]; !ok {
+				entries = append(entries, fmt.Sprintf("%s\t0\t%d\t1\n", ctype, v2Cgroups))
+			}
+		}
 	}
 	r.mu.Unlock()
 

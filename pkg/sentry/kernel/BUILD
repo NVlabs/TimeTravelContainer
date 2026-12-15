@@ -474,6 +474,7 @@ go_test(
         "memory_limit_test.go",
         "metadata_writeback_test.go",
         "pending_signals_test.go",
+        "proc_cgroups_test.go",
         "seccomp_cache_test.go",
         "syslog_test.go",
         "table_test.go",
