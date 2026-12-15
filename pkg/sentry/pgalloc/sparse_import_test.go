@@ -7,6 +7,7 @@ package pgalloc
 
 import (
 	"bytes"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -1010,4 +1011,146 @@ func TestAbortedInstallationReleasesItsUnitsOnce(t *testing.T) {
 	if got := mf.ReclaimUnusedSparseChunks(); got != 0 {
 		t.Errorf("a reclaim found %d units after the installation was aborted", got)
 	}
+}
+
+// pageAccounting returns the memory that the page at off counts as, and
+// whether it is known to be committed.
+func pageAccounting(t *testing.T, mf *MemoryFile, off uint64) (usage.MemoryKind, bool) {
+	t.Helper()
+	mf.mu.Lock()
+	defer mf.mu.Unlock()
+	kind, _, ok := mf.accountingAtLocked(off)
+	if !ok {
+		t.Fatalf("page %#x counts as no memory", off)
+	}
+	if mf.chunksLoad()[off/chunkSize].isHome() {
+		committed := false
+		mf.visitHomePagesLocked(memmap.FileRange{Start: off, End: off + hostarch.PageSize}, func(_, _ uint64, ps pageState) bool {
+			committed = ps.committed()
+			return false
+		})
+		return kind, committed
+	}
+	seg := mf.memAcct.FindSegment(off)
+	return kind, seg.Ok() && seg.ValuePtr().knownCommitted
+}
+
+// wantUnitAccounting fails t unless every page of unit is known to be
+// committed and counts as kinds has it by its index in the unit, or as page
+// cache if kinds has no entry for it.
+func wantUnitAccounting(t *testing.T, mf *MemoryFile, when string, unit memmap.FileRange, kinds map[uint64]usage.MemoryKind) {
+	t.Helper()
+	for i := uint64(0); i < unit.Length()/hostarch.PageSize; i++ {
+		want, ok := kinds[i]
+		if !ok {
+			want = usage.PageCache
+		}
+		if kind, committed := pageAccounting(t, mf, unit.Start+i*hostarch.PageSize); kind != want || !committed {
+			t.Fatalf("%s, page %d of the unit counts as %v (known committed: %t), want %v", when, i, kind, committed, want)
+		}
+	}
+}
+
+// A restored unit's pages count from its installation: as page cache while
+// the cache holds them alone, and as the unit's kind while an owner that the
+// rehydration restored references them. At their slots in a home as
+// elsewhere.
+func TestRestoredUnitPagesCountAsTheirUsers(t *testing.T) {
+	for _, homes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("homes=%t", homes), func(t *testing.T) {
+			var mf *MemoryFile
+			if homes {
+				// Destroyed when the test ends.
+				mf = newHomeTestMemoryFile(t, 4)
+			} else {
+				mf = newEmptyRemoteTestMemoryFile(t)
+				defer mf.Destroy()
+			}
+			install := sparseTestInstall(1)
+			installation, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+			if err != nil {
+				t.Fatal(err)
+			}
+			unit, ok := mf.SparseChunkRange(install.Object)
+			if !ok {
+				t.Fatal("installed chunk is not resident")
+			}
+			if _, _, inHome := mf.HomeOf(unit.Start); inHome != homes {
+				t.Fatalf("the unit at %v is in a home: %t, want %t", unit, inHome, homes)
+			}
+			mf.mu.Lock()
+			known := mf.knownCommittedBytes
+			mf.mu.Unlock()
+			if known != unit.Length() {
+				t.Fatalf("%d bytes are known to be committed after the unit's installation, want %d", known, unit.Length())
+			}
+			wantUnitAccounting(t, mf, "installed", unit, nil)
+			page := func(i uint64) memmap.FileRange {
+				return memmap.FileRange{Start: unit.Start + i*hostarch.PageSize, End: unit.Start + (i+1)*hostarch.PageSize}
+			}
+			transaction := NewSparseReferenceTransaction()
+			transaction.Add(mf, page(3), 0)
+			transaction.Add(mf, page(4), 0)
+			if err := transaction.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := installation.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			restored := map[uint64]usage.MemoryKind{3: usage.Anonymous, 4: usage.Anonymous}
+			wantUnitAccounting(t, mf, "restored", unit, restored)
+			defer holdReleaser(mf)()
+			// A loader's reference, which goes, changes nothing.
+			mf.IncRef(page(3), 0)
+			mf.DecRef(page(3))
+			wantUnitAccounting(t, mf, "loaded", unit, restored)
+			// Page 4's owner rewrites it.
+			mf.DecRef(page(4))
+			wantUnitAccounting(t, mf, "rewritten", unit, map[uint64]usage.MemoryKind{3: usage.Anonymous})
+		})
+	}
+}
+
+// A 2 MiB unit's pages count as their users too: one that its owner rewrote as
+// page cache, the others as the unit's kind.
+func TestRestored2MiBUnitPagesCountAsTheirUsers(t *testing.T) {
+	mf := newHugeRemoteTestMemoryFile(t)
+	defer mf.Destroy()
+	var allocator LogicalAllocatorID
+	allocator[0] = 1
+	var object SparseChunkObjectID
+	object[0] = 9
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{{
+		Object: object, Kind: usage.Anonymous, Huge: true,
+		Runs: []SparseChunkRun{{
+			Position: 0, Pages: 2 * logicalPagesPerChunk,
+			Page: LogicalPageID{Allocator: allocator, Sequence: 16 * logicalPagesPerChunk}, Version: PageVersionID{Allocator: allocator, Sequence: 64 * logicalPagesPerChunk},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unit, ok := mf.SparseChunkRange(object)
+	if !ok {
+		t.Fatal("installed 2 MiB page is not resident")
+	}
+	wantUnitAccounting(t, mf, "installed", unit, nil)
+	transaction := NewSparseReferenceTransaction()
+	transaction.Add(mf, unit, 0)
+	if err := transaction.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	all := make(map[uint64]usage.MemoryKind)
+	for i := uint64(0); i < unit.Length()/hostarch.PageSize; i++ {
+		all[i] = usage.Anonymous
+	}
+	wantUnitAccounting(t, mf, "restored", unit, all)
+	defer holdReleaser(mf)()
+	last := unit.Length()/hostarch.PageSize - 1
+	mf.DecRef(memmap.FileRange{Start: unit.End - hostarch.PageSize, End: unit.End})
+	delete(all, last)
+	wantUnitAccounting(t, mf, "its last page rewritten", unit, all)
 }

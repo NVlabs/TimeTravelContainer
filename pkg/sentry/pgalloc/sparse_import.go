@@ -275,6 +275,10 @@ func validHugeSparseChunkRuns(runs []SparseChunkRun) bool {
 
 type sparseResidentChunk struct {
 	Range memmap.FileRange
+	// Kind is SparseChunkInstall.Kind: the memory the unit's pages count as
+	// while a user besides the cache references them. While the cache holds
+	// a page alone, it counts as page cache (see unitPageKind).
+	Kind usage.MemoryKind
 	// Runs are the unit's pages its installations used, as
 	// normalizeSparseChunkRuns leaves them.
 	Runs []SparseChunkRun
@@ -382,7 +386,7 @@ func (t *SparseReferenceTransaction) Commit() error {
 	}
 	t.done = true
 	for _, reference := range t.references {
-		reference.mf.IncRef(reference.range_, reference.memCgID)
+		reference.mf.incRefRestored(reference.range_)
 	}
 	t.references = nil
 	t.allocations = nil
@@ -700,7 +704,9 @@ func (f *MemoryFile) InstallSparseChunks(installs []SparseChunkInstall) (*Sparse
 			f.mu.Unlock()
 		} else {
 			f.mu.Unlock()
-			length, opts := uint64(SparseChunkBytes), AllocOpts{Kind: install.Kind, MemCgID: install.MemCgID}
+			// The cache holds the unit alone until the owners it restores
+			// take their references.
+			length, opts := uint64(SparseChunkBytes), AllocOpts{Kind: usage.PageCache, MemCgID: install.MemCgID}
 			if install.Huge {
 				length, opts.Huge, opts.LogicalHugePages = hostarch.HugePageSize, true, true
 			}
@@ -711,7 +717,7 @@ func (f *MemoryFile) InstallSparseChunks(installs []SparseChunkInstall) (*Sparse
 				rollback()
 				return nil, fmt.Errorf("allocating sparse resident chunk: %w", err)
 			}
-			resident = sparseResidentChunk{Range: fr, Runs: runs, Parts: slices.Clone(install.Parts)}
+			resident = sparseResidentChunk{Range: fr, Kind: install.Kind, Runs: runs, Parts: slices.Clone(install.Parts)}
 			f.mu.Lock()
 			if f.sparseChunks == nil {
 				f.sparseChunks = make(map[SparseChunkObjectID]sparseResidentChunk)
@@ -739,6 +745,7 @@ func (f *MemoryFile) InstallSparseChunks(installs []SparseChunkInstall) (*Sparse
 				f.sparseUnitStarts = make(map[uint64]SparseChunkObjectID)
 			}
 			f.sparseUnitStarts[fr.Start/SparseChunkBytes] = install.Object
+			f.countRestoredPagesLocked(fr)
 			delete(f.reclaimedSparseChunks, install.Object)
 			for _, part := range resident.Parts {
 				if f.sparseParts == nil {
@@ -936,21 +943,19 @@ func (f *MemoryFile) releaseSparseChunks(release []memmap.FileRange) {
 	}
 }
 
-// queueUnusedSparseChunksLocked queues for the releaser the units that fr
-// overlaps of which the cache now holds the only reference: DecRef has just
-// left fr's pages with one reference each, which for a unit's is the cache's.
-// The pages of a unit that a program rewrote, each copied as it was written,
-// are then released as soon as it is done with them, rather than held at
-// twice its size until a reclaim. A unit an installation installs is left to
-// it (see SparseChunkInstallation.finishLocked).
+// queueUnusedSparseChunksLocked accounts the pages of fr that units hold as
+// page cache, and queues for the releaser the units that fr overlaps of which
+// the cache now holds the only reference: DecRef has just left fr's pages
+// with one reference each, which for a unit's is the cache's. The pages of a
+// unit that a program rewrote, each copied as it was written, are then
+// released as soon as it is done with them, rather than held at twice its
+// size until a reclaim. A unit an installation installs is left to it (see
+// SparseChunkInstallation.finishLocked).
 //
 // Preconditions: f.mu is locked.
 func (f *MemoryFile) queueUnusedSparseChunksLocked(fr memmap.FileRange) {
-	check := func(object SparseChunkObjectID) {
-		resident := f.sparseChunks[object]
-		if !resident.Range.Overlaps(fr) {
-			return
-		}
+	f.forEachSparseUnitLocked(fr, func(object SparseChunkObjectID, resident sparseResidentChunk) {
+		f.classifyUnitPagesLocked(resident.Range.Intersect(fr), resident.Kind)
 		if f.sparseInstalling[object] != 0 {
 			if f.sparseDeferred == nil {
 				f.sparseDeferred = make(map[SparseChunkObjectID]struct{})
@@ -962,6 +967,17 @@ func (f *MemoryFile) queueUnusedSparseChunksLocked(fr memmap.FileRange) {
 		// check stops there.
 		if f.hasUniqueRefLocked(resident.Range) {
 			f.queueSparseChunkLocked(object)
+		}
+	})
+}
+
+// forEachSparseUnitLocked calls fn with each resident unit that fr overlaps.
+//
+// Preconditions: f.mu is locked; fn installs and forgets no unit.
+func (f *MemoryFile) forEachSparseUnitLocked(fr memmap.FileRange, fn func(object SparseChunkObjectID, resident sparseResidentChunk)) {
+	check := func(object SparseChunkObjectID) {
+		if resident := f.sparseChunks[object]; resident.Range.Overlaps(fr) {
+			fn(object, resident)
 		}
 	}
 	// A unit that overlaps fr starts no more than a 2 MiB unit's length
@@ -979,6 +995,127 @@ func (f *MemoryFile) queueUnusedSparseChunksLocked(fr memmap.FileRange) {
 			check(object)
 		}
 	}
+}
+
+// Restored memory and the residency unit cache.
+//
+// A program's restored memory counts from its restore, as it does after
+// upstream's restores: a unit's pages are known to be committed from its
+// installation, as its loader commits each as it loads it, rather than once a
+// scan finds them loaded. A unit's page counts as its kind (Anonymous, for a
+// program's own memory) while a user besides the cache references it, and as
+// page cache while the cache holds it alone: once a program rewrote it,
+// copying it, or let it go, until the unit is released. The memory that
+// /proc/meminfo shows as AnonPages is then the programs' own, as it is
+// without a rehydration.
+
+// unitPageKind returns the memory that a page of a unit of kind counts as with
+// refs references (see sparseResidentChunk.Kind).
+func unitPageKind(refs uint64, kind usage.MemoryKind) usage.MemoryKind {
+	if refs == 1 {
+		return usage.PageCache
+	}
+	return kind
+}
+
+// incRefRestored is IncRef for the reference of an owner that a rehydration
+// restores: the pages of units that it references count as the units' kind
+// from now on (see unitPageKind).
+func (f *MemoryFile) incRefRestored(fr memmap.FileRange) {
+	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
+		panic(fmt.Sprintf("invalid range: %v", fr))
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.incRefLocked(fr)
+	if len(f.sparseUnitStarts) != 0 {
+		f.forEachSparseUnitLocked(fr, func(_ SparseChunkObjectID, resident sparseResidentChunk) {
+			f.classifyUnitPagesLocked(resident.Range.Intersect(fr), resident.Kind)
+		})
+	}
+}
+
+// countRestoredPagesLocked marks the pages of fr, a unit just installed, known
+// to be committed, and counts them so.
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) countRestoredPagesLocked(fr memmap.FileRange) {
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		if chunk.isHome() {
+			f.commitHomePagesLocked(chunkFR)
+			return true
+		}
+		f.memAcct.MutateRange(chunkFR, func(maseg memAcctIterator) bool {
+			ma := maseg.ValuePtr()
+			if ma.knownCommitted || ma.wasteOrReleasing {
+				return true
+			}
+			ma.knownCommitted = true
+			ma.commitSeq = 0
+			malen := maseg.Range().Length()
+			f.knownCommittedBytes += malen
+			if !f.opts.DisableMemoryAccounting {
+				usage.MemoryAccounting.Inc(malen, ma.kind, ma.memCgID)
+			}
+			return true
+		})
+		return true
+	})
+}
+
+// classifyUnitPagesLocked counts each page of fr, which a unit of kind holds,
+// as unitPageKind gives for its references.
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) classifyUnitPagesLocked(fr memmap.FileRange, kind usage.MemoryKind) {
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		if chunk.isHome() {
+			f.classifyHomePagesLocked(chunkFR, kind)
+			return true
+		}
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		for uf := unfree.LowerBoundSegment(chunkFR.Start); uf.Ok() && uf.Start() < chunkFR.End; uf = uf.NextSegment() {
+			if refs := uf.ValuePtr().refs; refs != 0 {
+				f.classifyAccountedLocked(uf.Range().Intersect(chunkFR), unitPageKind(refs, kind))
+			}
+		}
+		return true
+	})
+}
+
+// classifyAccountedLocked counts the pages of fr, in use outside home chunks,
+// as want.
+//
+// Preconditions: f.mu is locked.
+func (f *MemoryFile) classifyAccountedLocked(fr memmap.FileRange, want usage.MemoryKind) {
+	// Most of the time they count so already. A mutation splits the
+	// segments it visits: look first.
+	change := false
+	for maseg := f.memAcct.LowerBoundSegment(fr.Start); maseg.Ok() && maseg.Start() < fr.End; maseg = maseg.NextSegment() {
+		if ma := maseg.ValuePtr(); ma.kind != want && !ma.wasteOrReleasing {
+			change = true
+			break
+		}
+	}
+	if !change {
+		return
+	}
+	f.memAcct.MutateRange(fr, func(maseg memAcctIterator) bool {
+		ma := maseg.ValuePtr()
+		if ma.kind == want || ma.wasteOrReleasing {
+			return true
+		}
+		if ma.knownCommitted && !f.opts.DisableMemoryAccounting {
+			usage.MemoryAccounting.Move(maseg.Range().Length(), want, ma.kind, ma.memCgID)
+		}
+		ma.kind = want
+		return true
+	})
+	f.memAcct.MergeInsideRange(fr)
+	f.memAcct.MergeOutsideRange(fr)
 }
 
 // queueSparseChunkLocked queues object's unit for the releaser, which

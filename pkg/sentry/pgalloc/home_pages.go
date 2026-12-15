@@ -611,6 +611,72 @@ func (f *MemoryFile) decommitHomeLocked(fr memmap.FileRange) {
 	}
 }
 
+// commitHomePagesLocked marks the pages in use of fr, in one home chunk, known
+// to be committed, and counts them so.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) commitHomePagesLocked(fr memmap.FileRange) {
+	var committed []homeRun
+	f.updateHomePagesLocked(fr, func(off, n uint64, ps pageState) pageState {
+		if !ps.inUse() || ps.committed() {
+			return ps
+		}
+		ps.ctx |= pageCommitted
+		st := pageState{ctx: ps.ctx}
+		if k := len(committed) - 1; k < 0 || !committed[k].add(off, n, st) {
+			committed = append(committed, homeRun{fr: memmap.FileRange{Start: off, End: off + n*hostarch.PageSize}, ps: st})
+		}
+		return ps
+	})
+	for _, run := range committed {
+		f.knownCommittedBytes += run.fr.Length()
+		if c := f.pageContexts[run.ps.context()]; !f.opts.DisableMemoryAccounting {
+			usage.MemoryAccounting.Inc(run.fr.Length(), c.kind, c.memCgID)
+		}
+	}
+}
+
+// classifyHomePagesLocked counts each page in use of fr, in one home chunk and
+// held by a unit of kind, as unitPageKind gives for its references.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) classifyHomePagesLocked(fr memmap.FileRange, kind usage.MemoryKind) {
+	// Most of the time they count so already. An update splits the runs
+	// it visits: look first.
+	change := false
+	f.visitHomePagesLocked(fr, func(_, _ uint64, ps pageState) bool {
+		change = ps.inUse() && f.pageContexts[ps.context()].kind != unitPageKind(uint64(ps.refs), kind)
+		return !change
+	})
+	if !change {
+		return
+	}
+	// The context last moved from, to what kind, and the context moved to.
+	var from, to uint32
+	var moved usage.MemoryKind
+	f.updateHomePagesLocked(fr, func(off, n uint64, ps pageState) pageState {
+		if !ps.inUse() {
+			return ps
+		}
+		c := f.pageContexts[ps.context()]
+		want := unitPageKind(uint64(ps.refs), kind)
+		if c.kind == want {
+			return ps
+		}
+		if ps.context() != from || want != moved {
+			from, moved = ps.context(), want
+			mc := c
+			mc.kind = want
+			to = f.pageContextLocked(mc)
+		}
+		if ps.committed() && !f.opts.DisableMemoryAccounting {
+			usage.MemoryAccounting.Move(n*hostarch.PageSize, want, c.kind, c.memCgID)
+		}
+		ps.ctx = ps.ctx&^pageContextMask | to
+		return ps
+	})
+}
+
 // releaseHomeLocked makes the pages of fr, waste of home chunks that the
 // releaser has just released, free slots, accounted to no one.
 //
