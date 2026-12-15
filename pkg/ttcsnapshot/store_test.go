@@ -553,13 +553,14 @@ func TestCheckpointAndTruncatedTailRecovery(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.OpenFile(journal, os.O_APPEND|os.O_WRONLY, 0600)
+	// A record its writer crashed appending: where the next goes.
+	file, err := os.OpenFile(journal, os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var length [4]byte
 	binary.BigEndian.PutUint32(length[:], 100)
-	if _, err := file.Write(append(length[:], []byte("partial")...)); err != nil {
+	if _, err := file.WriteAt(append(length[:], []byte("partial")...), int64(journalStart)); err != nil {
 		t.Fatal(err)
 	}
 	if err := file.Close(); err != nil {
@@ -573,8 +574,12 @@ func TestCheckpointAndTruncatedTailRecovery(t *testing.T) {
 	if got, ok := store.Root("root"); !ok || got != object {
 		t.Fatalf("root after recovery=(%+v,%t), want %+v", got, ok, object)
 	}
-	if info, err := os.Stat(journal); err != nil || info.Size() != int64(len(journalHeader)) {
-		t.Fatalf("journal after recovery: info=%v err=%v", info, err)
+	data, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != journalSpaceMin || !bytes.Equal(data[journalStart:], make([]byte, len(data)-journalStart)) {
+		t.Fatalf("journal after recovery is %d bytes, its records not cleared", len(data))
 	}
 }
 
@@ -604,7 +609,7 @@ func TestCheckpointHeadPublicationBoundary(t *testing.T) {
 	baseline := readGraphTestFiles(t, dir)
 
 	nextCheckpoint := checkpoint
-	nextJournal := []byte(journalHeader)
+	nextJournal := newJournal()
 	nextHead, err := json.Marshal(graphHead{Version: formatVersion, Generation: 3})
 	if err != nil {
 		t.Fatal(err)
@@ -949,10 +954,13 @@ func TestRetainRootsJournalPrefixRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(journal) <= len(journalHeader) {
+	if bytes.Equal(journal[journalStart:journalStart+journalFrameBytes], make([]byte, journalFrameBytes)) {
 		t.Fatal("retain transaction did not append a journal record")
 	}
-	record := journal[len(journalHeader):]
+	record := journal[journalStart : journalStart+journalFrameBytes+int(binary.BigEndian.Uint32(journal[journalStart:]))]
+	// The journal's space past its records is zeros, so a prefix that lacks
+	// only the record's trailing zeros leaves the whole record.
+	whole := len(bytes.TrimRight(record, "\x00"))
 
 	for prefix := 0; prefix <= len(record); prefix++ {
 		dir := filepath.Join(t.TempDir(), fmt.Sprintf("prefix-%04d", prefix))
@@ -960,11 +968,11 @@ func TestRetainRootsJournalPrefixRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		writeGraphTestFiles(t, dir, baseline)
-		file, err := os.OpenFile(filepath.Join(dir, journalName), os.O_APPEND|os.O_WRONLY, 0600)
+		file, err := os.OpenFile(filepath.Join(dir, journalName), os.O_WRONLY, 0600)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := file.Write(record[:prefix]); err != nil {
+		if _, err := file.WriteAt(record[:prefix], int64(journalStart)); err != nil {
 			file.Close()
 			t.Fatal(err)
 		}
@@ -981,7 +989,7 @@ func TestRetainRootsJournalPrefixRecovery(t *testing.T) {
 			recovered.Close()
 			t.Fatalf("prefix %d removed baseline object", prefix)
 		}
-		complete := prefix == len(record)
+		complete := prefix >= whole
 		if retained != complete || retained && root != object {
 			recovered.Close()
 			t.Fatalf("prefix %d retained=(%s,%t), complete=%t", prefix, root, retained, complete)

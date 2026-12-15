@@ -29,8 +29,36 @@ import (
 	"gvisor.dev/gvisor/pkg/hostthread"
 )
 
+// A graph's journal is written into space written ahead of its records: its
+// file holds zeros past them, and a record appended overwrites them, followed
+// by a zero word that ends the records. The file's size changes only as more
+// space is written ahead, so a host filesystem makes an appended record
+// durable with a flush of its data alone, where a journal that grew needed a
+// commit of the host's own journal as well: ext4 commits its journal for the
+// file's new size, 2-3 ms, one after the other with the commit of the size of
+// the file whose data the record makes reachable.
+//
+// Its header is journalHeader and then the end of the records it held whole
+// when last synced, which no crash can leave short of whole records: what
+// ends them before that is damage, not a record a crash cut short.
+//
+// The journal of a graph of sizedJournalFormatVersion, sizedJournalHeader,
+// ends at its file's end. It is read as it is, and the graph's next
+// generation is of formatVersion.
 const (
-	journalHeader        = "TTCSGJ6\n"
+	journalHeader      = "TTCSGJ7\n"
+	sizedJournalHeader = "TTCSGJ6\n"
+	// sizedJournalFormatVersion is that of a graph whose journal ends at its
+	// file's end.
+	sizedJournalFormatVersion = 6
+	// journalStart is where the records of a journal of formatVersion start:
+	// after journalHeader and the synced end.
+	journalStart = len(journalHeader) + 8
+	// journalSpaceMin and journalSpaceMax bound the space a journal writes
+	// ahead at once: as much as it holds, within them. A new generation's
+	// journal starts with journalSpaceMin.
+	journalSpaceMin      = 64 << 10
+	journalSpaceMax      = 1 << 20
 	maxJournalRecordSize = 8 << 20
 	// maxCollectObjectsPerTransaction bounds the fan-out of reference updates
 	// emitted by one GC transaction. An object may have maxObjectEdges
@@ -322,6 +350,19 @@ type Store struct {
 	state      graphState
 	poisoned   error
 	journalEnd int64
+	// sizedJournal is whether the generation's journal ends at its file's
+	// end, as one of sizedJournalFormatVersion does, rather than at the zero
+	// word after its records.
+	sizedJournal bool
+	// journalSpace is the size of the journal's file as the store last saw
+	// it: the space written ahead of its records.
+	journalSpace int64
+	// journalTailDirty is set when the journal's space past its records may
+	// hold bytes other than zeros, as a crash can leave: records a host wrote
+	// back past one it lost, or part of one. The store's next append clears
+	// the space first, so that no record it appends is followed by one it
+	// did not.
+	journalTailDirty bool
 	// journalWeight is what replaying the journal costs, as loading so many
 	// bytes of checkpoint costs: its bytes, and more for what its records
 	// cost to replay beyond them (see journalRecordWeight).
@@ -452,7 +493,7 @@ func decodeHead(data []byte) (graphHead, error) {
 	if err := json.Unmarshal(data, &head); err != nil {
 		return graphHead{}, fmt.Errorf("decoding TTC snapshot graph head: %w", err)
 	}
-	if head.Version != formatVersion && head.Version != legacyFormatVersion || head.Generation == 0 {
+	if head.Version != formatVersion && head.Version != sizedJournalFormatVersion && head.Version != legacyFormatVersion || head.Generation == 0 {
 		return graphHead{}, fmt.Errorf("unsupported TTC snapshot graph head version %d generation %d", head.Version, head.Generation)
 	}
 	return head, nil
@@ -617,11 +658,11 @@ func (s *Store) Reload() error {
 			if err != nil {
 				return err
 			}
-			size, err := s.journalSize()
+			change, err := s.journalChangeLocked()
 			if err != nil {
 				return err
 			}
-			if unchanged && size == s.journalEnd {
+			if unchanged && change == journalUnchanged {
 				return nil
 			}
 		}
@@ -635,12 +676,12 @@ func (s *Store) Reload() error {
 		if err != nil {
 			return err
 		}
-		size, err := s.journalSize()
+		change, err := s.journalChangeLocked()
 		if err != nil {
 			return err
 		}
-		if unchanged && size >= s.journalEnd {
-			if size == s.journalEnd {
+		if unchanged && change != journalShorter {
+			if change == journalUnchanged {
 				return nil
 			}
 			return s.replayJournalSuffix(false)
@@ -673,12 +714,12 @@ func (s *Store) ReloadForWrite() error {
 		if err != nil {
 			return err
 		}
-		size, err := s.journalSize()
+		change, err := s.journalChangeLocked()
 		if err != nil {
 			return err
 		}
-		if unchanged && size >= s.journalEnd {
-			if size == s.journalEnd {
+		if unchanged && change != journalShorter {
+			if change == journalUnchanged {
 				return nil
 			}
 			return s.replayJournalSuffix(true)
@@ -739,12 +780,12 @@ func (s *Store) reloadForExternalWriteLocked() error {
 		if err != nil {
 			return err
 		}
-		size, err := s.journalSize()
+		change, err := s.journalChangeLocked()
 		if err != nil {
 			return err
 		}
-		if unchanged && size >= s.journalEnd {
-			if size == s.journalEnd {
+		if unchanged && change != journalShorter {
+			if change == journalUnchanged {
 				return nil
 			}
 			return s.replayJournalSuffix(true)
@@ -790,6 +831,72 @@ func (s *Store) journalSize() (int64, error) {
 		return 0, err
 	}
 	return stat.Size, nil
+}
+
+// journalChange is what a store finds of its journal past the records it
+// has read.
+type journalChange int
+
+const (
+	// journalUnchanged is no more records.
+	journalUnchanged journalChange = iota
+	// journalAppended is more, which the store replays.
+	journalAppended
+	// journalShorter is a sized journal cut back short of the records the
+	// store has read, which it loads again.
+	journalShorter
+)
+
+// journalChangeLocked reports whether the journal holds records past those
+// the store has read: a sized journal by its size, one written ahead by the
+// word at the store's end, which stays zero until a record is appended
+// there. Every reload checks it, and its one system call.
+//
+// Preconditions: s.mu is locked, and s.journal is open.
+func (s *Store) journalChangeLocked() (journalChange, error) {
+	if s.sizedJournal {
+		size, err := s.journalSize()
+		switch {
+		case err != nil:
+			return 0, err
+		case size == s.journalEnd:
+			return journalUnchanged, nil
+		case size > s.journalEnd:
+			return journalAppended, nil
+		default:
+			return journalShorter, nil
+		}
+	}
+	word, whole, err := s.journalWordAt(s.journalEnd)
+	switch {
+	case err != nil:
+		return 0, err
+	case !whole:
+		// No zero word ends the records: what is there is read as records
+		// would be, and found torn.
+		return journalAppended, nil
+	case word == [journalFrameBytes]byte{}:
+		return journalUnchanged, nil
+	default:
+		return journalAppended, nil
+	}
+}
+
+// journalWordAt reads the journal's word at offset, and reports whether the
+// journal holds all of it; what it does not is zero. It reads with pread(2)
+// itself: os.File.ReadAt has its buffer escape, and every reload reads it.
+func (s *Store) journalWordAt(offset int64) ([journalFrameBytes]byte, bool, error) {
+	var word [journalFrameBytes]byte
+	for {
+		n, err := unix.Pread(int(s.journal.Fd()), word[:], offset)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return word, false, err
+		}
+		return word, n == len(word), nil
+	}
 }
 
 func (s *Store) headUnchanged() (bool, error) {
@@ -989,6 +1096,23 @@ func (s *Store) writeHead(head graphHead) error {
 	return s.syncDirectory()
 }
 
+// journalHeaderFor returns the header of the journal of a graph of version.
+func journalHeaderFor(version int) string {
+	if version == sizedJournalFormatVersion {
+		return sizedJournalHeader
+	}
+	return journalHeader
+}
+
+// newJournal returns the journal of a new generation: no records, in
+// journalSpaceMin written ahead, synced to its start.
+func newJournal() []byte {
+	journal := make([]byte, journalSpaceMin)
+	copy(journal, journalHeader)
+	binary.BigEndian.PutUint64(journal[len(journalHeader):], uint64(journalStart))
+	return journal
+}
+
 func (s *Store) initializeGeneration() error {
 	state := newGraphState()
 	checkpoint, err := encodeGraphCheckpoint(&state)
@@ -998,7 +1122,7 @@ func (s *Store) initializeGeneration() error {
 	if err := s.writeFileAtomically(graphCheckpointName(1), ".graph-checkpoint-", checkpoint); err != nil {
 		return err
 	}
-	if err := s.writeFileAtomically(graphJournalName(1), ".graph-journal-", []byte(journalHeader)); err != nil {
+	if err := s.writeFileAtomically(graphJournalName(1), ".graph-journal-", newJournal()); err != nil {
 		return err
 	}
 	if err := s.syncDirectory(); err != nil {
@@ -1088,6 +1212,8 @@ type cachedGraphState struct {
 	checkpointObjects int
 	journalEnd        int64
 	journalWeight     int64
+	// journalTailDirty is the store's (see Store.journalTailDirty).
+	journalTailDirty bool
 	// state is a closed store's, which the store that takes it changes.
 	state graphState
 	// indexes are the store's indexes of state, which its taker takes too:
@@ -1267,7 +1393,8 @@ func (s *Store) cacheStateLocked() {
 	journal.size, journal.mtime = 0, 0
 	graphStates.put(directory, &cachedGraphState{
 		generation: s.generation, checkpoint: checkpoint, journal: journal, checkpointBytes: s.checkpointBytes,
-		checkpointObjects: s.checkpointObjects, journalEnd: s.journalEnd, journalWeight: s.journalWeight, state: s.state,
+		checkpointObjects: s.checkpointObjects, journalEnd: s.journalEnd, journalWeight: s.journalWeight,
+		journalTailDirty: s.journalTailDirty, state: s.state,
 		indexes: graphIndexes{
 			deferredObjects: s.deferredObjects, memoryPages: s.memoryPages,
 			memoryTables: s.memoryTables, memoryTableSeed: s.memoryTableSeed,
@@ -1297,10 +1424,11 @@ func (s *Store) loadCachedGeneration(head graphHead, repairTail bool) (bool, err
 		graphStates.put(directory, cached)
 		return false, nil
 	}
-	header := make([]byte, len(journalHeader))
+	wantHeader := journalHeaderFor(head.Version)
+	header := make([]byte, len(wantHeader))
 	var stat unix.Stat_t
 	statErr := unix.Fstat(int(journal.Fd()), &stat)
-	if _, readErr := journal.ReadAt(header, 0); readErr != nil || statErr != nil || string(header) != journalHeader ||
+	if _, readErr := journal.ReadAt(header, 0); readErr != nil || statErr != nil || string(header) != wantHeader ||
 		uint64(stat.Dev) != cached.journal.dev || stat.Ino != cached.journal.ino || stat.Size < cached.journalEnd {
 		journal.Close()
 		graphStates.release(directory)
@@ -1311,6 +1439,7 @@ func (s *Store) loadCachedGeneration(head graphHead, repairTail bool) (bool, err
 	previousState := s.state
 	previousGeneration := s.generation
 	previousEnd, previousWeight := s.journalEnd, s.journalWeight
+	previousSized, previousSpace, previousDirty := s.sizedJournal, s.journalSpace, s.journalTailDirty
 	previousPoisoned := s.poisoned
 	// The state taken is this store's to change; if loading fails, what it
 	// may have changed of it is dropped with it.
@@ -1318,6 +1447,8 @@ func (s *Store) loadCachedGeneration(head graphHead, repairTail bool) (bool, err
 	s.journal = journal
 	s.generation = head.Generation
 	s.journalEnd, s.journalWeight = cached.journalEnd, cached.journalWeight
+	s.sizedJournal = head.Version == sizedJournalFormatVersion
+	s.journalSpace, s.journalTailDirty = stat.Size, cached.journalTailDirty
 	if cached.indexes.deferredObjects != nil && cached.indexes.memoryPages != nil {
 		s.deferredObjects = cached.indexes.deferredObjects
 		s.memoryPages = cached.indexes.memoryPages
@@ -1332,6 +1463,7 @@ func (s *Store) loadCachedGeneration(head graphHead, repairTail bool) (bool, err
 		s.state = previousState
 		s.generation = previousGeneration
 		s.journalEnd, s.journalWeight = previousEnd, previousWeight
+		s.sizedJournal, s.journalSpace, s.journalTailDirty = previousSized, previousSpace, previousDirty
 		s.poisoned = previousPoisoned
 		s.rebuildDeferredObjectsLocked()
 		s.rebuildMemoryIndexesLocked()
@@ -1362,7 +1494,7 @@ func (s *Store) loadCachedGeneration(head graphHead, repairTail bool) (bool, err
 }
 
 func (s *Store) loadGeneration(head graphHead, repairTail bool) error {
-	if head.Version != formatVersion {
+	if head.Version != formatVersion && head.Version != sizedJournalFormatVersion {
 		// An open converts the graph.
 		return fmt.Errorf("TTC snapshot graph generation %d is of format %d", head.Generation, head.Version)
 	}
@@ -1397,31 +1529,31 @@ func (s *Store) loadGeneration(head graphHead, repairTail bool) error {
 	previousState := s.state
 	previousGeneration := s.generation
 	previousEnd, previousWeight := s.journalEnd, s.journalWeight
+	previousSized, previousSpace, previousDirty := s.sizedJournal, s.journalSpace, s.journalTailDirty
 	previousHeadDev, previousHeadIno := s.headDev, s.headIno
 	previousHeadSize, previousHeadMtime := s.headSize, s.headMtime
+	restore := func() {
+		s.journal = previous
+		s.state = previousState
+		s.generation = previousGeneration
+		s.journalEnd, s.journalWeight = previousEnd, previousWeight
+		s.sizedJournal, s.journalSpace, s.journalTailDirty = previousSized, previousSpace, previousDirty
+		s.headDev, s.headIno = previousHeadDev, previousHeadIno
+		s.headSize, s.headMtime = previousHeadSize, previousHeadMtime
+		journal.Close()
+	}
 	checkpointObjects := len(state.Objects)
 	s.state = state
 	s.journal = journal
 	s.generation = head.Generation
 	s.journalEnd = 0
+	s.sizedJournal, s.journalSpace, s.journalTailDirty = head.Version == sizedJournalFormatVersion, 0, false
 	if err := s.replayJournal(repairTail); err != nil {
-		s.journal = previous
-		s.state = previousState
-		s.generation = previousGeneration
-		s.journalEnd, s.journalWeight = previousEnd, previousWeight
-		s.headDev, s.headIno = previousHeadDev, previousHeadIno
-		s.headSize, s.headMtime = previousHeadSize, previousHeadMtime
-		journal.Close()
+		restore()
 		return err
 	}
 	if err := s.rememberHead(); err != nil {
-		s.journal = previous
-		s.state = previousState
-		s.generation = previousGeneration
-		s.journalEnd, s.journalWeight = previousEnd, previousWeight
-		s.headDev, s.headIno = previousHeadDev, previousHeadIno
-		s.headSize, s.headMtime = previousHeadSize, previousHeadMtime
-		journal.Close()
+		restore()
 		return err
 	}
 	if previous != nil {
@@ -1628,32 +1760,57 @@ func (s *Store) replayJournal(repairTail bool) error {
 		return err
 	}
 	if size == 0 {
-		if _, err := s.journal.WriteAt([]byte(journalHeader), 0); err != nil {
+		initial := []byte(sizedJournalHeader)
+		if !s.sizedJournal {
+			initial = newJournal()
+		}
+		if _, err := s.journal.WriteAt(initial, 0); err != nil {
 			return err
 		}
 		if !s.unsynced.Load() {
-			if err := s.journal.Sync(); err != nil {
+			if err := syncFileData(s.journal); err != nil {
 				return err
 			}
 		}
+		size = int64(len(initial))
 	}
-	journal, err := s.readJournalAt(0)
+	s.journalSpace = size
+	header, start := sizedJournalHeader, len(sizedJournalHeader)
+	if !s.sizedJournal {
+		header, start = journalHeader, journalStart
+	}
+	prefix := make([]byte, start)
+	if n, err := s.journal.ReadAt(prefix, 0); n < len(prefix) || string(prefix[:len(header)]) != header {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		return errors.New("invalid TTC snapshot graph journal header")
+	}
+	var frames, rest []byte
+	torn := false
+	if s.sizedJournal {
+		frames, err = s.readJournalAt(int64(start))
+	} else {
+		// The whole file, as a sized journal's is read: what it holds past
+		// its records is checked as well.
+		synced := int64(binary.BigEndian.Uint64(prefix[len(journalHeader):]))
+		frames, rest, torn, err = s.readJournalRecords(int64(start), synced, int(max(size-int64(start), 0)))
+	}
 	if err != nil {
 		return err
 	}
-	if len(journal) < len(journalHeader) || string(journal[:len(journalHeader)]) != journalHeader {
-		return errors.New("invalid TTC snapshot graph journal header")
-	}
-	offset := len(journalHeader)
-	s.journalEnd, s.journalWeight = int64(offset), int64(offset)
-	for offset < len(journal) {
-		data, length, complete, err := nextJournalRecord(journal[offset:])
+	s.journalEnd, s.journalWeight = int64(start), int64(start)
+	for offset := 0; offset < len(frames); {
+		at := int64(start + offset)
+		data, length, complete, err := nextJournalRecord(frames[offset:])
 		if err != nil {
-			return fmt.Errorf("reading TTC snapshot graph journal record at %d: %w", offset, err)
+			return fmt.Errorf("reading TTC snapshot graph journal record at %d: %w", at, err)
 		}
 		if !complete {
+			// Only a sized journal's: those of one written ahead are
+			// read whole.
 			if repairTail {
-				if err := s.truncateJournal(int64(offset)); err != nil {
+				if err := s.truncateJournal(at); err != nil {
 					return err
 				}
 			}
@@ -1661,10 +1818,10 @@ func (s *Store) replayJournal(repairTail bool) error {
 		}
 		record, err := decodeJournalRecord(data)
 		if err != nil {
-			return fmt.Errorf("decoding TTC snapshot graph journal record at %d: %w", offset, err)
+			return fmt.Errorf("decoding TTC snapshot graph journal record at %d: %w", at, err)
 		}
 		if err := validateJournalRecord(record); err != nil {
-			return fmt.Errorf("validating TTC snapshot graph journal record at %d: %w", offset, err)
+			return fmt.Errorf("validating TTC snapshot graph journal record at %d: %w", at, err)
 		}
 		if record.Sequence > s.state.Sequence {
 			if record.Sequence != s.state.Sequence+1 {
@@ -1676,13 +1833,240 @@ func (s *Store) replayJournal(repairTail bool) error {
 			s.journalWeight += journalRecordWeight(&record, length)
 		}
 		offset += length
-		s.journalEnd = int64(offset)
+		s.journalEnd = at + int64(length)
+	}
+	if !s.sizedJournal {
+		// A host writes the journal's space back in no particular order:
+		// past the zero word that ends the records may be records it
+		// wrote back while it lost one before them.
+		dirty := torn || !zeros(rest)
+		if read := s.journalEnd + int64(len(rest)); !dirty && read < s.journalSpace {
+			if dirty, err = s.journalSpaceDirty(read); err != nil {
+				return err
+			}
+		}
+		if dirty {
+			if repairTail {
+				if err := s.clearJournalSpaceLocked(); err != nil {
+					return err
+				}
+			} else {
+				s.journalTailDirty = true
+			}
+		}
 	}
 	if err := validateGraphState(&s.state); err != nil {
 		return fmt.Errorf("validating TTC snapshot graph after journal replay: %w", err)
 	}
 	_, err = s.journal.Seek(0, io.SeekEnd)
 	return err
+}
+
+// journalReadStep is how much of a journal written ahead is read at once:
+// its records end at a zero word, which may be far short of its file's end.
+const journalReadStep = 64 << 10
+
+// journalZeros are the zeros a journal writes ahead, and is compared with.
+var journalZeros [journalReadStep]byte
+
+// readJournalRecords reads a journal written ahead from offset, first bytes
+// of it to start with and then as much again as it needs: the frames of the
+// records it holds whole from there, what it read past them, and whether what
+// ends them is something other than the zero word that ends them, which a
+// crash appending can leave: part of a record, or records a host wrote back
+// past one it lost. Records end only after synced, the end of those the
+// journal held when it was last synced: before it, an end is damage, which
+// readJournalRecords reports.
+func (s *Store) readJournalRecords(offset, synced int64, first int) ([]byte, []byte, bool, error) {
+	var frames []byte
+	ended := false
+	read := func() error {
+		have := len(frames)
+		want := max(have, first, journalFrameBytes)
+		frames = slices.Grow(frames, want)[:have+want]
+		n, err := s.journal.ReadAt(frames[have:], offset+int64(have))
+		frames = frames[:have+n]
+		if n < want {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return err
+			}
+			ended = true
+		}
+		return nil
+	}
+	if err := read(); err != nil {
+		return nil, nil, false, err
+	}
+	for at := 0; ; {
+		if len(frames)-at >= journalFrameBytes {
+			word := frames[at : at+journalFrameBytes]
+			if bytes.Equal(word, journalZeros[:journalFrameBytes]) && offset+int64(at) >= synced {
+				return frames[:at], frames[at:], false, nil
+			}
+			if size := binary.BigEndian.Uint32(word); size != 0 && size <= maxJournalRecordSize {
+				end := at + journalFrameBytes + int(size)
+				if end > len(frames) && !ended {
+					if err := read(); err != nil {
+						return nil, nil, false, err
+					}
+					continue
+				}
+				if end <= len(frames) && crc32.Checksum(frames[at+journalFrameBytes:end], castagnoli) == binary.BigEndian.Uint32(frames[at+4:]) {
+					at = end
+					continue
+				}
+			}
+		} else if !ended {
+			if err := read(); err != nil {
+				return nil, nil, false, err
+			}
+			continue
+		}
+		if offset+int64(at) < synced {
+			return nil, nil, false, fmt.Errorf("TTC snapshot graph journal record at %d is damaged, before %d, the end of the records it held when last synced", offset+int64(at), synced)
+		}
+		return frames[:at], frames[at:], true, nil
+	}
+}
+
+// zeros reports whether data holds nothing but zeros.
+func zeros(data []byte) bool {
+	for len(data) != 0 {
+		n := min(len(data), len(journalZeros))
+		if !bytes.Equal(data[:n], journalZeros[:n]) {
+			return false
+		}
+		data = data[n:]
+	}
+	return true
+}
+
+// journalSpaceDirty reports whether the journal's space from offset holds
+// anything but zeros.
+func (s *Store) journalSpaceDirty(offset int64) (bool, error) {
+	buffer := make([]byte, journalReadStep)
+	for offset < s.journalSpace {
+		want := int(min(int64(len(buffer)), s.journalSpace-offset))
+		n, err := s.journal.ReadAt(buffer[:want], offset)
+		if !zeros(buffer[:n]) {
+			return true, nil
+		}
+		if n < want {
+			if err != nil && !errors.Is(err, io.EOF) {
+				return false, err
+			}
+			break
+		}
+		offset += int64(n)
+	}
+	return false, nil
+}
+
+// clearJournalSpaceLocked writes zeros over the journal's space past its
+// records, and syncs them before a record follows: a record appended where a
+// crash left bytes could be followed by a record it never was, and a crash
+// could bring back bytes cleared but not synced.
+//
+// Preconditions: s.mu is locked, and the store may write the journal.
+func (s *Store) clearJournalSpaceLocked() error {
+	space, err := s.journalSize()
+	if err != nil {
+		return err
+	}
+	s.journalSpace = space
+	if space > s.journalEnd {
+		if err := writeZerosAt(s.journal, s.journalEnd, space-s.journalEnd); err != nil {
+			return err
+		}
+	}
+	if err := s.reserveJournalLocked(s.journalEnd + journalFrameBytes); err != nil {
+		return err
+	}
+	if !s.unsynced.Load() {
+		if err := syncFileData(s.journal); err != nil {
+			// The kernel may have written back any of the zeros, all, or
+			// none: reopening finds out.
+			s.poisoned = err
+			return err
+		}
+	}
+	s.journalTailDirty = false
+	return nil
+}
+
+// reserveJournalLocked writes space ahead in the journal through end at
+// least: as much as it holds already, within journalSpaceMin and
+// journalSpaceMax, so that the host commits its new size once in so many
+// records.
+//
+// Preconditions: s.mu is locked, and the store may write the journal.
+func (s *Store) reserveJournalLocked(end int64) error {
+	if end <= s.journalSpace {
+		return nil
+	}
+	// Another writer may have written more ahead.
+	space, err := s.journalSize()
+	if err != nil {
+		return err
+	}
+	s.journalSpace = space
+	if end <= space {
+		return nil
+	}
+	grow := min(max(space, journalSpaceMin), journalSpaceMax)
+	target := (max(end, space+grow) + 4095) &^ 4095
+	if err := writeZerosAt(s.journal, space, target-space); err != nil {
+		return err
+	}
+	s.journalSpace = target
+	return nil
+}
+
+// prepareAppendLocked readies a journal written ahead for a record of n
+// bytes, with the zero word after it, at the end of the store's records: it
+// clears what a crash may have left past them, checks that no other writer
+// has appended a record there, and writes more space ahead if the record
+// needs it.
+//
+// Preconditions: s.mu is locked, and the store may write the journal.
+func (s *Store) prepareAppendLocked(n int64) error {
+	if s.journalTailDirty {
+		if err := s.clearJournalSpaceLocked(); err != nil {
+			return err
+		}
+	}
+	word, _, err := s.journalWordAt(s.journalEnd)
+	if err != nil {
+		return err
+	}
+	if word != ([journalFrameBytes]byte{}) {
+		return fmt.Errorf("TTC snapshot graph journal holds a record at %d, its committed end", s.journalEnd)
+	}
+	return s.reserveJournalLocked(s.journalEnd + n + journalFrameBytes)
+}
+
+// writeZerosAt writes length zeros to file at offset.
+func writeZerosAt(file *os.File, offset, length int64) error {
+	for length > 0 {
+		n := min(length, int64(len(journalZeros)))
+		if err := writeFullAt(file, journalZeros[:n], offset); err != nil {
+			return err
+		}
+		offset += n
+		length -= n
+	}
+	return nil
+}
+
+// noteJournalSynced records in a journal written ahead that its records
+// through end are durable, as a sync of it has just made them. The note is
+// written back with the next sync, or whenever the host does: until then the
+// journal holds an earlier end, which holds as well, as would a note that
+// failed.
+func noteJournalSynced(journal *os.File, end int64) {
+	var word [8]byte
+	binary.BigEndian.PutUint64(word[:], uint64(end))
+	_, _ = journal.WriteAt(word[:], int64(len(journalHeader)))
 }
 
 // readJournalAt reads the journal from offset to its end.
@@ -1736,7 +2120,15 @@ func nextJournalRecord(frames []byte) ([]byte, int, bool, error) {
 // proportional to the appended transactions rather than total graph size.
 func (s *Store) replayJournalSuffix(repairTail bool) error {
 	base := s.journalEnd
-	journal, err := s.readJournalAt(base)
+	var journal []byte
+	torn := false
+	var err error
+	if s.sizedJournal {
+		journal, err = s.readJournalAt(base)
+	} else {
+		// What another store appended since: a page holds most.
+		journal, _, torn, err = s.readJournalRecords(base, 0, 4096)
+	}
 	if err != nil {
 		return err
 	}
@@ -1780,6 +2172,12 @@ func (s *Store) replayJournalSuffix(repairTail bool) error {
 	}
 	s.journalEnd = base + int64(offset)
 	s.journalWeight += weight
+	if torn && repairTail {
+		// A writer that crashed appending left part of a record.
+		if err := s.clearJournalSpaceLocked(); err != nil {
+			return err
+		}
+	}
 	_, err = s.journal.Seek(0, io.SeekEnd)
 	return err
 }
@@ -1845,7 +2243,7 @@ func (s *Store) truncateJournal(offset int64) error {
 		_, err := s.journal.Seek(0, io.SeekEnd)
 		return err
 	}
-	if err := s.journal.Sync(); err != nil {
+	if err := syncFileData(s.journal); err != nil {
 		return err
 	}
 	s.journalEnd = offset
@@ -2425,16 +2823,30 @@ func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Ob
 	if size := len(frame) - journalFrameBytes; size == 0 || size > maxJournalRecordSize {
 		return fmt.Errorf("TTC snapshot graph transaction is %d bytes, limit is %d", size, maxJournalRecordSize)
 	}
-	start := s.journalEnd
-	size, err := s.journalSize()
-	if err != nil {
-		return err
-	}
-	if size != start {
-		return fmt.Errorf("TTC snapshot graph journal size %d disagrees with committed end %d", size, start)
+	start, recordBytes := s.journalEnd, len(frame)
+	if s.sizedJournal {
+		size, err := s.journalSize()
+		if err != nil {
+			return err
+		}
+		if size != start {
+			return fmt.Errorf("TTC snapshot graph journal size %d disagrees with committed end %d", size, start)
+		}
+	} else {
+		if err := s.prepareAppendLocked(int64(recordBytes)); err != nil {
+			return err
+		}
+		// The zero word that ends the records follows it.
+		frame = append(frame, journalZeros[:journalFrameBytes]...)
 	}
 	rollback := func(cause error) error {
-		if err := s.journal.Truncate(start); err != nil {
+		var err error
+		if s.sizedJournal {
+			err = s.journal.Truncate(start)
+		} else {
+			err = writeZerosAt(s.journal, start, int64(len(frame)))
+		}
+		if err != nil {
 			s.poisoned = fmt.Errorf("%v; journal rollback failed: %w", cause, err)
 			return s.poisoned
 		}
@@ -2452,15 +2864,18 @@ func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Ob
 	//
 	// Standalone graph users retain the original commit-is-durable contract.
 	if !s.externallyCoordinated {
-		if err := s.journal.Sync(); err != nil {
+		if err := syncFileData(s.journal); err != nil {
 			// The kernel may have persisted any prefix, all, or none of the record.
 			// Do not issue another transaction until reopen resolves that outcome.
 			s.poisoned = err
 			return err
 		}
 	}
-	s.journalEnd = start + int64(len(frame))
-	s.journalWeight += journalRecordWeight(&record, len(frame))
+	s.journalEnd = start + int64(recordBytes)
+	s.journalWeight += journalRecordWeight(&record, recordBytes)
+	if !s.externallyCoordinated && !s.sizedJournal {
+		noteJournalSynced(s.journal, s.journalEnd)
+	}
 	var applyErr error
 	if prepared != nil {
 		applyErr = prepared(&s.state)
@@ -2537,9 +2952,12 @@ func (s *Store) Sync() error {
 	if s.unsynced.Load() {
 		return nil
 	}
-	if err := s.journal.Sync(); err != nil {
+	if err := syncFileData(s.journal); err != nil {
 		s.poisoned = err
 		return err
+	}
+	if !s.sizedJournal {
+		noteJournalSynced(s.journal, s.journalEnd)
 	}
 	return nil
 }
@@ -2557,6 +2975,7 @@ func (s *Store) Sync() error {
 func (s *Store) SyncConcurrent() error {
 	s.mu.RLock()
 	poisoned, journal, unsynced := s.poisoned, s.journal, s.unsynced.Load()
+	sized, end := s.sizedJournal, s.journalEnd
 	s.mu.RUnlock()
 	if poisoned != nil {
 		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", poisoned)
@@ -2567,7 +2986,13 @@ func (s *Store) SyncConcurrent() error {
 	if unsynced {
 		return nil
 	}
-	return s.syncJournal(journal)
+	if err := s.syncJournal(journal); err != nil {
+		return err
+	}
+	if !sized {
+		noteJournalSynced(journal, end)
+	}
+	return nil
 }
 
 // syncJournal makes journal, which was the store's journal when the caller
@@ -2575,7 +3000,7 @@ func (s *Store) SyncConcurrent() error {
 // retired since needs nothing more; an error syncing the store's journal
 // poisons the store, as in Sync.
 func (s *Store) syncJournal(journal *os.File) error {
-	err := journal.Sync()
+	err := syncFileData(journal)
 	if err == nil {
 		return nil
 	}
@@ -4237,11 +4662,11 @@ func (s *Store) CheckpointExternallyCoordinated() error {
 	if err != nil {
 		return err
 	}
-	size, err := s.journalSize()
+	change, err := s.journalChangeLocked()
 	if err != nil {
 		return err
 	}
-	if head.Generation != s.generation || size != s.journalEnd {
+	if head.Generation != s.generation || change != journalUnchanged {
 		if err := s.loadGeneration(head, true); err != nil {
 			return err
 		}
@@ -4261,7 +4686,7 @@ func (s *Store) compactGenerationLocked() error {
 	if err := s.writeFileAtomically(graphCheckpointName(nextGeneration), ".graph-checkpoint-", data); err != nil {
 		return err
 	}
-	if err := s.writeFileAtomically(graphJournalName(nextGeneration), ".graph-journal-", []byte(journalHeader)); err != nil {
+	if err := s.writeFileAtomically(graphJournalName(nextGeneration), ".graph-journal-", newJournal()); err != nil {
 		return err
 	}
 	if err := s.syncDirectory(); err != nil {
@@ -4287,7 +4712,8 @@ func (s *Store) compactGenerationLocked() error {
 	previous := s.journal
 	s.journal = journal
 	s.generation = nextGeneration
-	s.journalEnd, s.journalWeight = int64(len(journalHeader)), int64(len(journalHeader))
+	s.journalEnd, s.journalWeight = int64(journalStart), int64(journalStart)
+	s.sizedJournal, s.journalSpace, s.journalTailDirty = false, journalSpaceMin, false
 	s.checkpointBytes = int64(len(data))
 	s.checkpointObjects = len(s.state.Objects)
 	if previous != nil {

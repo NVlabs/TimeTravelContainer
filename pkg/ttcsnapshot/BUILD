@@ -62,6 +62,7 @@ go_test(
 		"pack_json_test.go",
 		"pack_test.go",
 		"relay_test.go",
+        "journal_space_test.go",
         "resolver_test.go",
         "store_test.go",
     ],

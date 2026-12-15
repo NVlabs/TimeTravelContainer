@@ -21,6 +21,33 @@ func startWriteback(file *os.File) {
 	_ = unix.SyncFileRange(int(file.Fd()), 0, 0, unix.SYNC_FILE_RANGE_WRITE)
 }
 
+// syncFileData makes file's data durable, and what reading it back needs,
+// such as its size, but not its times: fdatasync(2), which, for data
+// overwritten in place, flushes it without a commit of the host's journal.
+// Like File.Sync, it holds the file open across the call, so a concurrent
+// Close cannot hand its descriptor to another file first, and it reports a
+// file closed before as os.ErrClosed.
+func syncFileData(file *os.File) error {
+	conn, err := file.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var syncErr error
+	if err := conn.Control(func(fd uintptr) {
+		for {
+			if syncErr = unix.Fdatasync(int(fd)); syncErr != unix.EINTR {
+				return
+			}
+		}
+	}); err != nil {
+		return &os.PathError{Op: "fdatasync", Path: file.Name(), Err: os.ErrClosed}
+	}
+	if syncErr != nil {
+		return &os.PathError{Op: "fdatasync", Path: file.Name(), Err: syncErr}
+	}
+	return nil
+}
+
 // createEmptyFile creates the empty regular file path, relative to
 // directoryFD, which must not exist. mknodat creates it without opening it:
 // opening and closing it took an eighth of creating a file in a repository.

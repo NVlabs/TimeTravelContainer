@@ -18,6 +18,12 @@ import (
 // not needed for durability.
 func startWriteback(*os.File) {}
 
+// syncFileData makes file's data durable. Darwin has no fdatasync: fsync is a
+// valid, stronger implementation of the data-only contract.
+func syncFileData(file *os.File) error {
+	return file.Sync()
+}
+
 // createEmptyFile creates the empty regular file path, relative to
 // directoryFD, which must not exist. Darwin's mknodat makes no regular files.
 func createEmptyFile(directoryFD int, path string) error {

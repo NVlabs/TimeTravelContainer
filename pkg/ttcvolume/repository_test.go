@@ -86,6 +86,16 @@ func graphJournalPath(t *testing.T, repositoryPath string) string {
 	return matches[0]
 }
 
+// graphRecordBytes returns where the records of the journal of repo's graph
+// end: its file holds space written ahead past them.
+func graphRecordBytes(t *testing.T, repo *Repository) int64 {
+	t.Helper()
+	if err := repo.graph.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	return repo.graph.JournalBytes()
+}
+
 func readAll(t *testing.T, repo *Repository, branch string, ino uint64) string {
 	t.Helper()
 	inode, err := repo.Inode(branch, ino)
@@ -373,14 +383,17 @@ func TestJournalDiscardsTornTailBeforeNextTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := graphJournalPath(t, repo.path)
+	end := graphRecordBytes(t, repo)
 	if err := repo.Close(); err != nil {
 		t.Fatal(err)
 	}
-	file, err := os.OpenFile(journal, os.O_WRONLY|os.O_APPEND, 0)
+	file, err := os.OpenFile(journal, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := file.Write([]byte{0, 0, 0}); err != nil {
+	// Part of a record a crash cut short: its length and checksum, and 3 of
+	// its 100 bytes, where the journal's records end.
+	if _, err := file.WriteAt([]byte{0, 0, 0, 100, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3}, end); err != nil {
 		t.Fatal(err)
 	}
 	if err := file.Close(); err != nil {
@@ -1079,11 +1092,7 @@ func TestMutationAndForkAppendBoundedGraphTransactions(t *testing.T) {
 	}
 	journalSize := func() int64 {
 		t.Helper()
-		info, err := os.Stat(graphJournalPath(t, repo.path))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return info.Size()
+		return graphRecordBytes(t, repo)
 	}
 	sealedSize := journalSize()
 	if err := repo.Fork("main", "child"); err != nil {
@@ -2513,8 +2522,8 @@ func TestGarbageCollectBoundsRepeatedBranchChurn(t *testing.T) {
 	}
 	// Collection checkpoints the graph only once its journal has outgrown the
 	// last checkpoint, as other durability boundaries do.
-	if info, err := os.Stat(graphJournalPath(t, repository.path)); err != nil || info.Size() >= reclaimJournalBytes {
-		t.Fatalf("graph journal after churn: info=%v err=%v, want under %d bytes", info, err, reclaimJournalBytes)
+	if got := graphRecordBytes(t, repository); got >= reclaimJournalBytes {
+		t.Fatalf("graph journal after churn holds %d bytes, want under %d", got, reclaimJournalBytes)
 	}
 	repository.metadataMu.Lock()
 	metadataEntries := len(repository.metadata)

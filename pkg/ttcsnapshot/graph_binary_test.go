@@ -315,7 +315,7 @@ func TestLegacyGraphIsConverted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(head) != `{"version":6,"generation":8}`+"\n" {
+	if string(head) != `{"version":7,"generation":8}`+"\n" {
 		t.Fatalf("head is %q after the conversion", head)
 	}
 	entries, err := os.ReadDir(dir)

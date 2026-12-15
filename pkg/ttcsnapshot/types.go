@@ -16,8 +16,11 @@ import (
 
 const (
 	// formatVersion is that of a graph whose checkpoint and journal are
-	// binary. Opened, a graph of legacyFormatVersion is converted.
-	formatVersion      = 6
+	// binary, its journal written into space written ahead of its records
+	// (see journalHeader). Opened, a graph of legacyFormatVersion is
+	// converted; one of sizedJournalFormatVersion is read as it is, and
+	// checkpointed in formatVersion.
+	formatVersion      = 7
 	maxObjectDataBytes = 4 << 20
 	maxObjectEdges     = 256
 )
