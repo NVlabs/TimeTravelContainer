@@ -18,3 +18,17 @@ func adviseFile(fd int, offset, length int64, advice int32) error {
 func syncFileRange(fd int, offset, nbytes int64, flags uint32) error {
 	return unix.SyncFileRange(fd, offset, nbytes, int(flags))
 }
+
+// hostFileWritesAhead reports whether zeros written past the end of the
+// host file fd make the syncs of what is written over them cheaper (see
+// regularFile.writeDiskAheadLocked): on ext4 and XFS, whose fdatasync(2)
+// commits the journal for a file's new size and blocks, and not for its
+// times. A copy-on-write file system allocates blocks for every write, a
+// network one would send the zeros, and tmpfs syncs nothing.
+func hostFileWritesAhead(fd int) bool {
+	var st unix.Statfs_t
+	if err := unix.Fstatfs(fd, &st); err != nil {
+		return false
+	}
+	return st.Type == unix.EXT4_SUPER_MAGIC || st.Type == unix.XFS_SUPER_MAGIC
+}

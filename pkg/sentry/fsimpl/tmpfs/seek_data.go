@@ -66,6 +66,8 @@ func (rf *regularFile) statBlocks(size uint64, opening bool) uint64 {
 	if !ok {
 		return dense
 	}
+	// Zeros written past the size are the object's, not the file's.
+	blocks -= min(blocks, rf.diskAheadBlocks(pages))
 	if state == diskBlocksUnknown {
 		// Blocks past the dense count are the host's metadata or
 		// preallocation that an earlier sandbox made.

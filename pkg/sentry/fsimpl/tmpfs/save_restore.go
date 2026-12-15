@@ -90,6 +90,11 @@ func (i *inode) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
+	// What the capture copies or seals of the volume's objects holds no
+	// zeros written past their files' sizes.
+	if resource, filtered := vfs.LiveForkFilesystemResourceFromContext(ctx); fs.diskVolume != nil && (!filtered || fs.diskVolume.ResourceID == resource) {
+		fs.trimDiskAhead()
+	}
 	if pgalloc.IsLiveForkSource(ctx) {
 		prepareStarted := time.Now()
 		preparationMetrics := vfs.LiveForkPreparationMetricsFromContext(ctx)

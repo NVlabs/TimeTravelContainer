@@ -150,6 +150,15 @@ type filesystem struct {
 	// which it did with the source stopped, 0.9 s after 200,000 files were
 	// written.
 	diskIOGeneration atomicbitops.Uint64 `state:"nosave"`
+	// diskAheadFiles are the files that have written zeros to their objects
+	// past their sizes, which a capture cuts off first (see
+	// regularFile.writeDiskAheadLocked). Protected by diskAheadMu.
+	diskAheadMu    sync.Mutex                `state:"nosave"`
+	diskAheadFiles map[*regularFile]struct{} `state:"nosave"`
+	// diskAheadHost is whether writing zeros ahead pays on the host's file
+	// system of the volume's objects: diskAheadUnknown until a file's first
+	// write ahead looks, then diskAheadYes or diskAheadNo.
+	diskAheadHost atomicbitops.Uint32 `state:"nosave"`
 	// These maps index runtime-local host caches by immutable repository
 	// object. Remote materialization must not lock every touched file merely to
 	// discover which ones use one object: an unrelated file may be holding

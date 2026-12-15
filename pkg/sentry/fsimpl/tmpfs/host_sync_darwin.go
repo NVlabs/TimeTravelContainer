@@ -24,3 +24,9 @@ func syncFileRange(fd int, offset, nbytes int64, flags uint32) error {
 	}
 	return nil
 }
+
+// hostFileWritesAhead: APFS is a copy-on-write file system, which allocates
+// blocks for every write: zeros written ahead would spare its syncs nothing.
+func hostFileWritesAhead(fd int) bool {
+	return false
+}

@@ -163,6 +163,16 @@ type regularFile struct {
 	// diskTailCut is the object that the file has made hold nothing past
 	// its size (see cutDiskTailLocked). It is protected by diskIOMu.
 	diskTailCut string `state:"nosave"`
+	// diskAheadObject is the object that the file has written zeros to
+	// past its size, up to diskAheadEnd, or "" if none (see
+	// writeDiskAheadLocked). diskAheadChunk is the length of the next
+	// zeros, 0 for diskAheadMin, and diskAheadOwner the description whose
+	// release cuts them off. They are protected by inode.mu; stat(2) reads
+	// diskAheadEnd atomically.
+	diskAheadObject string              `state:"nosave"`
+	diskAheadEnd    atomicbitops.Uint64 `state:"nosave"`
+	diskAheadChunk  uint64              `state:"nosave"`
+	diskAheadOwner  *regularFileFD      `state:"nosave"`
 	// diskIOGeneration is the filesystem's diskIOGeneration when diskIOFile
 	// was opened: the descriptor is stale once a live fork has sealed the
 	// object since, and a write must copy the object first.
@@ -1052,6 +1062,11 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		}
 		rf.size.Store(newSize)
 		rf.noteDiskLayoutChange()
+		// The object ends at the new size: zeros written past the old one
+		// are cut off it, or hold the file's bytes. A file that its program
+		// empties, as a log that it recycles, grows anew.
+		rf.forgetDiskAheadLocked()
+		rf.diskAheadChunk = 0
 		if newSize > oldSize {
 			rf.noteDiskBlocksChange()
 		} else if newSize == 0 {
@@ -1431,6 +1446,15 @@ type regularFileFD struct {
 	// offMu serializes operations that may mutate off.
 	off   int64
 	offMu sync.Mutex `state:"nosave"`
+
+	// diskGrew is set when a write through the description grows its file,
+	// a file of a TTC volume, from diskGrewFrom, and cleared by the
+	// description's next sync of the file, which diskGrowthSyncs counts, up
+	// to diskAheadSyncs (see writeDiskAheadLocked). They are protected by
+	// the file's inode.mu.
+	diskGrew        bool   `state:"nosave"`
+	diskGrewFrom    uint64 `state:"nosave"`
+	diskGrowthSyncs uint8  `state:"nosave"`
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -1438,6 +1462,13 @@ func (fd *regularFileFD) Release(ctx context.Context) {
 	f := fd.inode().impl.(*regularFile)
 	if err := f.flushDiskMetadata(); err != nil {
 		ctx.Warningf("flushing TTC volume inode %d on release: %v", fd.inode().ino, err)
+	}
+	if f.diskAheadEnd.Load() != 0 {
+		f.inode.mu.Lock()
+		if f.diskAheadOwner == fd {
+			f.trimDiskAheadLocked()
+		}
+		f.inode.mu.Unlock()
 	}
 	// The host descriptor of the file's data stays for the next open, which
 	// opening it again cost dozens of microseconds: the descriptor budget
@@ -1460,6 +1491,13 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	}
 	f.inode.mu.Lock()
 	defer f.inode.mu.Unlock()
+	if from, ahead := fd.takeDiskGrowthLocked(); ahead {
+		f.diskIOMu.RLock()
+		if file := f.diskIOFile; file != nil && f.diskIOWritable && f.diskIOCurrentLocked() {
+			f.writeDiskAheadLocked(fd, file, from)
+		}
+		f.diskIOMu.RUnlock()
+	}
 	if err := f.inode.fs.diskVolume.Repository.SyncData(f.inode.fs.diskVolume.Branch, f.inode.ino); err != nil {
 		// Sync failures are never an expected pathname-control-flow result. Keep
 		// the repository cause even when it maps to a familiar errno such as
@@ -1553,6 +1591,8 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			return diskVolumeError("allocate file range", err)
 		}
 		if !keepSize && end > f.size.Load() {
+			// An allocation leaves zeros written past the old size (see
+			// writeDiskAheadLocked): fallocate(2) shrinks no file.
 			f.size.Store(end)
 		}
 		f.inode.fs.adjustDiskBytes(oldSize, f.size.Load())
@@ -2161,6 +2201,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		if end := uint64(offset + done); end > f.size.Load() {
 			f.size.Store(end)
 			f.noteDiskLayoutChange()
+			fd.noteDiskGrowthLocked(oldSize)
 		}
 		f.inode.fs.adjustDiskBytes(oldSize, f.size.Load())
 		f.inode.touchCMtimeLocked()
@@ -2188,6 +2229,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		status := fd.vfsfd.StatusFlags()
 		if opts.Flags&(linux.RWF_DSYNC|linux.RWF_SYNC) != 0 || status&(linux.O_DSYNC|linux.O_SYNC) != 0 {
 			dataOnly := opts.Flags&linux.RWF_SYNC == 0 && status&linux.O_SYNC == 0
+			if from, ahead := fd.takeDiskGrowthLocked(); ahead {
+				f.writeDiskAheadLocked(fd, file, from)
+			}
 			// The object's data, as fdatasync(2), for O_SYNC as for O_DSYNC:
 			// the file's times are the volume's metadata, which
 			// SyncInodeMetadata below makes durable, not the object's (see
