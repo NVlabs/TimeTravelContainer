@@ -5168,3 +5168,50 @@ func BenchmarkCreateFiles(b *testing.B) {
 	b.ReportMetric(float64(time.Since(start).Milliseconds()), "open-ms")
 	reopened.Close()
 }
+
+// SyncConcurrent syncs the journal without holding the store. A journal that
+// a checkpoint retires meanwhile counts as synced, and leaves the store
+// usable: the checkpoint made durable what it held.
+func TestSyncConcurrentAcrossACheckpoint(t *testing.T) {
+	store, err := OpenExternallyCoordinated(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	withExternalTransaction(t, store, func() {
+		if _, err := store.AllocateWorking(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := store.SyncConcurrent(); err != nil {
+		t.Fatalf("SyncConcurrent: %v", err)
+	}
+	store.mu.RLock()
+	retired := store.journal
+	store.mu.RUnlock()
+	if err := store.CheckpointExternallyCoordinated(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.syncJournal(retired); err != nil {
+		t.Fatalf("syncing the journal that a checkpoint retired: %v", err)
+	}
+	store.mu.RLock()
+	poisoned := store.poisoned
+	store.mu.RUnlock()
+	if poisoned != nil {
+		t.Fatalf("a retired journal poisoned the store: %v", poisoned)
+	}
+	withExternalTransaction(t, store, func() {
+		if _, err := store.AllocateWorking(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := store.SyncConcurrent(); err != nil {
+		t.Fatalf("SyncConcurrent after the checkpoint: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncConcurrent(); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("SyncConcurrent of a closed store = %v, want an error saying it is closed", err)
+	}
+}

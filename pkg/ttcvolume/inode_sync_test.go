@@ -3,7 +3,10 @@
 
 package ttcvolume
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // pendingOperations returns how many metadata operations branchID has that
 // are not published yet.
@@ -134,5 +137,101 @@ func TestSyncInodeMetadataSkipsDurableInodes(t *testing.T) {
 	}
 	if got.Mode&0777 != 0640 {
 		t.Errorf("b's mode is %#o, want 0640", got.Mode&0777)
+	}
+}
+
+// A sync marks synced only the operations it published: an inode that an
+// operation changes after the sync published, while it makes the journal
+// durable without the repository lock, stays unsynced, as does a branch
+// unsynced as a whole.
+func TestMarkSyncedThroughKeepsLaterChanges(t *testing.T) {
+	var r Repository
+	r.dirtyMu.Lock()
+	defer r.dirtyMu.Unlock()
+	r.noteUnsyncedLocked(MainBranch, []metadataOp{{Kind: metadataDeleteInode, Number: 7}, {Kind: metadataDeleteInode, Number: 8}})
+	published := r.metadataSequence
+	r.noteUnsyncedLocked(MainBranch, []metadataOp{{Kind: metadataDeleteInode, Number: 8}})
+	r.markSyncedThroughLocked(MainBranch, published)
+	if _, ok := r.unsyncedInodes[MainBranch][7]; ok {
+		t.Error("an inode that the sync published stayed unsynced")
+	}
+	if _, ok := r.unsyncedInodes[MainBranch][8]; !ok {
+		t.Error("an inode changed after the sync published was marked synced")
+	}
+	r.markSyncedThroughLocked(MainBranch, r.metadataSequence)
+	if _, ok := r.unsyncedInodes[MainBranch]; ok {
+		t.Error("a sync of every operation left the branch's inodes unsynced")
+	}
+
+	ops := make([]metadataOp, 0, maxUnsyncedInodes+1)
+	for i := uint64(0); i <= maxUnsyncedInodes; i++ {
+		ops = append(ops, metadataOp{Kind: metadataDeleteInode, Number: 1<<40 + i})
+	}
+	r.noteUnsyncedLocked(MainBranch, ops)
+	published = r.metadataSequence
+	r.noteUnsyncedLocked(MainBranch, []metadataOp{{Kind: metadataDeleteInode, Number: 9}})
+	r.markSyncedThroughLocked(MainBranch, published)
+	if _, all := r.allUnsynced[MainBranch]; !all {
+		t.Error("a branch changed after the sync published was marked synced as a whole")
+	}
+	r.markSyncedThroughLocked(MainBranch, r.metadataSequence)
+	if _, all := r.allUnsynced[MainBranch]; all {
+		t.Error("a sync of every operation left the branch unsynced as a whole")
+	}
+}
+
+// An fsync's wait for the journal does not hold the repository: a metadata
+// operation of another process goes on meanwhile, and stays unsynced.
+func TestSyncBranchMetadataLetsOperationsRunWhileTheJournalSyncs(t *testing.T) {
+	manager, err := OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := manager.Create("journal-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	dir, err := repo.CreateDirectory(MainBranch, RootInode, "d", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CreateRegular(MainBranch, dir, "a.new", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	renamed := make(chan error, 1)
+	duringBranchJournalSync = func(r *Repository) {
+		if r != repo {
+			return
+		}
+		go func() { renamed <- repo.Rename(MainBranch, dir, "a.new", dir, "a", false) }()
+		select {
+		case err := <-renamed:
+			if err != nil {
+				t.Errorf("Rename during the journal sync: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("a rename waited for the journal sync")
+		}
+	}
+	defer func() { duringBranchJournalSync = nil }()
+	if err := repo.SyncInodeMetadata(MainBranch, dir); err != nil {
+		t.Fatalf("SyncInodeMetadata(dir): %v", err)
+	}
+	duringBranchJournalSync = nil
+	if n := pendingOperations(repo, MainBranch); n == 0 {
+		t.Fatal("the rename during the journal sync left no metadata to publish")
+	}
+	repo.dirtyMu.Lock()
+	_, unsynced := repo.unsyncedInodes[MainBranch][dir]
+	repo.dirtyMu.Unlock()
+	if !unsynced {
+		t.Error("the directory of a rename during the journal sync was marked synced")
+	}
+	if err := repo.SyncInodeMetadata(MainBranch, dir); err != nil {
+		t.Fatalf("SyncInodeMetadata(dir) again: %v", err)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("a second fsync of the directory left %d operations unpublished", n)
 	}
 }

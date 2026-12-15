@@ -350,9 +350,13 @@ type Repository struct {
 	// the directories that hold those entries. An fsync(2) of any other
 	// inode finds its metadata, and the names that reach it, durable already
 	// (see SyncInodeMetadata). A branch with more than maxUnsyncedInodes of
-	// them keeps none, and is unsynced as a whole (allUnsynced).
-	unsyncedInodes map[string]map[uint64]struct{}
-	allUnsynced    map[string]struct{}
+	// them keeps none, and is unsynced as a whole (allUnsynced). Each maps to
+	// the sequence number (metadataSequence) of the last operation that
+	// changed it, which a sync that published operations up to a number
+	// compares, having made them durable outside the repository lock.
+	unsyncedInodes   map[string]map[uint64]uint64
+	allUnsynced      map[string]uint64
+	metadataSequence uint64
 	// File IDs are reserved in bounded groups and complete installed bulk
 	// objects are published to the graph together at the next metadata-batch
 	// fence. This removes two graph journal transactions from every create(2).
@@ -3928,8 +3932,45 @@ func (r *Repository) SyncMetadata() error {
 // if it survives a crash, so their names are made durable here. Their bytes
 // are not; a file nobody fsynced may come back short, which is what a crash
 // promises it.
+//
+// The journal's fsync waits for the disk outside the repository lock: held
+// through it, one process's fsync stalled every metadata operation of every
+// other process of the family, a rename next to a process that renamed and
+// fsynced in a loop 20 times as slow as alone (249 against 12.8 us), and
+// concurrent fsyncs, which the host commits together, one after another.
 func (r *Repository) SyncBranchMetadata(branchID string) error {
-	return r.withLock(func() error { return r.syncBranchMetadataLocked(branchID) })
+	var published uint64
+	if err := r.withLock(func() error {
+		var err error
+		published, err = r.publishBranchMetadataLocked(branchID)
+		return err
+	}); err != nil {
+		return err
+	}
+	if duringBranchJournalSync != nil {
+		duringBranchJournalSync(r)
+	}
+	if err := r.graph.SyncConcurrent(); err != nil {
+		return fmt.Errorf("syncing repository snapshot graph: %w", err)
+	}
+	r.dirtyMu.Lock()
+	r.markSyncedThroughLocked(branchID, published)
+	r.dirtyMu.Unlock()
+	// The same compaction boundary as a full fence. A database that fsyncs
+	// one inode thousands of times appends a record each time, and now does
+	// so through here.
+	if !r.graph.CheckpointDue(reclaimJournalBytes) {
+		return nil
+	}
+	return r.withLock(func() error {
+		if !r.graph.CheckpointDue(reclaimJournalBytes) {
+			return nil
+		}
+		if err := r.graph.CheckpointExternallyCoordinated(); err != nil {
+			return fmt.Errorf("compacting repository snapshot journal: %w", err)
+		}
+		return nil
+	})
 }
 
 // PublishMetadata makes this repository handle's bounded metadata batches
@@ -3949,28 +3990,27 @@ func (r *Repository) PublishMetadata() error {
 	})
 }
 
-// syncBranchMetadataLocked publishes branchID's metadata tail and makes the
-// WAL durable, having first made durable the names of everything the WAL can
-// reach. Branch pointer summaries, reclaimed-object deletion and every other
-// object's data are left to the next full fence.
-func (r *Repository) syncBranchMetadataLocked(branchID string) error {
+// publishBranchMetadataLocked publishes branchID's metadata tail, and makes
+// durable the names of everything the WAL can reach, for the caller to make
+// the WAL durable. Branch pointer summaries, reclaimed-object deletion and
+// every other object's data are left to the next full fence. It returns the
+// sequence number of the last metadata operation it published.
+func (r *Repository) publishBranchMetadataLocked(branchID string) (uint64, error) {
 	if err := r.flushMetadataBatchLocked(branchID); err != nil {
-		return fmt.Errorf("publishing branch %q metadata batch: %w", branchID, err)
+		return 0, fmt.Errorf("publishing branch %q metadata batch: %w", branchID, err)
 	}
 	// Only the names of objects installed since the last fence: the names of
 	// objects that already existed are durable, and resyncing their directory
 	// chains would be most of what an fsync of an existing file costs.
 	if err := r.data.SyncNewNames(); err != nil {
-		return fmt.Errorf("syncing repository data object names: %w", err)
+		return 0, fmt.Errorf("syncing repository data object names: %w", err)
 	}
 	synced, err := r.syncNamesLocked()
 	if err != nil {
-		return err
-	}
-	if err := r.graph.Sync(); err != nil {
-		return fmt.Errorf("syncing repository snapshot graph: %w", err)
+		return 0, err
 	}
 	r.dirtyMu.Lock()
+	defer r.dirtyMu.Unlock()
 	for _, name := range synced.files {
 		delete(r.dirtyFiles, name)
 	}
@@ -3978,19 +4018,13 @@ func (r *Repository) syncBranchMetadataLocked(branchID string) error {
 		delete(r.dirtyDirs, name)
 	}
 	// The repository lock excludes metadata operations: the batch just
-	// published holds every one the branch has, now durable.
-	r.markSyncedLocked(branchID)
-	r.dirtyMu.Unlock()
-	// The same compaction boundary as a full fence. A database that fsyncs
-	// one inode thousands of times appends a record each time, and now does
-	// so through here.
-	if r.graph.CheckpointDue(reclaimJournalBytes) {
-		if err := r.graph.CheckpointExternallyCoordinated(); err != nil {
-			return fmt.Errorf("compacting repository snapshot journal: %w", err)
-		}
-	}
-	return nil
+	// published holds every one the branch has.
+	return r.metadataSequence, nil
 }
+
+// duringBranchJournalSync, if not nil, runs as SyncBranchMetadata is about to
+// make the journal durable, without the repository lock. Tests set it.
+var duringBranchJournalSync func(*Repository)
 
 // afterNamesSynced, if not nil, runs as a full sync has synced the names it
 // found dirty: a test's stand-in for what a reader does meanwhile.

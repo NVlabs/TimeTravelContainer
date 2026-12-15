@@ -2544,6 +2544,52 @@ func (s *Store) Sync() error {
 	return nil
 }
 
+// SyncConcurrent is Sync for a caller that holds no lock of the store's
+// writers: it does not hold the store while the journal's fsync waits for the
+// disk, so transactions go on meanwhile. What it makes durable is what Sync
+// does, every transaction completed before the call; a transaction that
+// completes meanwhile may be made durable too, as the host's writeback may
+// make it at any time.
+//
+// A checkpoint may replace the journal meanwhile. It made durable everything
+// the journal held before it published its generation, and so what this call
+// was to.
+func (s *Store) SyncConcurrent() error {
+	s.mu.RLock()
+	poisoned, journal, unsynced := s.poisoned, s.journal, s.unsynced.Load()
+	s.mu.RUnlock()
+	if poisoned != nil {
+		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", poisoned)
+	}
+	if journal == nil {
+		return errors.New("TTC snapshot graph is closed")
+	}
+	if unsynced {
+		return nil
+	}
+	return s.syncJournal(journal)
+}
+
+// syncJournal makes journal, which was the store's journal when the caller
+// looked, durable without holding the store. A journal that a checkpoint has
+// retired since needs nothing more; an error syncing the store's journal
+// poisons the store, as in Sync.
+func (s *Store) syncJournal(journal *os.File) error {
+	err := journal.Sync()
+	if err == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if errors.Is(err, os.ErrClosed) && s.journal != nil && s.journal != journal {
+		return nil
+	}
+	if s.journal == journal {
+		s.poisoned = err
+	}
+	return err
+}
+
 // snapshotHandoffMutationOps returns the catch-up, for each of handoffs, the
 // handoffs before the transaction state records, of the references the
 // transaction changes of its snapshot: in name order, a release of each

@@ -12,40 +12,63 @@ const maxUnsyncedInodes = 1 << 16
 //
 // Preconditions: r.dirtyMu is locked.
 func (r *Repository) noteUnsyncedLocked(branchID string, ops []metadataOp) {
+	r.metadataSequence++
+	sequence := r.metadataSequence
 	if _, all := r.allUnsynced[branchID]; all {
+		r.allUnsynced[branchID] = sequence
 		return
 	}
 	inodes := r.unsyncedInodes[branchID]
 	if inodes == nil {
 		if r.unsyncedInodes == nil {
-			r.unsyncedInodes = make(map[string]map[uint64]struct{})
+			r.unsyncedInodes = make(map[string]map[uint64]uint64)
 		}
-		inodes = make(map[uint64]struct{})
+		inodes = make(map[uint64]uint64)
 		r.unsyncedInodes[branchID] = inodes
 	}
 	for _, op := range ops {
 		switch op.Kind {
 		case metadataSetInode:
 			if op.Inode != nil {
-				inodes[op.Inode.Number] = struct{}{}
+				inodes[op.Inode.Number] = sequence
 			}
 		case metadataDeleteInode:
-			inodes[op.Number] = struct{}{}
+			inodes[op.Number] = sequence
 		case metadataSetEntry:
-			inodes[op.Parent] = struct{}{}
+			inodes[op.Parent] = sequence
 			if op.Entry != nil {
-				inodes[op.Entry.Inode] = struct{}{}
+				inodes[op.Entry.Inode] = sequence
 			}
 		case metadataDeleteEntry:
-			inodes[op.Parent] = struct{}{}
+			inodes[op.Parent] = sequence
 		}
 	}
 	if len(inodes) > maxUnsyncedInodes {
 		delete(r.unsyncedInodes, branchID)
 		if r.allUnsynced == nil {
-			r.allUnsynced = make(map[string]struct{})
+			r.allUnsynced = make(map[string]uint64)
 		}
-		r.allUnsynced[branchID] = struct{}{}
+		r.allUnsynced[branchID] = sequence
+	}
+}
+
+// markSyncedThroughLocked records that the metadata of branchID that
+// operations up to sequence number through changed is durable. Operations
+// after it may have changed the same inodes since, which stay unsynced.
+//
+// Preconditions: r.dirtyMu is locked.
+func (r *Repository) markSyncedThroughLocked(branchID string, through uint64) {
+	if last, all := r.allUnsynced[branchID]; all && last <= through {
+		delete(r.allUnsynced, branchID)
+	}
+	inodes := r.unsyncedInodes[branchID]
+	for ino, last := range inodes {
+		if last <= through {
+			delete(inodes, ino)
+		}
+	}
+	if len(inodes) == 0 {
+		delete(r.unsyncedInodes, branchID)
 	}
 }
 
