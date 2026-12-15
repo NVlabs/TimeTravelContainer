@@ -2102,6 +2102,9 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 	if s.CPUTopology != "" {
 		spec.Annotations[specutils.AnnotationCPUTopology] = s.CPUTopology
 	}
+	// The family's own name, under which its Sentry runs. Its container keeps
+	// the name the checkpoint knows it by, which the restore matches.
+	spec.Annotations[specutils.AnnotationTTCName] = opts.Name
 	delete(spec.Annotations, specutils.AnnotationTTCMemoryFile)
 	if len(repositories) == 0 {
 		delete(spec.Annotations, specutils.AnnotationTTCVolumeRepositories)

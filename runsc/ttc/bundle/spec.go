@@ -730,6 +730,7 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		"dev.timetravelcontainer.config.network":    networkMode,
 		specutils.AnnotationTTCLiveForkEligible:     strconv.FormatBool(!opts.WaiveLiveFork),
 		specutils.ContainerdContainerNameAnnotation: opts.Name,
+		specutils.AnnotationTTCName:                 opts.Name,
 	}
 	var resources *specs.LinuxResources
 	if opts.PidsLimit != nil && *opts.PidsLimit > 0 {

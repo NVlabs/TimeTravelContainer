@@ -115,6 +115,11 @@ const (
 	// AnnotationTTCInitialStartPaused starts a fresh branch in a task-set-wide
 	// stop while ttcd restores independently dehydrated peers into its Sentry.
 	AnnotationTTCInitialStartPaused = "dev.timetravelcontainer.initial-start-paused"
+	// AnnotationTTCName is the name of a TTC container as its user knows it.
+	// A family restored from a checkpoint under a new name has its own name
+	// here, while ContainerdContainerNameAnnotation keeps the name that the
+	// checkpoint knows its container by.
+	AnnotationTTCName = "dev.timetravelcontainer.name"
 
 	// TTCRootfsUpperSource is the reserved, guest-invisible source key for a
 	// container family's persistent writable rootfs upper repository.
@@ -1008,6 +1013,16 @@ func ContainerName(spec *specs.Spec) string {
 
 func containerNameNoRemap(spec *specs.Spec) string {
 	return spec.Annotations[ContainerdContainerNameAnnotation]
+}
+
+// TTCContainerName returns the name of spec's container as its user knows
+// it: a TTC container's own name, which a restored family changes, or else
+// ContainerName's.
+func TTCContainerName(spec *specs.Spec) string {
+	if name := spec.Annotations[AnnotationTTCName]; name != "" {
+		return name
+	}
+	return ContainerName(spec)
 }
 
 // RootfsTarUpperPath returns the path to the rootfs upper tar file, or empty

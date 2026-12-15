@@ -19,6 +19,11 @@ func TestSandboxProcessArgv0(t *testing.T) {
 	if got, want := sandboxProcessArgv0(spec, "ignored"), "ttc-sentry[web_app@family]"; got != want {
 		t.Fatalf("sandboxProcessArgv0() = %q, want %q", got, want)
 	}
+	// A family restored from web's checkpoint under its own name.
+	spec.Annotations[specutils.AnnotationTTCName] = "web2"
+	if got, want := sandboxProcessArgv0(spec, "ignored"), "ttc-sentry[web2@family]"; got != want {
+		t.Fatalf("restored sandboxProcessArgv0() = %q, want %q", got, want)
+	}
 }
 
 func TestIsProcessRunningRejectsZombie(t *testing.T) {

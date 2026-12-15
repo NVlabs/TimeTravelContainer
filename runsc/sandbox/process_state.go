@@ -15,7 +15,7 @@ import (
 func sandboxProcessArgv0(spec *specs.Spec, id string) string {
 	name := ""
 	if spec != nil {
-		name = specutils.ContainerName(spec)
+		name = specutils.TTCContainerName(spec)
 	}
 	if name == "" {
 		name = id
