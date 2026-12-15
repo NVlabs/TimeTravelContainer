@@ -493,6 +493,13 @@ begin shared and detach copy-on-write. Virtual PIDs and threads are reproduced
 in the child; both branches may therefore observe PID 1 and the same initial
 process tree.
 
+Memory that a process marked with `madvise(MADV_WIPEONFORK)` reads as zeroes in
+a new branch, as in the child of `fork(2)`, so that two branches do not repeat
+the random state and keys that a program keeps there; the source keeps it.
+Forks of a dehydrated source and remote forks wipe it the same way.
+Dehydration, rehydration, migration, and checkpoint restore continue a branch
+rather than fork it, and keep the memory.
+
 Manage branches independently:
 
 ```shell
@@ -510,6 +517,10 @@ not remove surviving peers. Use `-f` to remove a running or paused branch.
 
 `ttc rm web` removes the whole family and requires all live branches to be
 exited unless `--force` is used.
+
+`rm` finds each target as `docker rm` does: an exact ID, else an exact name,
+else a unique ID prefix; a prefix of several IDs is refused. With `-f`, a
+target that does not exist is not an error and prints nothing.
 
 Quarantine is an independent per-branch flag, not a lifecycle state. It can be
 changed while a branch is running, paused, dehydrated, or exited. A quarantined

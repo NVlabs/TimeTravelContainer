@@ -736,8 +736,10 @@ its main branch. The timeout defaults to the container stop policy (normally
 10 seconds); -1 waits forever.`,
 	"rm": `Usage: ttc rm [-f|--force] [-v|--volumes] TARGET...
 
-Without --force (default), running branches are rejected. --volumes applies
-only to whole-family removal; both options default to false.`,
+Without --force (default), running branches are rejected; with it, a TARGET
+that does not exist is not an error. A TARGET names a container by its ID, else
+its name, else a unique ID prefix, as docker rm does. --volumes applies only to
+whole-family removal; both options default to false.`,
 	"attach": `Usage: ttc attach [OPTIONS] CONTAINER@BRANCH
 
 Options:
