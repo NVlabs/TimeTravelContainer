@@ -160,6 +160,9 @@ type regularFile struct {
 	diskIOFile     *os.File     `state:"nosave"`
 	diskIOObject   string       `state:"nosave"`
 	diskIOWritable bool         `state:"nosave"`
+	// diskTailCut is the object that the file has made hold nothing past
+	// its size (see cutDiskTailLocked). It is protected by diskIOMu.
+	diskTailCut string `state:"nosave"`
 	// diskIOGeneration is the filesystem's diskIOGeneration when diskIOFile
 	// was opened: the descriptor is stale once a live fork has sealed the
 	// object since, and a write must copy the object first.
@@ -657,6 +660,54 @@ func (rf *regularFile) diskIOCurrentLocked() bool {
 	return !rf.diskIOStale.Load() && rf.diskIOGeneration == rf.inode.fs.diskIOGeneration.Load()
 }
 
+// cutDiskTailLocked makes the object of the file's I/O descriptor, file,
+// hold nothing past size, the file's size, before the file grows over it. A
+// sandbox that died after writing past the size the volume had recorded
+// leaves the object longer than its file, and the file, grown again by a
+// write past its end, a truncation or an allocation, showed those bytes
+// where Linux shows zeros. The file looks at each object once: what the
+// Sentry writes, truncates and allocates keeps it within the file's size.
+// An allocation that keeps the size leaves the object's size too.
+//
+// Preconditions: rf.inode.mu and rf.diskIOMu are locked; file is the I/O
+// descriptor, writable.
+func (rf *regularFile) cutDiskTailLocked(file *os.File, size uint64) error {
+	if rf.diskTailCut == rf.diskIOObject {
+		return nil
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return diskVolumeError("stat regular-file data", err)
+	}
+	if info.Size() > int64(size) {
+		if err := file.Truncate(int64(size)); err != nil {
+			return diskVolumeError("cut regular-file data past its size", err)
+		}
+	}
+	rf.diskTailCut = rf.diskIOObject
+	return nil
+}
+
+// cutDiskTailForResizeLocked is cutDiskTailLocked before a truncation or an
+// allocation grows the file to more than size: it opens the file's object
+// for writing first, which copies the object if the file shares it.
+//
+// Preconditions: rf.inode.mu, rf.mapsMu and rf.diskIOMu are locked.
+func (rf *regularFile) cutDiskTailForResizeLocked(size uint64) error {
+	if rf.diskIOFile != nil && rf.diskIOWritable && rf.diskIOCurrentLocked() && rf.diskTailCut == rf.diskIOObject {
+		return nil
+	}
+	file, cloned, err := rf.openDiskIOLocked(true, nil)
+	if err != nil {
+		return err
+	}
+	if cloned {
+		// The file's translations map the object that it had.
+		rf.resetDiskMapLocked(memmap.InvalidateOpts{})
+	}
+	return rf.cutDiskTailLocked(file, size)
+}
+
 // Preconditions: rf.diskIOMu is locked.
 func (rf *regularFile) invalidateDiskIOLocked() {
 	if rf.diskIOFile != nil {
@@ -981,10 +1032,19 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		}
 		rf.mapsMu.Lock()
 		rf.diskIOMu.Lock()
-		cloned, err := rf.inode.fs.diskVolume.Repository.TruncateWithCoW(
-			rf.inode.fs.diskVolume.Branch, rf.inode.ino, int64(newSize), func() {
-				rf.invalidateDiskIOLocked()
-			})
+		var (
+			cloned bool
+			err    error
+		)
+		if newSize > oldSize {
+			err = rf.cutDiskTailForResizeLocked(oldSize)
+		}
+		if err == nil {
+			cloned, err = rf.inode.fs.diskVolume.Repository.TruncateWithCoW(
+				rf.inode.fs.diskVolume.Branch, rf.inode.ino, int64(newSize), func() {
+					rf.invalidateDiskIOLocked()
+				})
+		}
 		rf.diskIOMu.Unlock()
 		if err != nil {
 			rf.mapsMu.Unlock()
@@ -1468,10 +1528,19 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		oldSize := f.size.Load()
 		f.mapsMu.Lock()
 		f.diskIOMu.Lock()
-		cloned, err := f.inode.fs.diskVolume.Repository.AllocateWithCoW(
-			f.inode.fs.diskVolume.Branch, f.inode.ino, int64(offset), int64(length), keepSize, func() {
-				f.invalidateDiskIOLocked()
-			})
+		var (
+			cloned bool
+			err    error
+		)
+		if !keepSize && end > oldSize {
+			err = f.cutDiskTailForResizeLocked(oldSize)
+		}
+		if err == nil {
+			cloned, err = f.inode.fs.diskVolume.Repository.AllocateWithCoW(
+				f.inode.fs.diskVolume.Branch, f.inode.ino, int64(offset), int64(length), keepSize, func() {
+					f.invalidateDiskIOLocked()
+				})
+		}
 		f.diskIOMu.Unlock()
 		if err == nil && cloned {
 			// The file's translations map the object that it had.
@@ -1966,6 +2035,10 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			return 0, offset, err
 		}
 		oldSize := f.size.Load()
+		// A write that grows the file over an object that it has not looked
+		// past its size first takes the slow path, which does (see
+		// cutDiskTailLocked).
+		grows := uint64(end) > oldSize
 		coherence := platform.FileCoherenceFromContext(ctx)
 		var (
 			file   *os.File
@@ -1976,7 +2049,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		// A platform that maps copies of the file's pages updates them below,
 		// with diskIOMu held exclusively.
 		f.diskIOMu.RLock()
-		if coherence == nil && f.diskIOFile != nil && f.diskIOWritable && f.diskIOCurrentLocked() {
+		if coherence == nil && f.diskIOFile != nil && f.diskIOWritable && f.diskIOCurrentLocked() && (!grows || f.diskTailCut == f.diskIOObject) {
 			f.diskIOEntry.Used()
 			file = f.diskIOFile
 			defer f.diskIOMu.RUnlock()
@@ -1993,6 +2066,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			file, cloned, err = f.openDiskIOLocked(true, nil)
 			if err == nil && cloned {
 				f.resetDiskMapLocked(memmap.InvalidateOpts{})
+			}
+			if err == nil && grows {
+				err = f.cutDiskTailLocked(file, oldSize)
 			}
 			// On a platform whose address spaces map copies of the file's
 			// pages, the write must reach the copies too (see

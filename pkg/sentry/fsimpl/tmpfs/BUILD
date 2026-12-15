@@ -182,6 +182,7 @@ go_test(
         "disk_acl_test.go",
         "disk_io_concurrency_test.go",
         "disk_read_test.go",
+        "disk_tail_test.go",
         "disk_volume_test.go",
         "disk_write_test.go",
         "fdatasync_test.go",
