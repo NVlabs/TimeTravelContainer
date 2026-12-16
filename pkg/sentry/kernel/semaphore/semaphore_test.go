@@ -185,7 +185,9 @@ func TestOpsApplyAtOnce(t *testing.T) {
 	wantAdj(0, 0)
 
 	set.mu.Lock()
+	l.mu.Lock()
 	l.undos[0].adj[1] = -linux.SEMAEM - 1
+	l.mu.Unlock()
 	set.mu.Unlock()
 	if err := run(linux.Sembuf{SemNum: 0, SemOp: 1, SemFlg: undo}, linux.Sembuf{SemNum: 1, SemOp: 1, SemFlg: undo}); !linuxerr.Equals(linuxerr.ERANGE, err) {
 		t.Errorf("an adjustment beyond -(SEMAEM+1): got %v, want ERANGE", err)
