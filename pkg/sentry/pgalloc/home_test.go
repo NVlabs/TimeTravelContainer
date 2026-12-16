@@ -709,17 +709,22 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 		t.Fatal(err)
 	}
 	holdAging(mf)
-	alloc := func(fr memmap.FileRange) {
+	alloc := func(fr memmap.FileRange, wantRecycled uint64) {
 		t.Helper()
-		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous}); err != nil || got != fr {
+		var recycled uint64
+		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous, Recycled: &recycled}); err != nil || got != fr {
 			t.Fatalf("AllocateAt(%v) = %v, %v", fr, got, err)
 		}
+		if recycled != wantRecycled {
+			t.Fatalf("AllocateAt(%v) recycled %d bytes, want %d", fr, recycled, wantRecycled)
+		}
 	}
+	const page = hostarch.PageSize
 
 	// Freed before the home recycled any: kept as it is. AllocateAt commits
 	// page 0 of the 2 MiB (MemoryFileOpts.AdviseNoHugepage).
 	run := slotRange(home, 0, 512)
-	alloc(run)
+	alloc(run, 0)
 	fillPages(t, mf, slotRange(home, 1, 300), 0x5a)
 	mf.DecRef(run)
 	time.Sleep(3 * releaserPause)
@@ -732,7 +737,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 
 	// Recycling a page of it has the rest zeroed ahead, holes kept (and
 	// checked first: reading a hole of shmem commits it).
-	alloc(slotRange(home, 0, 1))
+	alloc(slotRange(home, 0, 1), page)
 	waitForZeroedAhead(t, mf, slotRange(home, 1, 511))
 	if got := dataPages(t, mf, run); len(got) != 301 || got[300] != 300 {
 		t.Fatalf("pages with data in waste zeroed ahead: %v, want 0 to 300", got)
@@ -745,7 +750,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	// back stays. (AllocateAt writes the first byte that it allocates in
 	// each 2 MiB, to commit it; see MemoryFileOpts.AdviseNoHugepage.)
 	fillPages(t, mf, slotRange(home, 5, 1), 0x77)
-	alloc(slotRange(home, 4, 2))
+	alloc(slotRange(home, 4, 2), 2*page)
 	if !pagesHold(t, mf, slotRange(home, 5, 1), 0x77) {
 		t.Fatal("recycled waste zeroed ahead was zeroed again")
 	}
@@ -759,7 +764,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	fillPages(t, mf, slotRange(home, 5, 1), 0x5a)
 	mf.DecRef(slotRange(home, 5, 1))
 	fillPages(t, mf, slotRange(home, 6, 1), 0x77)
-	alloc(slotRange(home, 5, 2))
+	alloc(slotRange(home, 5, 2), 2*page)
 	if !pagesHold(t, mf, slotRange(home, 5, 1), 0) || !pagesHold(t, mf, slotRange(home, 6, 1), 0x77) {
 		t.Fatal("recycling waste zeroed ahead and not zeroed the wrong part")
 	}
@@ -771,7 +776,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	// A piece of which the host holds less than half is released rather than
 	// zeroed ahead.
 	sparse := slotRange(home, 1024, 512)
-	alloc(sparse)
+	alloc(sparse, 0)
 	fillPages(t, mf, slotRange(home, 1030, 3), 0x5a)
 	mf.DecRef(sparse)
 	for deadline := time.Now().Add(5 * time.Second); len(dataPages(t, mf, sparse)) != 0; time.Sleep(time.Millisecond) {
@@ -800,7 +805,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	if recycled+1 > agings {
 		t.Fatalf("the home recycled waste at aging %d, not two before %d", recycled-1, agings)
 	}
-	alloc(run)
+	alloc(run, 0)
 	fillPages(t, mf, run, 0x5a)
 	mf.DecRef(run)
 	time.Sleep(3 * releaserPause)
@@ -812,7 +817,7 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	}
 
 	// A home that loses its owner has none zeroed ahead, nor kept.
-	alloc(slotRange(home, 0, 1))
+	alloc(slotRange(home, 0, 1), page)
 	waitForZeroedAhead(t, mf, slotRange(home, 1, 511))
 	mf.DisownHome(owner, home)
 	waitForZeroedAhead(t, mf)
@@ -821,6 +826,46 @@ func TestHomeWasteZeroedAhead(t *testing.T) {
 	}
 	mf.DecRef(slotRange(home, 0, 1))
 	waitForRelease(t, mf)
+}
+
+// AllocateAt counts in AllocOpts.Recycled the bytes of the waste it recycles
+// that the host holds, not its holes, nor free slots.
+func TestHomeRecycledResident(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 2)
+	home, err := mf.ReserveHome(NewHomeOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf.mu.Lock()
+	mf.holdReleaserLocked()
+	mf.mu.Unlock()
+	defer func() {
+		mf.mu.Lock()
+		mf.unholdReleaserLocked()
+		mf.mu.Unlock()
+	}()
+	recycledBy := func(fr memmap.FileRange) uint64 {
+		t.Helper()
+		var recycled uint64
+		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous, Recycled: &recycled}); err != nil || got != fr {
+			t.Fatalf("AllocateAt(%v) = %v, %v", fr, got, err)
+		}
+		return recycled
+	}
+
+	// AllocateAt commits page 0 of the 2 MiB (AdviseNoHugepage).
+	run := slotRange(home, 0, 512)
+	if got := recycledBy(run); got != 0 {
+		t.Errorf("free slots recycled %d bytes, want 0", got)
+	}
+	fillPages(t, mf, slotRange(home, 100, 3), 0x5a)
+	mf.DecRef(run)
+	if got, want := recycledBy(run), uint64(4*hostarch.PageSize); got != want {
+		t.Errorf("waste with 4 pages of data recycled %d bytes, want %d", got, want)
+	}
+	if got, want := dataPages(t, mf, run), []uint64{0, 100, 101, 102}; !slices.Equal(got, want) {
+		t.Errorf("pages with data in recycled waste: %v, want %v", got, want)
+	}
 }
 
 // Kept waste that spans two home chunks, adjacent in the file, is zeroed

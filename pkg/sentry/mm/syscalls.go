@@ -95,7 +95,19 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	if inserted := remap.inserted; inserted.Length() != 0 {
 		window = hostarch.AddrRange{Start: min(inserted.Start, ar.Start), End: max(inserted.End, ar.End)}
 	}
-	if err := mm.mapASWindowLocked(ctx, pseg, ar, memmap.PlatformEffectDefault, window); err != nil {
+	effect := memmap.PlatformEffectDefault
+	if window.Length() != 0 && remap.recycled*2 >= uint64(window.Length()) {
+		// Most of the window recycles pages that the application freed
+		// after it touched them, which the host holds still (see
+		// pgalloc.AllocOpts.Recycled): it touches them again, likely, each
+		// with a fault of the host's unless the mapping commits them at
+		// once, which costs far less. Allocators that free memory and take
+		// it back soon, as glibc's and OpenMP runtimes' do, faulted twice
+		// as long per page.
+		effect = memmap.PlatformEffectCommit
+		pseg, ar = mm.pmas.LowerBoundSegment(window.Start), window
+	}
+	if err := mm.mapASWindowLocked(ctx, pseg, ar, effect, window); err != nil {
 		mm.unmapASLocked(remap.ar)
 		mm.activeMu.RUnlock()
 		return err

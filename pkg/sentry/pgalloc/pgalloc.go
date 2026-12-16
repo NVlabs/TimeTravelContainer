@@ -1298,6 +1298,14 @@ type AllocOpts struct {
 	// Placement asks for the allocation's pages on a host memory node.
 	Placement NUMAPlacement
 
+	// If Recycled is not nil, AllocateAt adds to it how many bytes of the
+	// waste that the allocation recycles, pages freed earlier, the host
+	// holds, roughly: pages that their user touched, and likely touches
+	// again, unlike holes, which it may never have touched. Waste that the
+	// releaser zeroed ahead counts whole; the host holds at least half of
+	// each 2 MiB of it.
+	Recycled *uint64
+
 	// callerIdentities is true if the caller gives the pages their
 	// identities, as a fold or an installation of residency units does: in a
 	// home, they are not pages allocated afresh (see homeIdentitiesLocked).

@@ -141,6 +141,10 @@ type faultRemap struct {
 	// mapping them again would drop their host page tables; see
 	// mapASWindowLocked.
 	inserted hostarch.AddrRange
+
+	// recycled is how many bytes of the pages that the fault allocated
+	// recycle waste that the host holds; see HandleUserFault.
+	recycled uint64
 }
 
 // noteInserted records in remap, if any, that the fault inserted pmas for ar.
@@ -422,6 +426,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// unless only one page in optAR falls into the huge page.
 					if callerIndirectCommit && (huge || allocAR.Length() == hostarch.Addr(hostarch.PageSize)) {
 						allocOpts.Mode = pgalloc.AllocateCallerIndirectCommit
+					}
+					if remap != nil {
+						allocOpts.Recycled = &remap.recycled
 					}
 					fr, err := mm.allocatePrivateLocked(allocAR, allocOpts)
 					if err != nil {

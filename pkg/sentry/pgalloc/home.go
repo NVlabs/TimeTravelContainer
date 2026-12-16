@@ -413,6 +413,17 @@ func (f *MemoryFile) AllocateAt(fr memmap.FileRange, opts AllocOpts) (memmap.Fil
 	for _, hugeFR := range bind {
 		bindFileRange(f.file.Fd(), hugeFR, int(node-1))
 	}
+	if opts.Recycled != nil {
+		// Waste zeroed ahead is mostly resident (see
+		// zeroKeptHomeWasteLocked); populateHome counts the rest as it zeroes
+		// it.
+		for _, wasteFR := range waste {
+			*opts.Recycled += wasteFR.Length()
+		}
+		for _, zeroFR := range zero {
+			*opts.Recycled -= zeroFR.Length()
+		}
+	}
 	n, filled, err := f.populateHome(fr, opts, huge, len(waste) == 0, zero, view)
 	if err != nil && !filled {
 		f.DecRef(fr)
@@ -567,8 +578,12 @@ func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge, all
 		}
 	}
 	for _, wasteFR := range zero {
-		if _, err := f.zeroRecycledWaste(wasteFR); err != nil {
+		resident, err := f.zeroRecycledWaste(wasteFR)
+		if err != nil {
 			return 0, false, err
+		}
+		if opts.Recycled != nil {
+			*opts.Recycled += resident
 		}
 	}
 	if !huge && f.opts.AdviseNoHugepage {
