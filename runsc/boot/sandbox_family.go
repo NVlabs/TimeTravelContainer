@@ -1224,6 +1224,7 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 			for _, child := range children {
 				delete(f.distributedSessions, child.SessionID)
 			}
+			f.stateChanged.Broadcast()
 			f.mu.Unlock()
 			return nil, fmt.Errorf("resuming source branch %q: %w", sourceID, err)
 		}
@@ -1322,6 +1323,8 @@ func (f *SandboxFamily) CancelDistributedForkSession(id string) error {
 	session := f.distributedSessions[id]
 	if session != nil {
 		delete(f.distributedSessions, id)
+		// The Sentry may wait for its sessions to exit; see WaitDefaultExit.
+		f.stateChanged.Broadcast()
 	}
 	f.mu.Unlock()
 	if session == nil {
@@ -1366,6 +1369,8 @@ func (f *SandboxFamily) CompleteDistributedForkSession(id string) error {
 	session := f.distributedSessions[id]
 	if session != nil {
 		delete(f.distributedSessions, id)
+		// The Sentry may wait for its sessions to exit; see WaitDefaultExit.
+		f.stateChanged.Broadcast()
 	}
 	f.mu.Unlock()
 	if session == nil {
@@ -1554,6 +1559,7 @@ func (f *SandboxFamily) CloseDistributedForkSessions() {
 	f.mu.Lock()
 	sessions := f.distributedSessions
 	f.distributedSessions = make(map[string]*distributedForkSession)
+	f.stateChanged.Broadcast()
 	f.mu.Unlock()
 	for _, session := range sessions {
 		_ = session.server.Close()
@@ -2983,7 +2989,15 @@ func (f *SandboxFamily) WaitDefaultExit() linux.WaitStatus {
 		// Sentry with it, and the files it had not read with that: ttcd's
 		// drain found no Sentry, "connection refused", and the branch's exit
 		// was never recorded, nor its runtime released.
-		for replacement == nil && f.loaderBranchID == b.id && (f.holdsDehydrationLocked() || f.holdsTransactionSourcesLocked()) {
+		// And so must it while it serves a remote fork as its source: a fork
+		// whose pages it pushes (--cluster-push other than demand-only), or
+		// whose handoff has yet to end, reads from it what it has not read of
+		// its memory and files, until ttcd, which settles the forks of the
+		// branch when it sees this exit, completes the fork's session. A
+		// source whose init exited took the Sentry with it: the fork's reads
+		// failed, "distributed-serve failed: ... connection refused", and its
+		// processes died.
+		for replacement == nil && f.loaderBranchID == b.id && (f.holdsDehydrationLocked() || f.holdsTransactionSourcesLocked() || f.servesDistributedForksLocked()) {
 			f.stateChanged.Wait()
 			replacement = f.liveLoaderReplacementLocked(b.id)
 		}
@@ -3027,6 +3041,15 @@ func (f *SandboxFamily) holdsDehydrationLocked() bool {
 // Preconditions: f.mu is locked.
 func (f *SandboxFamily) holdsTransactionSourcesLocked() bool {
 	return f.holdsTransactionSources != nil && f.holdsTransactionSources()
+}
+
+// servesDistributedForksLocked reports whether the Sentry serves a remote
+// fork's session, which ttcd completes or cancels once the fork reads from
+// it no more.
+//
+// Preconditions: f.mu is locked.
+func (f *SandboxFamily) servesDistributedForksLocked() bool {
+	return len(f.distributedSessions) != 0
 }
 
 // TransactionSourcesChanged wakes what waits on the sources of remote forks'

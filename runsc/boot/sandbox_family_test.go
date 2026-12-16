@@ -949,6 +949,83 @@ func TestSandboxFamilyHoldsWhileABranchIsDehydrated(t *testing.T) {
 	}
 }
 
+// WaitDefaultExit keeps the Sentry up after its last live branch exits for as
+// long as it serves a remote fork's session, which ttcd completes once the
+// fork reads from it no more, and goes on then. A source whose init exited
+// took the Sentry with it, and the fork, whose pages it pushed, lost what it
+// had yet to read: its processes died.
+func TestSandboxFamilyHoldsWhileItServesARemoteFork(t *testing.T) {
+	parent, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	parent.PipeMount().IncRef()
+	parent.SetHostMount(parent.PipeMount())
+	parent.Pause()
+	if err := parent.StartPaused(); err != nil {
+		t.Fatalf("StartPaused: %v", err)
+	}
+	parent.Unpause()
+	defer func() {
+		parent.Pause()
+		parent.Release()
+	}()
+	family := NewSandboxFamily(parent, SandboxFamilyOptions{LiveForkEligible: true})
+	mf := parent.MemoryFile()
+	fr, err := mf.Allocate(hostarch.PageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	defer mf.DecRef(fr)
+	snapshot, err := pgalloc.NewRemoteSnapshot([]pgalloc.RemoteSnapshotRegion{{ID: 1, File: mf, Range: fr}})
+	if err != nil {
+		t.Fatalf("NewRemoteSnapshot: %v", err)
+	}
+	server, err := ttcremote.NewTCPPageSession(ttcremote.SnapshotToken{1}, snapshot, hostarch.PageSize)
+	if err != nil {
+		_ = snapshot.Close()
+		t.Fatalf("NewTCPPageSession: %v", err)
+	}
+	holds := func() bool {
+		family.mu.Lock()
+		defer family.mu.Unlock()
+		return family.servesDistributedForksLocked()
+	}
+	if holds() {
+		t.Fatal("a family serving no remote fork held its exit")
+	}
+	family.mu.Lock()
+	family.distributedSessions["fork"] = &distributedForkSession{server: server}
+	family.mu.Unlock()
+	if !holds() {
+		_ = server.Close()
+		t.Fatal("a family serving a remote fork would exit")
+	}
+	// The exit waits as WaitDefaultExit does.
+	exited := make(chan struct{})
+	go func() {
+		family.mu.Lock()
+		for family.servesDistributedForksLocked() {
+			family.stateChanged.Wait()
+		}
+		family.mu.Unlock()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+		t.Fatal("the exit went on while the fork's session was open")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if err := family.CompleteDistributedForkSession("fork"); err != nil {
+		t.Fatalf("CompleteDistributedForkSession: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("completing the fork's session did not wake the exit")
+	}
+}
+
 func branchStateForTest(infos []BranchInfo, id string) BranchState {
 	for _, info := range infos {
 		if info.ID == id {
