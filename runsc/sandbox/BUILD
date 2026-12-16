@@ -84,7 +84,6 @@ go_test(
     name = "sandbox_test",
     size = "small",
     srcs = [
-        "branches_test.go",
         "metrics_test.go",
         "network_test.go",
         "process_state_test.go",
@@ -103,5 +102,19 @@ go_test(
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+# branches_test.go is a package of its own (see its containerManager), which
+# nogo cannot check beside the sandbox package's tests.
+go_test(
+    name = "branches_test",
+    size = "small",
+    srcs = ["branches_test.go"],
+    deps = [
+        ":sandbox",
+        "//pkg/control/server",
+        "//pkg/sentry/control/controlapi",
+        "//runsc/boot",
     ],
 )
