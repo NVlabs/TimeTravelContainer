@@ -199,6 +199,11 @@ static void* sysmsg_sp() {
   volatile int p;
   void* sp =
       (struct sysmsg*)(((long)&p) / PER_THREAD_MEM_SIZE * PER_THREAD_MEM_SIZE);
+  // Hide that sp comes from the address of p. The compiler otherwise takes
+  // what sysmsg_addr(sp) points to for this frame's memory, and drops a store
+  // to it before a return as dead: the signal handler's clearing of
+  // fault_jump, which tells the faulting code that it faulted.
+  asm("" : "+r"(sp));
 
   _Static_assert(
       sizeof(struct sysmsg) < (PER_THREAD_MEM_SIZE - MSG_OFFSET_FROM_START),
