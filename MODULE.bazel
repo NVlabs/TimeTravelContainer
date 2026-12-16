@@ -867,7 +867,10 @@ go_deps.module_override(
 )
 go_deps.module_override(
     patch_strip = 1,
-    patches = ["//tools:containerd-close-fsverity-probe.patch"],
+    patches = [
+        "//tools:containerd-close-fsverity-probe.patch",
+        "//tools:containerd-darwin-hardlink-nofollow.patch",
+    ],
     path = "github.com/containerd/containerd/v2",
 )
 go_deps.gazelle_override(

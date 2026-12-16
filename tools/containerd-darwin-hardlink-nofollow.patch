@@ -1,0 +1,39 @@
+diff --git a/pkg/archive/link_default.go b/pkg/archive/link_default.go
+index 84a8997..a2048f9 100644
+--- a/pkg/archive/link_default.go
++++ b/pkg/archive/link_default.go
+@@ -1,4 +1,4 @@
+-//go:build !freebsd
++//go:build windows
+ 
+ /*
+    Copyright The containerd Authors.
+diff --git a/pkg/archive/tar_mostunix.go b/pkg/archive/tar_mostunix.go
+index ca5e602..0fde012 100644
+--- a/pkg/archive/tar_mostunix.go
++++ b/pkg/archive/tar_mostunix.go
+@@ -24,6 +24,24 @@ import (
+ 	"golang.org/x/sys/unix"
+ )
+ 
++// link makes newname a hard link of oldname itself, even of a symbolic link:
++// Darwin's link(2), which os.Link calls, follows one, as FreeBSD's does (see
++// link_freebsd.go), and hardlinkRootPath leaves the last element of oldname
++// unresolved, so a layer's hard link of a symbolic link linked the host file
++// that the link names, outside the root too.
++func link(oldname, newname string) error {
++	for {
++		err := unix.Linkat(unix.AT_FDCWD, oldname, unix.AT_FDCWD, newname, 0)
++		if err == unix.EINTR {
++			continue
++		}
++		if err != nil {
++			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: err}
++		}
++		return nil
++	}
++}
++
+ // mknod wraps Unix.Mknod and casts dev to int
+ func mknod(path string, mode uint32, dev uint64) error {
+ 	return unix.Mknod(path, mode, int(dev))

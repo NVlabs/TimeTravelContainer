@@ -164,7 +164,16 @@ func clearRoot(root string) error {
 }
 
 // linkFile links a base's file into a root made from it.
-var linkFile = os.Link
+var linkFile = linkNoFollow
+
+// linkNoFollow links newname to oldname itself, a symbolic link too, which
+// Darwin's link(2), and so os.Link there, follows.
+func linkNoFollow(oldname, newname string) error {
+	if err := unix.Linkat(unix.AT_FDCWD, oldname, unix.AT_FDCWD, newname, 0); err != nil {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: err}
+	}
+	return nil
+}
 
 // linkBaseRoot makes root, an empty directory, what extracting the layers of
 // base's image to it makes it, given base's ownership manifest: it makes

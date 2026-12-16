@@ -391,9 +391,9 @@ func TestBuildRootFSFallsBackToExtraction(t *testing.T) {
 		if links++; links == 5 {
 			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: unix.EMLINK}
 		}
-		return os.Link(oldname, newname)
+		return linkNoFollow(oldname, newname)
 	}
-	defer func() { linkFile = os.Link }()
+	defer func() { linkFile = linkNoFollow }()
 
 	derived, derivedManifest := makeRoot(t, dir, "derived", layers, 3, &baseRoot{root: baseRootfs, manifest: baseManifest, layers: 2})
 

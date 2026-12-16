@@ -1771,7 +1771,9 @@ func TestEnsureNetworkMountpointsDropsReplacedLinks(t *testing.T) {
 		}
 	}
 	for _, alias := range []struct{ name, target string }{{"hosts-a", "hosts"}, {"hosts-b", "hosts"}, {"hostname-a", "hostname"}} {
-		if err := os.Link(filepath.Join(etc, alias.target), filepath.Join(etc, alias.name)); err != nil {
+		// Links of the symbolic links themselves: Darwin's link(2)
+		// follows them.
+		if err := unix.Linkat(unix.AT_FDCWD, filepath.Join(etc, alias.target), unix.AT_FDCWD, filepath.Join(etc, alias.name), 0); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -78,6 +78,7 @@ exports_files([
     "benchmark-umbrella-exports.patch",
     "build_cover.sh",
     "containerd-close-fsverity-probe.patch",
+    "containerd-darwin-hardlink-nofollow.patch",
     "go_darwin_vm_hooks.patch",
     "go-allow-internal.patch",
 ])

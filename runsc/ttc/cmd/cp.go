@@ -1208,8 +1208,10 @@ func (p *copyExtractionPlan) extractEntry(reader *tar.Reader, header *tar.Header
 		if err := rejectCopySymlinkAncestor(p.boundary, linkTarget); err != nil {
 			return err
 		}
-		if err := os.Link(linkTarget, target); err != nil {
-			return err
+		// A link of the target itself, a symbolic link too: Darwin's
+		// link(2) follows it, out of the boundary too.
+		if err := unix.Linkat(unix.AT_FDCWD, linkTarget, unix.AT_FDCWD, target, 0); err != nil {
+			return &os.LinkError{Op: "link", Old: linkTarget, New: target, Err: err}
 		}
 	case tar.TypeFifo:
 		if err := removeCopyDestination(target, false); err != nil {

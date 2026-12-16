@@ -343,8 +343,10 @@ func MaterializeFilesystemFrom(ctx context.Context, catalog FilesystemCatalog, r
 			return err
 		}
 		if existing := firstPath[current.inode.Number]; existing != "" && current.inode.Type != "directory" {
-			if err := os.Link(existing, current.path); err != nil {
-				return err
+			// A link of the inode itself, a symbolic link too, which
+			// Darwin's link(2) follows.
+			if err := unix.Linkat(unix.AT_FDCWD, existing, unix.AT_FDCWD, current.path, 0); err != nil {
+				return &os.LinkError{Op: "link", Old: existing, New: current.path, Err: err}
 			}
 			continue
 		}

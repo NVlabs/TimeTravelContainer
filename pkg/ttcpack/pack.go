@@ -892,8 +892,11 @@ func materialize(repository string, id ID, destination string, eager map[string]
 				finalModes[path] = unixPermissions(entry.Mode)
 			}
 		case "hardlink":
-			if err := os.Link(filepath.Join(destination, filepath.FromSlash(entry.Hardlink)), path); err != nil {
-				return err
+			// A link of the entry itself, a symbolic link too, which
+			// Darwin's link(2) follows.
+			linked := filepath.Join(destination, filepath.FromSlash(entry.Hardlink))
+			if err := unix.Linkat(unix.AT_FDCWD, linked, unix.AT_FDCWD, path, 0); err != nil {
+				return &os.LinkError{Op: "link", Old: linked, New: path, Err: err}
 			}
 			if eager == nil || eager[entry.Hardlink] {
 				finalModes[path] = unixPermissions(entry.Mode)
