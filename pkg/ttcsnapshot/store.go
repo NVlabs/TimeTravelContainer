@@ -1312,42 +1312,99 @@ func (c *graphStateCache) put(directory graphFileIdentity, entry *cachedGraphSta
 	}
 }
 
-// GraphVersion identifies a graph's committed state by its files: the
-// generation its head names, and the identities of that generation's
-// checkpoint and journal, the journal's size among them. A commit appends to
-// the journal, and a checkpoint starts a generation: an unchanged version is
-// an unchanged graph.
+// GraphVersion identifies a state of a graph that a store held: its
+// generation, the identities of that generation's checkpoint and journal, and
+// where the journal's records end. A commit appends a record at that end, and
+// a checkpoint starts a generation.
+//
+// The journal's size and modification time do not tell commits apart: a
+// journal written ahead keeps its size as records are appended, and two
+// commits within a tick of the host's clock, 4 ms on some, leave the same
+// modification time, so that a version taken from them missed the second.
 type GraphVersion struct {
 	generation uint64
 	checkpoint graphFileIdentity
-	journal    graphFileIdentity
+	// journal is the journal's device and inode.
+	journal graphFileIdentity
+	// end is where the journal's records end, and sized whether the
+	// journal ends at its file's end, as one of sizedJournalFormatVersion
+	// does, rather than at a zero word.
+	end   int64
+	sized bool
 }
 
-// GraphVersionAt returns the version of the graph at dir, without opening it.
-func GraphVersionAt(dir string) (GraphVersion, error) {
-	data, err := os.ReadFile(filepath.Join(dir, headFileName))
+// Version returns the version of the graph's state as the store holds it.
+func (s *Store) Version() (GraphVersion, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.journal == nil || s.dirFD == nil {
+		return GraphVersion{}, errors.New("TTC snapshot graph is closed")
+	}
+	checkpoint, err := fileIdentityAt(int(s.dirFD.Fd()), graphCheckpointName(s.generation))
 	if err != nil {
 		return GraphVersion{}, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(s.journal.Fd()), &stat); err != nil {
+		return GraphVersion{}, err
+	}
+	return GraphVersion{
+		generation: s.generation,
+		checkpoint: checkpoint,
+		journal:    graphFileIdentity{dev: uint64(stat.Dev), ino: stat.Ino},
+		end:        s.journalEnd,
+		sized:      s.sizedJournal,
+	}, nil
+}
+
+// GraphUnchanged reports whether the graph at dir holds version's state still,
+// without opening it: its head names version's generation, whose checkpoint
+// and journal are the same files, and its journal holds no record past
+// version's end. As a store's reload does, it reads the word at that end,
+// which stays zero until a record is appended there.
+func GraphUnchanged(dir string, version GraphVersion) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(dir, headFileName))
+	if err != nil {
+		return false, err
 	}
 	head, err := decodeHead(data)
 	if err != nil {
-		return GraphVersion{}, err
+		return false, err
 	}
-	identity := func(name string) (graphFileIdentity, error) {
-		var stat unix.Stat_t
-		if err := unix.Stat(filepath.Join(dir, name), &stat); err != nil {
-			return graphFileIdentity{}, err
+	if head.Generation != version.generation || (head.Version == sizedJournalFormatVersion) != version.sized {
+		return false, nil
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(filepath.Join(dir, graphCheckpointName(head.Generation)), &stat); err != nil {
+		return false, err
+	}
+	if checkpoint := (graphFileIdentity{dev: uint64(stat.Dev), ino: stat.Ino, size: stat.Size, mtime: stat.Mtim.Sec*1e9 + stat.Mtim.Nsec}); checkpoint != version.checkpoint {
+		return false, nil
+	}
+	journal, err := os.Open(filepath.Join(dir, graphJournalName(head.Generation)))
+	if err != nil {
+		return false, err
+	}
+	defer journal.Close()
+	if err := unix.Fstat(int(journal.Fd()), &stat); err != nil {
+		return false, err
+	}
+	if uint64(stat.Dev) != version.journal.dev || stat.Ino != version.journal.ino {
+		return false, nil
+	}
+	if version.sized {
+		return stat.Size == version.end, nil
+	}
+	var word [journalFrameBytes]byte
+	if n, err := journal.ReadAt(word[:], version.end); n < len(word) {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
 		}
-		return graphFileIdentity{dev: uint64(stat.Dev), ino: stat.Ino, size: stat.Size, mtime: stat.Mtim.Sec*1e9 + stat.Mtim.Nsec}, nil
+		// A journal written ahead holds the zero word that ends its
+		// records.
+		return false, nil
 	}
-	version := GraphVersion{generation: head.Generation}
-	if version.checkpoint, err = identity(graphCheckpointName(head.Generation)); err != nil {
-		return GraphVersion{}, err
-	}
-	if version.journal, err = identity(graphJournalName(head.Generation)); err != nil {
-		return GraphVersion{}, err
-	}
-	return version, nil
+	return word == [journalFrameBytes]byte{}, nil
 }
 
 // ExpireGraphStates forgets the states cached of graphs no store has opened

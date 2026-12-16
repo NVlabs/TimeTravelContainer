@@ -4285,11 +4285,45 @@ func TestReadOriginReferencesFollowsTheGraph(t *testing.T) {
 			t.Fatalf("read %d: references %v", i, references)
 		}
 	}
+	// A read of the unchanged graph returns what the last read kept.
+	key := fmt.Sprintf("%s\x00%d", dir, origin)
+	last, ok := originReferenceReads.Load(key)
+	if !ok {
+		t.Fatal("the read was not kept")
+	}
+	kept := last.(originReferenceRead)
+	kept.references = map[string]ttcsnapshot.ObjectID{"kept": {}}
+	originReferenceReads.Store(key, kept)
+	if references, _, _, err := ReadOriginReferences(path, origin); err != nil {
+		t.Fatal(err)
+	} else if _, ok := references["kept"]; !ok || len(references) != 1 {
+		t.Fatalf("the unchanged graph was read again: references %v", references)
+	}
+	// The pin goes within the tick of the host's clock of the last commit,
+	// as on a fast host: the journal, written ahead, keeps its size, and
+	// its modification time is set back to what such a tick leaves.
+	journals, err := filepath.Glob(filepath.Join(dir, "graph-*.journal"))
+	if err != nil || len(journals) == 0 {
+		t.Fatalf("the graph's journals: %v, %v", journals, err)
+	}
+	times := make(map[string]time.Time)
+	for _, journal := range journals {
+		info, err := os.Stat(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		times[journal] = info.ModTime()
+	}
 	change(func(graph *ttcsnapshot.Store) {
 		if err := graph.DeletePin("keep"); err != nil {
 			t.Fatal(err)
 		}
 	})
+	for journal, mtime := range times {
+		if err := os.Chtimes(journal, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
 	references, _, _, err := ReadOriginReferences(path, origin)
 	if err != nil {
 		t.Fatal(err)

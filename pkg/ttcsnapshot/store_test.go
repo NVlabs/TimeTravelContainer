@@ -4953,51 +4953,114 @@ func TestExpireGraphStates(t *testing.T) {
 	}
 }
 
-// A graph's version stays while nothing commits, and changes with every
-// commit and checkpoint, of this process or another.
-func TestGraphVersionAt(t *testing.T) {
+// A graph's version holds while nothing commits, and no longer once a store
+// commits, this one or another, or a checkpoint starts a generation: also
+// after a commit that leaves the journal's modification time as it was, as
+// two commits within a tick of the host's clock do, and, to a journal written
+// ahead, its size.
+func TestGraphUnchanged(t *testing.T) {
+	for _, sized := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sized=%t", sized), func(t *testing.T) {
+			testGraphUnchanged(t, sized)
+		})
+	}
+}
+
+func testGraphUnchanged(t *testing.T, sized bool) {
 	dir := filepath.Join(t.TempDir(), "graph")
+	if sized {
+		store, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		allocate(t, store, 1)
+		generation := store.generation
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		dir = sizedGraph(t, dir, generation, nil)
+	}
 	graph, err := OpenExternallyCoordinated(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer graph.Close()
-	version := func() GraphVersion {
+	if graph.sizedJournal != sized {
+		t.Fatalf("the graph's journal is sized: %t, want %t", graph.sizedJournal, sized)
+	}
+	version := func(store *Store) GraphVersion {
 		t.Helper()
-		v, err := GraphVersionAt(dir)
+		v, err := store.Version()
 		if err != nil {
 			t.Fatal(err)
 		}
 		return v
 	}
-	first := version()
-	if again := version(); again != first {
-		t.Fatalf("an unchanged graph's version moved: %+v, then %+v", first, again)
+	unchanged := func(v GraphVersion) bool {
+		t.Helper()
+		ok, err := GraphUnchanged(dir, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
 	}
-	if err := graph.BeginExternalTransaction(); err != nil {
-		t.Fatal(err)
+	// commit has store commit, and sets the journal's modification time
+	// back to what it was.
+	commit := func(store *Store) {
+		t.Helper()
+		journal := filepath.Join(dir, graphJournalName(store.generation))
+		before, err := os.Stat(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withExternalTransaction(t, store, func() { allocate(t, store, 1) })
+		after, err := os.Stat(journal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sized && after.Size() != before.Size() {
+			t.Fatalf("the journal written ahead grew from %d to %d bytes", before.Size(), after.Size())
+		}
+		if err := os.Chtimes(journal, before.ModTime(), before.ModTime()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	origin, err := graph.AllocateWorking()
+	first := version(graph)
+	// A check leaves the version as it was.
+	for i := 0; i < 2; i++ {
+		if !unchanged(first) {
+			t.Fatalf("check %d: a graph nothing committed to changed", i)
+		}
+	}
+	other, err := OpenExternallyCoordinated(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := graph.CreateObject(origin, "build/one", ObjectKindFile, []byte{1}, nil); err != nil {
-		t.Fatal(err)
+	defer other.Close()
+	commit(other)
+	if unchanged(first) {
+		t.Fatal("another store's commit left the graph's version as it was")
 	}
-	committed := version()
-	if committed == first {
-		t.Fatal("a commit left the version as it was")
+	if !unchanged(version(other)) {
+		t.Fatal("the graph changed after the other store's commit")
 	}
-	if err := graph.CheckpointExternallyCoordinated(); err != nil {
-		t.Fatal(err)
+	commit(graph)
+	committed := version(graph)
+	if unchanged(first) || !unchanged(committed) {
+		t.Fatal("the store's own commit was not the graph's last")
 	}
-	if err := graph.EndExternalTransaction(); err != nil {
-		t.Fatal(err)
+	withExternalTransaction(t, graph, func() {
+		if err := graph.CheckpointExternallyCoordinated(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if unchanged(committed) {
+		t.Fatal("a checkpoint left the graph's version as it was")
 	}
-	if checkpointed := version(); checkpointed == committed || checkpointed == first {
-		t.Fatal("a checkpoint left the version as it was")
+	if !unchanged(version(graph)) {
+		t.Fatal("the graph changed after its checkpoint")
 	}
-	if _, err := GraphVersionAt(filepath.Join(t.TempDir(), "absent")); err == nil {
+	if _, err := GraphUnchanged(filepath.Join(t.TempDir(), "absent"), committed); err == nil {
 		t.Fatal("an absent graph has a version")
 	}
 }

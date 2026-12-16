@@ -1236,10 +1236,9 @@ func readOriginReferences(path string, origin ttcsnapshot.SnapshotID, ifIdle boo
 		return nil, false, false, err
 	}
 	key := fmt.Sprintf("%s\x00%d", dir, origin)
-	before, versionErr := ttcsnapshot.GraphVersionAt(dir)
-	if versionErr == nil {
-		if last, ok := originReferenceReads.Load(key); ok && last.(originReferenceRead).version == before {
-			read := last.(originReferenceRead)
+	if last, ok := originReferenceReads.Load(key); ok {
+		read := last.(originReferenceRead)
+		if unchanged, err := ttcsnapshot.GraphUnchanged(dir, read.version); err == nil && unchanged {
 			return maps.Clone(read.references), read.edges, read.frozen, nil
 		}
 	}
@@ -1256,12 +1255,13 @@ func readOriginReferences(path string, origin ttcsnapshot.SnapshotID, ifIdle boo
 	}
 	references, edges := graph.OriginReferences(origin)
 	frozen := graph.SnapshotLedgerFrozen(origin)
+	// The version of the state read, which later commits move on from.
+	version, versionErr := graph.Version()
 	if err := graph.Close(); err != nil {
 		return nil, false, false, err
 	}
-	// What was read is of the version before only if no commit came between.
-	if after, err := ttcsnapshot.GraphVersionAt(dir); versionErr == nil && err == nil && after == before {
-		originReferenceReads.Store(key, originReferenceRead{version: before, references: maps.Clone(references), edges: edges, frozen: frozen})
+	if versionErr == nil {
+		originReferenceReads.Store(key, originReferenceRead{version: version, references: maps.Clone(references), edges: edges, frozen: frozen})
 	}
 	return references, edges, frozen, nil
 }

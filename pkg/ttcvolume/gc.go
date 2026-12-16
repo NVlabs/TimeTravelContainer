@@ -34,6 +34,19 @@ func (r *Repository) GarbageCollect() error {
 	return err
 }
 
+// GraphVersion returns the version of the repository's graph as it is now,
+// which ttcsnapshot.GraphUnchanged checks later without opening the
+// repository.
+func (r *Repository) GraphVersion() (ttcsnapshot.GraphVersion, error) {
+	var version ttcsnapshot.GraphVersion
+	err := r.withLock(func() error {
+		var err error
+		version, err = r.graph.Version()
+		return err
+	})
+	return version, err
+}
+
 // GarbageCollectIdle is GarbageCollect, and reports whether it collected: it
 // passes over a repository a runtime has open.
 func (r *Repository) GarbageCollectIdle() (bool, error) {

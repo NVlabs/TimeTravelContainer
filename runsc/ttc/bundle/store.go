@@ -6074,8 +6074,8 @@ func (s Store) GarbageCollectRepositories() (int, error) {
 	collected := 0
 	for _, path := range ordered {
 		graphDir := filepath.Join(path, "graph")
-		if version, err := ttcsnapshot.GraphVersionAt(graphDir); err == nil {
-			if last, ok := collectedRepositories.Load(path); ok && last.(ttcsnapshot.GraphVersion) == version {
+		if last, ok := collectedRepositories.Load(path); ok {
+			if unchanged, err := ttcsnapshot.GraphUnchanged(graphDir, last.(ttcsnapshot.GraphVersion)); err == nil && unchanged {
 				continue
 			}
 		}
@@ -6101,6 +6101,11 @@ func (s Store) GarbageCollectRepositories() (int, error) {
 			return collected, fmt.Errorf("opening repository %q: %w", path, err)
 		}
 		ran, gcErr := repository.GarbageCollectIdle()
+		var version ttcsnapshot.GraphVersion
+		versionErr := gcErr
+		if ran && gcErr == nil {
+			version, versionErr = repository.GraphVersion()
+		}
 		closeErr := repository.Close()
 		if (gcErr != nil || closeErr != nil) && repositoryRemoved(path) {
 			continue
@@ -6111,10 +6116,8 @@ func (s Store) GarbageCollectRepositories() (int, error) {
 		if closeErr != nil {
 			return collected, fmt.Errorf("closing repository %q: %w", path, closeErr)
 		}
-		if ran {
-			if version, err := ttcsnapshot.GraphVersionAt(graphDir); err == nil {
-				collectedRepositories.Store(path, version)
-			}
+		if ran && versionErr == nil {
+			collectedRepositories.Store(path, version)
 		}
 		collected++
 	}
