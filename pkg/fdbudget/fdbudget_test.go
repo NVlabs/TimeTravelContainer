@@ -5,10 +5,10 @@ package fdbudget
 
 import (
 	"fmt"
-	"sync"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // testHolder holds a pretend descriptor.

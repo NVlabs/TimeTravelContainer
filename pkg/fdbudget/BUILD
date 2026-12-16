@@ -25,5 +25,8 @@ go_test(
     size = "small",
     srcs = ["fdbudget_test.go"],
     library = ":fdbudget",
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
+    deps = [
+        "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
