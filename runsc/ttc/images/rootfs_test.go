@@ -610,33 +610,9 @@ func TestApplyLayerKeepsHolesOfSparseMembers(t *testing.T) {
 
 func testApplyLayerKeepsHolesOfSparseMembers(t *testing.T, committed bool) {
 	sources := t.TempDir()
-	const size = 8<<20 + 3
-	want := make([]byte, size)
-	copy(want[4<<20:], "data")
+	want := sparseContent()
 	for _, name := range []string{"ro", "suid", "victim", "wo", "linked"} {
-		file, err := os.Create(filepath.Join(sources, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := file.WriteAt([]byte("data"), 4<<20); err != nil {
-			t.Fatal(err)
-		}
-		if err := file.Truncate(size); err != nil {
-			t.Fatal(err)
-		}
-		file.Close()
-	}
-	probe, err := os.Open(filepath.Join(sources, "ro"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	extents, err := sparsefile.DataExtents(probe, size)
-	probe.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(extents) != 1 {
-		t.Skipf("the file system cannot tell holes: %v", extents)
+		sparseSource(t, sources, name)
 	}
 	// A file outside the root, all its zeros written, which the layer
 	// names through a link to its directory.
@@ -669,7 +645,7 @@ func testApplyLayerKeepsHolesOfSparseMembers(t *testing.T, committed bool) {
 		mode os.FileMode
 	}{
 		{filepath.Join(root, "dir", "ro"), 0444},
-		{filepath.Join(root, "dir", "suid"), 0755 | os.ModeSetuid},
+		{filepath.Join(root, "dir", "suid"), 0755 | setuidKept(t)},
 		{filepath.Join(root, "dir", "wo"), 0200},
 		{filepath.Join(root, "dir", "linked"), 0644},
 		{filepath.Join(root, "dir", "alias"), 0644},
@@ -732,6 +708,8 @@ func sparseContent() []byte {
 
 // sparseSource returns the path of a new file in dir, sparseContent with its
 // zeros left holes, and skips the test if the file system cannot tell them.
+// Its zeros are punched as holes, as TTC's writers punch theirs: APFS
+// allocates those that a truncate extends a file with.
 func sparseSource(t *testing.T, dir, name string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -747,14 +725,39 @@ func sparseSource(t *testing.T, dir, name string) string {
 	if err := file.Truncate(int64(len(content))); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := sparsefile.PunchZeros(file, int64(len(content))); err != nil {
+		t.Fatal(err)
+	}
 	extents, err := sparsefile.DataExtents(file, int64(len(content)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(extents) != 1 {
+	if len(extents) != 1 || extents[0].Length > 64<<10 {
 		t.Skipf("the file system cannot tell holes: %v", extents)
 	}
 	return path
+}
+
+// setuidKept returns os.ModeSetuid if a file here keeps the set-user-ID bit
+// that its owner sets, and 0 if the host clears it, as the sandbox that Bazel
+// runs tests in on macOS does.
+func setuidKept(t *testing.T) os.FileMode {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "setuid")
+	if err := os.WriteFile(path, nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0755|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSetuid == 0 {
+		t.Log("the host clears the set-user-ID bit of files here")
+	}
+	return info.Mode() & os.ModeSetuid
 }
 
 // fillerMember is a member of a layer for the sparse filler's tests: the

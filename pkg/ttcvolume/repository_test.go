@@ -3702,6 +3702,18 @@ func TestLayerAndExportKeepHoles(t *testing.T) {
 	if _, err := repository.Truncate(MainBranch, ino, size); err != nil {
 		t.Fatal(err)
 	}
+	// APFS allocates the zeros that a truncate extends a file with: they
+	// are punched, so that the file has the holes it has on other hosts.
+	file, _, _, err := repository.OpenDataFile(MainBranch, ino, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparsefile.PunchZeros(file, size); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if got := readAll(t, repository, MainBranch, ino); got != string(want) {
 		t.Fatal("the sparse file reads back differently")
 	}

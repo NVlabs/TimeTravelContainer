@@ -927,6 +927,9 @@ func TestSmapsRollupOfThisProcess(t *testing.T) {
 // threads started are each its children, as the stub processes of a Sentry's
 // threads are, and that the scan of the host's processes finds the same.
 func TestProcessChildrenOfEveryThread(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the host's processes are read from /proc")
+	}
 	var started []int
 	var mu sync.Mutex
 	var wg sync.WaitGroup

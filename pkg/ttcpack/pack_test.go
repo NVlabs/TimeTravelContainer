@@ -692,7 +692,11 @@ func TestPackKeepsNamesThatAreNotUTF8(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check(os.MkdirAll(filepath.Join(source, "d\xfd"), 0755))
+	check(os.MkdirAll(source, 0755))
+	if err := os.Mkdir(filepath.Join(source, "d\xfd"), 0755); err != nil {
+		// APFS takes only names that are UTF-8.
+		t.Skipf("the host's file system refuses a name that is not UTF-8: %v", err)
+	}
 	files := map[string]string{"a\xffb": "latin", "a\ufffdb": "replacement", "d\xfd/f": "inside", "h\xfe1": "linked", "x": "xattrs"}
 	for name, data := range files {
 		check(os.WriteFile(filepath.Join(source, name), []byte(data), 0644))
@@ -823,8 +827,8 @@ func TestPackKeepsSpecialModeBits(t *testing.T) {
 		check(unix.Chmod(filepath.Join(source, name), mode))
 		var stat unix.Stat_t
 		check(unix.Stat(filepath.Join(source, name), &stat))
-		if stat.Mode&07777 != mode {
-			t.Skipf("%q has mode %#o here, not %#o", name, stat.Mode&07777, mode)
+		if uint32(stat.Mode)&07777 != mode {
+			t.Skipf("%q has mode %#o here, not %#o", name, uint32(stat.Mode)&07777, mode)
 		}
 	}
 	repository := filepath.Join(root, "repository")
@@ -854,7 +858,7 @@ func TestPackKeepsSpecialModeBits(t *testing.T) {
 		for name, want := range modes {
 			var stat unix.Stat_t
 			check(unix.Stat(filepath.Join(destination, name), &stat))
-			if got := stat.Mode & 07777; got != want {
+			if got := uint32(stat.Mode) & 07777; got != want {
 				t.Errorf("lazy %t: %q has mode %#o, want %#o", lazy, name, got, want)
 			}
 		}
