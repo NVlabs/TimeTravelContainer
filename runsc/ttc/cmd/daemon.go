@@ -4105,6 +4105,73 @@ func (b *runtimeBackend) ensureDistributedSourceIndependent(containerID, branchI
 	return drainSourceDependenciesMatching(b, b.distributedSource, store, b.nodeID, containerID, branchID)
 }
 
+// settleRuntimeForks makes the remote forks taken on this node from the
+// runtime with this ID, which is about to go, independent of it first, as
+// ensureDistributedSourceIndependent makes those of a branch. A runtime that
+// runs no branch may serve them still: the branch they were taken from may
+// have gone, as one that migrated away goes, and a fork whose pages its
+// source pushes (--cluster-push other than demand-only), or whose handoff has
+// yet to end, reads what it has not read of its memory and files from the
+// runtime until it is independent. A rehydration onto the node of a family
+// whose main had migrated away deleted the runtime, which ran nothing, to
+// make its own: the fork's next read of a file failed, "remote filesystem
+// source became unavailable: EOF", its processes died, and its exit could not
+// be finalized, so that it showed running forever. A runtime whose Sentry has
+// gone serves them no more, and goes as it is. Migrations are left to their
+// own cleanup, which releases their sources once independent.
+func (b *runtimeBackend) settleRuntimeForks(id string) error {
+	forks, store, err := b.runtimeRemoteForks(id)
+	if err != nil || len(forks) == 0 {
+		return err
+	}
+	if families, err := b.listRuntimeFamilyStatesOf(id); err == nil && !slices.ContainsFunc(families, func(family Family) bool {
+		return family.ID == id && !runtimeFamilyUnavailable(family)
+	}) {
+		return nil
+	}
+	if err := drainSourceDependenciesSelected(b, b.distributedSource, store, b.nodeID, func(tx cluster.Transaction) bool {
+		return slices.ContainsFunc(forks, func(fork cluster.Transaction) bool {
+			return fork.Identity.TransactionID == tx.Identity.TransactionID
+		})
+	}); err != nil {
+		return fmt.Errorf("settling the remote forks of runtime %q before it goes: %w", id, err)
+	}
+	return nil
+}
+
+// runtimeRemoteForks returns the remote forks taken on this node from the
+// runtime with this ID that read from it still, and the catalog that lists
+// them. A cleanup that finds any leaves the runtime to a later pass: the
+// source's monitor of each makes it independent once its pages are pushed.
+func (b *runtimeBackend) runtimeRemoteForks(id string) ([]cluster.Transaction, cluster.TransactionCatalog, error) {
+	if b == nil || b.distributedSource == nil || b.nodeID == "" || b.dataRoot == "" {
+		return nil, nil, nil
+	}
+	store, err := b.transactionCatalog()
+	if err != nil {
+		return nil, nil, err
+	}
+	transactions, err := store.List()
+	if err != nil {
+		return nil, nil, fmt.Errorf("listing distributed dependencies: %w", err)
+	}
+	var forks []cluster.Transaction
+	for _, tx := range transactions {
+		if tx.Identity.SourceNodeID == b.nodeID && !tx.Identity.Migration && transactionNeedsSourceSettlement(tx) && transactionSourcedFrom(tx, id, "") {
+			forks = append(forks, tx)
+		}
+	}
+	return forks, store, nil
+}
+
+// runtimeServesRemoteForks reports whether remote forks taken on this node
+// from the runtime with this ID read from it still, or whether that cannot be
+// told; see runtimeRemoteForks.
+func (b *runtimeBackend) runtimeServesRemoteForks(id string) bool {
+	forks, _, err := b.runtimeRemoteForks(id)
+	return err != nil || len(forks) != 0
+}
+
 // optionsFromRequest applies daemon-owned configuration. Runtime state, the
 // runtime executable, platform, isolation, and persistent data all belong to
 // the daemon selected by the socket; accepting client overrides would let two

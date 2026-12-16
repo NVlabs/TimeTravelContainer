@@ -4831,7 +4831,13 @@ func (b *runtimeBackend) releaseMigratedSourceRuntimeWithPolicy(containerID, bra
 		done, purge = b.operations.beginRelease(info.ID)
 	}
 	if purge {
-		err := b.purgeRuntime(info.ID)
+		// The runtime may serve remote forks taken from this branch still,
+		// which would lose what they have yet to read: see
+		// settleRuntimeForks.
+		err := b.settleRuntimeForks(info.ID)
+		if err == nil {
+			err = b.purgeRuntime(info.ID)
+		}
 		done()
 		if err != nil {
 			return err
@@ -5163,7 +5169,8 @@ func (b *runtimeBackend) cleanupNonOwnedRuntimeBranches() error {
 		// can distinguish a protected sparse provider from a true orphan.
 		info, err := b.containerStore().LoadRuntimeContainer(runtimeFamily.ID)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
+			// Unless remote forks read from it still; see runtimeRemoteForks.
+			if errors.Is(err, os.ErrNotExist) && !b.runtimeServesRemoteForks(runtimeFamily.ID) {
 				result = errors.Join(result, b.purgeRuntime(runtimeFamily.ID))
 			}
 			continue
@@ -5195,10 +5202,11 @@ func (b *runtimeBackend) cleanupNonOwnedRuntimeBranches() error {
 		}
 		if !physicalLocalOwned {
 			if !protectedMigration {
-				// Unless a remote fork imports a branch into it, which keeps it.
+				// Unless a remote fork imports a branch into it, which keeps it,
+				// or remote forks read from it still; see runtimeRemoteForks.
 				seen := runtimeFamily.Branches
 				result = errors.Join(result, b.releaseRuntime(info.ID, func() error {
-					if !b.runtimeListsOnly(info.ID, seen) {
+					if !b.runtimeListsOnly(info.ID, seen) || b.runtimeServesRemoteForks(info.ID) {
 						return nil
 					}
 					return b.purgeRuntime(info.ID)
@@ -5714,11 +5722,12 @@ func (b *runtimeBackend) dropSupersededCaptures(state *cluster.AuthorityState) e
 		}
 		// A Sentry keeps its family's last branch: a runtime of nothing but
 		// superseded captures goes whole, unless a remote fork imports a
-		// branch into it, which keeps it.
+		// branch into it, which keeps it, or remote forks read from it still;
+		// see runtimeRemoteForks.
 		if len(superseded) == len(family.Branches) {
 			id, seen := family.ID, family.Branches
 			result = errors.Join(result, b.releaseRuntime(id, func() error {
-				if !b.runtimeListsOnly(id, seen) {
+				if !b.runtimeListsOnly(id, seen) || b.runtimeServesRemoteForks(id) {
 					return nil
 				}
 				return b.purgeRuntime(id)

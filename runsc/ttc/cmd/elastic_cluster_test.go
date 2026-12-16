@@ -3528,6 +3528,79 @@ func TestDurableRestorePeerKeepsALiveSentry(t *testing.T) {
 	}
 }
 
+// listedTransactions is a transaction catalog that lists transactions.
+type listedTransactions struct {
+	cluster.TransactionCatalog
+	transactions []cluster.Transaction
+}
+
+func (c *listedTransactions) List() ([]cluster.Transaction, error) {
+	return c.transactions, nil
+}
+
+// A Sentry that runs no branch may serve a remote fork still, taken from a
+// branch that has gone from it, as one that migrated away goes: it goes only
+// once the fork is independent of it, or once it has exited, when it serves
+// the fork no more. A rehydration onto the node deleted it to make its own,
+// and the fork, whose source pushed its pages, lost every file it had yet to
+// read; its processes died.
+func TestIdleRuntimeServingARemoteForkGoesOnceTheForkIsIndependent(t *testing.T) {
+	runsc := fakeImportRuntime(t)
+	transactions := &listedTransactions{transactions: []cluster.Transaction{{
+		Identity: cluster.ForkIdentity{
+			TransactionID: "fork-r2", SourceNodeID: "node-a", TargetNodeID: "node-b",
+			SourceContainer: "family", SourceBranch: "main", TargetContainer: "family", TargetBranch: "r2",
+		},
+		State: cluster.TransactionPublished, SourceNeeded: true,
+	}}}
+	// node-b, the fork's, cannot be reached: the fork stays dependent.
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, nodeID: "node-a", dataRoot: t.TempDir(),
+		distributedSource: &distributedSourceRuntime{transactions: transactions}}
+	releases := []struct {
+		name    string
+		release func() error
+	}{
+		{"rehydration beside", func() error {
+			_, err := b.durableRestorePeer("family")
+			return err
+		}},
+		{"import replacing", func() error {
+			return b.replaceStoppedRuntime("family", true, func() error { return nil })
+		}},
+		{"start replacing", func() error {
+			return b.removeStoppedRuntime("family", false)
+		}},
+	}
+	for _, test := range releases {
+		changes, err := fakeImportRuntimeChanges(t, runsc, "elsewhere", test.release)
+		if err == nil || !strings.Contains(err.Error(), "settling the remote forks of runtime") {
+			t.Errorf("%s: %v, want the fork's settlement to fail", test.name, err)
+		}
+		if len(changes) != 0 {
+			t.Errorf("%s: ran %q, want the runtime kept", test.name, changes)
+		}
+	}
+	if !b.runtimeServesRemoteForks("family") {
+		t.Errorf("a cleanup may take the runtime the fork reads from")
+	}
+	// A Sentry that has exited serves the fork no more.
+	changes, err := fakeImportRuntimeChanges(t, runsc, "dead", releases[1].release)
+	if err != nil || strings.Join(changes, "; ") != "delete --force family" {
+		t.Errorf("exited Sentry: ran %q, %v; want the runtime deleted", changes, err)
+	}
+	// Once the fork is independent, the runtime goes.
+	transactions.transactions[0].State, transactions.transactions[0].SourceNeeded = cluster.TransactionIndependent, false
+	for _, test := range releases {
+		changes, err := fakeImportRuntimeChanges(t, runsc, "elsewhere", test.release)
+		if err != nil || strings.Join(changes, "; ") != "delete --force family" {
+			t.Errorf("%s, independent fork: ran %q, %v; want the runtime deleted", test.name, changes, err)
+		}
+	}
+	if b.runtimeServesRemoteForks("family") {
+		t.Errorf("a cleanup keeps a runtime no fork reads from")
+	}
+}
+
 // A removal claims an unplaced branch before it deletes any of it, and waits
 // for a claim another node made first. A removal that deleted the branch's
 // record first, and found the branch claimed by a start elsewhere after,

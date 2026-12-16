@@ -9632,6 +9632,11 @@ func (b *runtimeBackend) removeStoppedRuntimeOnce(name string, wait bool) (bool,
 		// and was refused. Its branches say whether it runs.
 		live := runtimeFamilyLiveBranch(family)
 		if live == "" || runtimeFamilyUnavailable(family) {
+			// What the remote forks it serves have yet to read goes with it;
+			// see settleRuntimeForks.
+			if err := b.settleRuntimeForks(name); err != nil {
+				return true, err
+			}
 			if _, err := b.command("delete", "--force", name); err != nil {
 				return true, fmt.Errorf("deleting unavailable runtime container %q: %w", name, err)
 			}
@@ -17093,6 +17098,12 @@ runtime:
 					done()
 					continue runtime
 				}
+				// The runtime may serve remote forks taken from a branch
+				// that has gone from it; see settleRuntimeForks.
+				if err := b.settleRuntimeForks(info.ID); err != nil {
+					done()
+					return err
+				}
 				_, deleteErr := b.command("delete", "--force", info.ID)
 				done()
 				if deleteErr != nil {
@@ -17224,7 +17235,11 @@ func (b *runtimeBackend) deleteRuntimeIfProcessFree(info ttcbundle.ContainerInfo
 				return nil
 			}
 			// The last live branch is gone, and with the runtime would go every
-			// capture only its Sentry holds.
+			// capture only its Sentry holds, and what the remote forks it
+			// serves have yet to read; see settleRuntimeForks.
+			if err := b.settleRuntimeForks(info.ID); err != nil {
+				return err
+			}
 			if err := b.persistResidentDehydrations(info, nil); err != nil {
 				return err
 			}
@@ -17921,6 +17936,9 @@ func (b *runtimeBackend) dehydrate(target selector) error {
 				if !b.runtimeRunsNoBranch(info.ID) {
 					return nil
 				}
+				if err := b.settleRuntimeForks(info.ID); err != nil {
+					return err
+				}
 				if err := b.persistResidentDehydrations(latest, &superseded); err != nil {
 					return err
 				}
@@ -18006,8 +18024,9 @@ func (b *runtimeBackend) runtimeRunsLiveBranch(id string) bool {
 }
 
 // releaseIdleRuntime deletes the runtime with this ID if it runs no branch,
-// its resident dehydrations made durable first, unless a command is making a
-// branch in it. It reports whether it deleted the runtime.
+// the remote forks it serves made independent of it and its resident
+// dehydrations made durable first, unless a command is making a branch in it.
+// It reports whether it deleted the runtime.
 func (b *runtimeBackend) releaseIdleRuntime(id string, own ...string) (bool, error) {
 	info, err := b.containerStore().LoadRuntimeContainer(id)
 	recorded := err == nil
@@ -18018,6 +18037,9 @@ func (b *runtimeBackend) releaseIdleRuntime(id string, own ...string) (bool, err
 	err = b.releaseRuntime(id, func() error {
 		if !b.runtimeRunsNoBranch(id) {
 			return nil
+		}
+		if err := b.settleRuntimeForks(id); err != nil {
+			return err
 		}
 		if recorded {
 			if err := b.persistResidentDehydrations(info, nil); err != nil {
@@ -18174,10 +18196,14 @@ func (b *runtimeBackend) runtimeDispositionForImport(id string) (runtimeDisposit
 }
 
 // replaceStoppedRuntime deletes the runtime with this ID, if stopped says it
-// is there, its resident dehydrations made durable first, and has create make
-// the import's in its place.
+// is there, the remote forks it serves made independent of it and its
+// resident dehydrations made durable first, and has create make the import's
+// in its place.
 func (b *runtimeBackend) replaceStoppedRuntime(id string, stopped bool, create func() error) error {
 	if stopped {
+		if err := b.settleRuntimeForks(id); err != nil {
+			return err
+		}
 		info, err := b.containerStore().LoadRuntimeContainer(id)
 		if err == nil {
 			err = b.persistResidentDehydrations(info, nil)
@@ -18198,7 +18224,8 @@ func (b *runtimeBackend) replaceStoppedRuntime(id string, stopped bool, create f
 // but those in seen, or is gone: a command that decided from seen to delete
 // the runtime must keep it for any other, as a remote fork's import.
 // deleteFinalRuntimeBranch deletes the runtime of target's family if it runs
-// target's branch alone, and reports whether it did. As a release does, it
+// target's branch alone, the remote forks it serves made independent of it
+// first, and reports whether it did. As a release does, it
 // waits for a remote fork's import into the runtime under way, which the
 // runtime lists only once it is made, and keeps a runtime that lists a branch
 // made meanwhile; but not for the branches b makes itself, as a fork rolling
@@ -18223,6 +18250,12 @@ final:
 			if !b.runtimeListsOnly(target.container, family.Branches) {
 				done()
 				continue final
+			}
+			// The runtime may serve remote forks taken from a branch that has
+			// gone from it; see settleRuntimeForks.
+			if err := b.settleRuntimeForks(target.container); err != nil {
+				done()
+				return true, err
 			}
 			b.collectReleased(target.container)
 			_, err := b.command("delete", "--force", target.container)
@@ -19105,11 +19138,12 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 		// and the like on a stopped container, and a peer restore needs a live
 		// branch to restore beside. Its Sentry may still be exiting and answer,
 		// as a stale shell's does not, or keep the captures of other dehydrated
-		// branches. Make those durable, remove it, and rebuild from the image.
-		// A remote fork's import making a branch in it, as one that made the
-		// runtime anew for want of a branch to go beside, keeps it, as it
-		// keeps it from a release: the rehydration waits for the import, and
-		// goes beside its branch once it runs.
+		// branches. Make those durable, and the remote forks it serves
+		// independent of it (see settleRuntimeForks), remove it, and rebuild
+		// from the image. A remote fork's import making a branch in it, as one
+		// that made the runtime anew for want of a branch to go beside, keeps
+		// it, as it keeps it from a release: the rehydration waits for the
+		// import, and goes beside its branch once it runs.
 		rebuild := func() error {
 			done, ok := b.operations.beginRelease(info.ID)
 			for !ok {
@@ -19119,7 +19153,10 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 				}
 				done, ok = b.operations.beginRelease(info.ID)
 			}
-			err := b.persistResidentDehydrations(info, nil)
+			err := b.settleRuntimeForks(info.ID)
+			if err == nil {
+				err = b.persistResidentDehydrations(info, nil)
+			}
 			if err == nil {
 				_, _ = b.command("delete", "--force", info.ID)
 			}
