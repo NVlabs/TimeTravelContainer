@@ -64,6 +64,12 @@ type homeChunk struct {
 	// released: all but its free slots.
 	pages uint64
 
+	// recycled is one more than the count of the releaser's agings of kept
+	// waste (MemoryFile.agings) when an allocation last recycled waste of
+	// the chunk, or 0 if none has; the releaser zeroes kept waste ahead in
+	// chunks that recycled it lately (see zeroKeptHomeWasteLocked).
+	recycled uint64
+
 	// nodes holds, for each 2 MiB of the chunk, one more than the host memory
 	// node its pages are bound to, or 0 if they are bound to none. It is nil
 	// until a page of the chunk is placed on a node.
@@ -218,6 +224,9 @@ func (f *MemoryFile) DisownHome(owner HomeOwner, home memmap.FileRange) {
 		panic(fmt.Sprintf("DisownHome(%d, %v): not its home", owner, home))
 	}
 	hc.owner = 0
+	// No one recycles its waste now.
+	f.unkeepHomeWasteLocked(&f.keptHome, home)
+	f.unkeepHomeWasteLocked(&f.agedHome, home)
 	f.spareHomeIfEmptyLocked(home.Start / chunkSize)
 }
 
@@ -392,7 +401,7 @@ func (f *MemoryFile) AllocateAt(fr memmap.FileRange, opts AllocOpts) (memmap.Fil
 	huge := opts.Huge && f.opts.ExpectHugepages
 	node := f.placementNode(&opts)
 	f.mu.Lock()
-	waste, bind, err := f.markHomeUsedLocked(fr, opts, huge, node)
+	waste, zero, bind, err := f.markHomeUsedLocked(fr, opts, huge, node)
 	var view uintptr
 	if err == nil && huge && len(waste) == 0 {
 		view = f.hugeViewLocked(fr.Start / chunkSize)
@@ -404,7 +413,7 @@ func (f *MemoryFile) AllocateAt(fr memmap.FileRange, opts AllocOpts) (memmap.Fil
 	for _, hugeFR := range bind {
 		bindFileRange(f.file.Fd(), hugeFR, int(node-1))
 	}
-	n, filled, err := f.populateHome(fr, opts, huge, waste, view)
+	n, filled, err := f.populateHome(fr, opts, huge, len(waste) == 0, zero, view)
 	if err != nil && !filled {
 		f.DecRef(fr)
 		return memmap.FileRange{}, err
@@ -432,20 +441,20 @@ func (f *MemoryFile) AllocateAt(fr memmap.FileRange, opts AllocOpts) (memmap.Fil
 }
 
 // markHomeUsedLocked marks fr, in a home chunk, used, as findAllocatableAndMarkUsed
-// marks the pages it allocates. It returns the parts of fr that were waste,
-// which the caller must zero, and the 2 MiB ranges of fr that the caller
-// must bind to node.
+// marks the pages it allocates. It returns the parts of fr that were waste;
+// those of them that the caller must zero, all but what the releaser zeroed
+// ahead; and the 2 MiB ranges of fr that the caller must bind to node.
 //
-// Preconditions: f.mu must be locked.
-func (f *MemoryFile) markHomeUsedLocked(fr memmap.FileRange, opts AllocOpts, huge bool, node int32) (waste, bind []memmap.FileRange, err error) {
+// Preconditions: f.mu must be locked; it may be unlocked and reacquired.
+func (f *MemoryFile) markHomeUsedLocked(fr memmap.FileRange, opts AllocOpts, huge bool, node int32) (waste, zero, bind []memmap.FileRange, err error) {
 	i := fr.Start / chunkSize
 	hc, ok := f.homes[i]
 	if !ok {
 		panic(fmt.Sprintf("AllocateAt(%v): not a home chunk", fr))
 	}
-	// A release in progress is short: wait for it, rather than send the
-	// caller elsewhere.
-	for f.releasingHome.Overlaps(fr) {
+	// A release or a zeroing in progress is short: wait for it, rather than
+	// send the caller elsewhere.
+	for f.releasingHome.Overlaps(fr) || f.zeroingHome.Overlaps(fr) {
 		f.releaserIdle.Wait()
 	}
 	// Every page must be a free slot or waste.
@@ -455,11 +464,14 @@ func (f *MemoryFile) markHomeUsedLocked(fr memmap.FileRange, opts AllocOpts, hug
 		return !inUse
 	})
 	if inUse {
-		return nil, nil, ErrSlotsInUse
+		return nil, nil, nil, ErrSlotsInUse
 	}
 	waste = f.homeWasteLocked(fr)
 	for _, wasteFR := range waste {
-		f.unwasteHome.Insert(f.unwasteHome.FindGap(wasteFR.Start), wasteFR, unwasteInfo{})
+		zero = f.recycleHomeWasteLocked(wasteFR, zero)
+	}
+	if len(waste) != 0 {
+		hc.recycled = f.agings + 1
 	}
 	// fr is one 2 MiB page per 2 MiB, with the identities and versions of
 	// one, if it is allocated as such; see logicalPageInfo.Huge.
@@ -487,20 +499,62 @@ func (f *MemoryFile) markHomeUsedLocked(fr memmap.FileRange, opts AllocOpts, hug
 			}
 		}
 	}
-	return waste, bind, nil
+	return waste, zero, bind, nil
+}
+
+// recycleHomeWasteLocked takes fr, waste of a home chunk that an allocation
+// recycles, out of the waste that the releaser releases (unwasteHome's gaps)
+// or keeps (keptHome and agedHome), and appends to zero the parts of fr that
+// the allocation must zero: all but those that the releaser zeroed ahead.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) recycleHomeWasteLocked(fr memmap.FileRange, zero []memmap.FileRange) []memmap.FileRange {
+	start := fr.Start
+	if !f.zeroedHome.IsEmpty() {
+		f.zeroedHome.VisitRange(fr, func(seg unwasteIterator) bool {
+			zeroed := seg.Range().Intersect(fr)
+			if zeroed.Start > start {
+				zero = append(zero, memmap.FileRange{Start: start, End: zeroed.Start})
+			}
+			start = zeroed.End
+			return true
+		})
+		f.zeroedHome.RemoveRange(fr)
+	}
+	if start < fr.End {
+		zero = append(zero, memmap.FileRange{Start: start, End: fr.End})
+	}
+	if !f.unzeroedHome.IsEmpty() {
+		f.unzeroedHome.RemoveRange(fr)
+	}
+	if !f.keptHome.IsEmpty() {
+		f.keptHome.RemoveRange(fr)
+	}
+	if !f.agedHome.IsEmpty() {
+		f.agedHome.RemoveRange(fr)
+	}
+	for gap := f.unwasteHome.LowerBoundGap(fr.Start); gap.Ok() && gap.Start() < fr.End; {
+		if r := gap.Range().Intersect(fr); r.Length() != 0 {
+			gap = f.unwasteHome.Insert(gap, r, unwasteInfo{}).NextGap()
+		} else {
+			gap = gap.NextGap()
+		}
+	}
+	return zero
 }
 
 // populateHome commits what AllocateAt commits of fr, which it has just
-// marked used, and zeroes its waste parts (see zeroRecycledWaste). 2 MiB pages
-// whose slots were all free it commits through view, the address of the huge
+// marked used, and zeroes zero, its waste parts that need it (see
+// zeroRecycledWaste). 2 MiB pages whose slots were all free (allFree) it
+// commits through view, the address of the huge
 // view of fr's home, or a mapping of their own if that is 0; and if opts has a
 // ReaderFunc, it fills them through it too: filled is true then, n is how
 // many bytes the ReaderFunc filled, and err is its error.
-func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge bool, waste []memmap.FileRange, view uintptr) (n uint64, filled bool, err error) {
+func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge, allFree bool, zero []memmap.FileRange, view uintptr) (n uint64, filled bool, err error) {
 	if f.file == nil {
 		return 0, false, nil
 	}
-	if huge && len(waste) == 0 {
+	if huge && allFree {
 		// A 2 MiB page whose slots were all free: commit a huge page.
 		var committed bool
 		if view != 0 {
@@ -512,8 +566,8 @@ func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge bool
 			return n, committed, err
 		}
 	}
-	for _, wasteFR := range waste {
-		if err := f.zeroRecycledWaste(wasteFR); err != nil {
+	for _, wasteFR := range zero {
+		if _, err := f.zeroRecycledWaste(wasteFR); err != nil {
 			return 0, false, err
 		}
 	}
@@ -595,54 +649,74 @@ var (
 // and a page resident then and swapped out since is counted swapped out.
 // Holes then stay holes, or are filled with zeroes, as nothing else writes
 // these pages.
-func (f *MemoryFile) zeroRecycledWaste(fr memmap.FileRange) error {
+//
+// It returns how many bytes of fr the host holds once it is zeroed: what it
+// zeroes.
+func (f *MemoryFile) zeroRecycledWaste(fr memmap.FileRange) (uint64, error) {
 	if fr.Length() <= maxRecycledUncommittedBytes || f.opts.DiskBackedFile || noWasteLookup.Load() != 0 {
-		return f.zeroFileRange(fr)
+		return fr.Length(), f.zeroFileRange(fr)
 	}
+	return f.zeroResidentWaste(fr, 0)
+}
+
+// zeroResidentWaste zeroes the pages of fr, waste of a home chunk, that the
+// host holds, as zeroRecycledWaste does with a long run, but in no piece of
+// wastePiecePages pages of which it holds fewer than minResident; and returns
+// how many bytes of fr it holds.
+//
+// Preconditions: f.opts.DiskBackedFile is false.
+func (f *MemoryFile) zeroResidentWaste(fr memmap.FileRange, minResident int) (uint64, error) {
 	dsts, lease, err := f.MapInternalWithLease(fr, hostarch.Write)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if lease != nil {
 		defer lease.Release()
 	}
-	off := fr.Start
+	off, zeroed := fr.Start, uint64(0)
 	for rem := dsts; !rem.IsEmpty(); rem = rem.Tail() {
 		for b := rem.Head(); b.Len() != 0; {
 			piece := b.TakeFirst(wastePiecePages * hostarch.PageSize)
-			if err := f.zeroWastePiece(piece, memmap.FileRange{Start: off, End: off + uint64(piece.Len())}); err != nil {
-				return err
+			n, err := f.zeroWastePiece(piece, memmap.FileRange{Start: off, End: off + uint64(piece.Len())}, minResident)
+			zeroed += n
+			if err != nil {
+				return zeroed, err
 			}
 			off += uint64(piece.Len())
 			b = b.DropFirst(piece.Len())
 		}
 	}
-	return nil
+	return zeroed, nil
 }
 
 // zeroWastePiece zeroes piece, the Sentry's mapping of fr, at most
-// wastePiecePages pages of recycled waste, where it may hold data; see
-// zeroRecycledWaste.
-func (f *MemoryFile) zeroWastePiece(piece safemem.Block, fr memmap.FileRange) error {
+// wastePiecePages pages of recycled waste, where it may hold data (see
+// zeroRecycledWaste), unless the host holds fewer than minResident of its
+// pages. It returns how many bytes of the piece the host holds: those it
+// zeroed, or would have.
+func (f *MemoryFile) zeroWastePiece(piece safemem.Block, fr memmap.FileRange, minResident int) (uint64, error) {
 	n := piece.Len() / hostarch.PageSize
 	var vec [wastePiecePages]byte
 	if err := wasteResident(piece.ToSlice(), vec[:n]); err != nil {
 		log.Warningf("Zeroing recycled waste whole: mincore(%v) failed: %v", fr, err)
 		noWasteLookup.Store(1)
 		_, err := safemem.Zero(piece)
-		return err
+		return uint64(piece.Len()), err
 	}
-	resident := uint64(0)
+	resident := 0
 	for _, v := range vec[:n] {
-		resident += uint64(v & 1)
+		resident += int(v & 1)
 	}
-	if resident != uint64(n) {
+	if resident < minResident {
+		return uint64(resident) * hostarch.PageSize, nil
+	}
+	if resident != n {
 		cached, evicted, err := wasteCachestat(int(f.file.Fd()), fr)
 		if err != nil {
 			log.Infof("Zeroing recycled waste whole: cachestat(%v) failed: %v", fr, err)
 			noWasteLookup.Store(1)
 		}
-		if err == nil && evicted == 0 && cached == resident {
+		if err == nil && evicted == 0 && cached == uint64(resident) {
 			// Zero the runs of resident pages.
 			for i := 0; i < n; {
 				if vec[i]&1 == 0 {
@@ -654,15 +728,15 @@ func (f *MemoryFile) zeroWastePiece(piece safemem.Block, fr memmap.FileRange) er
 					j++
 				}
 				if _, err := safemem.Zero(piece.DropFirst(i * hostarch.PageSize).TakeFirst((j - i) * hostarch.PageSize)); err != nil {
-					return err
+					return uint64(resident) * hostarch.PageSize, err
 				}
 				i = j
 			}
-			return nil
+			return uint64(resident) * hostarch.PageSize, nil
 		}
 	}
 	_, err := safemem.Zero(piece)
-	return err
+	return uint64(piece.Len()), err
 }
 
 // zeroFileRange zeroes fr through the Sentry's mapping.
@@ -688,6 +762,12 @@ func (f *MemoryFile) mergeHomeWasteLocked() func() {
 	for gap := f.unwasteHome.FirstLargeEnoughGap(1); gap.Ok(); gap = gap.NextLargeEnoughGap(1) {
 		waste = append(waste, gap.Range())
 	}
+	// Kept waste is waste for the import, which releases it.
+	for _, kept := range []*unwasteSet{&f.keptHome, &f.agedHome} {
+		for seg := kept.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			waste = append(waste, seg.Range())
+		}
+	}
 	for _, fr := range waste {
 		f.unwasteSmall.RemoveFullRange(fr)
 	}
@@ -706,6 +786,10 @@ func (f *MemoryFile) mergeHomeWasteLocked() func() {
 func (f *MemoryFile) loadHomesLocked() {
 	f.homes = nil
 	f.freeHomes = nil
+	f.keptHome.RemoveAll()
+	f.agedHome.RemoveAll()
+	f.zeroedHome.RemoveAll()
+	f.unzeroedHome.RemoveAll()
 	chunks := f.chunksLoad()
 	for i := range chunks {
 		if !chunks[i].isHome() {

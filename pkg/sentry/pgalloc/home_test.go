@@ -7,6 +7,7 @@ package pgalloc
 
 import (
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"testing"
@@ -501,5 +502,373 @@ func TestHomeReleaseAcrossHomes(t *testing.T) {
 	}
 	if len(mf.freeHomes) != 2 {
 		t.Errorf("%d homes are spared, want both", len(mf.freeHomes))
+	}
+}
+
+// keptHomeWaste returns the home waste that mf's releaser keeps, in order.
+func keptHomeWaste(mf *MemoryFile) []memmap.FileRange {
+	mf.mu.Lock()
+	defer mf.mu.Unlock()
+	var kept []memmap.FileRange
+	for _, set := range []*unwasteSet{&mf.keptHome, &mf.agedHome} {
+		for seg := set.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			kept = append(kept, seg.Range())
+		}
+	}
+	slices.SortFunc(kept, func(a, b memmap.FileRange) int {
+		return int(int64(a.Start - b.Start))
+	})
+	var merged []memmap.FileRange
+	for _, fr := range kept {
+		if k := len(merged) - 1; k >= 0 && merged[k].End == fr.Start {
+			merged[k].End = fr.End
+		} else {
+			merged = append(merged, fr)
+		}
+	}
+	return merged
+}
+
+// holdAging keeps mf's releaser from aging the waste it keeps, which it then
+// releases only as something else has it do, until unholdAging.
+func holdAging(mf *MemoryFile) {
+	mf.mu.Lock()
+	mf.nextAging = time.Now().Add(time.Hour)
+	mf.mu.Unlock()
+}
+
+// unholdAging undoes holdAging.
+func unholdAging(mf *MemoryFile) {
+	mf.mu.Lock()
+	mf.nextAging = time.Time{}
+	mf.mu.Unlock()
+}
+
+// The waste of a home with an owner is kept for the owner to recycle, rather
+// than released at once, for longer than keepPeriod and no longer than two;
+// that of a home without one is not. A file over its commit limit keeps none
+// and releases what it kept, and so do a home that loses its owner and a
+// save. (An export takes kept waste as waste; see TestHomeExportImport.)
+func TestHomeWasteKept(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 2)
+	owner := NewHomeOwner()
+	home, err := mf.ReserveHome(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc := func(fr memmap.FileRange) {
+		t.Helper()
+		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous}); err != nil || got != fr {
+			t.Fatalf("AllocateAt(%v) = %v, %v", fr, got, err)
+		}
+		fillPages(t, mf, fr, 0xa5)
+	}
+	wantKept := func(want ...memmap.FileRange) {
+		t.Helper()
+		if got := keptHomeWaste(mf); !slices.Equal(got, want) {
+			t.Fatalf("kept home waste is %v, want %v", got, want)
+		}
+	}
+
+	// Released once it has aged, not before.
+	fr := slotRange(home, 16, 8)
+	alloc(fr)
+	freed := time.Now()
+	mf.DecRef(fr)
+	waitForRelease(t, mf)
+	if since := time.Since(freed); since < keepPeriod {
+		t.Errorf("kept waste was released %v after it was freed, within keepPeriod %v", since, keepPeriod)
+	}
+	wantKept()
+	if got := dataPages(t, mf, fr); len(got) != 0 {
+		t.Fatalf("released waste %v holds data in pages %v", fr, got)
+	}
+
+	// Kept past the releaser's passes, with its contents, and recycled in
+	// part, zeroed.
+	holdAging(mf)
+	alloc(fr)
+	mf.DecRef(fr)
+	time.Sleep(3 * releaserPause)
+	wantKept(fr)
+	if got := dataPages(t, mf, fr); len(got) != 8 {
+		t.Fatalf("kept waste %v holds data in pages %v, want all 8", fr, got)
+	}
+	mid := slotRange(home, 18, 2)
+	if _, err := mf.AllocateAt(mid, AllocOpts{Kind: usage.Anonymous}); err != nil {
+		t.Fatal(err)
+	}
+	if !pagesHold(t, mf, mid, 0) {
+		t.Fatal("recycled kept waste was not zeroed")
+	}
+	wantKept(slotRange(home, 16, 2), slotRange(home, 20, 4))
+	unholdAging(mf)
+	waitForRelease(t, mf)
+	wantKept()
+	mf.DecRef(mid)
+	waitForRelease(t, mf)
+
+	// Over the commit limit, none is kept, and what was kept is released.
+	mf.SetCommitLimit(1)
+	alloc(fr)
+	mf.DecRef(fr)
+	wantKept()
+	waitForRelease(t, mf)
+	mf.SetCommitLimit(0)
+	holdAging(mf)
+	alloc(fr)
+	mf.DecRef(fr)
+	wantKept(fr)
+	mf.SetCommitLimit(1)
+	waitForRelease(t, mf)
+	mf.SetCommitLimit(0)
+
+	// A save releases what is kept.
+	alloc(fr)
+	mf.DecRef(fr)
+	wantKept(fr)
+	if err := mf.SaveTo(context.Background(), io.Discard, &SaveOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	wantKept()
+
+	// A home that loses its owner releases what it kept, and keeps no more.
+	used := slotRange(home, 64, 1)
+	alloc(used)
+	alloc(fr)
+	mf.DecRef(fr)
+	wantKept(fr)
+	mf.DisownHome(owner, home)
+	waitForRelease(t, mf)
+	mf.DecRef(used)
+	wantKept()
+	waitForRelease(t, mf)
+	mf.mu.Lock()
+	spared := slices.Contains(mf.freeHomes, home.Start/chunkSize)
+	mf.mu.Unlock()
+	if !spared {
+		t.Error("a home whose kept waste was released was not spared")
+	}
+}
+
+// zeroedAhead returns the kept home waste that mf's releaser has zeroed ahead,
+// in order, after checking that it and what the releaser may zero ahead
+// share no page and are kept.
+func zeroedAhead(t *testing.T, mf *MemoryFile) []memmap.FileRange {
+	t.Helper()
+	mf.mu.Lock()
+	defer mf.mu.Unlock()
+	var zeroed []memmap.FileRange
+	for _, set := range []*unwasteSet{&mf.zeroedHome, &mf.unzeroedHome} {
+		for seg := set.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			fr := seg.Range()
+			if set == &mf.zeroedHome {
+				zeroed = append(zeroed, fr)
+				if !mf.unzeroedHome.IsEmptyRange(fr) {
+					t.Fatalf("%v is both zeroed ahead and not:\n%s", fr, mf.stringLocked())
+				}
+			}
+			for start := fr.Start; start < fr.End; start += hostarch.PageSize {
+				if !mf.keptHome.FindSegment(start).Ok() && !mf.agedHome.FindSegment(start).Ok() {
+					t.Fatalf("page %#x of %v is not kept:\n%s", start, fr, mf.stringLocked())
+				}
+			}
+		}
+	}
+	return zeroed
+}
+
+// waitForZeroedAhead waits until the kept home waste that mf's releaser has
+// zeroed ahead is want.
+func waitForZeroedAhead(t *testing.T, mf *MemoryFile, want ...memmap.FileRange) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := zeroedAhead(t, mf)
+		if slices.Equal(got, want) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("kept waste zeroed ahead is %v, want %v", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// The releaser zeroes the waste that it keeps ahead, in a home whose owner
+// recycled waste in this aging period or the last, and in no other: only its
+// pages that hold data, holes staying holes; and releases instead a piece of
+// which the host holds less than half. An allocation that recycles waste
+// zeroed ahead does not zero it again, and zeroes the rest; waste that is
+// recycled, released, or no longer kept, is zeroed ahead no more.
+func TestHomeWasteZeroedAhead(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 2)
+	owner := NewHomeOwner()
+	home, err := mf.ReserveHome(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdAging(mf)
+	alloc := func(fr memmap.FileRange) {
+		t.Helper()
+		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous}); err != nil || got != fr {
+			t.Fatalf("AllocateAt(%v) = %v, %v", fr, got, err)
+		}
+	}
+
+	// Freed before the home recycled any: kept as it is. AllocateAt commits
+	// page 0 of the 2 MiB (MemoryFileOpts.AdviseNoHugepage).
+	run := slotRange(home, 0, 512)
+	alloc(run)
+	fillPages(t, mf, slotRange(home, 1, 300), 0x5a)
+	mf.DecRef(run)
+	time.Sleep(3 * releaserPause)
+	if got := zeroedAhead(t, mf); len(got) != 0 {
+		t.Fatalf("kept waste %v was zeroed ahead in a home that recycled none", got)
+	}
+	if !pagesHold(t, mf, slotRange(home, 1, 300), 0x5a) {
+		t.Fatal("kept waste was zeroed ahead in a home that recycled none")
+	}
+
+	// Recycling a page of it has the rest zeroed ahead, holes kept (and
+	// checked first: reading a hole of shmem commits it).
+	alloc(slotRange(home, 0, 1))
+	waitForZeroedAhead(t, mf, slotRange(home, 1, 511))
+	if got := dataPages(t, mf, run); len(got) != 301 || got[300] != 300 {
+		t.Fatalf("pages with data in waste zeroed ahead: %v, want 0 to 300", got)
+	}
+	if !pagesHold(t, mf, run, 0) {
+		t.Fatal("kept waste zeroed ahead holds data")
+	}
+
+	// Recycled, it is not zeroed again: data written behind the allocator's
+	// back stays. (AllocateAt writes the first byte that it allocates in
+	// each 2 MiB, to commit it; see MemoryFileOpts.AdviseNoHugepage.)
+	fillPages(t, mf, slotRange(home, 5, 1), 0x77)
+	alloc(slotRange(home, 4, 2))
+	if !pagesHold(t, mf, slotRange(home, 5, 1), 0x77) {
+		t.Fatal("recycled waste zeroed ahead was zeroed again")
+	}
+	waitForZeroedAhead(t, mf, slotRange(home, 1, 3), slotRange(home, 6, 506))
+
+	// Waste freed while the releaser is held is not zeroed ahead; an
+	// allocation across it and waste zeroed ahead zeroes it alone.
+	mf.mu.Lock()
+	mf.holdReleaserLocked()
+	mf.mu.Unlock()
+	fillPages(t, mf, slotRange(home, 5, 1), 0x5a)
+	mf.DecRef(slotRange(home, 5, 1))
+	fillPages(t, mf, slotRange(home, 6, 1), 0x77)
+	alloc(slotRange(home, 5, 2))
+	if !pagesHold(t, mf, slotRange(home, 5, 1), 0) || !pagesHold(t, mf, slotRange(home, 6, 1), 0x77) {
+		t.Fatal("recycling waste zeroed ahead and not zeroed the wrong part")
+	}
+	mf.mu.Lock()
+	mf.unholdReleaserLocked()
+	mf.mu.Unlock()
+	waitForZeroedAhead(t, mf, slotRange(home, 1, 3), slotRange(home, 7, 505))
+
+	// A piece of which the host holds less than half is released rather than
+	// zeroed ahead.
+	sparse := slotRange(home, 1024, 512)
+	alloc(sparse)
+	fillPages(t, mf, slotRange(home, 1030, 3), 0x5a)
+	mf.DecRef(sparse)
+	for deadline := time.Now().Add(5 * time.Second); len(dataPages(t, mf, sparse)) != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("mostly empty kept waste %v was not released: pages %v hold data", sparse, dataPages(t, mf, sparse))
+		}
+	}
+	if got, want := keptHomeWaste(mf), []memmap.FileRange{slotRange(home, 1, 3), slotRange(home, 7, 505)}; !slices.Equal(got, want) {
+		t.Fatalf("kept home waste is %v, want %v", got, want)
+	}
+	waitForZeroedAhead(t, mf, slotRange(home, 1, 3), slotRange(home, 7, 505))
+
+	// Released, it is zeroed ahead no more.
+	unholdAging(mf)
+	waitForRelease(t, mf)
+	waitForZeroedAhead(t, mf)
+	mf.DecRef(slotRange(home, 0, 1))
+	mf.DecRef(slotRange(home, 4, 3))
+	waitForRelease(t, mf)
+
+	// A home that recycled none for two agings has none zeroed ahead.
+	holdAging(mf)
+	mf.mu.Lock()
+	recycled, agings := mf.homes[home.Start/chunkSize].recycled, mf.agings
+	mf.mu.Unlock()
+	if recycled+1 > agings {
+		t.Fatalf("the home recycled waste at aging %d, not two before %d", recycled-1, agings)
+	}
+	alloc(run)
+	fillPages(t, mf, run, 0x5a)
+	mf.DecRef(run)
+	time.Sleep(3 * releaserPause)
+	if got := zeroedAhead(t, mf); len(got) != 0 {
+		t.Fatalf("kept waste %v was zeroed ahead in a home that recycled none lately", got)
+	}
+	if !pagesHold(t, mf, run, 0x5a) {
+		t.Fatal("kept waste was zeroed ahead in a home that recycled none lately")
+	}
+
+	// A home that loses its owner has none zeroed ahead, nor kept.
+	alloc(slotRange(home, 0, 1))
+	waitForZeroedAhead(t, mf, slotRange(home, 1, 511))
+	mf.DisownHome(owner, home)
+	waitForZeroedAhead(t, mf)
+	if got := keptHomeWaste(mf); len(got) != 0 {
+		t.Fatalf("a home without an owner keeps waste %v", got)
+	}
+	mf.DecRef(slotRange(home, 0, 1))
+	waitForRelease(t, mf)
+}
+
+// Kept waste that spans two home chunks, adjacent in the file, is zeroed
+// ahead in the one whose owner recycled waste lately and not in the other. The
+// releaser once looked past the other for a piece to zero by asking for the
+// waste that starts in the next chunk, found the same, and spun.
+func TestHomeWasteZeroedAheadAcrossHomes(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 2)
+	low, err := mf.ReserveHome(NewHomeOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	high, err := mf.ReserveHome(NewHomeOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if high.Start != low.End {
+		t.Fatalf("homes %v and %v are not adjacent", low, high)
+	}
+	holdAging(mf)
+	defer func() {
+		unholdAging(mf)
+		waitForRelease(t, mf)
+	}()
+	alloc := func(fr memmap.FileRange) {
+		t.Helper()
+		if got, err := mf.AllocateAt(fr, AllocOpts{Kind: usage.Anonymous}); err != nil || got != fr {
+			t.Fatalf("AllocateAt(%v) = %v, %v", fr, got, err)
+		}
+		fillPages(t, mf, fr, 0x5a)
+	}
+
+	// The high home's owner recycles waste.
+	r := slotRange(high, 64, 1)
+	alloc(r)
+	mf.DecRef(r)
+	alloc(r)
+	defer mf.DecRef(r)
+
+	// Waste across the homes' boundary.
+	a := memmap.FileRange{Start: low.End - 2*hostarch.PageSize, End: low.End}
+	b := slotRange(high, 0, 2)
+	alloc(a)
+	alloc(b)
+	mf.DecRef(a)
+	mf.DecRef(b)
+	waitForZeroedAhead(t, mf, b)
+	if !pagesHold(t, mf, a, 0x5a) {
+		t.Fatal("kept waste was zeroed ahead in a home that recycled none")
 	}
 }

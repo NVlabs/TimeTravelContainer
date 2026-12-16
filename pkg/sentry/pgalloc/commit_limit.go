@@ -44,7 +44,9 @@ func (f *MemoryFile) CommitHeadroom() (uint64, bool) {
 }
 
 // HasWaste returns true if f may have waste: pages freed but not yet released,
-// which its releaser releases soon after they are freed, unless it is held.
+// which its releaser releases soon after they are freed, unless it is held;
+// within two keepPeriods those it keeps for their homes' owners, and at once
+// while OverCommitLimit is true.
 func (f *MemoryFile) HasWaste() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

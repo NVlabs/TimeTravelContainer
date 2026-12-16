@@ -424,9 +424,10 @@ func testHomePagesModel(t *testing.T, seed int64) {
 			return true
 		}},
 		{name: "release", weight: 1, fn: func(int, int) bool {
-			// The releaser releases the waste.
+			// The releaser releases the waste, what it keeps too.
 			if !m.all(0, pages, func(p *modelPage) bool { return !p.waste }) {
 				mf.mu.Lock()
+				mf.releaseKeptHomeWasteLocked()
 				mf.unholdReleaserLocked()
 				mf.mu.Unlock()
 				waitForRelease(t, mf)

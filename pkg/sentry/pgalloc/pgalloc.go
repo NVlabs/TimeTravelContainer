@@ -241,6 +241,36 @@ type MemoryFile struct {
 	// releasing, with mu unlocked, if any. It is protected by mu.
 	releasingHome memmap.FileRange
 
+	// keptHome and agedHome hold the waste of homes that the releaser keeps
+	// for a while, rather than release, for the homes' owners to recycle;
+	// see keepHomeWasteLocked. keptHome holds what was freed since the
+	// releaser last aged kept waste, and agedHome what was freed before.
+	// Each aging releases what agedHome still holds and moves keptHome to
+	// it. Their segments are waste, which unwasteHome holds as if it were
+	// not, so that nextReleaseLocked leaves it be. nextAging is when the
+	// releaser next ages kept waste. They are protected by mu.
+	keptHome  unwasteSet
+	agedHome  unwasteSet
+	nextAging time.Time
+
+	// agings counts the releaser's agings of kept waste; see
+	// homeChunk.recycled. It is protected by mu.
+	agings uint64
+
+	// zeroedHome holds the kept waste that the releaser has zeroed ahead,
+	// which an allocation that recycles it need not zero, and unzeroedHome
+	// the kept waste that it may zero ahead; no page is in both, and each
+	// is in keptHome or agedHome. zeroingHome is the range of kept waste
+	// that the releaser is zeroing, with mu unlocked, if any. See
+	// zeroKeptHomeWasteLocked. They are protected by mu.
+	zeroedHome   unwasteSet
+	unzeroedHome unwasteSet
+	zeroingHome  memmap.FileRange
+
+	// draining is how many SaveTo calls wait for the releaser to release all
+	// waste, while it keeps none. It is protected by mu.
+	draining int
+
 	// foldNotify is called when others' references on the file's pages go;
 	// see SetFoldNotify. It is protected by mu.
 	foldNotify func() `state:"nosave"`
@@ -2180,6 +2210,10 @@ func (f *MemoryFile) releaserMain() {
 			f.releaseUnusedSparseChunksLocked()
 			continue
 		}
+		if f.overCommitLimit.Load() {
+			// The family may be out of memory: release what was kept too.
+			f.releaseKeptHomeWasteLocked()
+		}
 		if fr, kind, ok := f.nextReleaseLocked(); ok {
 			f.releasing = true
 			f.releaseLocked(fr, kind)
@@ -2187,11 +2221,175 @@ func (f *MemoryFile) releaserMain() {
 			f.releaserIdle.Broadcast()
 			continue
 		}
-		f.haveWaste = false
+		if f.ageKeptHomeWasteLocked(time.Now()) {
+			continue
+		}
+		if f.zeroKeptHomeWasteLocked() {
+			continue
+		}
+		if f.keptHome.IsEmpty() && f.agedHome.IsEmpty() {
+			f.haveWaste = false
+		} else if f.opts.DelayedEviction == DelayedEvictionEnabled && !f.opts.UseHostMemcgPressure {
+			// Waste is kept, but nothing is left to release, as when the
+			// releaser waits for more above.
+			f.startEvictionsLocked()
+		}
+		// While waste is kept, haveWaste stays true, and the releaser looks
+		// again after each pause, to age it, and to release waste freed
+		// meanwhile in homes that keep none.
 		f.mu.Unlock()
 		time.Sleep(releaserPause)
 		f.mu.Lock()
 	}
+}
+
+// keepPeriod is how long the releaser keeps the waste of a home that has an
+// owner, at least, before it releases it: until the aging after next, so
+// for one to two periods. An application that frees memory and allocates it
+// again soon, as glibc trims its heaps and grows them again, and as an
+// application's allocator unmaps and maps its arenas, then recycles the
+// pages that it has committed (see AllocateAt) rather than commit others,
+// once the releaser has punched them out of the file. Committing a page,
+// which the host faults in with a page of its own, and zeroes, cost the
+// application more than the Sentry's zeroing of the page it recycles; and
+// each release costs a fallocate(2) that takes the file's lock. PyTorch's
+// training steps, which free and allocate hundreds of MiB each, took 25%
+// longer than natively for them.
+//
+// A page so kept is counted against the family's memory limit as a page in
+// use is, until it is released: the releaser releases all it keeps once the
+// family may be over its limit (see OverCommitLimit), and keeps none until
+// it is within it again; and a checkpoint, an export of the file's state, or
+// a home that loses its owner releases what is kept at once.
+const keepPeriod = 500 * time.Millisecond
+
+// keepHomeWasteLocked returns true if the waste that home chunk i gains is
+// kept for its owner to recycle; see keepPeriod.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) keepHomeWasteLocked(i uint64) bool {
+	return f.homes[i].owner != 0 && !f.overCommitLimit.Load() && f.draining == 0
+}
+
+// ageKeptHomeWasteLocked hands what agedHome holds to the releaser, and moves
+// what keptHome holds to agedHome, if it is time to at now. It returns true
+// if it gave the releaser waste to release.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) ageKeptHomeWasteLocked(now time.Time) bool {
+	if (f.keptHome.IsEmpty() && f.agedHome.IsEmpty()) || now.Before(f.nextAging) {
+		return false
+	}
+	f.nextAging = now.Add(keepPeriod)
+	f.agings++
+	released := f.unkeepHomeWasteLocked(&f.agedHome, memmap.FileRange{Start: 0, End: math.MaxUint64})
+	f.agedHome.MoveFrom(&f.keptHome)
+	return released
+}
+
+// zeroKeptHomeWasteLocked zeroes a piece of kept waste that unzeroedHome
+// holds, of at most 2 MiB, in a home whose owner recycled waste in this aging
+// period or the last (see homeChunk.recycled), and moves it to zeroedHome;
+// it returns false if there is none. The allocation that recycles the piece
+// then need not zero it, while it holds its address space's lock, which its
+// other threads' faults wait for: PyTorch's training steps on 4 threads,
+// whose faults on recycled pages each zeroed 2 MiB, took a quarter longer
+// than natively. As zeroRecycledWaste, it zeroes only the pages that the
+// host holds, which the home's owner used before: holes stay holes.
+//
+// A piece of which the host holds less than half, it releases instead, as it
+// would were it not kept: an application that touched little of it gains
+// little from its recycling, and spent more on the lookups of its holes
+// than on the release. One that mapped 512 MiB, wrote a page of each 2 MiB
+// and unmapped it again, took 7.4 ms a round as released, 11.1 as kept.
+//
+// Preconditions: f.mu must be locked; it may be unlocked and reacquired.
+func (f *MemoryFile) zeroKeptHomeWasteLocked() bool {
+	if f.unzeroedHome.IsEmpty() || f.file == nil || f.opts.DiskBackedFile || noWasteLookup.Load() != 0 {
+		return false
+	}
+	// A segment may span home chunks, whose waste merges where they are
+	// adjacent in the file.
+	var fr memmap.FileRange
+	for start := uint64(0); ; {
+		seg := f.unzeroedHome.LowerBoundSegment(start)
+		if !seg.Ok() {
+			return false
+		}
+		start = max(start, seg.Start())
+		i := start / chunkSize
+		if hc := f.homes[i]; hc != nil && hc.recycled != 0 && hc.recycled >= f.agings {
+			fr = memmap.FileRange{Start: start, End: min(seg.End(), hostarch.HugePageRoundDown(start)+hostarch.HugePageSize)}
+			break
+		}
+		start = (i + 1) * chunkSize
+	}
+	f.zeroingHome = fr
+	f.mu.Unlock()
+	minResident := int((fr.Length()/hostarch.PageSize + 1) / 2)
+	resident, err := f.zeroResidentWaste(fr, minResident)
+	f.mu.Lock()
+	f.zeroingHome = memmap.FileRange{}
+	f.releaserIdle.Broadcast()
+	// No allocation recycled fr meanwhile (see markHomeUsedLocked); what is
+	// no longer kept is waste that the releaser releases.
+	var zeroed []memmap.FileRange
+	f.unzeroedHome.VisitRange(fr, func(seg unwasteIterator) bool {
+		zeroed = append(zeroed, seg.Range().Intersect(fr))
+		return true
+	})
+	f.unzeroedHome.RemoveRange(fr)
+	if err != nil {
+		// The allocation that recycles fr zeroes it.
+		log.Warningf("Zeroing kept waste %v failed: %v", fr, err)
+		return true
+	}
+	if resident < uint64(minResident)*hostarch.PageSize {
+		for _, wasteFR := range zeroed {
+			f.unkeepHomeWasteLocked(&f.keptHome, wasteFR)
+			f.unkeepHomeWasteLocked(&f.agedHome, wasteFR)
+		}
+		return true
+	}
+	for _, zfr := range zeroed {
+		f.zeroedHome.InsertRange(zfr, unwasteInfo{})
+	}
+	return true
+}
+
+// releaseKeptHomeWasteLocked hands all kept home waste to the releaser.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) releaseKeptHomeWasteLocked() {
+	all := memmap.FileRange{Start: 0, End: math.MaxUint64}
+	f.unkeepHomeWasteLocked(&f.keptHome, all)
+	f.unkeepHomeWasteLocked(&f.agedHome, all)
+}
+
+// unkeepHomeWasteLocked hands the waste that kept, keptHome or agedHome,
+// holds in fr to the releaser, and returns true if there was any.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) unkeepHomeWasteLocked(kept *unwasteSet, fr memmap.FileRange) bool {
+	if kept.IsEmpty() {
+		return false
+	}
+	var waste []memmap.FileRange
+	kept.VisitRange(fr, func(seg unwasteIterator) bool {
+		waste = append(waste, seg.Range().Intersect(fr))
+		return true
+	})
+	for _, wasteFR := range waste {
+		f.unwasteHome.RemoveFullRange(wasteFR)
+		if !f.zeroedHome.IsEmpty() {
+			f.zeroedHome.RemoveRange(wasteFR)
+		}
+		if !f.unzeroedHome.IsEmpty() {
+			f.unzeroedHome.RemoveRange(wasteFR)
+		}
+	}
+	kept.RemoveRange(fr)
+	return len(waste) != 0
 }
 
 // releaserPause is how long the releaser waits, once it has released all
@@ -3219,6 +3417,9 @@ func (f *MemoryFile) stringLocked() string {
 	}
 	if len(f.homes) != 0 {
 		fmt.Fprintf(&b, "unwasteHome (%d homes, %d spare):\n%s", len(f.homes), len(f.freeHomes), &f.unwasteHome)
+		fmt.Fprintf(&b, "keptHome:\n%s", &f.keptHome)
+		fmt.Fprintf(&b, "agedHome:\n%s", &f.agedHome)
+		fmt.Fprintf(&b, "zeroedHome:\n%s", &f.zeroedHome)
 	}
 	fmt.Fprintf(&b, "unfreeSmall:\n%s", &f.unfreeSmall)
 	if f.opts.ExpectHugepages {

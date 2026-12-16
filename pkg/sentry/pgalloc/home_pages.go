@@ -521,9 +521,10 @@ func (f *MemoryFile) incRefHomeLocked(fr memmap.FileRange) {
 }
 
 // decRefHomeLocked drops a reference to each page of fr, in one home chunk:
-// as DecRef does, the pages left with none become waste. It returns true if
-// any did. It extends unique to cover the pages left with one, while the file
-// has residency units.
+// as DecRef does, the pages left with none become waste, kept for a while if
+// the home has an owner (see keepPeriod). It returns true if any did. It
+// extends unique to cover the pages left with one, while the file has
+// residency units.
 //
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange, unique *memmap.FileRange) bool {
@@ -551,8 +552,14 @@ func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange, unique *memmap.FileRa
 		}
 		return pageState{ctx: lastWaste | pageWaste | ps.ctx&pageCommitted}
 	})
+	keep := len(wasted) != 0 && f.keepHomeWasteLocked(fr.Start/chunkSize)
 	for _, run := range wasted {
-		f.unwasteHome.RemoveFullRange(run.fr)
+		if keep {
+			f.keptHome.InsertRange(run.fr, unwasteInfo{})
+			f.unzeroedHome.InsertRange(run.fr, unwasteInfo{})
+		} else {
+			f.unwasteHome.RemoveFullRange(run.fr)
+		}
 		if c := f.pageContexts[run.ps.context()]; run.ps.committed() && !f.opts.DisableMemoryAccounting {
 			usage.MemoryAccounting.Move(run.fr.Length(), usage.System, c.kind, c.memCgID)
 		}

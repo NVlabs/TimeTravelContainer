@@ -128,14 +128,18 @@ func (f *MemoryFile) SaveTo(ctx context.Context, w io.Writer, opts *SaveOpts) er
 		return fmt.Errorf("previous async page loading failed: %w", err)
 	}
 
-	// Wait for memory release.
+	// Wait for memory release, of kept waste too; other Kernels sharing f
+	// may go on freeing pages meanwhile, which are kept none.
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.draining++
+	f.releaseKeptHomeWasteLocked()
 	for f.haveWaste {
 		f.mu.Unlock()
 		runtime.Gosched()
 		f.mu.Lock()
 	}
+	f.draining--
 	// The saved state holds the pages of home chunks in the sets, as those of
 	// other chunks.
 	defer f.exportHomePagesLocked()()
