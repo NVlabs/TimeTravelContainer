@@ -753,7 +753,9 @@ func (l *Loader) restoreDistributedForkPeer(args *DistributedForkRestoreArgs) (_
 			_ = reader.Close()
 		}
 	}()
-	var child *kernel.Kernel
+	// restored is the kernel that the loader below restores, which receives
+	// the pages that the source pushes.
+	var restored *kernel.Kernel
 	for i := range args.ExecSessions {
 		args.ExecSessions[i].ContainerID = l.sandboxID
 	}
@@ -798,13 +800,17 @@ func (l *Loader) restoreDistributedForkPeer(args *DistributedForkRestoreArgs) (_
 			task.RestoreContainerID(l.sandboxID)
 		}
 		l.adoptContainer(child)
+		restored = child
 		return child, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	if pushConn != nil {
-		receiver, err := ttcremote.NewTCPPushStateSession(args.SnapshotToken, child.TryInstallRemotePagesState, args.MaxTransferBytes)
+		if restored == nil {
+			return nil, errors.New("distributed peer restore restored no kernel to receive pushed pages")
+		}
+		receiver, err := ttcremote.NewTCPPushStateSession(args.SnapshotToken, restored.TryInstallRemotePagesState, args.MaxTransferBytes)
 		if err != nil {
 			return nil, err
 		}
