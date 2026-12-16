@@ -66,6 +66,7 @@ func Record(saveCtx context.Context, srcPtr any, opts SaveOptions) (*Recording, 
 	cs := &cloneState{
 		saveCtx:                   saveCtx,
 		zeroValues:                make(map[reflect.Type]*objectEncodeState),
+		starts:                    make(map[uintptr]objectID),
 		structs:                   make(map[uintptr]*structRecord),
 		types:                     make(map[uintptr]*cloneTypeInfo),
 		ifaceCopies:               make(map[uintptr]reflect.Value),
@@ -125,6 +126,13 @@ type cloneState struct {
 	values     addrSet
 	zeroValues map[reflect.Type]*objectEncodeState
 	deferred   deferredList
+
+	// starts holds the IDs of the objects of values by their first
+	// addresses. Most pointers point to an object's start, which it finds
+	// with a hash lookup rather than a walk down values: those walks, a
+	// cache miss each node, took half of a large branch's fork. It holds
+	// no pointers, which the garbage collector would scan.
+	starts map[uintptr]objectID
 
 	// objects are the objects of the source's graph, by ID. An object that
 	// a containing object replaced is nil.
@@ -541,6 +549,12 @@ func (cs *cloneState) nextID() objectID {
 func (cs *cloneState) resolve(obj reflect.Value) {
 	addr := obj.Pointer()
 	if obj.Kind() == reflect.Map {
+		if id := cs.starts[addr]; id != 0 {
+			if e := cs.objects[id-1]; e.how == encodeMapAsValue && e.obj.Type() == obj.Type() {
+				// Registered already.
+				return
+			}
+		}
 		seg, gap := cs.values.Find(addr)
 		if seg.Ok() {
 			if seg.Value().obj.Type() != obj.Type() {
@@ -550,7 +564,9 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 		}
 		oes := cs.newObjectEncodeState(obj, encodeMapAsValue)
 		cs.values.InsertWithoutMergingUnchecked(gap, addrRange{addr, addr + 1}, oes)
-		cs.addObject(oes, cs.nextID())
+		id := cs.nextID()
+		cs.starts[addr] = id
+		cs.addObject(oes, id)
 		return
 	}
 	if obj.Kind() != reflect.Ptr {
@@ -573,6 +589,17 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 			return
 		}
 		size = 1
+	}
+	if id := cs.starts[addr]; id != 0 {
+		if e := cs.objects[id-1]; e.how != encodeMapAsValue {
+			if et := e.obj.Type(); et == typ {
+				// Registered already.
+				return
+			} else if size < et.Size() {
+				// Within a registered object, at its start.
+				return
+			}
+		}
 	}
 	end := addr + size
 	r := addrRange{addr, end}
@@ -598,6 +625,7 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 			}
 			cs.objects[existing.id-1] = nil
 			cs.deferred.Remove(existing)
+			delete(cs.starts, seg.Start())
 			gap = cs.values.Remove(seg)
 			seg = gap.NextSegment()
 			if !seg.Ok() || seg.Start() >= end {
@@ -606,6 +634,7 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 			existing = seg.Value()
 		}
 		cs.values.InsertWithoutMergingUnchecked(gap, r, oes)
+		cs.starts[addr] = id
 		cs.addObject(oes, id)
 		return
 	}
@@ -617,7 +646,9 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 		gap = cs.values.LastGap()
 	}
 	cs.values.InsertWithoutMergingUnchecked(gap, r, oes)
-	cs.addObject(oes, cs.nextID())
+	id := cs.nextID()
+	cs.starts[addr] = id
+	cs.addObject(oes, id)
 }
 
 // record records the graph of root, a pointer to the source's root, which
@@ -1012,6 +1043,9 @@ func (r *copyRun) complete(objects []*objectEncodeState) {
 func (r *copyRun) lookup(ptr reflect.Value) (*objectEncodeState, unsafe.Pointer) {
 	cs := r.cs
 	addr := ptr.Pointer()
+	if id := cs.starts[addr]; id != 0 {
+		return cs.objects[id-1], r.objects[id-1].base
+	}
 	typ := ptr.Type().Elem()
 	if typ.Size() == 0 && addr == dummyAddr {
 		oes := cs.zeroValues[typ]
@@ -1082,11 +1116,11 @@ func (r *copyRun) copyValue(oes *objectEncodeState, dst, src reflect.Value, ti *
 		if src.IsNil() {
 			break
 		}
-		seg := cs.values.FindSegment(src.Pointer())
-		if !seg.Ok() || seg.Value().how != encodeMapAsValue {
+		id := cs.starts[src.Pointer()]
+		if id == 0 || cs.objects[id-1].how != encodeMapAsValue {
 			Failf("no map object at %#x", src.Pointer())
 		}
-		target := seg.Value()
+		target := cs.objects[id-1]
 		setConverted(dst, r.object(target).clone)
 		if wait {
 			r.wait(oes, target, fn)

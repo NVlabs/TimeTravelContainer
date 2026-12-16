@@ -545,7 +545,11 @@ func (cs *cloneState) recordPlanned(p *structPlan, live, snap unsafe.Pointer) {
 				}
 				cs.recordPlanned(sp, slive, ssnap)
 			}
-		case planSlice, planMap, planInterface, planOther:
+		case planSlice, planMap, planInterface:
+			// As cloneRecorder.save records a field that refers to objects
+			// and holds no structs: as the snapshot has it.
+			cs.visit(reflect.NewAt(op.typ, fsnap).Elem())
+		case planOther:
 			// As cloneRecorder.save records a field: structs at their
 			// addresses in the source, where their records are found, and
 			// other values as the snapshot has them.
@@ -674,6 +678,11 @@ func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live
 				o := op.off + uintptr(j)*op.stride
 				r.adoptPlanned(oes, op.plan, unsafe.Add(snap, o), unsafe.Add(live, o))
 			}
+		case planSlice, planMap, planInterface:
+			// copyValue reads what it copies before it sets dst, and
+			// leaves it as it is if it is nil.
+			dst := reflect.NewAt(op.typ, fsnap).Elem()
+			r.copyValue(oes, dst, dst, nil, op.wait, nil)
 		default:
 			// copyValue reads what it copies before it sets dst.
 			ti := cs.typeInfo(op.typ)
@@ -728,6 +737,10 @@ func (r *copyRun) copyPlanned(oes *objectEncodeState, p *structPlan, dst, snap, 
 				o := uintptr(j) * op.stride
 				r.copyPlanned(oes, op.plan, unsafe.Add(fdst, o), unsafe.Add(fsnap, o), unsafe.Add(live, op.off+o))
 			}
+		case planSlice, planMap, planInterface:
+			// As cloneLoader.load loads what cloneRecorder.save recorded
+			// (see recordPlanned): copyValue leaves nil ones be.
+			r.copyValue(oes, reflect.NewAt(op.typ, fdst).Elem(), reflect.NewAt(op.typ, fsnap).Elem(), nil, op.wait, nil)
 		default:
 			// As cloneLoader.load loads what cloneRecorder.save recorded
 			// (see recordPlanned).
