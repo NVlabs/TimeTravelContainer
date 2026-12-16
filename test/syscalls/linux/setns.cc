@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
 #include <linux/limits.h>
 #include <linux/nsfs.h>
 #include <linux/prctl.h>
@@ -24,6 +30,7 @@
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -303,6 +310,13 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsMultithreadedCaller) {
                   char stack[1024] __attribute__((aligned(16)));
                   char stack_ptr[0];
                 } ca;
+                // The thread runs on ca and reads args, which this frame
+                // holds: the frames of what runs after it returns would
+                // overwrite them while the thread still closes its last pipe
+                // and returns, so this waits for the thread to exit, as
+                // pthread_join does (CLONE_CHILD_CLEARTID clears thread_tid
+                // and wakes its futex then).
+                pid_t thread_tid = 0;
                 pid_t tid = clone(
                     +[](void* arg) {
                       ThreadArgs* args = static_cast<ThreadArgs*>(arg);
@@ -318,8 +332,10 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsMultithreadedCaller) {
                       TEST_PCHECK(close(args->done_write_fd) == 0);
                       return 0;
                     },
-                    ca.stack_ptr, CLONE_SIGHAND | CLONE_THREAD | CLONE_VM,
-                    &args);
+                    ca.stack_ptr,
+                    CLONE_SIGHAND | CLONE_THREAD | CLONE_VM |
+                        CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID,
+                    &args, &thread_tid, nullptr, &thread_tid);
                 TEST_PCHECK(tid >= 0);
                 TEST_PCHECK(close(ready_fds[1]) == 0);
                 TEST_PCHECK(close(stop_fds[0]) == 0);
@@ -333,6 +349,12 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsMultithreadedCaller) {
                 TEST_PCHECK(close(stop_fds[1]) == 0);
                 TEST_PCHECK(read(done_fds[0], &buf, 1) == 1);
                 TEST_PCHECK(close(done_fds[0]) == 0);
+                while (pid_t t =
+                           __atomic_load_n(&thread_tid, __ATOMIC_ACQUIRE)) {
+                  TEST_PCHECK(syscall(SYS_futex, &thread_tid, FUTEX_WAIT, t,
+                                      nullptr, nullptr, 0) == 0 ||
+                              errno == EAGAIN || errno == EINTR);
+                }
               }),
               IsPosixErrorOkAndHolds(0));
 }
