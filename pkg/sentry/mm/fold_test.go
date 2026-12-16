@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/state"
@@ -505,4 +506,59 @@ func TestFoldAfterAForkLeavesItsSlots(t *testing.T) {
 			t.Errorf("main's page %d holds %d, want %d", page, v.b, want)
 		}
 	}
+}
+
+// A fold plans a block's moves at once, and makes them over several steps,
+// between which the application may unmap the pages the plan lists. Pages
+// outside any home are free once the releaser releases them, and the
+// MemoryFile can say nothing about whether free pages are movable: a step
+// after that leaves them. Asking panicked the Sentry ("missing segment").
+func TestFoldStepAfterPlannedPagesUnmapped(t *testing.T) {
+	ctx := contexttest.Context(t)
+	// With one home, the copies that the parent makes while its fork shares
+	// its pages go outside it.
+	mf := newRemoteCloneMemoryFileWithOpts(t, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+		MaxHomes:                1,
+	})
+	ctx = context.WithValues(ctx, map[any]any{pgalloc.CtxMemoryFile: mf})
+	// parent and mf are released at the end, not by deferred calls, which
+	// would wait for the MemoryFile's lock that a panic in it left held.
+	parent := testMemoryManager(ctx, t)
+	const pages = 64
+	addr := mapPrivate(ctx, t, parent, pages*hostarch.PageSize)
+	writePagesInRandomOrder(ctx, t, parent, addr, pages, 1)
+	checkAddressOrdered(t, parent, addr, pages)
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	writePages(ctx, t, parent, addr, 0, pages, 2)
+	child.DecUsers(ctx)
+	for page := 0; page < pages; page += 2 {
+		if _, owner, ok := mf.HomeOf(fileOffsetAt(t, parent, addr+hostarch.Addr(page)*hostarch.PageSize)); ok {
+			t.Fatalf("the parent's copy of page %d is in a home of %d, want outside any", page, owner)
+		}
+	}
+	// The first step moves one page into the home, and leaves the rest of
+	// the plan for the next.
+	if _, done := parent.FoldStep(hostarch.PageSize); done {
+		t.Fatal("the first fold step ended its pass")
+	}
+	if len(parent.fold.pieces) == 0 {
+		t.Fatal("the first fold step left none of its plan")
+	}
+	if err := parent.MUnmap(ctx, addr, pages*hostarch.PageSize); err != nil {
+		t.Fatalf("MUnmap: %v", err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); mf.HasWaste(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the unmapped pages were not released")
+		}
+	}
+	foldAll(t, parent)
+	parent.DecUsers(ctx)
+	mf.Destroy()
 }

@@ -387,6 +387,16 @@ func (mm *MemoryManager) foldPiecesLocked(limit uint64) uint64 {
 	for len(fs.pieces) != 0 && done < limit {
 		piece := fs.pieces[0]
 		fs.pieces = fs.pieces[1:]
+		// The plan may be older than this step, which a collapse may have
+		// begun: the application may have unmapped the piece since, or its
+		// pages been replaced, and its pages may then be free, which the
+		// MemoryFile can say nothing about. Only pages that mm still maps
+		// there move.
+		if !mm.mapsPrivatelyLocked(piece.ar, piece.src) {
+			fs.residue = true
+			done += hostarch.PageSize
+			continue
+		}
 		if !mm.mf.Movable(piece.src) {
 			// What a page still holds stays.
 			fs.residue = true
@@ -416,6 +426,27 @@ func (mm *MemoryManager) foldPiecesLocked(limit uint64) uint64 {
 		}
 	}
 	return done
+}
+
+// mapsPrivatelyLocked returns true if private pmas of mm map all of ar to fr,
+// of mm.mf, which has ar's length.
+//
+// Preconditions: mm.activeMu must be locked.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapsPrivatelyLocked(ar hostarch.AddrRange, fr memmap.FileRange) bool {
+	addr := ar.Start
+	for pseg := mm.pmas.FindSegment(addr); pseg.Ok() && pseg.Start() <= addr && addr < ar.End; pseg = pseg.NextSegment() {
+		if p := pseg.ValuePtr(); !p.private || p.file != mm.mf {
+			return false
+		}
+		segAR := pseg.Range().Intersect(ar)
+		if pseg.fileRangeOf(segAR).Start != fr.Start+uint64(segAR.Start-ar.Start) {
+			return false
+		}
+		addr = segAR.End
+	}
+	return addr == ar.End
 }
 
 // movePrivateLocked moves the private pages that mm maps at ar to src, if mm
