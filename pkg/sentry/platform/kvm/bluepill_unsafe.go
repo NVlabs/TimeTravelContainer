@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build go1.18
 // +build go1.18
 
@@ -236,6 +239,9 @@ func bluepillHandler(context unsafe.Pointer) {
 			c.die(bluepillArchContext(context), "exception")
 			return
 		case _KVM_EXIT_IO:
+			if bluepillHostCall(c) {
+				continue // Rerun vCPU.
+			}
 			logKVMExitReason(c, kvmExitIOStr)
 			c.die(bluepillArchContext(context), "I/O")
 			return

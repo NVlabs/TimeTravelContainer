@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kvm
 
 import (
@@ -81,6 +84,15 @@ type machine struct {
 	// maxVCPUs is the maximum number of vCPUs supported by the machine.
 	maxVCPUs int
 
+	// hostCalls is the number of host calls that bluepill handlers are
+	// making (see hostcall_amd64.go).
+	hostCalls atomicbitops.Int32
+
+	// maxHostCalls is the most host calls that may run at once, which
+	// leaves the other vCPUs to the rest of the Sentry; zero disables host
+	// calls.
+	maxHostCalls int32
+
 	// maxSlots is the maximum number of memory slots supported by the machine.
 	maxSlots int
 
@@ -129,6 +141,13 @@ const (
 	//
 	// If this is set, then notify must be called on any state transitions.
 	vCPUWaiter uint32 = 1 << 2
+
+	// vCPUHostCall indicates that the bluepill handler is making a host
+	// call for the thread in guest mode (see hostcall_amd64.go). The
+	// handler sets it only from vCPUGuest alone and clears it before it
+	// runs the vCPU again; a waiter may register meanwhile, but Get does
+	// not steal the vCPU.
+	vCPUHostCall uint32 = 1 << 3
 )
 
 // Field values for the get_vcpu metric acquisition path used.
@@ -222,8 +241,17 @@ type vCPU struct {
 
 	// state is the vCPU state.
 	//
-	// This is a bitmask of the three fields (vCPU*) described above.
+	// This is a bitmask of the four fields (vCPU*) described above.
 	state atomicbitops.Uint32
+
+	// hostCallState is a host call's handshake between the guest and the
+	// bluepill handler: hostCallNone, hostCallPending, hostCallServed or
+	// hostCallDeclined.
+	hostCallState uint32
+
+	// hostCallsServed is the number of host calls that the bluepill
+	// handler made for the vCPU (informational, and for tests).
+	hostCallsServed atomicbitops.Uint64
 
 	// runData for this vCPU.
 	runData *runData
@@ -314,6 +342,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 	// Pull the maximum vCPUs.
 	m.getMaxVCPU()
 	log.Debugf("The maximum number of vCPUs is %d.", m.maxVCPUs)
+	m.maxHostCalls = int32(max(1, m.maxVCPUs/2))
 	m.vCPUsByTID = make(map[uint64]*vCPU)
 	m.vCPUsByID = make([]*vCPU, m.maxVCPUs)
 	m.kernel.Init(m.maxVCPUs)
@@ -802,8 +831,8 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 			// Wait for the transition to guest mode. This should
 			// come from the bluepill handler.
 			c.waitUntilNot(state)
-		case vCPUGuest, vCPUUser | vCPUGuest:
-			if state == vCPUGuest && !forceGuestExit {
+		case vCPUGuest, vCPUUser | vCPUGuest, vCPUGuest | vCPUHostCall:
+			if state != vCPUUser|vCPUGuest && !forceGuestExit {
 				// The vCPU is already not acquired, so there's
 				// no need to do a fresh injection here.
 				return
@@ -828,8 +857,8 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 					panic(fmt.Sprintf("unexpected tgkill error: %v", err))
 				}
 			}
-		case vCPUGuest | vCPUWaiter, vCPUUser | vCPUGuest | vCPUWaiter:
-			if state == vCPUGuest|vCPUWaiter && !forceGuestExit {
+		case vCPUGuest | vCPUWaiter, vCPUUser | vCPUGuest | vCPUWaiter, vCPUGuest | vCPUHostCall | vCPUWaiter:
+			if state != vCPUUser|vCPUGuest|vCPUWaiter && !forceGuestExit {
 				// See above.
 				return
 			}

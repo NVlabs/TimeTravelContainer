@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build amd64
 // +build amd64
 
@@ -108,6 +111,11 @@ func (c *vCPU) archExitSanityCheck(context *arch.SignalContext64) {
 func (c *vCPU) KernelSyscall() {
 	regs := c.Registers()
 	if regs.Rax != ^uint64(0) {
+		if hostCallable(regs) && c.hostCall() {
+			// The bluepill handler made the call: return its
+			// result to the caller, in guest mode.
+			return
+		}
 		regs.Rip -= 2 // Rewind.
 	}
 	// N.B. Since KernelSyscall is called when the kernel makes a syscall,

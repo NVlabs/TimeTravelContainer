@@ -58,6 +58,9 @@ go_library(
         "filters.go",
         "filters_amd64.go",
         "filters_arm64.go",
+        "hostcall_amd64.go",
+        "hostcall_amd64.s",
+        "hostcall_arm64.go",
         "ioeventfd.go",
         "ioeventfd_unsafe.go",
         "kvm.go",
@@ -132,6 +135,7 @@ go_library(
 go_test(
     name = "kvm_test",
     srcs = [
+        "hostcall_amd64_test.go",
         "kvm_amd64_test.go",
         "kvm_amd64_test.s",
         "kvm_arm64_test.go",
@@ -204,6 +208,7 @@ go_test(
 go_test(
     name = "kvm_cgo_test",
     srcs = [
+        "hostcall_amd64_test.go",
         "kvm_amd64_test.go",
         "kvm_amd64_test.s",
         "kvm_arm64_test.go",
