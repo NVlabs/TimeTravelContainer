@@ -3091,8 +3091,7 @@ func TestHeapReleaseWhenIdle(t *testing.T) {
 		return blocks
 	}
 	live := alloc(160)
-	garbage := alloc(96)
-	garbage = nil
+	alloc(96) // Garbage once it returns.
 	runtime.GC()
 	if free := releasableHeapBytes(); free < heapReleaseMinimum {
 		t.Skipf("the runtime returned the memory by itself: %d bytes free", free)
@@ -3103,7 +3102,6 @@ func TestHeapReleaseWhenIdle(t *testing.T) {
 		t.Fatalf("%d bytes of free heap memory were not released", releasableHeapBytes())
 	}
 	runtime.KeepAlive(live)
-	runtime.KeepAlive(garbage)
 }
 
 // Test that network=host with raw sockets enabled requires CAP_NET_RAW on the
