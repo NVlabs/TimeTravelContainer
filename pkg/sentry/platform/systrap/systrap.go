@@ -240,6 +240,17 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	} else {
 		atomic.StoreUint32(&shared.GuestGS, 0)
 	}
+	// A stub thread completes the context's private FUTEX_WAKEs that would
+	// wake no one, unless the task's system calls must all reach the Sentry.
+	futexWake := uint32(0)
+	if stubWakesUnwaitedFutexes {
+		if w, ok := ctx.(platform.UnwaitedFutexWaker); ok && w.MayWakeUnwaitedFutexes() {
+			futexWake = 1
+		}
+	}
+	if atomic.LoadUint32(&shared.StubFutexWake) != futexWake {
+		atomic.StoreUint32(&shared.StubFutexWake, futexWake)
+	}
 
 restart:
 	isSyscall, needPatch, at, err := s.switchToApp(c, ac)

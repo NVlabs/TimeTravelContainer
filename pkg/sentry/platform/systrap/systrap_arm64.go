@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -24,6 +27,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+// stubWakesUnwaitedFutexes is false: the stub sends every system call to the
+// Sentry.
+const stubWakesUnwaitedFutexes = false
 
 // getCNTFRQ returns the frequency (in Hz) of the system counter read by
 // cputicks(), as reported by CNTFRQ_EL0.

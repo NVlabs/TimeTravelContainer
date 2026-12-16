@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -325,6 +328,9 @@ type SyscallTable struct {
 
 	// FeatureEnable stores the strace and one-shot enable bits.
 	FeatureEnable SyscallFlagsTable
+
+	// futexNo is the number of futex(2) in Table, or ^uintptr(0).
+	futexNo uintptr
 }
 
 // MaxSysno returns the largest system call number.
@@ -425,6 +431,11 @@ func (s *SyscallTable) Init() {
 
 	// Initialize all features.
 	s.FeatureEnable.init(s.Table)
+
+	s.futexNo = ^uintptr(0)
+	if no, err := s.LookupNo("futex"); err == nil {
+		s.futexNo = no
+	}
 }
 
 // Lookup returns the syscall implementation, if one exists.

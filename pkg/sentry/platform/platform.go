@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -486,6 +487,27 @@ type HostCPUContext interface {
 	// the context's application thread, as Linux's getcpu(2) reports them;
 	// or ok false if none has since the context was placed.
 	LastHostCPU() (cpu, node int32, ok bool)
+}
+
+// UnwaitedFutexWaker is implemented by the context.Context that
+// Context.Switch is given for a task whose application thread may complete a
+// private FUTEX_WAKE without the Sentry when no thread waits in the futex's
+// bucket, as a FutexWaiterBitsAddressSpace's threads can.
+type UnwaitedFutexWaker interface {
+	// MayWakeUnwaitedFutexes returns whether the task's application thread
+	// may: not if seccomp filters, a tracer, or the tracing of futex system
+	// calls must see every one of them.
+	MayWakeUnwaitedFutexes() bool
+}
+
+// FutexWaiterBitsAddressSpace is implemented by an AddressSpace whose
+// application threads read, for the private futexes of its futex.Manager, a
+// bit per bucket that is set while a thread waits in the bucket (see
+// futex.WaiterBits). A thread whose task is an UnwaitedFutexWaker completes
+// a private FUTEX_WAKE itself when it finds the bit clear.
+type FutexWaiterBitsAddressSpace interface {
+	// FutexWaiterBits returns the bits.
+	FutexWaiterBits() *[32]atomicbitops.Uint32
 }
 
 // ContextError is one of the possible errors returned by Context.Switch().

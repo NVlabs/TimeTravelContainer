@@ -67,11 +67,29 @@ struct context_queue {
   uint32_t used_fast_path;
   uint8_t _pad_both_written[CACHE_LINE_SIZE - 8];
   uint64_t ringbuffer[MAX_CONTEXT_QUEUE_ENTRIES];
+  uint32_t futex_waiters[FUTEX_BUCKETS / 32];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct context_queue* __export_context_queue_addr;
 
 // LINT.ThenChange(../context_queue.go)
+
+// LINT.IfChange
+// futex_bucket returns the bucket of the private futex at addr in the
+// Sentry's futex.Manager (bucketIndexForAddr).
+static uint32_t futex_bucket(uint64_t addr) {
+  uint64_t h1 = (addr >> 2) + (addr >> 12) + (addr >> 22);
+  uint64_t h2 = (addr >> 32) + (addr >> 42);
+  return (h1 + h2) % FUTEX_BUCKETS;
+}
+// LINT.ThenChange(../../../kernel/futex/futex.go)
+
+bool private_futex_waiters(uint64_t addr) {
+  uint32_t i = futex_bucket(addr);
+  uint32_t word =
+      atomic_load(&__export_context_queue_addr->futex_waiters[i / 32]);
+  return (word >> (i % 32)) & 1;
+}
 
 uint32_t is_empty(struct context_queue* queue) {
   return atomic_load(&queue->start) == atomic_load(&queue->end);
@@ -578,7 +596,11 @@ void verify_offsets() {
                5 * CACHE_LINE_SIZE + 4);
   BUILD_BUG_ON(offsetof(struct context_queue, ringbuffer) !=
                6 * CACHE_LINE_SIZE);
-  BUILD_BUG_ON(sizeof(struct context_queue) !=
+  BUILD_BUG_ON(offsetof(struct context_queue, futex_waiters) !=
                6 * CACHE_LINE_SIZE +
                    MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t));
+  BUILD_BUG_ON(sizeof(struct context_queue) !=
+               6 * CACHE_LINE_SIZE +
+                   MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t) +
+                   FUTEX_BUCKETS / 8);
 }

@@ -12,12 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
 	"structs"
 	"sync/atomic"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -106,7 +110,18 @@ type contextQueue struct {
 
 	// ringbuffer starts on its own cache line.
 	ringbuffer [maxContextQueueEntries]uint64
+
+	// futexWaiters are the futex.WaiterBits of the address space: the
+	// Sentry's futex.Manager sets a bit while a thread waits on a private
+	// futex in its bucket, and stub threads read them to complete private
+	// FUTEX_WAKEs that would wake no one. They start on a cache line of
+	// their own, after the ringbuffer's.
+	futexWaiters [futexWaiterWords]atomicbitops.Uint32
 }
+
+// futexWaiterWords is the number of words of contextQueue.futexWaiters: a bit
+// for each of a futex.Manager's 1024 private buckets.
+const futexWaiterWords = 1024 / 32
 
 const (
 	// Each element of a contextQueue ring buffer is a sum of its index
@@ -131,6 +146,15 @@ func (q *contextQueue) init() {
 	atomic.StoreUint32(&q.numAwakeContexts, 0)
 	atomic.StoreUint32(&q.fastPathDisabled, 1)
 	atomic.StoreUint32(&q.usedFastPath, 0)
+	q.clearFutexWaiters()
+}
+
+// clearFutexWaiters clears every bit of q.futexWaiters, as no thread of a new
+// address space waits on a futex.
+func (q *contextQueue) clearFutexWaiters() {
+	for i := range q.futexWaiters {
+		q.futexWaiters[i].Store(0)
+	}
 }
 
 func (q *contextQueue) isEmpty() bool {

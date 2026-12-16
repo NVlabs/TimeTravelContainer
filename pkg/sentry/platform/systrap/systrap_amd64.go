@@ -26,6 +26,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
+// stubWakesUnwaitedFutexes is true: stub threads complete private
+// FUTEX_WAKEs that would wake no one (see sighandler_amd64.c), from the
+// futex waiter bits that the Sentry keeps in the context queue.
+const stubWakesUnwaitedFutexes = true
+
 // SupportsGuestGSBase implements platform.GuestGSBaseSupport. Systrap starts
 // with its GS-dependent syscall fast path enabled and transitions each address
 // space on its first ARCH_SET_GS.

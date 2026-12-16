@@ -12,13 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/sentry"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -48,6 +53,31 @@ func (t *Task) LoadUint32(addr hostarch.Addr) (uint32, error) {
 // GetSharedKey implements futex.Target.GetSharedKey.
 func (t *Task) GetSharedKey(addr hostarch.Addr) (futex.Key, error) {
 	return t.MemoryManager().GetSharedFutexKey(t, addr)
+}
+
+// FutexWaiterBits implements futex.Target.FutexWaiterBits.
+func (t *Task) FutexWaiterBits() *futex.WaiterBits {
+	mm := t.image.MemoryManager
+	if mm == nil {
+		return nil
+	}
+	if as, ok := mm.AddressSpace().(platform.FutexWaiterBitsAddressSpace); ok {
+		return as.FutexWaiterBits()
+	}
+	return nil
+}
+
+// MayWakeUnwaitedFutexes implements
+// platform.UnwaitedFutexWaker.MayWakeUnwaitedFutexes. A task's seccomp
+// filters let it if they allow futex(2) whatever its arguments and
+// instruction pointer, as their cache tells.
+func (t *Task) MayWakeUnwaitedFutexes() bool {
+	s := t.SyscallTable()
+	if s.futexNo > sentry.MaxSyscallNum || s.FeatureEnable.Word(s.futexNo)&^syscallPresent != 0 || t.hasTracer() {
+		return false
+	}
+	ts := t.seccomp.Load()
+	return ts == nil || (ts.cacheAuditNumber == s.AuditNumber && ts.cache[s.futexNo] == linux.SECCOMP_RET_ALLOW)
 }
 
 // GetRobustList sets the robust futex list for the task.

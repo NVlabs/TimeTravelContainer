@@ -244,6 +244,24 @@ static int is_stack_mov(const uint8_t* code) {
 static void prep_fpstate_for_sigframe(void* buf, uint32_t user_size,
                                       bool use_xsave);
 
+// unwaited_futex_wake returns whether the system call sysno of ctx, a 64-bit
+// one, is a private FUTEX_WAKE that would wake no one, which the stub thread
+// then completes with 0 rather than the Sentry: the Sentry's futex.Manager
+// returns 0 for it too, there being no waiter in the futex's bucket (see
+// futex.WaiterBits). The Sentry allows it only for contexts whose system
+// calls need not all reach it (see platform.UnwaitedFutexWaker).
+static bool unwaited_futex_wake(struct thread_context *ctx, uint64_t sysno) {
+  if (sysno != __NR_futex ||
+      (uint32_t)ctx->ptregs.rsi != (FUTEX_WAKE | FUTEX_PRIVATE_FLAG) ||
+      (ctx->ptregs.rdi & 3) != 0 || atomic_load(&ctx->stub_futex_wake) == 0) {
+    return false;
+  }
+  // Order the application's change of the futex's value before the load of
+  // the bucket's bit, which the Sentry sets before it checks the value.
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  return !private_futex_waiters(ctx->ptregs.rdi);
+}
+
 // record_frame records the frame the handler resumes a context from, unless
 // the signal interrupted code on the alternate stack: its frame is below
 // that code's.
@@ -413,6 +431,14 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
           ctx_state = CONTEXT_STATE_SYSCALL_NEED_TRAP;
         }
       }
+      // A syscall that the Sentry would patch goes to it, which patches it:
+      // the patched syscall completes faster, in __syshandler.
+      if (ctx_state == CONTEXT_STATE_SYSCALL &&
+          siginfo->si_arch == AUDIT_ARCH_X86_64 &&
+          unwaited_futex_wake(ctx, ctx->ptregs.rax)) {
+        ucontext->uc_mcontext.gregs[REG_RAX] = 0;
+        return;
+      }
       ctx->ptregs.orig_rax = ctx->ptregs.rax;
       ctx->ptregs.rax = (unsigned long)-ENOSYS;
       if (siginfo->si_arch != AUDIT_ARCH_X86_64)
@@ -474,14 +500,34 @@ void __syshandler() {
 
   struct thread_context* ctx = sysmsg->context;
 
-  enum context_state ctx_state = CONTEXT_STATE_SYSCALL_TRAP;
-  ctx->signo = SIGSYS;
-  ctx->siginfo.si_addr = 0;
-  ctx->siginfo.si_syscall = ctx->ptregs.rax;
-  ctx->ptregs.rax = (unsigned long)-ENOSYS;
-
   long fs_base = get_fsbase();
   ctx->ptregs.fs_base = fs_base;
+
+  enum context_state ctx_state = CONTEXT_STATE_SYSCALL_TRAP;
+  if (unwaited_futex_wake(ctx, ctx->ptregs.rax)) {
+    // Complete the system call here and resume the context, as
+    // switch_context_amd64 does when the Sentry gives it back at once: from
+    // THREAD_STATE_NONE, the signal handler can take the context, whose
+    // state is complete; and an interrupt postponed meanwhile is the
+    // Sentry's to handle.
+    ctx->ptregs.rax = 0;
+    atomic_store(&ctx->fpstate_changed, 0);
+    atomic_store(&sysmsg->state, THREAD_STATE_NONE);
+    if (atomic_load(&ctx->interrupt) == 0) {
+      return;
+    }
+    atomic_store(&sysmsg->state, THREAD_STATE_PREP);
+    atomic_store(&ctx->interrupt, 0);
+    ctx_state = CONTEXT_STATE_FAULT;
+    ctx->signo = SIGCHLD;
+    ctx->siginfo.si_signo = SIGCHLD;
+    ctx->ptregs.orig_rax = -1;
+  } else {
+    ctx->signo = SIGSYS;
+    ctx->siginfo.si_addr = 0;
+    ctx->siginfo.si_syscall = ctx->ptregs.rax;
+    ctx->ptregs.rax = (unsigned long)-ENOSYS;
+  }
 
   atomic_store(&ctx->fpstate_changed, 0);
   ctx = switch_context_amd64(sysmsg, ctx, ctx_state);

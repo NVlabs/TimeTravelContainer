@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -40,12 +43,13 @@ func TestContextQueueLayout(t *testing.T) {
 		{"numActiveContexts", unsafe.Offsetof(q.numActiveContexts), 5 * line},
 		{"usedFastPath", unsafe.Offsetof(q.usedFastPath), 5*line + 4},
 		{"ringbuffer", unsafe.Offsetof(q.ringbuffer), 6 * line},
+		{"futexWaiters", unsafe.Offsetof(q.futexWaiters), 6*line + uintptr(maxContextQueueEntries)*8},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("unsafe.Offsetof(contextQueue.%s) = %d, want %d", tc.field, tc.got, tc.want)
 		}
 	}
-	if got, want := unsafe.Sizeof(q), 6*line+uintptr(maxContextQueueEntries)*8; got != want {
+	if got, want := unsafe.Sizeof(q), 6*line+uintptr(maxContextQueueEntries)*8+futexWaiterWords*4; got != want {
 		t.Errorf("unsafe.Sizeof(contextQueue{}) = %d, want %d", got, want)
 	}
 	// Go's sync/atomic requires 64-bit words to be 8-byte aligned.

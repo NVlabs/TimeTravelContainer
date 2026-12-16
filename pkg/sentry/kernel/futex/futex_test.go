@@ -18,9 +18,11 @@
 package futex
 
 import (
+	"fmt"
 	"math"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -99,13 +101,22 @@ func TestAtomicOpSignedArgumentsAndComparison(t *testing.T) {
 type testData struct {
 	context.Context
 	data []byte
+
+	// bits are the WaiterBits of the test's address space.
+	bits *WaiterBits
+
+	// sharedKind is the Kind of the keys that GetSharedKey returns:
+	// KindSharedMappable, unless set.
+	sharedKind KeyKind
 }
 
 const sizeofInt32 = 4
 
 func newTestData(size uint) testData {
 	return testData{
-		data: make([]byte, size),
+		data:       make([]byte, size),
+		bits:       new(WaiterBits),
+		sharedKind: KindSharedMappable,
 	}
 }
 
@@ -127,9 +138,39 @@ func (t testData) LoadUint32(addr hostarch.Addr) (uint32, error) {
 
 func (t testData) GetSharedKey(addr hostarch.Addr) (Key, error) {
 	return Key{
-		Kind:   KindSharedMappable,
+		Kind:   t.sharedKind,
 		Offset: uint64(addr),
 	}, nil
+}
+
+func (t testData) FutexWaiterBits() *WaiterBits {
+	return t.bits
+}
+
+func (t testData) word(addr hostarch.Addr) *atomicbitops.Uint32 {
+	return (*atomicbitops.Uint32)(unsafe.Pointer(&t.data[addr]))
+}
+
+// waiterBit returns whether the bit of the private bucket of addr is set.
+func (t testData) waiterBit(addr hostarch.Addr) bool {
+	i := bucketIndexForAddr(addr)
+	return t.bits[i/32].Load()&(1<<(i%32)) != 0
+}
+
+// checkWaiterBits checks that the waiter bits of exactly the private buckets
+// of addrs are set.
+func checkWaiterBits(t *testing.T, d testData, addrs ...hostarch.Addr) {
+	t.Helper()
+	var want [len(WaiterBits{})]uint32
+	for _, addr := range addrs {
+		i := bucketIndexForAddr(addr)
+		want[i/32] |= 1 << (i % 32)
+	}
+	for i := range want {
+		if got := d.bits[i].Load(); got != want[i] {
+			t.Errorf("waiter bits word %d: got %#x, want %#x", i, got, want[i])
+		}
+	}
 }
 
 func futexKind(private bool) string {
@@ -598,4 +639,147 @@ func TestMutexStress(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		<-c
 	}
+}
+
+func TestWaiterBits(t *testing.T) {
+	m := NewManager()
+	d := newTestData(2 * hostarch.PageSize)
+	// a and b hash to different buckets; c to a's.
+	a, b, c := hostarch.Addr(0), hostarch.Addr(8), hostarch.Addr(0x1ffc)
+	if bucketIndexForAddr(a) == bucketIndexForAddr(b) || bucketIndexForAddr(a) != bucketIndexForAddr(c) {
+		t.Fatalf("unexpected buckets: a %d, b %d, c %d", bucketIndexForAddr(a), bucketIndexForAddr(b), bucketIndexForAddr(c))
+	}
+
+	// A waiter whose check fails is uncounted.
+	d.word(a).Store(1)
+	if err := m.WaitPrepare(NewWaiter(), d, a, true, 0, ^uint32(0)); !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Fatalf("WaitPrepare: got %v, want EAGAIN", err)
+	}
+	checkWaiterBits(t, d)
+	d.word(a).Store(0)
+
+	// The bit stays set until the bucket's last private waiter leaves, woken
+	// or not.
+	w1 := newPreparedTestWaiter(t, m, d, a, true, 0, ^uint32(0))
+	w2 := newPreparedTestWaiter(t, m, d, c, true, 0, ^uint32(0))
+	checkWaiterBits(t, d, a)
+	if n, err := m.Wake(d, a, true, ^uint32(0), 1); err != nil || n != 1 {
+		t.Fatalf("Wake: got (%d, %v), want (1, nil)", n, err)
+	}
+	m.WaitComplete(w1, d)
+	checkWaiterBits(t, d, c)
+	m.WaitComplete(w2, d)
+	checkWaiterBits(t, d)
+
+	// Shared waiters, of private memory or not, are not counted.
+	for _, kind := range []KeyKind{KindSharedPrivate, KindSharedMappable} {
+		ds := d
+		ds.sharedKind = kind
+		w := newPreparedTestWaiter(t, m, ds, a, false, 0, ^uint32(0))
+		checkWaiterBits(t, d)
+		if n, err := m.Wake(ds, a, false, ^uint32(0), 1); err != nil || n != 1 {
+			t.Fatalf("Wake: got (%d, %v), want (1, nil)", n, err)
+		}
+		m.WaitComplete(w, ds)
+	}
+
+	// A requeued waiter moves its bit.
+	w1 = newPreparedTestWaiter(t, m, d, a, true, 0, ^uint32(0))
+	if n, err := m.RequeueCmp(d, a, b, true, 0, 0, 1); err != nil || n != 0 {
+		t.Fatalf("RequeueCmp: got (%d, %v), want (0, nil)", n, err)
+	}
+	checkWaiterBits(t, d, b)
+	// Requeued in its own bucket, it keeps its bit.
+	if n, err := m.Requeue(d, b, b, true, 0, 1); err != nil || n != 0 {
+		t.Fatalf("Requeue: got (%d, %v), want (0, nil)", n, err)
+	}
+	checkWaiterBits(t, d, b)
+	if n, err := m.WakeOp(d, b, a, true, 1, 0, 0); err != nil || n != 1 {
+		t.Fatalf("WakeOp: got (%d, %v), want (1, nil)", n, err)
+	}
+	m.WaitComplete(w1, d)
+	checkWaiterBits(t, d)
+
+	// A priority-inheritance waiter is counted too.
+	const owner, tid = 5, 7
+	d.word(a).Store(owner)
+	w1 = NewWaiter()
+	if locked, err := m.LockPI(w1, d, a, tid, true, false); err != nil || locked {
+		t.Fatalf("LockPI: got (%t, %v), want (false, nil)", locked, err)
+	}
+	checkWaiterBits(t, d, a)
+	if err := m.UnlockPI(d, a, owner, true); err != nil {
+		t.Fatalf("UnlockPI: %v", err)
+	}
+	if !w1.woken() {
+		t.Errorf("PI waiter not woken")
+	}
+	m.WaitComplete(w1, d)
+	checkWaiterBits(t, d)
+}
+
+// TestWaiterBitsWakeStress hands a token back and forth between two threads
+// through a private futex each. Each wakes the other as an application thread
+// that completes private FUTEX_WAKEs without the Sentry does: only when the
+// bit of the futex's bucket is set after its store of the futex's value. A
+// lost wakeup stops a thread.
+func TestWaiterBitsWakeStress(t *testing.T) {
+	m := NewManager()
+	d := newTestData(2 * sizeofInt32)
+	const rounds = 50000
+	// wake makes the futex at addr hold v and wakes its waiter, if any.
+	wake := func(addr hostarch.Addr, v uint32) {
+		d.word(addr).Store(v)
+		if d.waiterBit(addr) {
+			m.Wake(d, addr, true, ^uint32(0), 1)
+		}
+	}
+	// wait waits until the futex at addr holds v.
+	wait := func(addr hostarch.Addr, v uint32) error {
+		for {
+			cur := d.word(addr).Load()
+			if cur == v {
+				return nil
+			}
+			w := NewWaiter()
+			if err := m.WaitPrepare(w, d, addr, true, cur, ^uint32(0)); err != nil {
+				continue
+			}
+			select {
+			case <-w.C:
+			case <-time.After(10 * time.Second):
+				m.WaitComplete(w, d)
+				return fmt.Errorf("lost wakeup: futex %#x holds %d, want %d", addr, d.word(addr).Load(), v)
+			}
+			m.WaitComplete(w, d)
+		}
+	}
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		mine, theirs := hostarch.Addr(i*sizeofInt32), hostarch.Addr((1-i)*sizeofInt32)
+		go func() {
+			for r := uint32(1); r <= rounds; r++ {
+				if i == 1 {
+					if err := wait(mine, r); err != nil {
+						errs <- err
+						return
+					}
+				}
+				wake(theirs, r)
+				if i == 0 {
+					if err := wait(mine, r); err != nil {
+						errs <- err
+						return
+					}
+				}
+			}
+			errs <- nil
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkWaiterBits(t, d)
 }

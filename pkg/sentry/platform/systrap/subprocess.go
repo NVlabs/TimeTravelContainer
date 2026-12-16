@@ -449,6 +449,8 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 			continue
 		}
 		sp.memoryFile.Decommit(sp.threadContextFR)
+		// Its old address space's application could set or clear any.
+		sp.contextQueue.clearFutexWaiters()
 		sp.subprocessRefs.InitRefs()
 		sp.usertrap = usertrap.New()
 		return sp, nil
@@ -597,6 +599,16 @@ func (s *subprocess) unmap() {
 	if maximumUserAddress != stubEnd {
 		s.Unmap(hostarch.Addr(stubEnd), uint64(maximumUserAddress-stubEnd))
 	}
+}
+
+// FutexWaiterBits implements
+// platform.FutexWaiterBitsAddressSpace.FutexWaiterBits. It returns nil where
+// stub threads do not read them.
+func (s *subprocess) FutexWaiterBits() *[futexWaiterWords]atomicbitops.Uint32 {
+	if !stubWakesUnwaitedFutexes {
+		return nil
+	}
+	return &s.contextQueue.futexWaiters
 }
 
 // Release makes the subprocess available for reuse, or cleans it up if it died

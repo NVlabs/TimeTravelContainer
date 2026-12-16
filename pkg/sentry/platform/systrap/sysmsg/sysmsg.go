@@ -322,6 +322,11 @@ type ThreadContext struct {
 	PlacementID uint32
 	// CPUMask is a Linux CPU mask of the host CPUs the context may run on.
 	CPUMask [PlacementCPUMaskWords]uint64
+	// StubFutexWake is non-zero if the stub thread may complete a private
+	// FUTEX_WAKE of the context that would wake no one, rather than the
+	// Sentry (see platform.UnwaitedFutexWaker).
+	StubFutexWake uint32
+	_             uint32
 }
 
 // StubError are values that represent known stub-thread failure modes.
@@ -375,6 +380,7 @@ func (c *ThreadContext) Init(initialThreadID uint32) {
 	c.ThreadName = [linux.TASK_COMM_LEN]byte{}
 	c.HostCPU = HostCPUUnknown
 	c.PlacementID = 0
+	c.StubFutexWake = 0
 }
 
 // ConvertSysmsgErr converts m.Err to platform.ContextError.

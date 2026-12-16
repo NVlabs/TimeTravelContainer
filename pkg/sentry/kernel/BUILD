@@ -478,6 +478,7 @@ go_test(
         "seccomp_cache_test.go",
         "syslog_test.go",
         "table_test.go",
+        "task_futex_test.go",
         "task_signals_test.go",
         "task_test.go",
     ],

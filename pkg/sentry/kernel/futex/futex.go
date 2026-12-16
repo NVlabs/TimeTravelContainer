@@ -22,6 +22,7 @@ package futex
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -120,6 +121,47 @@ type Target interface {
 	// reference is held on the MappingIdentity, which must be dropped by the
 	// caller when the Key is no longer in use.
 	GetSharedKey(addr hostarch.Addr) (Key, error)
+
+	// FutexWaiterBits returns the WaiterBits of the address space whose
+	// private futexes the Manager serves, or nil if its application threads
+	// do not read them. It must return the same bits for every Target of a
+	// Manager. FutexWaiterBits may be called with bucket mutexes held.
+	FutexWaiterBits() *WaiterBits
+}
+
+// WaiterBits has a bit for each bucket of a Manager's private futexes, set
+// while a KindPrivate waiter waits in the bucket. An address space whose
+// application threads read the bits completes a private FUTEX_WAKE without
+// the Sentry when the bit of the futex's bucket is clear: no waiter to wake,
+// it returns 0, as Linux does for an empty hash bucket.
+//
+// The ordering is Linux's (see kernel/futex/futex.h): a waiter is counted,
+// and its bit set, before it checks the futex's value, and a waker reads the
+// bit after it changed the value, each with a full barrier between. Either
+// the waiter sees the new value and does not wait, or the waker sees the bit
+// and wakes it through the Sentry. A bucket's bit changes only with its
+// mutex held, when its first KindPrivate waiter comes or its last leaves:
+// the bucket mutex orders a later waiter's check after the bit's setting.
+//
+// The application can change the bits. It then only loses its own wakeups.
+//
+// WaiterBits is an alias so that an address space can provide it without
+// importing this package.
+type WaiterBits = [bucketCount / 32]atomicbitops.Uint32
+
+// setWaiterBit sets the bit of private bucket i in bits, if bits is not nil.
+func setWaiterBit(bits *WaiterBits, i uintptr) {
+	if bits != nil {
+		atomicbitops.OrUint32(&bits[i/32], 1<<(i%32))
+	}
+}
+
+// clearWaiterBit clears the bit of private bucket i in bits, if bits is not
+// nil.
+func clearWaiterBit(bits *WaiterBits, i uintptr) {
+	if bits != nil {
+		atomicbitops.AndUint32(&bits[i/32], ^uint32(1<<(i%32)))
+	}
 }
 
 // check performs a basic equality check on the given address.
@@ -274,13 +316,67 @@ type bucket struct {
 
 	// +checklocks:mu
 	waiters waiterList `state:"zerovalue"`
+
+	// privateWaiters is the number of KindPrivate waiters in waiters.
+	//
+	// +checklocks:mu
+	privateWaiters int32 `state:"nosave"`
+}
+
+// addPrivateWaiterLocked counts the KindPrivate waiter of key k, which waits
+// or is about to wait in b, and sets its bucket's bit when it is the first.
+//
+// Preconditions: k.Kind == KindPrivate.
+//
+// +checklocks:b.mu
+func (b *bucket) addPrivateWaiterLocked(bits *WaiterBits, k *Key) {
+	b.privateWaiters++
+	if b.privateWaiters == 1 {
+		setWaiterBit(bits, bucketIndexForAddr(k.addr()))
+	}
+}
+
+// removePrivateWaiterLocked uncounts the KindPrivate waiter of key k in b,
+// and clears its bucket's bit when it was the last.
+//
+// Preconditions: k.Kind == KindPrivate.
+//
+// +checklocks:b.mu
+func (b *bucket) removePrivateWaiterLocked(bits *WaiterBits, k *Key) {
+	b.privateWaiters--
+	if b.privateWaiters == 0 {
+		clearWaiterBit(bits, bucketIndexForAddr(k.addr()))
+	}
+}
+
+// pushBackLocked enqueues w, whose key is set, in b.
+//
+// +checklocks:b.mu
+func (b *bucket) pushBackLocked(bits *WaiterBits, w *Waiter) {
+	b.waiters.PushBack(w)
+	w.bucket.Store(b)
+	if w.key.Kind == KindPrivate {
+		b.addPrivateWaiterLocked(bits, &w.key)
+	}
+}
+
+// removeLocked dequeues w from b.
+//
+// Preconditions: w must be queued in b.
+//
+// +checklocks:b.mu
+func (b *bucket) removeLocked(bits *WaiterBits, w *Waiter) {
+	b.waiters.Remove(w)
+	if w.key.Kind == KindPrivate {
+		b.removePrivateWaiterLocked(bits, &w.key)
+	}
 }
 
 // wakeLocked wakes up to n waiters matching the bitmask at the addr for this
 // bucket and returns the number of waiters woken.
 //
 // +checklocks:b.mu
-func (b *bucket) wakeLocked(key *Key, bitmask uint32, n int) int {
+func (b *bucket) wakeLocked(bits *WaiterBits, key *Key, bitmask uint32, n int) int {
 	done := 0
 	for w := b.waiters.Front(); done < n && w != nil; {
 		if !w.key.matches(key) || w.bitmask&bitmask == 0 {
@@ -292,7 +388,7 @@ func (b *bucket) wakeLocked(key *Key, bitmask uint32, n int) int {
 		// Remove from the bucket and wake the waiter.
 		woke := w
 		w = w.Next() // Next iteration.
-		b.wakeWaiterLocked(woke)
+		b.wakeWaiterLocked(bits, woke)
 		done++
 	}
 	return done
@@ -303,8 +399,8 @@ func (b *bucket) wakeLocked(key *Key, bitmask uint32, n int) int {
 // Preconditions: w must be queued in b.
 //
 // +checklocks:b.mu
-func (b *bucket) wakeWaiterLocked(w *Waiter) {
-	b.waiters.Remove(w)
+func (b *bucket) wakeWaiterLocked(bits *WaiterBits, w *Waiter) {
+	b.removeLocked(bits, w)
 	w.C <- struct{}{}
 
 	// After notification, bucket is the only part of w this path still
@@ -320,7 +416,7 @@ func (b *bucket) wakeWaiterLocked(w *Waiter) {
 //
 // +checklocks:b.mu
 // +checklocks:to.mu
-func (b *bucket) requeueLocked(t Target, to *bucket, key, nkey *Key, n int) int {
+func (b *bucket) requeueLocked(t Target, bits *WaiterBits, to *bucket, key, nkey *Key, n int) int {
 	done := 0
 	for w := b.waiters.Front(); done < n && w != nil; {
 		if !w.key.matches(key) {
@@ -331,9 +427,16 @@ func (b *bucket) requeueLocked(t Target, to *bucket, key, nkey *Key, n int) int 
 
 		requeued := w
 		w = w.Next() // Next iteration.
-		b.waiters.Remove(requeued)
+		// Count the waiter in to before b uncounts it, so that an
+		// application thread that completes private FUTEX_WAKEs without the
+		// Sentry (see WaiterBits) and finds it gone from b finds it in to.
+		nk := nkey.clone()
+		if nk.Kind == KindPrivate {
+			to.addPrivateWaiterLocked(bits, &nk)
+		}
+		b.removeLocked(bits, requeued)
 		requeued.key.release(t)
-		requeued.key = nkey.clone()
+		requeued.key = nk
 		to.waiters.PushBack(requeued)
 		requeued.bucket.Store(to)
 		done++
@@ -362,7 +465,18 @@ func getKey(t Target, addr hostarch.Addr, private bool) (Key, error) {
 	return t.GetSharedKey(addr)
 }
 
+// waiterBits returns the WaiterBits that waiters of k count in: t's, if k is
+// KindPrivate.
+func waiterBits(t Target, k *Key) *WaiterBits {
+	if k.Kind != KindPrivate {
+		return nil
+	}
+	return t.FutexWaiterBits()
+}
+
 // bucketIndexForAddr returns the index into Manager.buckets for addr.
+//
+// LINT.IfChange
 func bucketIndexForAddr(addr hostarch.Addr) uintptr {
 	//	- The bottom 2 bits of addr must be 0, per getKey.
 	//
@@ -388,6 +502,8 @@ func bucketIndexForAddr(addr hostarch.Addr) uintptr {
 	h2 := uintptr(addr>>32) + uintptr(addr>>42)
 	return (h1 + h2) % bucketCount
 }
+
+// LINT.ThenChange(../../platform/systrap/sysmsg/sysmsg_lib.c)
 
 // Manager holds futex state for a single virtual address space.
 //
@@ -519,8 +635,9 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 		return 0, err
 	}
 
+	bits := waiterBits(t, &k)
 	b := m.lockBucket(&k)
-	r := b.wakeLocked(&k, bitmask, n)
+	r := b.wakeLocked(bits, &k, bitmask, n)
 
 	b.mu.Unlock()
 	k.release(t)
@@ -540,6 +657,7 @@ func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, c
 	}
 	defer k2.release(t)
 
+	bits := waiterBits(t, &k1)
 	b1, b2, lockedFirst, lockedSecond := m.lockBuckets(&k1, &k2)
 	defer m.unlockBuckets(lockedFirst, lockedSecond)
 
@@ -552,10 +670,10 @@ func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, c
 	// Wake the number required. lockBuckets holds b1.mu and b2.mu through
 	// the ordered handles until unlockBuckets; checklocks cannot relate
 	// those handles to the logical buckets.
-	done := b1.wakeLocked(&k1, ^uint32(0), nwake) // +checklocksignore
+	done := b1.wakeLocked(bits, &k1, ^uint32(0), nwake) // +checklocksignore
 
 	// Requeue the number required.
-	b1.requeueLocked(t, b2, &k1, &k2, nreq) // +checklocksignore
+	b1.requeueLocked(t, bits, b2, &k1, &k2, nreq) // +checklocksignore
 
 	return done, nil
 }
@@ -595,6 +713,7 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 	}
 	defer k2.release(t)
 
+	bits := waiterBits(t, &k1)
 	b1, b2, lockedFirst, lockedSecond := m.lockBuckets(&k1, &k2)
 	defer m.unlockBuckets(lockedFirst, lockedSecond)
 
@@ -607,12 +726,12 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 	// Wake up to nwake1 entries from the first bucket. lockBuckets holds
 	// both logical buckets through the ordered handles until unlockBuckets;
 	// checklocks cannot relate those handles to b1 and b2.
-	done = b1.wakeLocked(&k1, ^uint32(0), nwake1) // +checklocksignore
+	done = b1.wakeLocked(bits, &k1, ^uint32(0), nwake1) // +checklocksignore
 
 	// Wake up up to nwake2 entries from the second bucket if the
 	// operation yielded true.
 	if cond {
-		done += b2.wakeLocked(&k2, ^uint32(0), nwake2) // +checklocksignore
+		done += b2.wakeLocked(bits, &k2, ^uint32(0), nwake2) // +checklocksignore
 	}
 
 	return done, nil
@@ -638,12 +757,22 @@ func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private b
 	}
 	w.key = k
 	w.bitmask = bitmask
+	bits := waiterBits(t, &k)
 
 	b := m.lockBucket(&k)
 	// This function is very hot; avoid defer.
 
+	// Count a private waiter before the check, for wakers that check its
+	// bucket's bit rather than its mutex (see WaiterBits).
+	if k.Kind == KindPrivate {
+		b.addPrivateWaiterLocked(bits, &k)
+	}
+
 	// Perform our atomic check.
 	if err := check(t, addr, val); err != nil {
+		if k.Kind == KindPrivate {
+			b.removePrivateWaiterLocked(bits, &k)
+		}
 		b.mu.Unlock()
 		w.key.release(t)
 		return err
@@ -687,7 +816,7 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 		}
 
 		// Remove waiter from bucket.
-		b.waiters.Remove(w)
+		b.removeLocked(waiterBits(t, &w.key), w)
 		w.bucket.Store(nil)
 		b.mu.Unlock()
 		break
@@ -791,8 +920,7 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 		}
 
 		// Add the waiter to the bucket.
-		b.waiters.PushBack(w)
-		w.bucket.Store(b)
+		b.pushBackLocked(waiterBits(t, &w.key), w)
 		return false, nil
 	}
 }
@@ -873,6 +1001,6 @@ func (m *Manager) unlockPILocked(t Target, addr hostarch.Addr, tid uint32, b *bu
 		return linuxerr.EINVAL
 	}
 
-	b.wakeWaiterLocked(next)
+	b.wakeWaiterLocked(waiterBits(t, key), next)
 	return nil
 }

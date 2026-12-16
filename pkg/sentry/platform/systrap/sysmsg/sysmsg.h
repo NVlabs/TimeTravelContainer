@@ -134,6 +134,11 @@ struct thread_context {
   // no placement: the context runs wherever its stub thread does.
   uint32_t placement_id;
   uint64_t cpu_mask[PLACEMENT_CPU_MASK_WORDS];
+  // stub_futex_wake is non-zero if the stub thread may complete a private
+  // FUTEX_WAKE of the context that would wake no one, rather than the
+  // Sentry (see private_futex_waiters).
+  uint32_t stub_futex_wake;
+  uint32_t _pad_stub_futex_wake;
 };
 
 enum stub_error {
@@ -173,6 +178,10 @@ enum stub_error {
 #define SPINNING_QUEUE_MEM_SIZE PAGE_SIZE
 // LINT.ThenChange(sysmsg.go)
 
+// FUTEX_BUCKETS is the number of buckets of private futexes in the Sentry's
+// futex.Manager.
+#define FUTEX_BUCKETS 1024
+
 #define FAULT_OPCODE 0x06  // "push %es" on x32 and invalid opcode on x64.
 
 #define __stringify_1(x...) #x
@@ -210,6 +219,14 @@ static bool on_alt_stack(struct sysmsg *sysmsg, uint64_t addr) {
 }
 
 long __syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6);
+
+// private_futex_waiters returns whether a thread may wait on a private futex
+// in the bucket of the one at addr: the Sentry's futex.Manager sets the
+// bucket's bit, in the context queue, before such a thread checks the
+// futex's value (see futex.WaiterBits). A private FUTEX_WAKE of the futex that
+// finds it clear, after a full barrier that orders the application's change
+// of the futex's value before, would wake no one.
+bool private_futex_waiters(uint64_t addr);
 
 struct __kernel_timespec;
 long sys_futex(uint32_t* addr, int op, int val, struct __kernel_timespec* tv,
