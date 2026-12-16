@@ -199,19 +199,6 @@ static void update_thread_name(struct sysmsg *sysmsg,
          sizeof(ctx->thread_name));
 }
 
-#if defined(__x86_64__)
-// read_host_cpu returns (node << 12) | cpu of the host CPU this thread runs
-// on, from the segment limit of the per-CPU GDT entry that Linux's getcpu
-// vDSO reads (__CPUNODE_SEG).
-static __inline__ uint32_t read_host_cpu(void) {
-  uint32_t p;
-  __asm__ __volatile__("lsl %1, %0" : "=r"(p) : "r"(0x7b));
-  return p;
-}
-#else
-static __inline__ uint32_t read_host_cpu(void) { return 0; }
-#endif
-
 // update_placement confines this stub thread to the host CPUs the context may
 // run on, unless the placement it confined itself to last was the context's.
 // The mask is in memory the application can write, so it can move only

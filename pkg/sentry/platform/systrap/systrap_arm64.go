@@ -28,9 +28,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
-// stubWakesUnwaitedFutexes is false: the stub sends every system call to the
+// stubCompletesSyscalls is false: the stub sends every system call to the
 // Sentry.
-const stubWakesUnwaitedFutexes = false
+const stubCompletesSyscalls = false
 
 // getCNTFRQ returns the frequency (in Hz) of the system counter read by
 // cputicks(), as reported by CNTFRQ_EL0.

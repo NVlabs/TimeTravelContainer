@@ -262,6 +262,70 @@ static bool unwaited_futex_wake(struct thread_context *ctx, uint64_t sysno) {
   return !private_futex_waiters(ctx->ptregs.rdi);
 }
 
+// store_user_uint32 stores val at addr, an address the application gave, and
+// returns false if the store faulted or addr is not the application's.
+static bool store_user_uint32(struct sysmsg *sysmsg, uint64_t addr,
+                              uint32_t val) {
+  // The stub process maps nothing below the stub but the application's
+  // memory, and the stub's own memory is not the application's to store to.
+  if (addr > __export_stub_start - sizeof(val)) {
+    return false;
+  }
+  // fault_jump is set to the size of "mov %eax, (%rbx)" which is 2 bytes. A
+  // fault clears it.
+  atomic_store(&sysmsg->fault_jump, 2);
+  asm volatile("movl %0, (%1)\n" : : "a"(val), "b"(addr) : "memory");
+  bool stored = atomic_load(&sysmsg->fault_jump) != 0;
+  atomic_store(&sysmsg->fault_jump, 0);
+  return stored;
+}
+
+// stub_getcpu returns whether the system call sysno of ctx, a 64-bit one, is
+// getcpu(2) and the stub thread answered it, as the Sentry's Getcpu would:
+// it stores the CPU and node where the call's arguments point. The Sentry
+// gives the answer, or has the stub thread read the host CPU it runs on, for
+// contexts whose system calls need not all reach it (see
+// platform.StubSyscalls). A store that faults leaves the call to the Sentry,
+// which stores again or fails it with EFAULT.
+static bool stub_getcpu(struct sysmsg *sysmsg, struct thread_context *ctx,
+                        uint64_t sysno) {
+  if (sysno != __NR_getcpu) {
+    return false;
+  }
+  uint32_t v = atomic_load(&ctx->stub_getcpu);
+  uint32_t cpu, node;
+  if (v & STUB_GETCPU_FIXED) {
+    cpu = v & STUB_GETCPU_CPU_MASK;
+    node = (v >> STUB_GETCPU_NODE_SHIFT) & STUB_GETCPU_NODE_MASK;
+  } else if (v & STUB_GETCPU_HOST) {
+    uint32_t host = read_host_cpu();
+    cpu = host & STUB_GETCPU_CPU_MASK;
+    node = host >> STUB_GETCPU_NODE_SHIFT;
+    if (cpu >= (v & STUB_GETCPU_CPU_MASK)) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (ctx->ptregs.rdi != 0 &&
+      !store_user_uint32(sysmsg, ctx->ptregs.rdi, cpu)) {
+    return false;
+  }
+  if (ctx->ptregs.rsi != 0 &&
+      !store_user_uint32(sysmsg, ctx->ptregs.rsi, node)) {
+    return false;
+  }
+  return true;
+}
+
+// stub_completes returns whether the stub thread completed the system call
+// sysno of ctx, a 64-bit one, itself, rather than the Sentry; its result is
+// then 0.
+static bool stub_completes(struct sysmsg *sysmsg, struct thread_context *ctx,
+                           uint64_t sysno) {
+  return unwaited_futex_wake(ctx, sysno) || stub_getcpu(sysmsg, ctx, sysno);
+}
+
 // record_frame records the frame the handler resumes a context from, unless
 // the signal interrupted code on the alternate stack: its frame is below
 // that code's.
@@ -435,7 +499,7 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       // the patched syscall completes faster, in __syshandler.
       if (ctx_state == CONTEXT_STATE_SYSCALL &&
           siginfo->si_arch == AUDIT_ARCH_X86_64 &&
-          unwaited_futex_wake(ctx, ctx->ptregs.rax)) {
+          stub_completes(sysmsg, ctx, ctx->ptregs.rax)) {
         ucontext->uc_mcontext.gregs[REG_RAX] = 0;
         return;
       }
@@ -504,7 +568,7 @@ void __syshandler() {
   ctx->ptregs.fs_base = fs_base;
 
   enum context_state ctx_state = CONTEXT_STATE_SYSCALL_TRAP;
-  if (unwaited_futex_wake(ctx, ctx->ptregs.rax)) {
+  if (stub_completes(sysmsg, ctx, ctx->ptregs.rax)) {
     // Complete the system call here and resume the context, as
     // switch_context_amd64 does when the Sentry gives it back at once: from
     // THREAD_STATE_NONE, the signal handler can take the context, whose

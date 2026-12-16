@@ -241,15 +241,23 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 		atomic.StoreUint32(&shared.GuestGS, 0)
 	}
 	// A stub thread completes the context's private FUTEX_WAKEs that would
-	// wake no one, unless the task's system calls must all reach the Sentry.
-	futexWake := uint32(0)
-	if stubWakesUnwaitedFutexes {
-		if w, ok := ctx.(platform.UnwaitedFutexWaker); ok && w.MayWakeUnwaitedFutexes() {
-			futexWake = 1
+	// wake no one, and answers its getcpu(2), unless the task's system calls
+	// must all reach the Sentry.
+	futexWake, getcpu := uint32(0), uint32(0)
+	if stubCompletesSyscalls {
+		if sc, ok := ctx.(platform.StubSyscallContext); ok {
+			ss := sc.StubSyscalls()
+			if ss.FutexWake {
+				futexWake = 1
+			}
+			getcpu = sysmsg.StubGetcpuOf(&ss)
 		}
 	}
 	if atomic.LoadUint32(&shared.StubFutexWake) != futexWake {
 		atomic.StoreUint32(&shared.StubFutexWake, futexWake)
+	}
+	if atomic.LoadUint32(&shared.StubGetcpu) != getcpu {
+		atomic.StoreUint32(&shared.StubGetcpu, getcpu)
 	}
 
 restart:

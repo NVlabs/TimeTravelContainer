@@ -19,7 +19,6 @@ package kernel
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/abi/sentry"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
@@ -65,19 +64,6 @@ func (t *Task) FutexWaiterBits() *futex.WaiterBits {
 		return as.FutexWaiterBits()
 	}
 	return nil
-}
-
-// MayWakeUnwaitedFutexes implements
-// platform.UnwaitedFutexWaker.MayWakeUnwaitedFutexes. A task's seccomp
-// filters let it if they allow futex(2) whatever its arguments and
-// instruction pointer, as their cache tells.
-func (t *Task) MayWakeUnwaitedFutexes() bool {
-	s := t.SyscallTable()
-	if s.futexNo > sentry.MaxSyscallNum || s.FeatureEnable.Word(s.futexNo)&^syscallPresent != 0 || t.hasTracer() {
-		return false
-	}
-	ts := t.seccomp.Load()
-	return ts == nil || (ts.cacheAuditNumber == s.AuditNumber && ts.cache[s.futexNo] == linux.SECCOMP_RET_ALLOW)
 }
 
 // GetRobustList sets the robust futex list for the task.

@@ -152,6 +152,7 @@ go_test(
         "cpuid_test.go",
         "host_mappings_test.go",
         "shared_context_test.go",
+        "stub_syscalls_amd64_test.go",
         "stubfilter_test.go",
         "systrap_test.go",
     ],

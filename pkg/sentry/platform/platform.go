@@ -489,22 +489,37 @@ type HostCPUContext interface {
 	LastHostCPU() (cpu, node int32, ok bool)
 }
 
-// UnwaitedFutexWaker is implemented by the context.Context that
-// Context.Switch is given for a task whose application thread may complete a
-// private FUTEX_WAKE without the Sentry when no thread waits in the futex's
-// bucket, as a FutexWaiterBitsAddressSpace's threads can.
-type UnwaitedFutexWaker interface {
-	// MayWakeUnwaitedFutexes returns whether the task's application thread
-	// may: not if seccomp filters, a tracer, or the tracing of futex system
-	// calls must see every one of them.
-	MayWakeUnwaitedFutexes() bool
+// StubSyscalls are the system calls that a task's application thread may
+// complete without the Sentry, on a platform whose threads can (see
+// StubSyscallContext).
+type StubSyscalls struct {
+	// FutexWake is true if the thread may complete a private FUTEX_WAKE that
+	// would wake no one, as a FutexWaiterBitsAddressSpace's threads can.
+	FutexWake bool
+
+	// Getcpu is true if the thread may answer getcpu(2) as the Sentry would:
+	// with CPU and Node; or, if HostCPU, with the host CPU it runs on and
+	// that CPU's memory node, if the CPU is below CPUs.
+	Getcpu    bool
+	CPU, Node int32
+	HostCPU   bool
+	CPUs      int32
+}
+
+// StubSyscallContext is implemented by the context.Context that
+// Context.Switch is given for a task.
+type StubSyscallContext interface {
+	// StubSyscalls returns the system calls that the task's application
+	// thread may complete without the Sentry: none that seccomp filters, a
+	// tracer, or the tracing of system calls must see.
+	StubSyscalls() StubSyscalls
 }
 
 // FutexWaiterBitsAddressSpace is implemented by an AddressSpace whose
 // application threads read, for the private futexes of its futex.Manager, a
 // bit per bucket that is set while a thread waits in the bucket (see
-// futex.WaiterBits). A thread whose task is an UnwaitedFutexWaker completes
-// a private FUTEX_WAKE itself when it finds the bit clear.
+// futex.WaiterBits). A thread whose task's StubSyscalls allow it completes a
+// private FUTEX_WAKE itself when it finds the bit clear.
 type FutexWaiterBitsAddressSpace interface {
 	// FutexWaiterBits returns the bits.
 	FutexWaiterBits() *[32]atomicbitops.Uint32

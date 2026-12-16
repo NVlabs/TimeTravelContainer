@@ -605,7 +605,7 @@ func (s *subprocess) unmap() {
 // platform.FutexWaiterBitsAddressSpace.FutexWaiterBits. It returns nil where
 // stub threads do not read them.
 func (s *subprocess) FutexWaiterBits() *[futexWaiterWords]atomicbitops.Uint32 {
-	if !stubWakesUnwaitedFutexes {
+	if !stubCompletesSyscalls {
 		return nil
 	}
 	return &s.contextQueue.futexWaiters

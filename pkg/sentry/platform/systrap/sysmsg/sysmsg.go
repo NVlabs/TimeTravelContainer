@@ -324,9 +324,43 @@ type ThreadContext struct {
 	CPUMask [PlacementCPUMaskWords]uint64
 	// StubFutexWake is non-zero if the stub thread may complete a private
 	// FUTEX_WAKE of the context that would wake no one, rather than the
-	// Sentry (see platform.UnwaitedFutexWaker).
+	// Sentry (see platform.StubSyscalls).
 	StubFutexWake uint32
-	_             uint32
+	// StubGetcpu, unless zero, is how the stub thread answers getcpu(2) of
+	// the context itself, rather than the Sentry: see StubGetcpuOf.
+	StubGetcpu uint32
+}
+
+// Encoding of ThreadContext.StubGetcpu.
+const (
+	// StubGetcpuFixed marks one that holds the answer: the CPU in its low 12
+	// bits and the node in the 18 above them, as Linux's getcpu vDSO reads
+	// them.
+	StubGetcpuFixed = 1 << 31
+	// StubGetcpuHost marks one whose low 12 bits are a number of CPUs: the
+	// stub thread answers with the host CPU it runs on and that CPU's node,
+	// if the CPU is below that number, and leaves the call to the Sentry
+	// otherwise.
+	StubGetcpuHost = 1 << 30
+
+	stubGetcpuCPUBits  = 12
+	stubGetcpuNodeBits = 18
+)
+
+// StubGetcpuOf returns ThreadContext.StubGetcpu for what the stub thread may
+// answer to getcpu(2) (see platform.StubSyscalls): zero, which leaves it to
+// the Sentry, if it may not, or if the answer does not fit.
+func StubGetcpuOf(ss *platform.StubSyscalls) uint32 {
+	switch {
+	case !ss.Getcpu:
+		return 0
+	case ss.HostCPU:
+		return StubGetcpuHost | uint32(min(max(ss.CPUs, 0), 1<<stubGetcpuCPUBits-1))
+	case ss.CPU < 0 || ss.CPU >= 1<<stubGetcpuCPUBits || ss.Node < 0 || ss.Node >= 1<<stubGetcpuNodeBits:
+		return 0
+	default:
+		return StubGetcpuFixed | uint32(ss.Node)<<stubGetcpuCPUBits | uint32(ss.CPU)
+	}
 }
 
 // StubError are values that represent known stub-thread failure modes.
@@ -381,6 +415,7 @@ func (c *ThreadContext) Init(initialThreadID uint32) {
 	c.HostCPU = HostCPUUnknown
 	c.PlacementID = 0
 	c.StubFutexWake = 0
+	c.StubGetcpu = 0
 }
 
 // ConvertSysmsgErr converts m.Err to platform.ContextError.

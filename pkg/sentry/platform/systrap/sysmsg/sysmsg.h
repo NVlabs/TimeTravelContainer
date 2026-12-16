@@ -138,8 +138,23 @@ struct thread_context {
   // FUTEX_WAKE of the context that would wake no one, rather than the
   // Sentry (see private_futex_waiters).
   uint32_t stub_futex_wake;
-  uint32_t _pad_stub_futex_wake;
+  // stub_getcpu, unless zero, is how the stub thread answers getcpu(2) of the
+  // context itself, rather than the Sentry: see STUB_GETCPU_FIXED and
+  // STUB_GETCPU_HOST.
+  uint32_t stub_getcpu;
 };
+
+// STUB_GETCPU_FIXED marks a thread_context.stub_getcpu that holds the answer
+// to getcpu(2): the CPU in its low 12 bits and the node in the 18 above
+// them, as Linux's getcpu vDSO reads them.
+#define STUB_GETCPU_FIXED (1U << 31)
+// STUB_GETCPU_HOST marks one whose low 12 bits are a number of CPUs: the stub
+// thread answers with the host CPU it runs on and that CPU's node, if the CPU
+// is below that number, and leaves the call to the Sentry otherwise.
+#define STUB_GETCPU_HOST (1U << 30)
+#define STUB_GETCPU_CPU_MASK 0xfffU
+#define STUB_GETCPU_NODE_SHIFT 12
+#define STUB_GETCPU_NODE_MASK 0x3ffffU
 
 enum stub_error {
   STUB_ERROR_BAD_SYSMSG = 0x0bad0000,
@@ -224,6 +239,19 @@ static bool on_alt_stack(struct sysmsg *sysmsg, uint64_t addr) {
 }
 
 long __syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6);
+
+#if defined(__x86_64__)
+// read_host_cpu returns (node << 12) | cpu of the host CPU this thread runs
+// on, from the segment limit of the per-CPU GDT entry that Linux's getcpu
+// vDSO reads (__CPUNODE_SEG).
+static __inline__ uint32_t read_host_cpu(void) {
+  uint32_t p;
+  __asm__ __volatile__("lsl %1, %0" : "=r"(p) : "r"(0x7b));
+  return p;
+}
+#else
+static __inline__ uint32_t read_host_cpu(void) { return 0; }
+#endif
 
 // private_futex_waiters returns whether a thread may wait on a private futex
 // in the bucket of the one at addr: the Sentry's futex.Manager sets the

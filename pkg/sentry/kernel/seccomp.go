@@ -321,9 +321,9 @@ func (t *Task) AppendSyscallFilter(p bpf.Program, syncAll bool) error {
 					ot.SetNoNewPrivs()
 				}
 				ot.seccomp.Store(newSeccomp.copy())
-				// Running application code, ot may complete private
-				// FUTEX_WAKEs without the Sentry until its next switch to
-				// it (see platform.UnwaitedFutexWaker); switch now.
+				// Running application code, ot may complete system calls
+				// without the Sentry until its next switch to it (see
+				// platform.StubSyscalls); switch now.
 				ot.p.Interrupt()
 			}
 		}

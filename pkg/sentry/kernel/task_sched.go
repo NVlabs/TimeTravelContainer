@@ -460,14 +460,17 @@ func (t *Task) SetCPUMask(mask sched.CPUSet) error {
 	rootTID := t.tg.pidns.owner.Root.tids[t]
 	t.tg.pidns.owner.mu.RUnlock()
 
+	cpu := assignCPU(mask, rootTID)
 	t.mu.Lock()
 	t.allowedCPUMask = mask
 	t.placement = nil
-	t.cpu.Store(assignCPU(mask, rootTID))
+	moved := t.cpu.Swap(cpu) != cpu
 	t.mu.Unlock()
-	if ht != nil {
+	if ht != nil || moved {
 		// Move the application thread now if it runs, as Linux does, rather
-		// than when it next enters the Sentry.
+		// than when it next enters the Sentry. Under the single topology,
+		// its stub may answer getcpu with the CPU it had until then (see
+		// Task.StubSyscalls).
 		t.p.Interrupt()
 	}
 	return nil
