@@ -1092,6 +1092,7 @@ func (mm *MemoryManager) densifyBlockLocked(addr hostarch.Addr) (hostarch.AddrRa
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostarch.AddrRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
 	first := mm.pmas.FindSegment(block.Start)
+	writable := false
 	for seg := first; seg.Ok() && seg.Start() < block.End; seg = seg.NextSegment() {
 		fr := seg.fileRangeOf(seg.Range().Intersect(block))
 		if !seg.ValuePtr().needCOW && !mm.mf.Movable(fr) {
@@ -1100,6 +1101,18 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 		if seg.ensureInternalMappingsLocked() != nil {
 			return pmaIterator{}, false
 		}
+		writable = writable || seg.ValuePtr().effectivePerms.Write
+	}
+	// The pages that mm holds alone are copied too, and the AddressSpace may
+	// map them writable: a store that another of mm's threads made to one
+	// after the copy read it would go to the original, and be lost with it,
+	// as a counter that one thread incremented went backwards. Unmap them
+	// before the copy reads them, as a fold does (see movePrivateLocked): a
+	// thread that touches them then faults, and waits for mm.activeMu until
+	// the copy is mapped. The caller unmaps *unmapAR again, which is cheap
+	// once it is unmapped.
+	if writable {
+		mm.unmapASLocked(block)
 	}
 	reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(first, block)}
 	fr, err := mm.allocatePrivateLocked(block, pgalloc.AllocOpts{

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -88,5 +90,92 @@ func TestDensifyUnderMappingPressure(t *testing.T) {
 				checkAddressOrdered(t, child, block.Start, pages)
 			}
 		})
+	}
+}
+
+// storeAtUnmapAddressSpace is an AddressSpace short of host mappings, as
+// pressureAddressSpace is, that writes b to the page of mf at off, the page
+// it maps at addr, when it is first asked to unmap addr: as another thread's
+// stores through the mapping land until it is gone.
+type storeAtUnmapAddressSpace struct {
+	platform.AddressSpace
+	mf     *pgalloc.MemoryFile
+	addr   hostarch.Addr
+	off    uint64
+	b      byte
+	stored bool
+	err    error
+}
+
+// MappingPressure implements platform.MappingPressure.MappingPressure.
+func (*storeAtUnmapAddressSpace) MappingPressure() bool {
+	return true
+}
+
+// Unmap implements platform.AddressSpace.Unmap.
+func (as *storeAtUnmapAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	if !as.stored && addr <= as.addr && uint64(as.addr-addr) < length {
+		as.stored = true
+		dsts, err := as.mf.MapInternal(memmap.FileRange{Start: as.off, End: as.off + hostarch.PageSize}, hostarch.Write)
+		if err != nil {
+			as.err = err
+		} else {
+			dsts.Head().ToSlice()[0] = as.b
+		}
+	}
+	if as.AddressSpace != nil {
+		as.AddressSpace.Unmap(addr, length)
+	}
+}
+
+// A write that copies 2 MiB whole under mapping pressure copies the pages that
+// the fork holds alone too, which its AddressSpace maps writable: it unmaps
+// them before it reads them, so that the copy holds what another thread
+// stored to them until then. It unmapped them only once it had copied them,
+// and a store that landed in between went with the original: a counter that
+// one thread incremented, while another wrote elsewhere in the 2 MiB, went
+// backwards.
+func TestDensifyCopiesStoresUntilUnmapped(t *testing.T) {
+	ctx, parent := homeTestMemoryManager(t, false)
+	defer parent.DecUsers(ctx)
+	addr := mapPrivate(ctx, t, parent, 2*hostarch.HugePageSize)
+	block := hostarch.AddrRange{Start: (addr + hostarch.HugePageSize - 1).HugeRoundDown()}
+	block.End = block.Start + hostarch.HugePageSize
+	const pages = hostarch.HugePageSize / hostarch.PageSize
+	writePagesInRandomOrder(ctx, t, parent, block.Start, pages, 1)
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	// The fork's own copy of the first page, the counter, which it writes.
+	if _, err := child.CopyOut(ctx, block.Start, []byte{2}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	as := &storeAtUnmapAddressSpace{
+		AddressSpace: child.as,
+		mf:           child.mf,
+		addr:         block.Start,
+		off:          fileOffsetAt(t, child, block.Start),
+		b:            3,
+	}
+	child.as = as
+	// Every fourth page after it, until a write copies the 2 MiB.
+	before := densifiedBlocks.Load()
+	for page := 4; page < pages && densifiedBlocks.Load() == before; page += 4 {
+		if _, err := child.CopyOut(ctx, block.Start+hostarch.Addr(page)*hostarch.PageSize, []byte{2}, usermem.IOOpts{}); err != nil {
+			t.Fatalf("writing page %d: %v", page, err)
+		}
+	}
+	child.as = as.AddressSpace
+	if densifiedBlocks.Load() == before {
+		t.Fatal("no write copied the 2 MiB whole")
+	}
+	if !as.stored || as.err != nil {
+		t.Fatalf("the counter's page was unmapped %t, stored to: %v", as.stored, as.err)
+	}
+	var b [1]byte
+	if _, err := child.CopyIn(ctx, block.Start, b[:], usermem.IOOpts{}); err != nil || b[0] != 3 {
+		t.Fatalf("the counter reads %d (%v) after the copy, want the 3 stored before its page was unmapped", b[0], err)
 	}
 }
