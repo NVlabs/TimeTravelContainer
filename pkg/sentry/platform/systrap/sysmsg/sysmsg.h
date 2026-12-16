@@ -142,7 +142,21 @@ struct thread_context {
   // context itself, rather than the Sentry: see STUB_GETCPU_FIXED and
   // STUB_GETCPU_HOST.
   uint32_t stub_getcpu;
+  // stub_sleep holds STUB_SLEEP_NANOSLEEP and STUB_SLEEP_CLOCK_NANOSLEEP if
+  // the stub thread may complete the context's short relative nanosleep(2)
+  // and clock_nanosleep(2) itself, by sleeping, rather than the Sentry.
+  uint32_t stub_sleep;
+  // stub_sleeping is non-zero while the stub thread sleeps for the context:
+  // the Sentry counts its task as sleeping then, not running.
+  uint32_t stub_sleeping;
 };
+
+#define STUB_SLEEP_NANOSLEEP (1U << 0)
+#define STUB_SLEEP_CLOCK_NANOSLEEP (1U << 1)
+// STUB_SLEEP_MAX_NS is the longest sleep that a stub thread completes; the
+// Sentry handles longer ones. A sleeping stub thread holds back the Sentry's
+// interrupts of its context (see stub_sleep) for as long.
+#define STUB_SLEEP_MAX_NS 2000000
 
 // STUB_GETCPU_FIXED marks a thread_context.stub_getcpu that holds the answer
 // to getcpu(2): the CPU in its low 12 bits and the node in the 18 above
@@ -260,6 +274,15 @@ static __inline__ uint32_t read_host_cpu(void) { return 0; }
 // finds it clear, after a full barrier that orders the application's change
 // of the futex's value before, would wake no one.
 bool private_futex_waiters(uint64_t addr);
+
+// stub_sleeper_enter returns whether the calling stub thread may sleep for
+// its context, rather than give the context to the Sentry to sleep, and
+// counts it among the subprocess's sleepers until stub_sleeper_exit if so. A
+// sleeping stub thread runs no other context, and the subprocess has at most
+// twice as many stub threads as the Sentry expects to run at once: as many
+// as that may sleep.
+bool stub_sleeper_enter(void);
+void stub_sleeper_exit(void);
 
 struct __kernel_timespec;
 long sys_futex(uint32_t* addr, int op, int val, struct __kernel_timespec* tv,

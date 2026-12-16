@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build amd64
 // +build amd64
 
@@ -49,6 +52,11 @@ func stubProcessArchRules() []seccomp.RuleSet {
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_SET_GS)},
 					seccomp.PerArg{seccomp.EqualTo(linux.ARCH_GET_GS)},
 				},
+				// For sysmsg threads' sleeps; see sysmsgThreadArchRules.
+				unix.SYS_CLOCK_NANOSLEEP: seccomp.PerArg{
+					seccomp.EqualTo(linux.CLOCK_MONOTONIC),
+					seccomp.EqualTo(0),
+				},
 			}),
 			Action: seccomp.Allow,
 		},
@@ -57,6 +65,7 @@ func stubProcessArchRules() []seccomp.RuleSet {
 
 func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 	stubStart := vars.GetUint64(stubStartVar)
+	stubSysmsgStart := vars.GetUint64(stubSysmsgStartVar)
 	return []seccomp.RuleSet{
 		{
 			// Rules for trapping vsyscall access.
@@ -89,6 +98,17 @@ func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 						seccomp.AnyValue{},
 						seccomp.GreaterThan(stubStart), // rip
 					},
+				},
+				// For a context's short sleeps; see
+				// sysmsg/sighandler_amd64.c:stub_sleep.
+				unix.SYS_CLOCK_NANOSLEEP: seccomp.PerArg{
+					seccomp.EqualTo(linux.CLOCK_MONOTONIC),
+					seccomp.EqualTo(0),
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+					seccomp.GreaterThan(stubSysmsgStart), // rip
 				},
 			}),
 			Action: seccomp.Allow,

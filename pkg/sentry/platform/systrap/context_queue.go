@@ -88,7 +88,11 @@ type contextQueue struct {
 	// numSpinningThreads indicates to the sentry how many stubs are waiting
 	// to receive a context from the queue, and are not doing useful work.
 	numSpinningThreads uint32
-	_                  [hostarch.CacheLineSize - 8]byte
+	// numStubSleepers is how many stub threads sleep for their contexts
+	// (see platform.StubSyscalls.Nanosleep), at most maxStubThreads -
+	// maxSysmsgThreads (see stubInit).
+	numStubSleepers uint32
+	_               [hostarch.CacheLineSize - 12]byte
 
 	// numThreadsToWakeup is the number of threads requested by Sentry to wake up.
 	// The Sentry increments it and stub threads decrements.

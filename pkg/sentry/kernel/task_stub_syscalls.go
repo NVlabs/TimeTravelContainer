@@ -21,7 +21,19 @@ func (t *Task) StubSyscalls() platform.StubSyscalls {
 	if s.stubMayComplete(ts, s.getcpuNo) {
 		ss.Getcpu = t.stubGetcpu(&ss)
 	}
+	ss.Nanosleep = s.stubMayComplete(ts, s.nanosleepNo)
+	ss.ClockNanosleep = s.stubMayComplete(ts, s.clockNanosleepNo)
 	return ss
+}
+
+// stubSleeping returns true if t's application thread sleeps in a system
+// call that it completes without the Sentry (see platform.StubSleeper): t
+// then sleeps, as it would in the Sentry, rather than run application code.
+//
+// Preconditions: t.TaskGoroutineState() is TaskGoroutineRunningApp.
+func (t *Task) stubSleeping() bool {
+	s, ok := t.p.(platform.StubSleeper)
+	return ok && s.StubSleeping()
 }
 
 // stubMayComplete returns whether an application thread whose task has

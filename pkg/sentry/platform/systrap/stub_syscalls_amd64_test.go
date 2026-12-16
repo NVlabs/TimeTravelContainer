@@ -7,8 +7,10 @@
 package systrap
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
@@ -140,6 +142,176 @@ func TestStubGetcpu(t *testing.T) {
 	}
 	if !set.IsSet(int(cpu)) {
 		t.Errorf("host CPU: getcpu stored CPU %d, not one this process may run on", cpu)
+	}
+}
+
+// sleepCode is user code that calls nanosleep(%rdi, %rsi), then getpid(),
+// forever; and from sleepCodeClock on, clock_nanosleep(%rdi, %rsi, %rdx,
+// %r10), then getpid(), forever.
+var sleepCode = []byte{
+	0xb8, 0x23, 0x00, 0x00, 0x00, // mov $SYS_nanosleep, %eax
+	0x0f, 0x05, // syscall
+	0xb8, 0x27, 0x00, 0x00, 0x00, // mov $SYS_getpid, %eax
+	0x0f, 0x05, // syscall
+	0xeb, 0xf0, // jmp back to the first mov
+	0xb8, 0xe6, 0x00, 0x00, 0x00, // mov $SYS_clock_nanosleep, %eax
+	0x0f, 0x05, // syscall
+	0xb8, 0x27, 0x00, 0x00, 0x00, // mov $SYS_getpid, %eax
+	0x0f, 0x05, // syscall
+	0xeb, 0xf0, // jmp back to the mov of clock_nanosleep
+}
+
+const sleepCodeClock = 16
+
+// TestStubSleep runs sleepCode in a stub process: a stub thread completes
+// short relative sleeps itself as the Sentry lets it, sleeping as long as
+// they ask, and leaves the others to the Sentry.
+func TestStubSleep(t *testing.T) {
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	code, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the code page: %v", err)
+	}
+	writePage(t, s, code, sleepCode)
+	as.Unmap(userCodeAddr, hostarch.PageSize)
+	if err := as.MapFile(userCodeAddr, s.memoryFile, code, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
+		t.Fatalf("mapping the code page: %v", err)
+	}
+	data, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the data page: %v", err)
+	}
+	if err := as.MapFile(userDataAddr, s.memoryFile, data, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mapping the data page: %v", err)
+	}
+	regs := &ac.StateData().Regs
+	const (
+		nanosleep      = unix.SYS_NANOSLEEP
+		clockNanosleep = unix.SYS_CLOCK_NANOSLEEP
+		ms             = int64(time.Millisecond)
+	)
+	// The time to sleep is at userDataAddr; what is left of it, which the
+	// sleep must leave as it is unless interrupted, at userDataAddr+16.
+	req, rem := userDataAddr, userDataAddr+16
+
+	// call runs the sleep system call sysno with arguments args, the time
+	// to sleep in the data page being sec and nsec, until the next system
+	// call that reaches the Sentry, and returns that call's number, how long
+	// that took, and whether the context's stub thread was seen sleeping
+	// meanwhile.
+	call := func(ss platform.StubSyscalls, sysno uintptr, sec, nsec int64, args ...hostarch.Addr) (uintptr, time.Duration, bool) {
+		t.Helper()
+		b := make([]byte, 32)
+		binary.LittleEndian.PutUint64(b[0:], uint64(sec))
+		binary.LittleEndian.PutUint64(b[8:], uint64(nsec))
+		for i := 16; i < 32; i++ {
+			b[i] = 0x5a
+		}
+		writePage(t, s, data, b)
+		regs.Rip = uint64(userCodeAddr)
+		if sysno == clockNanosleep {
+			regs.Rip += sleepCodeClock
+		}
+		for i, r := range []*uint64{&regs.Rdi, &regs.Rsi, &regs.Rdx, &regs.R10} {
+			*r = 0
+			if i < len(args) {
+				*r = uint64(args[i])
+			}
+		}
+		ctx := &stubSyscallsContext{Context: pkgcontext.Background(), ss: ss}
+		done := make(chan struct{})
+		sawSleeping := make(chan bool)
+		go func() {
+			saw := false
+			for {
+				select {
+				case <-done:
+					sawSleeping <- saw
+					return
+				default:
+				}
+				saw = saw || pctx.StubSleeping()
+			}
+		}()
+		start := time.Now()
+		_, _, err := pctx.Switch(ctx, mm, ac, 0)
+		elapsed := time.Since(start)
+		close(done)
+		saw := <-sawSleeping
+		if err != nil {
+			t.Fatalf("Switch: %v", err)
+		}
+		if pctx.StubSleeping() {
+			t.Errorf("the stub thread sleeps for the context after Switch returned")
+		}
+		got := ac.SyscallNo()
+		ac.SetReturn(0)
+		if got == sysno {
+			// Run on to the getpid that follows.
+			if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+				t.Fatalf("Switch: %v", err)
+			}
+			if next := ac.SyscallNo(); next != unix.SYS_GETPID {
+				t.Fatalf("system call %d after %d, want getpid", next, sysno)
+			}
+			ac.SetReturn(0)
+		}
+		if after := readPage(t, s, data, 32); !bytes.Equal(after[16:], b[16:]) {
+			t.Errorf("the sleep wrote %x where its time left goes", after[16:])
+		}
+		return got, elapsed, saw
+	}
+
+	clock := func(id int) hostarch.Addr { return hostarch.Addr(id) }
+	both := platform.StubSyscalls{Nanosleep: true, ClockNanosleep: true}
+	for _, tc := range []struct {
+		name      string
+		ss        platform.StubSyscalls
+		sysno     uintptr
+		sec, nsec int64
+		args      []hostarch.Addr
+		slept     bool
+	}{
+		{"nanosleep", both, nanosleep, 0, ms, []hostarch.Addr{req, rem}, true},
+		{"nanosleep at most", both, nanosleep, 0, 2 * ms, []hostarch.Addr{req, rem}, true},
+		{"nanosleep of nothing", both, nanosleep, 0, 0, []hostarch.Addr{req, rem}, true},
+		{"nanosleep without a time left", both, nanosleep, 0, ms, []hostarch.Addr{req, 0}, true},
+		{"nanosleep only", platform.StubSyscalls{Nanosleep: true}, nanosleep, 0, ms, []hostarch.Addr{req, rem}, true},
+		{"nanosleep left to the Sentry", platform.StubSyscalls{ClockNanosleep: true}, nanosleep, 0, ms, []hostarch.Addr{req, rem}, false},
+		{"nanosleep too long", both, nanosleep, 0, 2*ms + 1, []hostarch.Addr{req, rem}, false},
+		{"nanosleep of seconds", both, nanosleep, 1, 0, []hostarch.Addr{req, rem}, false},
+		{"nanosleep of negative seconds", both, nanosleep, -1, 0, []hostarch.Addr{req, rem}, false},
+		{"nanosleep of negative nanoseconds", both, nanosleep, 0, -1, []hostarch.Addr{req, rem}, false},
+		{"nanosleep of a faulting time", both, nanosleep, 0, ms, []hostarch.Addr{userDataAddr + hostarch.PageSize, rem}, false},
+		{"nanosleep of a time half faulting", both, nanosleep, 0, ms, []hostarch.Addr{userDataAddr + hostarch.PageSize - 8, rem}, false},
+		// The bottom of a stub thread's private stack, which it maps
+		// writable: not the application's.
+		{"nanosleep of stub memory", both, nanosleep, 0, ms, []hostarch.Addr{hostarch.Addr(stubSysmsgStack + sysmsg.PerThreadPrivateStackOffset), rem}, false},
+		{"clock_nanosleep monotonic", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), 0, req, rem}, true},
+		{"clock_nanosleep realtime", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_REALTIME), 0, req, rem}, true},
+		{"clock_nanosleep boottime", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_BOOTTIME), 0, req, rem}, true},
+		{"clock_nanosleep only", platform.StubSyscalls{ClockNanosleep: true}, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), 0, req, rem}, true},
+		{"clock_nanosleep left to the Sentry", platform.StubSyscalls{Nanosleep: true}, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), 0, req, rem}, false},
+		{"clock_nanosleep absolute", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), unix.TIMER_ABSTIME, req, rem}, false},
+		{"clock_nanosleep of CPU time", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(unix.CLOCK_PROCESS_CPUTIME_ID), 0, req, rem}, false},
+		{"clock_nanosleep of another's clock", both, clockNanosleep, 0, ms, []hostarch.Addr{clock(-6), 0, req, rem}, false},
+		{"clock_nanosleep too long", both, clockNanosleep, 0, 3 * ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), 0, req, rem}, false},
+	} {
+		sysno, elapsed, saw := call(tc.ss, tc.sysno, tc.sec, tc.nsec, tc.args...)
+		if slept := sysno != tc.sysno; slept != tc.slept {
+			t.Errorf("%s: the stub thread completed it: %t, want %t", tc.name, slept, tc.slept)
+			continue
+		}
+		if !tc.slept {
+			continue
+		}
+		if want := time.Duration(tc.nsec); elapsed < want {
+			t.Errorf("%s: it took %v, less than the %v it asked for", tc.name, elapsed, want)
+		}
+		if !saw && tc.nsec >= 2*ms {
+			t.Errorf("%s: the stub thread was never seen sleeping for the context", tc.name)
+		}
 	}
 }
 

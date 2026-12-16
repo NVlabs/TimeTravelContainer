@@ -209,6 +209,12 @@ func (c *platformContext) FullStateChanged() {
 	c.needToPullFullState = false
 }
 
+// StubSleeping implements platform.StubSleeper.StubSleeping.
+func (c *platformContext) StubSleeping() bool {
+	sc := c.sharedContext.Load()
+	return sc != nil && atomic.LoadUint32(&sc.shared.StubSleeping) != 0
+}
+
 // Switch runs the provided platformContext in the given address space.
 func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error) {
 	as := mm.AddressSpace()
@@ -241,9 +247,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 		atomic.StoreUint32(&shared.GuestGS, 0)
 	}
 	// A stub thread completes the context's private FUTEX_WAKEs that would
-	// wake no one, and answers its getcpu(2), unless the task's system calls
-	// must all reach the Sentry.
-	futexWake, getcpu := uint32(0), uint32(0)
+	// wake no one, answers its getcpu(2), and sleeps its short sleeps,
+	// unless the task's system calls must all reach the Sentry.
+	futexWake, getcpu, sleep := uint32(0), uint32(0), uint32(0)
 	if stubCompletesSyscalls {
 		if sc, ok := ctx.(platform.StubSyscallContext); ok {
 			ss := sc.StubSyscalls()
@@ -251,6 +257,7 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 				futexWake = 1
 			}
 			getcpu = sysmsg.StubGetcpuOf(&ss)
+			sleep = sysmsg.StubSleepOf(&ss)
 		}
 	}
 	if atomic.LoadUint32(&shared.StubFutexWake) != futexWake {
@@ -258,6 +265,14 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	}
 	if atomic.LoadUint32(&shared.StubGetcpu) != getcpu {
 		atomic.StoreUint32(&shared.StubGetcpu, getcpu)
+	}
+	if atomic.LoadUint32(&shared.StubSleep) != sleep {
+		atomic.StoreUint32(&shared.StubSleep, sleep)
+	}
+	// No stub thread sleeps for the context while the Sentry has it; one
+	// whose stub process died while it slept left the mark behind.
+	if atomic.LoadUint32(&shared.StubSleeping) != 0 {
+		atomic.StoreUint32(&shared.StubSleeping, 0)
 	}
 
 restart:

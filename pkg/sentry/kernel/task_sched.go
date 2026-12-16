@@ -311,6 +311,10 @@ func (k *Kernel) runCPUClockTicker() {
 		for _, t := range allTasks {
 			state := t.TaskGoroutineState()
 			if state == TaskGoroutineRunningApp {
+				if t.stubSleeping() {
+					// It sleeps, as a task blocked in the Sentry does.
+					continue
+				}
 				runningAppTasks++
 			} else if state != TaskGoroutineRunningSys {
 				continue
@@ -392,6 +396,9 @@ func (t *Task) StateStatus() string {
 			return "R (running)"
 		}
 	case TaskGoroutineRunningApp:
+		if t.stubSleeping() {
+			return "S (sleeping)"
+		}
 		return "R (running)"
 	case TaskGoroutineBlockedInterruptible:
 		return "S (sleeping)"

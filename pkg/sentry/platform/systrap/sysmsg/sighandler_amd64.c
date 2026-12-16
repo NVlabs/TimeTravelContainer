@@ -318,12 +318,102 @@ static bool stub_getcpu(struct sysmsg *sysmsg, struct thread_context *ctx,
   return true;
 }
 
+// load_user_uint64 loads the 8 bytes at addr, an address the application
+// gave, into *val, and returns false if the load faulted or addr is not the
+// application's.
+static bool load_user_uint64(struct sysmsg *sysmsg, uint64_t addr,
+                             uint64_t *val) {
+  // See store_user_uint32.
+  if (addr > __export_stub_start - sizeof(*val)) {
+    return false;
+  }
+  uint64_t v = 0;
+  // fault_jump is set to the size of "mov (%rbx), %rax" which is 3 bytes. A
+  // fault clears it.
+  atomic_store(&sysmsg->fault_jump, 3);
+  asm volatile("movq (%1), %0\n" : "+a"(v) : "b"(addr) : "memory");
+  bool loaded = atomic_load(&sysmsg->fault_jump) != 0;
+  atomic_store(&sysmsg->fault_jump, 0);
+  *val = v;
+  return loaded;
+}
+
+// Linux's clock IDs and struct __kernel_timespec, which the headers that
+// declare them would declare again with glibc's.
+#define STUB_CLOCK_REALTIME 0
+#define STUB_CLOCK_MONOTONIC 1
+#define STUB_CLOCK_BOOTTIME 7
+struct stub_timespec {
+  int64_t tv_sec;
+  int64_t tv_nsec;
+};
+
+// stub_sleep returns whether the system call sysno of ctx, a 64-bit one, is
+// a sleep that the stub thread completed by sleeping itself, as the Sentry
+// lets it (see platform.StubSyscalls.Nanosleep): nanosleep(2), or
+// clock_nanosleep(2) of a relative time on CLOCK_REALTIME, CLOCK_MONOTONIC
+// or CLOCK_BOOTTIME, of at most STUB_SLEEP_MAX_NS. The Sentry's sleeps end a
+// millisecond late or more, at the resolution of its host waits; the stub
+// thread's end when the application's would natively. It sleeps on
+// CLOCK_MONOTONIC: the Sentry's clocks run at the host's rate, and a
+// relative sleep on the others lasts as long.
+//
+// It sleeps through signals: the Sentry's interrupts of the context, which
+// the signal handler blocks and __syshandler postpones, wait until the sleep
+// ends, as if they had come just after it. ctx->stub_sleeping tells the
+// Sentry that the context's task sleeps meanwhile. It leaves the call to the
+// Sentry if the time is not valid or cannot be read, which the Sentry fails
+// as it should; if it is longer; and if the subprocess has as many stub
+// threads sleeping as may (see stub_sleeper_enter).
+static bool stub_sleep(struct sysmsg *sysmsg, struct thread_context *ctx,
+                       uint64_t sysno) {
+  uint64_t req;
+  uint32_t allowed = atomic_load(&ctx->stub_sleep);
+  if (sysno == __NR_nanosleep) {
+    if ((allowed & STUB_SLEEP_NANOSLEEP) == 0) {
+      return false;
+    }
+    req = ctx->ptregs.rdi;
+  } else if (sysno == __NR_clock_nanosleep) {
+    int32_t clock = (int32_t)ctx->ptregs.rdi;
+    if ((allowed & STUB_SLEEP_CLOCK_NANOSLEEP) == 0 ||
+        (int32_t)ctx->ptregs.rsi != 0 ||
+        (clock != STUB_CLOCK_REALTIME && clock != STUB_CLOCK_MONOTONIC &&
+         clock != STUB_CLOCK_BOOTTIME)) {
+      return false;
+    }
+    req = ctx->ptregs.rdx;
+  } else {
+    return false;
+  }
+  struct stub_timespec ts;
+  if (!load_user_uint64(sysmsg, req, (uint64_t *)&ts.tv_sec) ||
+      !load_user_uint64(sysmsg, req + 8, (uint64_t *)&ts.tv_nsec)) {
+    return false;
+  }
+  if (ts.tv_sec != 0 || ts.tv_nsec < 0 || ts.tv_nsec > STUB_SLEEP_MAX_NS) {
+    return false;
+  }
+  if (!stub_sleeper_enter()) {
+    return false;
+  }
+  atomic_store(&ctx->stub_sleeping, 1);
+  // An interrupted sleep leaves what is left of it in ts.
+  while (__syscall(__NR_clock_nanosleep, STUB_CLOCK_MONOTONIC, 0, (long)&ts,
+                   (long)&ts, 0, 0) == -EINTR) {
+  }
+  atomic_store(&ctx->stub_sleeping, 0);
+  stub_sleeper_exit();
+  return true;
+}
+
 // stub_completes returns whether the stub thread completed the system call
 // sysno of ctx, a 64-bit one, itself, rather than the Sentry; its result is
 // then 0.
 static bool stub_completes(struct sysmsg *sysmsg, struct thread_context *ctx,
                            uint64_t sysno) {
-  return unwaited_futex_wake(ctx, sysno) || stub_getcpu(sysmsg, ctx, sysno);
+  return unwaited_futex_wake(ctx, sysno) || stub_getcpu(sysmsg, ctx, sysno) ||
+         stub_sleep(sysmsg, ctx, sysno);
 }
 
 // record_frame records the frame the handler resumes a context from, unless

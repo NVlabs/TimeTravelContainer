@@ -60,7 +60,8 @@ struct context_queue {
   uint8_t _pad_sentry_written[CACHE_LINE_SIZE - 8];
   uint32_t num_active_threads;
   uint32_t num_spinning_threads;
-  uint8_t _pad_stub_written[CACHE_LINE_SIZE - 8];
+  uint32_t num_stub_sleepers;
+  uint8_t _pad_stub_written[CACHE_LINE_SIZE - 12];
   uint32_t num_threads_to_wakeup;
   uint8_t _pad_futex[CACHE_LINE_SIZE - 4];
   uint32_t num_active_contexts;
@@ -89,6 +90,25 @@ bool private_futex_waiters(uint64_t addr) {
   uint32_t word =
       atomic_load(&__export_context_queue_addr->futex_waiters[i / 32]);
   return (word >> (i % 32)) & 1;
+}
+
+// __export_max_stub_sleepers is how many of a subprocess's stub threads may
+// sleep for their contexts at once; see stub_sleeper_enter.
+uint64_t __export_max_stub_sleepers;
+
+bool stub_sleeper_enter(void) {
+  struct context_queue *queue = __export_context_queue_addr;
+  uint32_t n = atomic_load(&queue->num_stub_sleepers);
+  do {
+    if (n >= __export_max_stub_sleepers) {
+      return false;
+    }
+  } while (!atomic_compare_exchange(&queue->num_stub_sleepers, &n, n + 1));
+  return true;
+}
+
+void stub_sleeper_exit(void) {
+  atomic_sub(&__export_context_queue_addr->num_stub_sleepers, 1);
 }
 
 uint32_t is_empty(struct context_queue* queue) {
@@ -575,6 +595,8 @@ void verify_offsets() {
                3 * CACHE_LINE_SIZE);
   BUILD_BUG_ON(offsetof(struct context_queue, num_spinning_threads) !=
                3 * CACHE_LINE_SIZE + 4);
+  BUILD_BUG_ON(offsetof(struct context_queue, num_stub_sleepers) !=
+               3 * CACHE_LINE_SIZE + 8);
   BUILD_BUG_ON(offsetof(struct context_queue, num_threads_to_wakeup) !=
                4 * CACHE_LINE_SIZE);
   BUILD_BUG_ON(offsetof(struct context_queue, num_active_contexts) !=

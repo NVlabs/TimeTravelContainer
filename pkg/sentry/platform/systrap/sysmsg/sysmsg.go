@@ -28,6 +28,7 @@ import (
 	"strings"
 	"structs"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -329,6 +330,37 @@ type ThreadContext struct {
 	// StubGetcpu, unless zero, is how the stub thread answers getcpu(2) of
 	// the context itself, rather than the Sentry: see StubGetcpuOf.
 	StubGetcpu uint32
+	// StubSleep holds StubSleepNanosleep and StubSleepClockNanosleep if the
+	// stub thread may complete the context's short relative nanosleep(2)
+	// and clock_nanosleep(2) itself, by sleeping, rather than the Sentry
+	// (see StubSleepOf).
+	StubSleep uint32
+	// StubSleeping is non-zero while the stub thread sleeps for the
+	// context.
+	StubSleeping uint32
+}
+
+// Bits of ThreadContext.StubSleep.
+const (
+	StubSleepNanosleep      = 1 << 0
+	StubSleepClockNanosleep = 1 << 1
+)
+
+// StubSleepMax is the longest sleep that a stub thread completes; the Sentry
+// handles longer ones (see platform.StubSyscalls.Nanosleep).
+const StubSleepMax = 2 * time.Millisecond
+
+// StubSleepOf returns ThreadContext.StubSleep for the sleeps that the stub
+// thread may complete (see platform.StubSyscalls).
+func StubSleepOf(ss *platform.StubSyscalls) uint32 {
+	var v uint32
+	if ss.Nanosleep {
+		v |= StubSleepNanosleep
+	}
+	if ss.ClockNanosleep {
+		v |= StubSleepClockNanosleep
+	}
+	return v
 }
 
 // Encoding of ThreadContext.StubGetcpu.

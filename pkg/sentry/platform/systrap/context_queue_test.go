@@ -39,6 +39,7 @@ func TestContextQueueLayout(t *testing.T) {
 		{"numAwakeContexts", unsafe.Offsetof(q.numAwakeContexts), 2*line + 4},
 		{"numActiveThreads", unsafe.Offsetof(q.numActiveThreads), 3 * line},
 		{"numSpinningThreads", unsafe.Offsetof(q.numSpinningThreads), 3*line + 4},
+		{"numStubSleepers", unsafe.Offsetof(q.numStubSleepers), 3*line + 8},
 		{"numThreadsToWakeup", unsafe.Offsetof(q.numThreadsToWakeup), 4 * line},
 		{"numActiveContexts", unsafe.Offsetof(q.numActiveContexts), 5 * line},
 		{"usedFastPath", unsafe.Offsetof(q.usedFastPath), 5*line + 4},

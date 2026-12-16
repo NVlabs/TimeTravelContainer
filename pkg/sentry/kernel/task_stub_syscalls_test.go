@@ -24,18 +24,40 @@ func (p cpuNumbersPlatform) HasCPUNumbers() bool {
 }
 
 func TestStubSyscalls(t *testing.T) {
-	const readNo, futexNo, getcpuNo = 0, 202, 309
+	const readNo, futexNo, getcpuNo, nanosleepNo, clockNanosleepNo = 0, 202, 309, 35, 230
 	s := &SyscallTable{
 		OS:          abi.Linux,
 		Arch:        arch.AMD64,
 		AuditNumber: linux.AUDIT_ARCH_X86_64,
-		Table:       map[uintptr]Syscall{readNo: {Name: "read"}, futexNo: {Name: "futex"}, getcpuNo: {Name: "getcpu"}},
+		Table: map[uintptr]Syscall{
+			readNo:           {Name: "read"},
+			futexNo:          {Name: "futex"},
+			getcpuNo:         {Name: "getcpu"},
+			nanosleepNo:      {Name: "nanosleep"},
+			clockNanosleepNo: {Name: "clock_nanosleep"},
+		},
 	}
 	s.Init()
 	k := &Kernel{Platform: cpuNumbersPlatform{}}
 	task := &Task{k: k, image: TaskImage{st: s}}
 	task.cpu.Store(3)
-	all := platform.StubSyscalls{FutexWake: true, Getcpu: true, CPU: 3}
+	all := platform.StubSyscalls{FutexWake: true, Getcpu: true, CPU: 3, Nanosleep: true, ClockNanosleep: true}
+	// without returns all but what the system call sysno lets the thread
+	// complete.
+	without := func(sysno uintptr) platform.StubSyscalls {
+		ss := all
+		switch sysno {
+		case futexNo:
+			ss.FutexWake = false
+		case getcpuNo:
+			ss.Getcpu, ss.CPU = false, 0
+		case nanosleepNo:
+			ss.Nanosleep = false
+		case clockNanosleepNo:
+			ss.ClockNanosleep = false
+		}
+		return ss
+	}
 	if got := task.StubSyscalls(); got != all {
 		t.Fatalf("StubSyscalls() = %+v for a task without seccomp filters, tracer, or traced system calls, want %+v", got, all)
 	}
@@ -46,13 +68,11 @@ func TestStubSyscalls(t *testing.T) {
 	}
 	s.FeatureEnable.Enable(StraceEnableLog, nil, false)
 	for _, bit := range []uint32{StraceEnableLog, StraceEnableEvent, ExternalBeforeEnable, ExternalAfterEnable, SecCheckEnter, SecCheckExit, SecCheckRawEnter, SecCheckRawExit} {
-		s.FeatureEnable.Enable(bit, map[uintptr]bool{futexNo: true}, false)
-		if got, want := task.StubSyscalls(), (platform.StubSyscalls{Getcpu: true, CPU: 3}); got != want {
-			t.Errorf("StubSyscalls() = %+v with futex(2) traced by flag %#x, want %+v", got, bit, want)
-		}
-		s.FeatureEnable.Enable(bit, map[uintptr]bool{getcpuNo: true}, false)
-		if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true}); got != want {
-			t.Errorf("StubSyscalls() = %+v with getcpu(2) traced by flag %#x, want %+v", got, bit, want)
+		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo} {
+			s.FeatureEnable.Enable(bit, map[uintptr]bool{sysno: true}, false)
+			if got, want := task.StubSyscalls(), without(sysno); got != want {
+				t.Errorf("StubSyscalls() = %+v with system call %d traced by flag %#x, want %+v", got, sysno, bit, want)
+			}
 		}
 		s.FeatureEnable.Enable(bit, nil, false)
 	}
@@ -78,7 +98,7 @@ func TestStubSyscalls(t *testing.T) {
 		{"failed", linux.AUDIT_ARCH_X86_64, linux.SECCOMP_RET_ERRNO | 1, false},
 		{"trapped", linux.AUDIT_ARCH_X86_64, linux.SECCOMP_RET_TRAP, false},
 	} {
-		for _, sysno := range []uintptr{futexNo, getcpuNo} {
+		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo} {
 			ts := &taskSeccomp{cacheAuditNumber: tc.auditNumber}
 			for i := range ts.cache {
 				ts.cache[i] = linux.SECCOMP_RET_ALLOW
@@ -90,10 +110,8 @@ func TestStubSyscalls(t *testing.T) {
 			switch {
 			case tc.auditNumber != s.AuditNumber:
 				want = platform.StubSyscalls{}
-			case !tc.allowed && sysno == futexNo:
-				want.FutexWake = false
 			case !tc.allowed:
-				want = platform.StubSyscalls{FutexWake: true}
+				want = without(sysno)
 			}
 			if got != want {
 				t.Errorf("StubSyscalls() = %+v with system call %d %s by seccomp filters, want %+v", got, sysno, tc.name, want)
@@ -105,17 +123,17 @@ func TestStubSyscalls(t *testing.T) {
 	// The thread answers getcpu(2) itself with the CPU the Sentry would give,
 	// unless the platform's or the Sentry's own CPUs are the answer.
 	k.Platform = cpuNumbersPlatform{cpuNumbers: true}
-	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true}); got != want {
+	if got, want := task.StubSyscalls(), without(getcpuNo); got != want {
 		t.Errorf("StubSyscalls() = %+v on a platform with CPU numbers, want %+v", got, want)
 	}
 	k.Platform = cpuNumbersPlatform{}
 	k.useHostCores = true
-	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true}); got != want {
+	if got, want := task.StubSyscalls(), without(getcpuNo); got != want {
 		t.Errorf("StubSyscalls() = %+v with host cores, want %+v", got, want)
 	}
 	k.useHostCores = false
 	k.hostTopology = &hostCPUTopology{Topology: cputopology.Topology{Mode: cputopology.Host, CPUs: make([]cputopology.CPU, 6)}}
-	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true, Getcpu: true, HostCPU: true, CPUs: 6}); got != want {
+	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true, Getcpu: true, HostCPU: true, CPUs: 6, Nanosleep: true, ClockNanosleep: true}); got != want {
 		t.Errorf("StubSyscalls() = %+v under the host topology, want %+v", got, want)
 	}
 	k.hostTopology = nil
@@ -128,5 +146,33 @@ func TestStubSyscalls(t *testing.T) {
 	noFutex.Init()
 	if got := (&Task{k: k, image: TaskImage{st: noFutex}}).StubSyscalls(); got != (platform.StubSyscalls{}) {
 		t.Errorf("StubSyscalls() = %+v for a system call table without futex(2) or getcpu(2), want none", got)
+	}
+}
+
+// stubSleeperContext is a platform.Context whose application thread sleeps
+// in a system call that it completes without the Sentry while sleeping is
+// true.
+type stubSleeperContext struct {
+	platform.Context
+	sleeping bool
+}
+
+// StubSleeping implements platform.StubSleeper.StubSleeping.
+func (c *stubSleeperContext) StubSleeping() bool {
+	return c.sleeping
+}
+
+// A task whose application thread sleeps in a system call that it completes
+// without the Sentry sleeps, as one that sleeps in the Sentry does.
+func TestStubSleepingTaskSleeps(t *testing.T) {
+	c := &stubSleeperContext{}
+	task := &Task{k: &Kernel{}, p: c}
+	task.setGostate(TaskGoroutineRunningApp)
+	if got, want := task.StateStatus(), "R (running)"; got != want {
+		t.Errorf("StateStatus() = %q running application code, want %q", got, want)
+	}
+	c.sleeping = true
+	if got, want := task.StateStatus(), "S (sleeping)"; got != want {
+		t.Errorf("StateStatus() = %q sleeping in its stub, want %q", got, want)
 	}
 }

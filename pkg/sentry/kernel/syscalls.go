@@ -329,10 +329,13 @@ type SyscallTable struct {
 	// FeatureEnable stores the strace and one-shot enable bits.
 	FeatureEnable SyscallFlagsTable
 
-	// futexNo and getcpuNo are the numbers of futex(2) and getcpu(2) in
-	// Table, or ^uintptr(0).
-	futexNo  uintptr
-	getcpuNo uintptr
+	// futexNo, getcpuNo, nanosleepNo and clockNanosleepNo are the numbers
+	// of futex(2), getcpu(2), nanosleep(2) and clock_nanosleep(2) in Table,
+	// or ^uintptr(0).
+	futexNo          uintptr
+	getcpuNo         uintptr
+	nanosleepNo      uintptr
+	clockNanosleepNo uintptr
 }
 
 // MaxSysno returns the largest system call number.
@@ -434,12 +437,19 @@ func (s *SyscallTable) Init() {
 	// Initialize all features.
 	s.FeatureEnable.init(s.Table)
 
-	s.futexNo, s.getcpuNo = ^uintptr(0), ^uintptr(0)
-	if no, err := s.LookupNo("futex"); err == nil {
-		s.futexNo = no
-	}
-	if no, err := s.LookupNo("getcpu"); err == nil {
-		s.getcpuNo = no
+	for _, sc := range []struct {
+		name string
+		no   *uintptr
+	}{
+		{"futex", &s.futexNo},
+		{"getcpu", &s.getcpuNo},
+		{"nanosleep", &s.nanosleepNo},
+		{"clock_nanosleep", &s.clockNanosleepNo},
+	} {
+		*sc.no = ^uintptr(0)
+		if no, err := s.LookupNo(sc.name); err == nil {
+			*sc.no = no
+		}
 	}
 }
 

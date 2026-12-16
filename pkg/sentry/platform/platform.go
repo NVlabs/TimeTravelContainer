@@ -504,6 +504,25 @@ type StubSyscalls struct {
 	CPU, Node int32
 	HostCPU   bool
 	CPUs      int32
+
+	// Nanosleep and ClockNanosleep are true if the thread may complete
+	// nanosleep(2), and clock_nanosleep(2) of a relative time on
+	// CLOCK_REALTIME, CLOCK_MONOTONIC or CLOCK_BOOTTIME, of up to a few
+	// milliseconds, by sleeping itself: the Sentry's sleeps end a
+	// millisecond late or more, at the resolution of its host waits (see
+	// StubSleeper).
+	Nanosleep      bool
+	ClockNanosleep bool
+}
+
+// StubSleeper is implemented by a Context whose application thread may sleep
+// in a system call that it completes without the Sentry (see
+// StubSyscalls.Nanosleep). It sleeps for at most a few milliseconds, during
+// which the Context's interrupts wait.
+type StubSleeper interface {
+	// StubSleeping returns true if the application thread sleeps so now: its
+	// task sleeps, rather than runs application code.
+	StubSleeping() bool
 }
 
 // StubSyscallContext is implemented by the context.Context that

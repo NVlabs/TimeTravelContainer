@@ -346,6 +346,10 @@ func stubInit() {
 	*p = uint64(stubContextQueueRegion)
 	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_spinning_queue_addr)))
 	*p = uint64(stubSpinningThreadQueueAddr)
+	// Of the up to maxStubThreads stub threads of a subprocess, as many as
+	// the Sentry expects to run at once stay for contexts that run.
+	p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_max_stub_sleepers)))
+	*p = uint64(maxStubThreads - maxSysmsgThreads)
 	if disableSyscallPatching {
 		p = (*uint64)(unsafe.Pointer(stubSysmsgStart + uintptr(sysmsg.Sighandler_blob_offset____export_disable_syscall_patching)))
 		*p = 1
