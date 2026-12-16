@@ -440,7 +440,8 @@ var emptyStructRecord = &structRecord{}
 func (cs *cloneState) recordPlannedObject(oes *objectEncodeState, cl *cloneObject, p *structPlan, n int) {
 	obj := oes.obj
 	cl.snapshot = reflect.New(obj.Type()).Elem()
-	cl.plan, cl.planLen = p, n
+	cl.plan, cl.planLen = p, int32(n)
+	cl.resolvedAt = int32(len(cs.resolved))
 	snap := unsafe.Pointer(cl.snapshot.UnsafeAddr())
 	if !p.walk {
 		// Nothing of it runs hooks or refers to objects.
@@ -527,7 +528,7 @@ func (cs *cloneState) recordPlanned(p *structPlan, live, snap unsafe.Pointer) {
 		case planPointer:
 			for j := 0; j < op.n; j++ {
 				if ptr := *(*unsafe.Pointer)(unsafe.Add(fsnap, uintptr(j)*op.stride)); ptr != nil {
-					cs.resolve(reflect.NewAt(op.elem, ptr))
+					cs.resolved = append(cs.resolved, cs.resolve(reflect.NewAt(op.elem, ptr)))
 				}
 			}
 		case planStruct:
@@ -614,11 +615,12 @@ func (cs *cloneState) completePlanned(rec *structRecord, obj reflect.Value) {
 // the copy.
 func (r *copyRun) copyPlannedObject(oes *objectEncodeState, cl *cloneObject) {
 	snap, live := unsafe.Pointer(cl.snapshot.UnsafeAddr()), unsafe.Pointer(oes.obj.UnsafeAddr())
+	ids := r.cs.resolved[cl.resolvedAt:]
 	if dst := r.object(oes).base; dst != snap {
-		r.copyPlannedStructs(oes, cl.plan, cl.planLen, dst, snap, live)
+		r.copyPlannedStructs(oes, cl.plan, int(cl.planLen), dst, snap, live, &ids)
 		return
 	}
-	n := max(cl.planLen, 1)
+	n := max(int(cl.planLen), 1)
 	r.planned += n * cl.plan.structs
 	r.plannedBare += n * cl.plan.bare
 	if !cl.plan.walk {
@@ -627,20 +629,34 @@ func (r *copyRun) copyPlannedObject(oes *objectEncodeState, cl *cloneObject) {
 	}
 	for i := 0; i < n; i++ {
 		off := uintptr(i) * cl.plan.size
-		r.adoptPlanned(oes, cl.plan, unsafe.Add(snap, off), unsafe.Add(live, off))
+		r.adoptPlanned(oes, cl.plan, unsafe.Add(snap, off), unsafe.Add(live, off), &ids)
 	}
+}
+
+// planTarget returns the ID of the object that ptr, a pointer to elem that
+// recordPlanned resolved to object id, points into, and the address in its
+// copy that the copy of the pointer points to.
+func (r *copyRun) planTarget(id objectID, elem reflect.Type, ptr unsafe.Pointer) (objectID, unsafe.Pointer) {
+	if co := &r.objects[id-1]; co.base != nil {
+		return id, unsafe.Add(co.base, uintptr(ptr)-co.start)
+	}
+	// An object that contains it replaced the object afterward, under
+	// the ID of another that it contains.
+	target, q := r.lookup(reflect.NewAt(elem, ptr))
+	return target.id, q
 }
 
 // copyPlannedStructs fills dst, a struct of plan p in the copy of object
 // oes, or an array of n of them if n is not zero, from snap, as
-// recordPlannedStructs recorded it from live.
-func (r *copyRun) copyPlannedStructs(oes *objectEncodeState, p *structPlan, n int, dst, snap, live unsafe.Pointer) {
+// recordPlannedStructs recorded it from live, with ids the IDs that its
+// pointers resolved to (see cloneState.resolved), which it consumes.
+func (r *copyRun) copyPlannedStructs(oes *objectEncodeState, p *structPlan, n int, dst, snap, live unsafe.Pointer, ids *[]objectID) {
 	n = max(n, 1)
 	r.planned += n * p.structs
 	r.plannedBare += n * p.bare
 	for i := 0; i < n; i++ {
 		off := uintptr(i) * p.size
-		r.copyPlanned(oes, p, unsafe.Add(dst, off), unsafe.Add(snap, off), unsafe.Add(live, off))
+		r.copyPlanned(oes, p, unsafe.Add(dst, off), unsafe.Add(snap, off), unsafe.Add(live, off), ids)
 	}
 }
 
@@ -649,8 +665,9 @@ func (r *copyRun) copyPlannedStructs(oes *objectEncodeState, p *structPlan, n in
 // struct from it: recording cleared the fields that a new struct holds as
 // zero (see clearPlanned), and it points the others at the copies of what
 // they refer to, in order; then the struct's value fields load and its
-// afterLoad runs. live is the struct in the source.
-func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live unsafe.Pointer) {
+// afterLoad runs. live is the struct in the source. ids are as
+// copyPlannedStructs's.
+func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live unsafe.Pointer, ids *[]objectID) {
 	cs := r.cs
 	for i := range p.ops {
 		op := &p.ops[i]
@@ -664,10 +681,11 @@ func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live
 				if *at == nil {
 					continue
 				}
-				target, q := r.lookup(reflect.NewAt(op.elem, *at))
+				id, q := r.planTarget((*ids)[0], op.elem, *at)
+				*ids = (*ids)[1:]
 				*at = q
 				if op.wait {
-					r.wait(oes, target, nil)
+					r.wait(oes, cs.objects[id-1], nil)
 				}
 			}
 		case planStruct:
@@ -676,7 +694,7 @@ func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live
 			}
 			for j := 0; j < op.n; j++ {
 				o := op.off + uintptr(j)*op.stride
-				r.adoptPlanned(oes, op.plan, unsafe.Add(snap, o), unsafe.Add(live, o))
+				r.adoptPlanned(oes, op.plan, unsafe.Add(snap, o), unsafe.Add(live, o), ids)
 			}
 		case planSlice, planMap, planInterface:
 			// copyValue reads what it copies before it sets dst, and
@@ -706,8 +724,9 @@ func (r *copyRun) adoptPlanned(oes *objectEncodeState, p *structPlan, snap, live
 // copyPlanned fills dst, a struct of plan p in the copy of object oes, from
 // snap, the struct's snapshot, as its StateLoad method would load it: fields
 // in order, then its value fields and its afterLoad. live is the struct in
-// the source, by whose address its records were made.
-func (r *copyRun) copyPlanned(oes *objectEncodeState, p *structPlan, dst, snap, live unsafe.Pointer) {
+// the source, by whose address its records were made. ids are as
+// copyPlannedStructs's.
+func (r *copyRun) copyPlanned(oes *objectEncodeState, p *structPlan, dst, snap, live unsafe.Pointer, ids *[]objectID) {
 	cs := r.cs
 	for i := range p.ops {
 		op := &p.ops[i]
@@ -726,16 +745,17 @@ func (r *copyRun) copyPlanned(oes *objectEncodeState, p *structPlan, dst, snap, 
 				if ptr == nil {
 					continue
 				}
-				target, q := r.lookup(reflect.NewAt(op.elem, ptr))
+				id, q := r.planTarget((*ids)[0], op.elem, ptr)
+				*ids = (*ids)[1:]
 				*(*unsafe.Pointer)(unsafe.Add(fdst, o)) = q
 				if op.wait {
-					r.wait(oes, target, nil)
+					r.wait(oes, cs.objects[id-1], nil)
 				}
 			}
 		case planStruct:
 			for j := 0; j < op.n; j++ {
 				o := uintptr(j) * op.stride
-				r.copyPlanned(oes, op.plan, unsafe.Add(fdst, o), unsafe.Add(fsnap, o), unsafe.Add(live, op.off+o))
+				r.copyPlanned(oes, op.plan, unsafe.Add(fdst, o), unsafe.Add(fsnap, o), unsafe.Add(live, op.off+o), ids)
 			}
 		case planSlice, planMap, planInterface:
 			// As cloneLoader.load loads what cloneRecorder.save recorded

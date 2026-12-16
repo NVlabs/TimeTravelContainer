@@ -134,6 +134,11 @@ type cloneState struct {
 	// no pointers, which the garbage collector would scan.
 	starts map[uintptr]objectID
 
+	// resolved are the IDs of the objects that the pointers of objects
+	// recorded by plan point into, as recordPlanned resolved them, in its
+	// order, which is copyPlanned's: a copy of the pointers looks none up.
+	resolved []objectID
+
 	// objects are the objects of the source's graph, by ID. An object that
 	// a containing object replaced is nil.
 	objects []*objectEncodeState
@@ -246,7 +251,7 @@ type cloneTypeInfo struct {
 	// plan is, for a struct type, its plan, and for an array type of
 	// planLen of them, theirs; or nil (see structPlan).
 	plan    *structPlan
-	planLen int
+	planLen int32
 }
 
 // slotType is what the clone knows of the type of a slot's value, of
@@ -324,7 +329,7 @@ func (cs *cloneState) newTypeInfo(typ reflect.Type) *cloneTypeInfo {
 		elem := cs.typeInfo(typ.Elem())
 		ti.structs, ti.refs = elem.structs, elem.refs
 		if typ.Elem().Kind() == reflect.Struct && elem.plan != nil && typ.Len() > 0 {
-			ti.plan, ti.planLen = elem.plan, typ.Len()
+			ti.plan, ti.planLen = elem.plan, int32(typ.Len())
 		}
 	}
 	return ti
@@ -457,9 +462,12 @@ type cloneObject struct {
 	keys, values reflect.Value
 	// plan, if not nil, is the plan of the object, a struct, or of the
 	// structs of the object, an array of planLen of them, by which it was
-	// recorded into snapshot (see recordPlannedObject).
-	plan    *structPlan
-	planLen int
+	// recorded into snapshot (see recordPlannedObject). resolvedAt is where
+	// the IDs that its pointers, or those of a map's values, resolved to
+	// start in resolved.
+	plan       *structPlan
+	planLen    int32
+	resolvedAt int32
 }
 
 // copyRun is a copy of a recording.
@@ -484,8 +492,10 @@ type copyObject struct {
 	// clone is the copy: an addressable value of the object's type, or,
 	// for a map, the new map.
 	clone reflect.Value
-	// base is the address of the copy, unless it is a map.
-	base unsafe.Pointer
+	// base is the address of the copy, and start that of the object, unless
+	// it is a map.
+	base  unsafe.Pointer
+	start uintptr
 
 	// blockedBy and callbacks are as objectDecodeState's: the number of
 	// objects that the copy waits for, and what runs once it is complete,
@@ -545,14 +555,14 @@ func (cs *cloneState) nextID() objectID {
 }
 
 // resolve registers the object that obj, a pointer or a map, refers to, as
-// encodeState.resolve does.
-func (cs *cloneState) resolve(obj reflect.Value) {
+// encodeState.resolve does, and returns the ID of the object that holds it.
+func (cs *cloneState) resolve(obj reflect.Value) objectID {
 	addr := obj.Pointer()
 	if obj.Kind() == reflect.Map {
 		if id := cs.starts[addr]; id != 0 {
 			if e := cs.objects[id-1]; e.how == encodeMapAsValue && e.obj.Type() == obj.Type() {
 				// Registered already.
-				return
+				return id
 			}
 		}
 		seg, gap := cs.values.Find(addr)
@@ -560,14 +570,14 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 			if seg.Value().obj.Type() != obj.Type() {
 				Failf("overlapping map objects at 0x%x: [new object] %#v [existing object type] %s", addr, obj, seg.Value().obj)
 			}
-			return
+			return seg.Value().id
 		}
 		oes := cs.newObjectEncodeState(obj, encodeMapAsValue)
 		cs.values.InsertWithoutMergingUnchecked(gap, addrRange{addr, addr + 1}, oes)
 		id := cs.nextID()
 		cs.starts[addr] = id
 		cs.addObject(oes, id)
-		return
+		return id
 	}
 	if obj.Kind() != reflect.Ptr {
 		Failf("attempt to record non-map and non-pointer object %#v", obj)
@@ -581,12 +591,13 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 	if size == 0 {
 		if addr == dummyAddr {
 			// A true zero-sized object; see encodeState.resolve.
-			if _, ok := cs.zeroValues[typ]; !ok {
-				oes := cs.newObjectEncodeState(obj, encodeDefault)
+			oes, ok := cs.zeroValues[typ]
+			if !ok {
+				oes = cs.newObjectEncodeState(obj, encodeDefault)
 				cs.zeroValues[typ] = oes
 				cs.addObject(oes, cs.nextID())
 			}
-			return
+			return oes.id
 		}
 		size = 1
 	}
@@ -594,10 +605,10 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 		if e := cs.objects[id-1]; e.how != encodeMapAsValue {
 			if et := e.obj.Type(); et == typ {
 				// Registered already.
-				return
+				return id
 			} else if size < et.Size() {
 				// Within a registered object, at its start.
-				return
+				return id
 			}
 		}
 	}
@@ -608,11 +619,11 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 		existing := seg.Value()
 		if seg.Range() == r && typ == existing.obj.Type() {
 			// Registered already.
-			return
+			return existing.id
 		}
 		if seg.Range().IsSupersetOf(r) && (seg.Range() != r || isSameSizeParent(existing.obj, typ)) {
 			// Within a registered object.
-			return
+			return existing.id
 		}
 		// The object contains registered objects, which it replaces,
 		// taking the ID of the first.
@@ -636,7 +647,7 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 		cs.values.InsertWithoutMergingUnchecked(gap, r, oes)
 		cs.starts[addr] = id
 		cs.addObject(oes, id)
-		return
+		return id
 	}
 	oes := cs.newObjectEncodeState(obj, encodeDefault)
 	var gap addrGapIterator
@@ -649,6 +660,7 @@ func (cs *cloneState) resolve(obj reflect.Value) {
 	id := cs.nextID()
 	cs.starts[addr] = id
 	cs.addObject(oes, id)
+	return id
 }
 
 // record records the graph of root, a pointer to the source's root, which
@@ -677,6 +689,7 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 		// Values of structs that have plans are recorded by them, as the
 		// copies that hold them, where their StateSave methods would run.
 		vp := cs.typeInfo(typ.Elem())
+		cl.resolvedAt = int32(len(cs.resolved))
 		iter := obj.MapRange()
 		for i := 0; iter.Next(); i++ {
 			if i == n {
@@ -688,7 +701,7 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 			cs.visit(k)
 			if vp.plan != nil && vp.plan.walk {
 				ptr := unsafe.Pointer(v.UnsafeAddr())
-				cs.recordPlannedStructs(vp.plan, vp.planLen, ptr, ptr)
+				cs.recordPlannedStructs(vp.plan, int(vp.planLen), ptr, ptr)
 			} else if vp.plan == nil {
 				cs.visit(v)
 			}
@@ -699,7 +712,7 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 	if ti.plan != nil && oes.id != 1 {
 		// The root, whose copy is the struct the caller gave, is copied as
 		// loading it would, through its StateLoad method.
-		cs.recordPlannedObject(oes, cl, ti.plan, ti.planLen)
+		cs.recordPlannedObject(oes, cl, ti.plan, int(ti.planLen))
 		return
 	}
 	if ti.structs {
@@ -967,6 +980,9 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			co.clone = reflect.New(oes.obj.Type()).Elem()
 			co.base = unsafe.Pointer(co.clone.UnsafeAddr())
 		}
+		if co.base != nil {
+			co.start = oes.obj.UnsafeAddr()
+		}
 	}
 	for _, oes := range objects {
 		rec, co := oes.clone, r.object(oes)
@@ -979,12 +995,13 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			keys := reflect.MakeSlice(reflect.SliceOf(typ.Key()), n, n)
 			values := reflect.MakeSlice(reflect.SliceOf(typ.Elem()), n, n)
 			vp := cs.typeInfo(typ.Elem())
+			ids := cs.resolved[rec.resolvedAt:]
 			for i := 0; i < n; i++ {
 				k, v := keys.Index(i), values.Index(i)
 				r.copyValue(oes, k, rec.keys.Index(i), nil, true, nil)
 				if vp.plan != nil {
 					src := unsafe.Pointer(rec.values.Index(i).UnsafeAddr())
-					r.copyPlannedStructs(oes, vp.plan, vp.planLen, unsafe.Pointer(v.UnsafeAddr()), src, src)
+					r.copyPlannedStructs(oes, vp.plan, int(vp.planLen), unsafe.Pointer(v.UnsafeAddr()), src, src, &ids)
 				} else {
 					r.copyValue(oes, v, rec.values.Index(i), nil, true, nil)
 				}
