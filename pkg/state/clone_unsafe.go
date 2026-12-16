@@ -15,9 +15,11 @@ import (
 // CloneStats is what a Clone did.
 type CloneStats struct {
 	// Objects and Structs are the numbers of objects and structs that the
-	// clone copied.
+	// clone copied, and Planned the number of those structs that it copied
+	// by their plans, without their state methods.
 	Objects int
 	Structs int
+	Planned int
 	// Record is how long the clone took to record the source's graph, and
 	// Copy how long to copy it, its callbacks included.
 	Record time.Duration
@@ -90,7 +92,8 @@ func (r *Recording) Copy(loadCtx context.Context, dstPtr any) (CloneStats, error
 
 // copy makes dstPtr's object graph a copy of the recording. If adopt is
 // set, no other copy is made of the recording, and the copy may take the
-// recording's snapshots of objects that refer to nothing as its own.
+// recording's snapshots as its own: of objects that refer to nothing, and
+// of objects recorded by plan, which it makes copies in place.
 func (r *Recording) copy(loadCtx context.Context, dstPtr any, adopt bool) (stats CloneStats, err error) {
 	cs := r.cs
 	dst := reflect.ValueOf(dstPtr).Elem()
@@ -104,7 +107,8 @@ func (r *Recording) copy(loadCtx context.Context, dstPtr any, adopt bool) (stats
 	})
 	stats.Record = r.record
 	stats.Copy = time.Since(start)
-	stats.Structs = len(cs.structs)
+	stats.Structs = len(cs.structs) + run.plannedBare
+	stats.Planned = run.planned
 	return stats, err
 }
 
@@ -179,6 +183,10 @@ type structRecord struct {
 	// empty is whether the struct is an anonymous empty struct, which
 	// saves nothing.
 	empty bool
+	// planned is whether the record holds only what the struct's
+	// StateCloneSave saved, its value fields, the struct's plan recording
+	// the rest (see planSaveHooks).
+	planned bool
 }
 
 // rtypeOf identifies a type as reflect.Type does, without comparing
@@ -227,6 +235,10 @@ type cloneTypeInfo struct {
 	// slots caches what the clone knows of the types of the values that a
 	// struct type's StateSave method saves, by slot.
 	slots []slotType
+	// plan is, for a struct type, its plan, and for an array type of
+	// planLen of them, theirs; or nil (see structPlan).
+	plan    *structPlan
+	planLen int
 }
 
 // slotType is what the clone knows of the type of a slot's value, of
@@ -295,6 +307,7 @@ func (cs *cloneState) newTypeInfo(typ reflect.Type) *cloneTypeInfo {
 		if sl, ok := reflect.New(typ).Interface().(SaverLoader); ok {
 			ti.saverLoader = (*[2]unsafe.Pointer)(unsafe.Pointer(&sl))[0]
 		}
+		ti.plan = structPlanOf(typ)
 		fields := cloneStructFieldsOf(typ)
 		ti.registered = fields.registered
 		ti.fields = fields.n
@@ -302,6 +315,9 @@ func (cs *cloneState) newTypeInfo(typ reflect.Type) *cloneTypeInfo {
 	case reflect.Array:
 		elem := cs.typeInfo(typ.Elem())
 		ti.structs, ti.refs = elem.structs, elem.refs
+		if typ.Elem().Kind() == reflect.Struct && elem.plan != nil && typ.Len() > 0 {
+			ti.plan, ti.planLen = elem.plan, typ.Len()
+		}
 	}
 	return ti
 }
@@ -341,17 +357,6 @@ type cloneStructInfo struct {
 	n          int
 }
 
-// statePlain is implemented by the structs that go_stateify generates
-// StateSave and StateLoad methods for.
-type statePlain interface {
-	// StatePlain reports whether the struct's StateSave method saves each
-	// of its fields, as it is, and its StateLoad method loads each, and
-	// neither does anything else.
-	StatePlain() bool
-}
-
-var statePlainType = reflect.TypeOf((*statePlain)(nil)).Elem()
-
 // plainStructInfo is what plainStruct returns.
 type plainStructInfo struct {
 	plain, pointers bool
@@ -384,11 +389,8 @@ func plainStruct(typ reflect.Type) (plain, pointers bool) {
 }
 
 func plainStructOf(typ reflect.Type) plainStructInfo {
-	if !reflect.PointerTo(typ).Implements(statePlainType) || !reflect.New(typ).Interface().(statePlain).StatePlain() {
-		return plainStructInfo{}
-	}
-	info, ok := lookupTypeInfo(typ)
-	if !ok {
+	hooks, fields := cloneHooksOf(typ)
+	if hooks&cloneHookPlain == 0 {
 		return plainStructInfo{}
 	}
 	var p plainStructInfo
@@ -401,7 +403,7 @@ func plainStructOf(typ reflect.Type) plainStructInfo {
 			}
 			continue
 		}
-		if saved >= len(info.Fields) || info.Fields[saved] != f.Name {
+		if saved >= len(fields) || fields[saved] != f.Name {
 			return plainStructInfo{}
 		}
 		saved++
@@ -411,7 +413,7 @@ func plainStructOf(typ reflect.Type) plainStructInfo {
 		}
 		p.pointers = p.pointers || pointers
 	}
-	if saved != len(info.Fields) {
+	if saved != len(fields) {
 		return plainStructInfo{}
 	}
 	p.plain = true
@@ -445,19 +447,28 @@ type cloneObject struct {
 	// keys and values are slices of a map's keys and values, entry i's
 	// key and value at index i: addressable copies.
 	keys, values reflect.Value
+	// plan, if not nil, is the plan of the object, a struct, or of the
+	// structs of the object, an array of planLen of them, by which it was
+	// recorded into snapshot (see recordPlannedObject).
+	plan    *structPlan
+	planLen int
 }
 
 // copyRun is a copy of a recording.
 type copyRun struct {
 	cs  *cloneState
 	ctx context.Context
-	// adopt is whether the copy may take the recording's snapshots of
-	// objects that refer to nothing as its own.
+	// adopt is whether the copy may take the recording's snapshots as its
+	// own (see Recording.copy).
 	adopt bool
 	// objects are the copies of the recording's objects, by ID.
 	objects []copyObject
 	// loaders are reused by the depth of structs' StateLoad methods' calls.
 	loaders []*cloneLoader
+	// planned is the number of structs that the copy copied by their
+	// plans, and plannedBare the number of those that have no record of
+	// their own (see planSaveHooks).
+	planned, plannedBare int
 }
 
 // copyObject is the copy of an object of the recording.
@@ -632,6 +643,9 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 		n := obj.Len()
 		cl.keys = reflect.MakeSlice(reflect.SliceOf(typ.Key()), n, n)
 		cl.values = reflect.MakeSlice(reflect.SliceOf(typ.Elem()), n, n)
+		// Values of structs that have plans are recorded by them, as the
+		// copies that hold them, where their StateSave methods would run.
+		vp := cs.typeInfo(typ.Elem())
 		iter := obj.MapRange()
 		for i := 0; iter.Next(); i++ {
 			if i == n {
@@ -641,11 +655,22 @@ func (cs *cloneState) recordObject(oes *objectEncodeState) {
 			k.SetIterKey(iter)
 			v.SetIterValue(iter)
 			cs.visit(k)
-			cs.visit(v)
+			if vp.plan != nil && vp.plan.walk {
+				ptr := unsafe.Pointer(v.UnsafeAddr())
+				cs.recordPlannedStructs(vp.plan, vp.planLen, ptr, ptr)
+			} else if vp.plan == nil {
+				cs.visit(v)
+			}
 		}
 		return
 	}
 	ti := cs.typeInfo(obj.Type())
+	if ti.plan != nil && oes.id != 1 {
+		// The root, whose copy is the struct the caller gave, is copied as
+		// loading it would, through its StateLoad method.
+		cs.recordPlannedObject(oes, cl, ti.plan, ti.planLen)
+		return
+	}
 	if ti.structs {
 		// Its structs' StateSave methods record it.
 		cs.visit(obj)
@@ -724,7 +749,12 @@ func (cs *cloneState) visit(obj reflect.Value) {
 func (cs *cloneState) visitStruct(obj reflect.Value) {
 	addr, typ := obj.UnsafeAddr(), obj.Type()
 	tid := rtypeOf(typ)
-	if cs.lookupStruct(addr, tid) != nil {
+	if rec := cs.lookupStruct(addr, tid); rec != nil {
+		if rec.planned {
+			// Its StateSave method's hooks ran, as part of an object
+			// recorded by plan; the reflective path loads all of it.
+			cs.completePlanned(rec, obj)
+		}
 		return
 	}
 	ti := cs.typeInfo(typ)
@@ -890,6 +920,14 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			co.base = unsafe.Pointer(dst.UnsafeAddr())
 		case oes.how == encodeMapAsValue:
 			co.clone = reflect.MakeMapWithSize(oes.obj.Type(), rec.keys.Len())
+		case rec.plan != nil && r.adopt:
+			// The snapshot becomes the copy (see adoptPlanned).
+			co.clone = rec.snapshot
+			co.base = unsafe.Pointer(co.clone.UnsafeAddr())
+		case rec.plan != nil:
+			// The snapshot holds the source's references.
+			co.clone = reflect.New(oes.obj.Type()).Elem()
+			co.base = unsafe.Pointer(co.clone.UnsafeAddr())
 		case r.adopt && rec.snapshot.IsValid() && !cs.typeInfo(oes.obj.Type()).refs:
 			// The snapshot, which refers to nothing, is the copy.
 			co.clone = rec.snapshot
@@ -909,12 +947,20 @@ func (r *copyRun) copyGraph(dst reflect.Value) int {
 			n := rec.keys.Len()
 			keys := reflect.MakeSlice(reflect.SliceOf(typ.Key()), n, n)
 			values := reflect.MakeSlice(reflect.SliceOf(typ.Elem()), n, n)
+			vp := cs.typeInfo(typ.Elem())
 			for i := 0; i < n; i++ {
 				k, v := keys.Index(i), values.Index(i)
 				r.copyValue(oes, k, rec.keys.Index(i), nil, true, nil)
-				r.copyValue(oes, v, rec.values.Index(i), nil, true, nil)
+				if vp.plan != nil {
+					src := unsafe.Pointer(rec.values.Index(i).UnsafeAddr())
+					r.copyPlannedStructs(oes, vp.plan, vp.planLen, unsafe.Pointer(v.UnsafeAddr()), src, src)
+				} else {
+					r.copyValue(oes, v, rec.values.Index(i), nil, true, nil)
+				}
 				co.clone.SetMapIndex(k, v)
 			}
+		case rec.plan != nil:
+			r.copyPlannedObject(oes, rec)
 		case rec.snapshot.IsValid():
 			if co.clone.UnsafeAddr() != rec.snapshot.UnsafeAddr() {
 				r.copyValue(oes, co.clone, rec.snapshot, nil, false, nil)

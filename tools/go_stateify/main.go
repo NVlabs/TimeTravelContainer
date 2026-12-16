@@ -436,11 +436,21 @@ func main() {
 					fmt.Fprintf(outputFile, "	}\n")
 					fmt.Fprintf(outputFile, "}\n\n")
 
-					// Generate the method that tells an in-memory clone whether
-					// it may copy the struct as a whole: whether StateSave and
-					// StateLoad save and load each of its fields as it is, and
-					// do nothing else. Every struct has its own, so that none
-					// takes an embedded field's.
+					// Generate the methods with which an in-memory clone copies
+					// the struct without its StateSave and StateLoad methods
+					// when go_stateify generated them, copying each field as
+					// it is itself. StateCloneHooks returns the struct's type
+					// name and the bits (state.cloneHook*) of what else the
+					// methods do, and whether they do nothing else, when the
+					// clone copies the struct whole. Every struct has its own,
+					// so that none takes an embedded field's. StateCloneSave
+					// does what StateSave does besides saving each field as it
+					// is: the struct's beforeSave, the checks of its zerovalue
+					// fields and the saves of its value fields, in StateSave's
+					// order; StateCloneLoad what StateLoad does besides
+					// loading each field as it is: the loads of its value
+					// fields and its afterLoad. Each is generated if it has
+					// something to do.
 					_, hasBeforeSave := simpleMethods[method{
 						typeName:   ts.Name.Name,
 						methodName: "beforeSave",
@@ -449,10 +459,61 @@ func main() {
 						typeName:   ts.Name.Name,
 						methodName: "afterLoad",
 					}]
-					plain := generateSaverLoader && !hasBeforeSave && !hasCustomAfterLoad && plainFields(x)
-					fmt.Fprintf(outputFile, "func (%s *%s) StatePlain() bool {\n", recv, ts.Name.Name)
-					fmt.Fprintf(outputFile, "	return %t\n", plain)
+					hasZeroValue, hasValues := false, false
+					scanFields(x, scanFunctions{
+						zerovalue: func(string) { hasZeroValue = true },
+						value:     func(string, string) { hasValues = true },
+					})
+					// As pkg/state's cloneHook bits.
+					const (
+						hookBeforeSave = 1 << iota
+						hookZeroValue
+						hookValues
+						hookAfterLoad
+						hookGenerated
+						hookPlain
+					)
+					hooks := 0
+					if generateSaverLoader {
+						hooks |= hookGenerated
+						if hasBeforeSave {
+							hooks |= hookBeforeSave
+						}
+						if hasZeroValue {
+							hooks |= hookZeroValue
+						}
+						if hasValues {
+							hooks |= hookValues
+						}
+						if hasCustomAfterLoad {
+							hooks |= hookAfterLoad
+						}
+						if !hasBeforeSave && !hasCustomAfterLoad && plainFields(x) {
+							hooks |= hookPlain
+						}
+					}
+					fmt.Fprintf(outputFile, "func (%s *%s) StateCloneHooks() (string, uint32) {\n", recv, ts.Name.Name)
+					fmt.Fprintf(outputFile, "	return \"%s.%s\", %d\n", *fullPkg, ts.Name.Name, hooks)
 					fmt.Fprintf(outputFile, "}\n\n")
+					if hooks&(hookBeforeSave|hookZeroValue|hookValues) != 0 {
+						fmt.Fprintf(outputFile, "// +checklocksignore\n")
+						fmt.Fprintf(outputFile, "func (%s *%s) StateCloneSave(stateSinkObject %sSink) {\n", recv, ts.Name.Name, statePrefix)
+						if hasBeforeSave {
+							fmt.Fprintf(outputFile, "	%s.beforeSave()\n", recv)
+						}
+						scanFields(x, scanFunctions{zerovalue: emitZeroCheck})
+						scanFields(x, scanFunctions{value: emitSaveValue})
+						fmt.Fprintf(outputFile, "}\n\n")
+					}
+					if hooks&(hookValues|hookAfterLoad) != 0 {
+						fmt.Fprintf(outputFile, "// +checklocksignore\n")
+						fmt.Fprintf(outputFile, "func (%s *%s) StateCloneLoad(ctx context.Context, stateSourceObject %sSource) {\n", recv, ts.Name.Name, statePrefix)
+						scanFields(x, scanFunctions{value: emitLoadValue})
+						if hasCustomAfterLoad {
+							fmt.Fprintf(outputFile, "	stateSourceObject.AfterLoad(func () { %s.afterLoad(ctx) })\n", recv)
+						}
+						fmt.Fprintf(outputFile, "}\n\n")
+					}
 
 					// Define beforeSave if a definition was not found. This prevents
 					// the code from compiling if a custom beforeSave was defined in a

@@ -3,7 +3,11 @@
 
 package tests
 
-import "context"
+import (
+	"context"
+
+	"gvisor.dev/gvisor/pkg/state"
+)
 
 // cloneNode is a node of a graph whose aliases a clone keeps.
 //
@@ -244,4 +248,174 @@ type cloneXstate struct {
 	useXsave   bool
 	size       uint32
 	components [64]clonePlainInner
+}
+
+// cloneCounted is a struct with every hook that go_stateify generates for: a
+// beforeSave method, which counts its calls in saves, a field saved as a
+// value, and an afterLoad method. A clone records and copies it by its plan.
+//
+// +stateify savable
+type cloneCounted struct {
+	saves  *int `state:"nosave"`
+	x      int
+	next   *cloneCounted
+	v      int64 `state:".(int64)"`
+	zero   int   `state:"zerovalue"`
+	loaded int   `state:"nosave"`
+}
+
+func (c *cloneCounted) beforeSave() {
+	if c.saves != nil {
+		*c.saves++
+	}
+}
+
+// saveV saves v doubled, which loadV halves.
+func (c *cloneCounted) saveV() int64 {
+	return c.v * 2
+}
+
+func (c *cloneCounted) loadV(_ context.Context, v int64) {
+	c.v = v / 2
+}
+
+func (c *cloneCounted) afterLoad(context.Context) {
+	c.loaded++
+}
+
+// cloneManual saves and loads its field itself, as waiter.Queue does: a
+// clone records and copies it through its StateSave and StateLoad methods.
+//
+// +stateify type
+type cloneManual struct {
+	inner cloneCounted
+}
+
+func (m *cloneManual) StateSave(s state.Sink) {
+	s.Save(0, &m.inner)
+}
+
+func (m *cloneManual) StateLoad(_ context.Context, s state.Source) {
+	s.Load(0, &m.inner)
+}
+
+// cloneManualEmbed saves and loads itself, and embeds a cloneCounted, whose
+// StateCloneSave and StateCloneLoad methods it so has: a clone records and
+// copies it through its own StateSave and StateLoad methods, which count the
+// loads.
+//
+// +stateify type
+type cloneManualEmbed struct {
+	cloneCounted
+	loads int `state:"nosave"`
+}
+
+func (e *cloneManualEmbed) StateSave(s state.Sink) {
+	s.Save(0, &e.cloneCounted)
+}
+
+func (e *cloneManualEmbed) StateLoad(_ context.Context, s state.Source) {
+	s.Load(0, &e.cloneCounted)
+	e.loads++
+}
+
+// cloneRegisteredEmbed is as cloneManualEmbed, with state methods written by
+// hand rather than generated, but for its StateCloneHooks method, which it
+// has of the cloneCounted that it embeds.
+type cloneRegisteredEmbed struct {
+	cloneCounted
+	loads int
+}
+
+func (*cloneRegisteredEmbed) StateTypeName() string {
+	return "pkg/state/tests.cloneRegisteredEmbed"
+}
+
+func (*cloneRegisteredEmbed) StateFields() []string {
+	return []string{"cloneCounted"}
+}
+
+func (e *cloneRegisteredEmbed) StateSave(s state.Sink) {
+	s.Save(0, &e.cloneCounted)
+}
+
+func (e *cloneRegisteredEmbed) StateLoad(_ context.Context, s state.Source) {
+	s.Load(0, &e.cloneCounted)
+	e.loads++
+}
+
+func init() {
+	state.Register((*cloneRegisteredEmbed)(nil))
+}
+
+// cloneCountedHolder holds cloneCounteds by value: in a struct that saves
+// them itself, directly, and in an array.
+//
+// +stateify savable
+type cloneCountedHolder struct {
+	manual cloneManual
+	direct cloneCounted
+	arr    [2]cloneCounted
+	// ptrs points to arr[0], nothing and direct.
+	ptrs [3]*cloneCounted
+}
+
+// clonePlanRoot reaches cloneCounteds in each way a clone meets them, and
+// structs inside its holder before the holder, so that they are recorded as
+// objects of their own first.
+//
+// +stateify savable
+type clonePlanRoot struct {
+	inManual *cloneCounted
+	inDirect *cloneCounted
+	inArr    *cloneCounted
+	// later points to the holder, which the clone so meets only once it
+	// recorded the pointers above.
+	later  **cloneCountedHolder
+	vs     []cloneCounted
+	shared *cloneCounted
+	// manualEmbed and registeredEmbed embed cloneCounteds in structs that
+	// save and load themselves.
+	manualEmbed     *cloneManualEmbed
+	registeredEmbed *cloneRegisteredEmbed
+	// byKey and held hold cloneCounteds as a map's values and an
+	// interface's.
+	byKey map[int]cloneCounted
+	held  any
+}
+
+// cloneCoordinator is counted in by its members as they load, in a field
+// that it does not save, as a TCP endpoint's loadState counts the endpoint
+// in its protocol's restore coordinator.
+//
+// +stateify savable
+type cloneCoordinator struct {
+	name    string
+	members int `state:"nosave"`
+}
+
+// cloneMember counts itself in its coordinator as its value field loads.
+//
+// +stateify savable
+type cloneMember struct {
+	coordinator *cloneCoordinator
+	v           int `state:".(int)"`
+}
+
+func (m *cloneMember) saveV() int {
+	return m.v
+}
+
+func (m *cloneMember) loadV(_ context.Context, v int) {
+	m.v = v
+	m.coordinator.members++
+}
+
+// cloneCoordinatorRoot reaches its members before their coordinator, which a
+// clone so copies after the first of them.
+//
+// +stateify savable
+type cloneCoordinatorRoot struct {
+	members     [3]*cloneMember
+	coordinator *cloneCoordinator
 }

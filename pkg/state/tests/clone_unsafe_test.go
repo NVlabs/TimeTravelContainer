@@ -6,6 +6,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"reflect"
 	"sync"
@@ -464,10 +465,16 @@ func checkClonePlainHolder(t *testing.T, src, c *clonePlainHolder) {
 // that it does not copy whole a struct of values that does more than save
 // its fields.
 func TestClonePlainStructs(t *testing.T) {
-	if !(&clonePlain{}).StatePlain() || !(&clonePlainInner{}).StatePlain() {
+	// cloneHookPlain, of package state.
+	const plainBit = 1 << 5
+	plain := func(h interface{ StateCloneHooks() (string, uint32) }) bool {
+		_, hooks := h.StateCloneHooks()
+		return hooks&plainBit != 0
+	}
+	if !plain(&clonePlain{}) || !plain(&clonePlainInner{}) {
 		t.Errorf("structs of saved values are not plain")
 	}
-	if (&cloneHooked{}).StatePlain() || (&cloneUnsaved{}).StatePlain() {
+	if plain(&cloneHooked{}) || plain(&cloneUnsaved{}) {
 		t.Errorf("a struct with an afterLoad method, or an unsaved field, is plain")
 	}
 	src := newClonePlainHolder()
@@ -542,5 +549,213 @@ func BenchmarkClonePlain(b *testing.B) {
 		if _, err := state.Clone(context.Background(), context.Background(), &layouts, &dst, state.SaveOptions{}); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// newClonePlanRoot returns a clonePlanRoot, with each cloneCounted's
+// beforeSave calls counted in its own element of counts, which it returns.
+func newClonePlanRoot() (*clonePlanRoot, []int) {
+	h := &cloneCountedHolder{}
+	r := &clonePlanRoot{
+		later:           &h,
+		vs:              make([]cloneCounted, 3),
+		manualEmbed:     &cloneManualEmbed{},
+		registeredEmbed: &cloneRegisteredEmbed{},
+	}
+	all := []*cloneCounted{&h.manual.inner, &h.direct, &h.arr[0], &h.arr[1], &r.vs[0], &r.vs[1], &r.vs[2], &r.manualEmbed.cloneCounted, &r.registeredEmbed.cloneCounted}
+	// And two outside the ring, the map's and the interface's, last.
+	counts := make([]int, len(all)+2)
+	for i, c := range all {
+		c.saves = &counts[i]
+		c.x = 10 + i
+		c.v = int64(20 + i)
+		c.next = all[(i+1)%len(all)]
+		// Not saved: a copy's starts at zero.
+		c.loaded = 30 + i
+	}
+	r.inManual, r.inDirect, r.inArr, r.shared = &h.manual.inner, &h.direct, &h.arr[1], &r.vs[1]
+	h.ptrs = [3]*cloneCounted{&h.arr[0], nil, &h.direct}
+	r.byKey = map[int]cloneCounted{1: {saves: &counts[len(all)], x: 1, v: 2, loaded: 5}}
+	r.held = cloneCounted{saves: &counts[len(all)+1], x: 3, v: 4, loaded: 6}
+	return r, counts
+}
+
+// checkClonePlanRoot checks that c is a copy of what newClonePlanRoot made,
+// src, of its own, and loaded as a load would.
+func checkClonePlanRoot(t *testing.T, src, c *clonePlanRoot) {
+	t.Helper()
+	if c.later == nil || *c.later == nil || *c.later == *src.later {
+		t.Fatalf("the holder is %p, want a copy of %p", c.later, *src.later)
+	}
+	h := *c.later
+	if c.inManual != &h.manual.inner || c.inDirect != &h.direct || c.inArr != &h.arr[1] || c.shared != &c.vs[1] {
+		t.Errorf("the pointers into the holder and the array point elsewhere")
+	}
+	if h.ptrs != [3]*cloneCounted{&h.arr[0], nil, &h.direct} {
+		t.Errorf("the holder's array of pointers is %v, want %p, nil, %p", h.ptrs, &h.arr[0], &h.direct)
+	}
+	if c.manualEmbed == nil || c.registeredEmbed == nil {
+		t.Fatalf("the structs that embed cloneCounteds were not copied")
+	}
+	all := []*cloneCounted{&h.manual.inner, &h.direct, &h.arr[0], &h.arr[1], &c.vs[0], &c.vs[1], &c.vs[2], &c.manualEmbed.cloneCounted, &c.registeredEmbed.cloneCounted}
+	for i, cc := range all {
+		if cc.x != 10+i || cc.v != int64(20+i) || cc.next != all[(i+1)%len(all)] || cc.loaded != 1 || cc.saves != nil {
+			t.Errorf("struct %d is %+v, want x %d, v %d, the copy's next, loaded once, no saves", i, *cc, 10+i, 20+i)
+		}
+	}
+	if e, ok := c.byKey[1]; len(c.byKey) != 1 || !ok || e.x != 1 {
+		t.Errorf("the map is %+v, want 1: x 1", c.byKey)
+	}
+	if e, ok := c.held.(cloneCounted); !ok || e.x != 3 {
+		t.Errorf("the interface holds %+v, want a cloneCounted of x 3", c.held)
+	}
+	if c.manualEmbed.loads != 1 || c.registeredEmbed.loads != 1 {
+		t.Errorf("the structs that embed cloneCounteds loaded themselves %d and %d times, want once each", c.manualEmbed.loads, c.registeredEmbed.loads)
+	}
+}
+
+// checkClonePlanValues checks that c's map and interface hold what loaded's
+// do: a load runs the afterLoad methods of their values on copies of them,
+// as a clone does.
+func checkClonePlanValues(t *testing.T, loaded, c *clonePlanRoot) {
+	t.Helper()
+	if !reflect.DeepEqual(c.byKey, loaded.byKey) || !reflect.DeepEqual(c.held, loaded.held) {
+		t.Errorf("the map and the interface hold %+v and %+v, want %+v and %+v, as loaded", c.byKey, c.held, loaded.byKey, loaded.held)
+	}
+}
+
+// TestClonePlans checks that a clone records and copies structs by their
+// plans as a save and a load do, wherever it meets them: their beforeSave
+// methods run once each, though the clone meets them as objects of their
+// own first, their value fields are saved and loaded through their methods,
+// and their afterLoad methods run once each.
+func TestClonePlans(t *testing.T) {
+	src, counts := newClonePlanRoot()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, src); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	for i, n := range counts {
+		if n != 1 {
+			t.Fatalf("Save ran beforeSave of struct %d %d times", i, n)
+		}
+		counts[i] = 0
+	}
+	var loaded clonePlanRoot
+	if _, err := state.Load(context.Background(), &buf, &loaded); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	checkClonePlanRoot(t, src, &loaded)
+
+	var cloned clonePlanRoot
+	stats, err := state.Clone(context.Background(), context.Background(), src, &cloned, state.SaveOptions{})
+	if err != nil {
+		t.Fatalf("Clone: %v", err)
+	}
+	// The holder, its direct and arr's two cloneCounteds, vs's three, and
+	// the map's value.
+	const planned = 1 + 1 + 2 + 3 + 1
+	if stats.Planned != planned {
+		t.Errorf("Clone copied %d structs by their plans, want %d", stats.Planned, planned)
+	}
+	checkClonePlanRoot(t, src, &cloned)
+	checkClonePlanValues(t, &loaded, &cloned)
+	for i, n := range counts {
+		if n != 1 {
+			t.Errorf("Clone ran beforeSave of struct %d %d times, want once", i, n)
+		}
+		counts[i] = 0
+	}
+
+	rec, err := state.Record(context.Background(), src, state.SaveOptions{})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		var c clonePlanRoot
+		stats, err := rec.Copy(context.Background(), &c)
+		if err != nil {
+			t.Fatalf("Copy %d: %v", i, err)
+		}
+		if stats.Planned != planned {
+			t.Errorf("Copy %d copied %d structs by their plans, want %d", i, stats.Planned, planned)
+		}
+		checkClonePlanRoot(t, src, &c)
+		checkClonePlanValues(t, &loaded, &c)
+	}
+	for i, n := range counts {
+		if n != 1 {
+			t.Errorf("Record ran beforeSave of struct %d %d times, want once", i, n)
+		}
+	}
+}
+
+// TestClonePlanRejectsNonZero checks that a clone fails as a save does when a
+// zerovalue field is not zero.
+func TestClonePlanRejectsNonZero(t *testing.T) {
+	src, _ := newClonePlanRoot()
+	(*src.later).direct.zero = 1
+	if _, err := state.Save(context.Background(), io.Discard, src); err == nil {
+		t.Fatalf("Save succeeded with a zerovalue field set")
+	}
+	var c clonePlanRoot
+	if _, err := state.Clone(context.Background(), context.Background(), src, &c, state.SaveOptions{}); err == nil {
+		t.Errorf("Clone succeeded with a zerovalue field set")
+	}
+}
+
+// TestClonePlanKeepsLoadedUnsavedFields checks that a clone leaves a field
+// that a struct does not save as other structs' load hooks set it, as a load
+// does, though it copies the struct after them: a copy that adopts the
+// struct's snapshot must not clear the field afterward.
+func TestClonePlanKeepsLoadedUnsavedFields(t *testing.T) {
+	coord := &cloneCoordinator{name: "r", members: 7}
+	src := &cloneCoordinatorRoot{coordinator: coord}
+	for i := range src.members {
+		src.members[i] = &cloneMember{coordinator: coord, v: 10 + i}
+	}
+	check := func(what string, c *cloneCoordinatorRoot) {
+		t.Helper()
+		if c.coordinator == nil || c.coordinator == coord || c.coordinator.name != "r" {
+			t.Fatalf("%s: the coordinator is %+v, want a copy of %p", what, c.coordinator, coord)
+		}
+		if c.coordinator.members != len(src.members) {
+			t.Errorf("%s: the coordinator counts %d members, want %d", what, c.coordinator.members, len(src.members))
+		}
+		for i, r := range c.members {
+			if r == nil || r == src.members[i] || r.coordinator != c.coordinator || r.v != 10+i {
+				t.Errorf("%s: member %d is %+v, want a copy of v %d in the copy's coordinator", what, i, r, 10+i)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, src); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	var loaded cloneCoordinatorRoot
+	if _, err := state.Load(context.Background(), &buf, &loaded); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	check("Load", &loaded)
+
+	var cloned cloneCoordinatorRoot
+	if _, err := state.Clone(context.Background(), context.Background(), src, &cloned, state.SaveOptions{}); err != nil {
+		t.Fatalf("Clone: %v", err)
+	}
+	check("Clone", &cloned)
+
+	rec, err := state.Record(context.Background(), src, state.SaveOptions{})
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		var c cloneCoordinatorRoot
+		if _, err := rec.Copy(context.Background(), &c); err != nil {
+			t.Fatalf("Copy %d: %v", i, err)
+		}
+		check(fmt.Sprintf("Copy %d", i), &c)
+	}
+	if coord.members != 7 {
+		t.Errorf("the source's coordinator counts %d members, want 7 as it was", coord.members)
 	}
 }

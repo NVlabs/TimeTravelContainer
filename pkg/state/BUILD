@@ -69,6 +69,7 @@ go_library(
     srcs = [
         "addr_range.go",
         "addr_set.go",
+        "clone_plan_unsafe.go",
         "clone_unsafe.go",
         "decode.go",
         "decode_unsafe.go",
