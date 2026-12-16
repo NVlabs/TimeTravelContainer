@@ -53,6 +53,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -717,6 +718,83 @@ TEST_P(PrivateAndSharedFutexTest, PIConcurrency) {
         ASSERT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
       }
     });
+  }
+}
+
+// A signal never fails FUTEX_LOCK_PI. With or without SA_RESTART, Linux
+// restarts the call rather than failing with EINTR. When the owner hands the
+// futex to a waiter as a signal arrives, the waiter owns it and the call
+// succeeds; a restarted call would find the waiter's own TID and fail with
+// EDEADLK.
+TEST_P(PrivateAndSharedFutexTest, PILockSignaled) {
+  DisableSave ds;  // Too many syscalls.
+
+  const bool is_priv = IsPrivate();
+  const int lock_op = FUTEX_LOCK_PI | (is_priv ? FUTEX_PRIVATE_FLAG : 0);
+  const int unlock_op = FUTEX_UNLOCK_PI | (is_priv ? FUTEX_PRIVATE_FLAG : 0);
+  constexpr int kThreads = 8;
+  constexpr int kIterations = 2000;
+
+  for (const bool restart : {true, false}) {
+    SCOPED_TRACE(restart ? "SA_RESTART" : "no SA_RESTART");
+    struct sigaction sa = {};
+    sa.sa_handler = +[](int) {};
+    sa.sa_flags = restart ? SA_RESTART : 0;
+    const auto cleanup =
+        ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+
+    std::atomic<int> a(0);
+    std::atomic<pid_t> tids[kThreads] = {};
+    std::atomic<int> finished(0), edeadlk(0), eintr(0), other(0),
+        wrong_owner(0);
+    std::vector<std::unique_ptr<ScopedThread>> threads;
+    for (int i = 0; i < kThreads; ++i) {
+      threads.push_back(std::make_unique<ScopedThread>([&, i] {
+        tids[i].store(gettid());
+        for (int j = 0; j < kIterations; ++j) {
+          bool locked = false;
+          while (!locked) {
+            if (syscall(SYS_futex, &a, lock_op, 0, nullptr, nullptr, 0) == 0) {
+              locked = true;
+            } else if (errno == EINTR) {
+              eintr++;
+            } else if (errno == EDEADLK) {
+              // The futex holds this thread's TID: it is the owner.
+              edeadlk++;
+              locked = true;
+            } else {
+              other++;
+              break;
+            }
+          }
+          if (!locked) {
+            continue;
+          }
+          if ((a.load() & FUTEX_TID_MASK) != gettid()) {
+            wrong_owner++;
+          }
+          if (syscall(SYS_futex, &a, unlock_op, 0, nullptr, nullptr, 0) != 0) {
+            other++;
+          }
+        }
+        tids[i].store(0);
+        finished++;
+      }));
+    }
+    const pid_t pid = getpid();
+    while (finished.load() < kThreads) {
+      for (auto& tid : tids) {
+        if (pid_t t = tid.load(); t != 0) {
+          syscall(SYS_tgkill, pid, t, SIGUSR1);
+        }
+      }
+      absl::SleepFor(absl::Microseconds(20));
+    }
+    threads.clear();
+    EXPECT_EQ(edeadlk.load(), 0);
+    EXPECT_EQ(eintr.load(), 0);
+    EXPECT_EQ(other.load(), 0);
+    EXPECT_EQ(wrong_owner.load(), 0);
   }
 }
 

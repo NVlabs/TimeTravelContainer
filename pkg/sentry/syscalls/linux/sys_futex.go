@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package linux
 
 import (
@@ -135,7 +138,20 @@ func futexLockPI(t *kernel.Task, ts linux.Timespec, forever bool, addr hostarch.
 	}
 
 	t.Futex().WaitComplete(w, t)
-	return linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
+	if err != nil {
+		// The owner may have handed the futex to this task (see
+		// Manager.UnlockPI) as the wait ended for an interrupt or the
+		// deadline. The task owns it then, and the lock succeeded, as it
+		// does on Linux: a restarted call would find the task's own TID in
+		// the futex and fail with EDEADLK, which glibc takes for a
+		// deadlock and so blocks the thread forever.
+		if cur, lerr := t.LoadUint32(addr); lerr == nil && cur&linux.FUTEX_TID_MASK == uint32(t.ThreadID()) {
+			return nil
+		}
+	}
+	// Linux restarts an interrupted FUTEX_LOCK_PI whether or not the signal
+	// handler has SA_RESTART: it never fails with EINTR.
+	return linuxerr.ConvertIntr(err, linuxerr.ERESTARTNOINTR)
 }
 
 func tryLockPI(t *kernel.Task, addr hostarch.Addr, private bool) error {
