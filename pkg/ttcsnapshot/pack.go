@@ -172,10 +172,13 @@ type packAppender struct {
 	file *os.File
 	// offset is where the next byte goes: the pack's size, once finished.
 	offset int64
+	// dataEnd is where the data written ends, which the hole after it,
+	// if any, starts at.
+	dataEnd int64
 }
 
 func newPackAppender(file *os.File) packAppender {
-	return packAppender{file: file, offset: sharedPackAlignment}
+	return packAppender{file: file, offset: sharedPackAlignment, dataEnd: sharedPackAlignment}
 }
 
 // write appends data, at an offset that pad aligned to a page.
@@ -193,9 +196,14 @@ func (a *packAppender) write(data []byte) error {
 			}
 			end = next
 		}
-		if _, err := a.file.WriteAt(data[start:end], a.offset+int64(start)); err != nil {
+		at := a.offset + int64(start)
+		if _, err := a.file.WriteAt(data[start:end], at); err != nil {
 			return err
 		}
+		// APFS allocates the zeros of a write past a file's end: the
+		// hole before the data is made again.
+		punchHole(a.file, a.dataEnd, at-a.dataEnd)
+		a.dataEnd = at + int64(end-start)
 		start = end
 	}
 	a.offset += int64(len(data))
@@ -224,7 +232,13 @@ func (a *packAppender) pad() {
 
 // finish sets the pack's size, which a hole may end.
 func (a *packAppender) finish() error {
-	return a.file.Truncate(a.offset)
+	if err := a.file.Truncate(a.offset); err != nil {
+		return err
+	}
+	// APFS allocates the zeros that a truncate extends a file with once
+	// the data written before it is flushed.
+	punchHole(a.file, a.dataEnd, a.offset-a.dataEnd)
+	return nil
 }
 
 // Publish writes every object allocated by snapshot into a range-readable
