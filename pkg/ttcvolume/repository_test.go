@@ -342,6 +342,96 @@ func TestForkWritesDivergeAcrossGenerations(t *testing.T) {
 	}
 }
 
+// An emptying truncation of a file that a fork shares gives the branch an
+// empty object, without reading the bytes it discards: open(2) with O_TRUNC
+// copied the whole file first.
+func TestEmptyingAnInheritedFileCopiesNothing(t *testing.T) {
+	manager := openTestManager(t)
+	repo, err := manager.Create("empty-inherited")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "value", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, repo, MainBranch, ino, "base", 0)
+	shared, err := repo.Inode(MainBranch, ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Fork(MainBranch, "child"); err != nil {
+		t.Fatal(err)
+	}
+	id, err := ttcsnapshot.ParseObjectID(shared.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := repo.data.Path(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the truncation discards, it must not read.
+	if err := os.Rename(path, path+".away"); err != nil {
+		t.Fatal(err)
+	}
+	cloned, err := repo.Truncate("child", ino, 0)
+	if err != nil {
+		t.Fatalf("emptying the inherited file: %v", err)
+	}
+	if !cloned {
+		t.Fatal("emptying the inherited file kept the shared object")
+	}
+	if err := os.Rename(path+".away", path); err != nil {
+		t.Fatal(err)
+	}
+	child, err := repo.Inode("child", ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Size != 0 || child.Object == shared.Object {
+		t.Fatalf("child after emptying: size %d, object %q (shared %q)", child.Size, child.Object, shared.Object)
+	}
+	if cloned := write(t, repo, "child", ino, "new", 0); cloned {
+		t.Fatal("the child's write after its emptying truncation copied again")
+	}
+	if got := readAll(t, repo, MainBranch, ino); got != "base" {
+		t.Fatalf("source after the child's truncation=%q, want base", got)
+	}
+	// The source empties its file the same way, and leaves the child's.
+	if cloned, err := repo.Truncate(MainBranch, ino, 0); err != nil || !cloned {
+		t.Fatalf("emptying the source's file: cloned=%t, err=%v", cloned, err)
+	}
+	if cloned, err := repo.Truncate(MainBranch, ino, 0); err != nil || cloned {
+		t.Fatalf("emptying the source's file again: cloned=%t, err=%v", cloned, err)
+	}
+	// Both survive a reopen.
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Close(); err != nil {
+		t.Fatal(err)
+	}
+	repo, err = manager.Open("empty-inherited")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if got := readAll(t, repo, "child", ino); got != "new" {
+		t.Fatalf("child after reopen=%q, want new", got)
+	}
+	if got := readAll(t, repo, MainBranch, ino); got != "" {
+		t.Fatalf("source after reopen=%q, want it empty", got)
+	}
+	source, err := repo.Inode(MainBranch, ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.Object == shared.Object || source.Size != 0 {
+		t.Fatalf("source after reopen: size %d, object %q (shared %q)", source.Size, source.Object, shared.Object)
+	}
+}
+
 func TestJournalRecoversMetadata(t *testing.T) {
 	manager := openTestManager(t)
 	repo, err := manager.Create("packed-nodes")

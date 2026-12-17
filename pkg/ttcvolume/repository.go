@@ -3610,6 +3610,35 @@ func (r *Repository) ensurePrivate(branch *Branch, state *branchMetadata, inode 
 	return true, nil
 }
 
+// emptyPrivate is ensurePrivate for a truncation to zero: a file that the
+// branch shares with a sealed generation gets an empty object of the
+// branch's working generation, rather than a copy of the bytes that the
+// truncation discards. It reports whether the file's object changed.
+//
+// open(2) with O_TRUNC of a file that a fork inherited copied the whole file
+// before emptying the copy: a gigabyte copied for a file about to be written
+// anew, and for a small file most of the cost of its open, as the copy opened
+// the shared object, wrote a temporary, linked it and opened it again.
+func (r *Repository) emptyPrivate(branch *Branch, state *branchMetadata, inode *Inode) (bool, error) {
+	if inode.Type != "regular" {
+		return false, syscall.EINVAL
+	}
+	if inode.DataGeneration == branch.WorkingSnapshot {
+		return false, nil
+	}
+	object, err := r.createObject(branch.WorkingSnapshot, "")
+	if err != nil {
+		return false, err
+	}
+	inode.Object = object
+	inode.DataGeneration = branch.WorkingSnapshot
+	inode.Size = 0
+	if err := r.commitMetadata(branch, state, []metadataOp{{Kind: metadataSetInode, Inode: inode}}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // adoptFileMinimumBytes is the smallest file taken over, rather than copied,
 // when a fork has left it to one branch. A takeover costs a sync of the graph
 // journal, which is more than copying a smaller file costs.
@@ -4391,6 +4420,15 @@ func (r *Repository) TruncateWithCoW(branchID string, ino uint64, size int64, on
 		inode, err := r.metadataInode(state, ino)
 		if err != nil {
 			return err
+		}
+		if size == 0 {
+			cloned, err = r.emptyPrivate(&branch, state, &inode)
+			if cloned && onCoW != nil {
+				onCoW()
+			}
+			if err != nil || cloned {
+				return err
+			}
 		}
 		cloned, err = r.ensurePrivate(&branch, state, &inode)
 		if err != nil {
