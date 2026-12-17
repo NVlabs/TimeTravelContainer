@@ -1389,12 +1389,32 @@ func (s *subprocess) kickSysmsgThread() bool {
 // caches warm; FUTEX_WAKE would wake the thread that sleeps longest, and
 // spread the subprocess's work over every thread it ever had, each on its
 // own host CPU.
+//
+// It does so only while at most recentSleeperSlots threads of the subprocess
+// sleep, or at most recentSleeperSlots of its contexts are awake, and tries
+// one thread. The kernel looks for the thread to wake among the threads
+// asleep on the futex, from the one that went to sleep first, under the lock
+// of the futex's hash bucket, which every sleep and wake of the subprocess's
+// threads takes: where many threads sleep, the wake of the last one scans
+// them all, and where many contexts are awake too, the goroutines that wake
+// threads at once wait for each other's scans. FUTEX_WAKE wakes the first.
+// The few awake contexts of a subprocess wake threads seldom enough for the
+// scans, and keep their work on the threads that ran them last, however
+// many threads the subprocess started for the contexts it once had. A thread
+// that no longer sleeps woke for another context; FUTEX_WAKE then wakes one
+// that does, without another scan.
 func (s *subprocess) wakeRecentSleeper() bool {
-	if s.nrStubThreads.Load() < 2 {
+	n := s.nrStubThreads.Load()
+	if n < 2 {
 		// FUTEX_WAKE wakes the one thread there is.
 		return false
 	}
 	q := s.contextQueue
+	// Stub threads count themselves, in memory the application can write.
+	if n-int32(atomic.LoadUint32(&q.numActiveThreads)) > recentSleeperSlots &&
+		atomic.LoadUint32(&q.numAwakeContexts) > recentSleeperSlots {
+		return false
+	}
 	// Stub threads write the slots, in memory the application can write.
 	idx := atomic.LoadUint32(&q.recentSleeperIdx)
 	for i := uint32(1); i <= recentSleeperSlots; i++ {
@@ -1414,9 +1434,7 @@ func (s *subprocess) wakeRecentSleeper() bool {
 		if !atomic.CompareAndSwapUint32(slot, tid, invalidThreadID) {
 			continue
 		}
-		if q.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0 {
-			return true
-		}
+		return q.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0
 	}
 	return false
 }

@@ -227,6 +227,58 @@ func TestWaitOnStateDeadSubprocess(t *testing.T) {
 	}
 }
 
+// TestWakeRecentSleeperAmongFew checks that wakeRecentSleeper wakes the
+// thread that went to sleep last only while at most recentSleeperSlots
+// threads sleep or at most recentSleeperSlots contexts are awake, and tries
+// one thread.
+func TestWakeRecentSleeperAmongFew(t *testing.T) {
+	sc := newTestSharedContext(t)
+	s := sc.subprocess
+	q := s.contextQueue
+	// Threads 1 and 2 went to sleep, 2 last, and sleep, though not on the
+	// futex: a wake of either wakes nobody.
+	s.stubThreads = make([]atomic.Pointer[sysmsgThread], 3)
+	for tid := 1; tid <= 2; tid++ {
+		msg := &sysmsg.Msg{}
+		msg.State.Set(sysmsg.ThreadStateAsleep)
+		s.stubThreads[tid].Store(&sysmsgThread{msg: msg})
+	}
+	sleep := func(threads int32, contexts uint32) {
+		s.nrStubThreads.Store(threads)
+		atomic.StoreUint32(&q.numAwakeContexts, contexts)
+		atomic.StoreUint32(&q.recentSleepers[0], 1)
+		atomic.StoreUint32(&q.recentSleepers[1], 2)
+		atomic.StoreUint32(&q.recentSleeperIdx, 2)
+	}
+
+	sleep(recentSleeperSlots+1, recentSleeperSlots+1)
+	if s.wakeRecentSleeper() {
+		t.Errorf("wakeRecentSleeper woke a thread that does not wait on the futex")
+	}
+	if got := atomic.LoadUint32(&q.recentSleepers[1]); got != 2 {
+		t.Errorf("with %d threads asleep and as many contexts awake, wakeRecentSleeper took the slot of the last sleeper; want it left to FUTEX_WAKE", recentSleeperSlots+1)
+	}
+
+	for _, c := range []struct {
+		threads  int32
+		contexts uint32
+	}{
+		{threads: recentSleeperSlots, contexts: recentSleeperSlots + 1},
+		{threads: recentSleeperSlots + 1, contexts: recentSleeperSlots},
+	} {
+		sleep(c.threads, c.contexts)
+		if s.wakeRecentSleeper() {
+			t.Errorf("wakeRecentSleeper woke a thread that does not wait on the futex")
+		}
+		if got := atomic.LoadUint32(&q.recentSleepers[1]); got != invalidThreadID {
+			t.Errorf("with %d threads asleep and %d contexts awake, wakeRecentSleeper left the slot of the last sleeper to %#x; want it taken", c.threads, c.contexts, got)
+		}
+		if got := atomic.LoadUint32(&q.recentSleepers[0]); got != 1 {
+			t.Errorf("wakeRecentSleeper took the slot of the sleeper before the last, whose wake woke nobody; want one try")
+		}
+	}
+}
+
 func TestKickSysmsgThreadDeadSubprocess(t *testing.T) {
 	sc := newTestSharedContext(t)
 	sc.subprocess.dead.Store(true)
