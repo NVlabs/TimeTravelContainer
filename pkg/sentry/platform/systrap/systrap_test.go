@@ -420,6 +420,82 @@ func hostSleeps(stat string) bool {
 	return i < 0 || i+2 >= len(b) || b[i+2] == 'S'
 }
 
+// TestHandOffWakesForPlacement checks when handOff leaves a context to the
+// sleeping sysmsg thread that ran it last, for waitOnState to wake: if the
+// context ran there long enough for its caches to be worth the wake.
+// Otherwise any thread takes it.
+func TestHandOffWakesForPlacement(t *testing.T) {
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	ctx := pkgcontext.Background()
+	getpid := func(c *platformContext, cac *arch.Context64) error {
+		if err := switchApp(ctx, c, mm, cac); err != nil {
+			return err
+		}
+		cac.SetReturn(0)
+		return nil
+	}
+
+	// Contexts that make system calls at the same time make the subprocess
+	// start sysmsg threads for them.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		c := s.NewContext(ctx).(*platformContext)
+		t.Cleanup(c.Release)
+		cac := arch.New(arch.Host)
+		cac.SetIP(uintptr(userCodeAddr))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 2000; j++ {
+				if err := getpid(c, cac); err != nil {
+					t.Errorf("Switch failed after %d system calls: %v", j, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := getpid(pctx, ac); err != nil {
+		t.Fatalf("Switch failed: %v", err)
+	}
+	sp := as.(*subprocess)
+	if n := sp.nrStubThreads.Load(); n < 2 {
+		t.Skipf("the subprocess has %d sysmsg threads; want at least 2", n)
+	}
+	sc := pctx.sharedContext.Load()
+	tid := sc.lastThreadID()
+	thread := sp.stubThreads[tid].Load()
+	if thread == nil {
+		t.Fatalf("no sysmsg thread %d", tid)
+	}
+	for deadline := time.Now().Add(time.Second); thread.msg.State.Get() != sysmsg.ThreadStateAsleep; {
+		if time.Now().After(deadline) {
+			t.Fatalf("sysmsg thread %d did not go to sleep", tid)
+		}
+		runtime.Gosched()
+	}
+
+	for _, c := range []struct {
+		ran  uint64
+		want uint32
+	}{
+		{ran: placeRun, want: tid},
+		{ran: 4 * placeRun, want: tid},
+		{ran: placeRun - 1, want: invalidThreadID},
+		{ran: 0, want: invalidThreadID},
+	} {
+		sc.ran = int64(c.ran)
+		handed, wake := sp.handOff(sc)
+		if handed {
+			t.Fatalf("ran %d: handOff handed the context to sleeping sysmsg thread %d", c.ran, tid)
+		}
+		if wake != c.want {
+			t.Errorf("ran %d: handOff left the context to thread %#x, want %#x", c.ran, wake, c.want)
+		}
+	}
+}
+
 func TestSpinningQueueLayout(t *testing.T) {
 	newSystrapTest(t)
 	queueStart := stubContextQueueRegion + stubContextQueueRegionLen

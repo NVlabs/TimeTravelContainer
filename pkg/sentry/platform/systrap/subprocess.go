@@ -1134,6 +1134,17 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 // sleeps, for waitOnState to wake it rather than any thread, or
 // invalidThreadID.
 //
+// It returns a sleeping thread only if the context ran at least placeRun in
+// it last. A wake costs the Sentry a system call, and the context the time
+// the thread takes to wake up, while other threads leave the context to it;
+// a context that runs for less keeps little of its caches worth the wait,
+// and any thread can take it, one that spins at once. Where many threads of
+// a process make system calls, most come back to a thread that fell asleep
+// while the Sentry handled the others' calls; and the wake of one of the
+// threads asleep on the futex they share scans them all, in the kernel,
+// under a lock that their sleeps and wakes all take, which took more of the
+// Sentry's CPU than the calls.
+//
 // The context of a subprocess with one stub thread goes back to that thread
 // either way: handOff hands it over if the thread spins, and otherwise leaves
 // it to the queue, without reading the thread's state. The thread writes its
@@ -1170,7 +1181,7 @@ func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
 	if one {
 		return false, invalidThreadID
 	}
-	if t.msg.State.Get() == sysmsg.ThreadStateAsleep {
+	if uint64(ctx.ran) >= placeRun && t.msg.State.Get() == sysmsg.ThreadStateAsleep {
 		return false, tid
 	}
 	return false, invalidThreadID
@@ -1230,6 +1241,7 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
 
 	ctx.recordLatency()
 	ctx.roundTrip = ctx.stubRoundTrip()
+	ctx.ran = ctx.stubRan()
 	ctx.resetLatencyMeasures()
 	ctx.enableSentryFastPath()
 
@@ -1386,12 +1398,20 @@ func (s *subprocess) wakeRecentSleeper() bool {
 	// Stub threads write the slots, in memory the application can write.
 	idx := atomic.LoadUint32(&q.recentSleeperIdx)
 	for i := uint32(1); i <= recentSleeperSlots; i++ {
-		tid := atomic.LoadUint32(&q.recentSleepers[(idx-i)%recentSleeperSlots])
+		slot := &q.recentSleepers[(idx-i)%recentSleeperSlots]
+		tid := atomic.LoadUint32(slot)
 		if tid >= uint32(len(s.stubThreads)) {
 			continue
 		}
 		t := s.stubThreads[tid].Load()
 		if t == nil || t.msg.State.Get() != sysmsg.ThreadStateAsleep {
+			continue
+		}
+		// Take the slot: the goroutines that wake a recent sleeper at once
+		// would otherwise all pick the same thread, and all but one wake
+		// nobody, each with a system call on the futex every thread of
+		// the subprocess sleeps on.
+		if !atomic.CompareAndSwapUint32(slot, tid, invalidThreadID) {
 			continue
 		}
 		if q.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0 {

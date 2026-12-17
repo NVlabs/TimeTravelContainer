@@ -73,6 +73,10 @@ type sharedContext struct {
 	// back the last time, from startWaitingTS to its state change; 0 if
 	// unknown.
 	roundTrip int64
+	// ran is how long, in cputicks, the context last ran in the stub thread
+	// that took it, from the thread's ack to its state change, or 0 if
+	// unknown: see subprocess.handOff.
+	ran int64
 	// latencyStripe is the stripe of latencies the context records in.
 	latencyStripe uint32
 	// polledSince is when the goroutine of the context last let other
@@ -281,6 +285,19 @@ func (sc *sharedContext) stubRoundTrip() int64 {
 		return 0
 	}
 	return int64(changedAt - uint64(sc.startWaitingTS))
+}
+
+// stubRan returns how long, in cputicks, the context ran in the stub thread
+// that took it, from the thread's ack to its state change, or 0 if that is
+// unknown.
+func (sc *sharedContext) stubRan() int64 {
+	// The stub writes the times, in memory the application can write.
+	ackedAt := atomic.LoadUint64(&sc.shared.AckedTime)
+	changedAt := atomic.LoadUint64(&sc.shared.StateChangedTime)
+	if ackedAt == ackReset || changedAt == stateChangedReset || ackedAt < uint64(sc.startWaitingTS) || changedAt < ackedAt {
+		return 0
+	}
+	return int64(changedAt - ackedAt)
 }
 
 // mayPoll returns whether the goroutine of ctx may poll the state of the
@@ -500,6 +517,12 @@ const (
 	// leave the context to that thread: about the time the host takes to
 	// wake a thread. See sysmsg.ThreadContext.WakeThreadID.
 	wakePickyTimeoutNS = uint64(30000)
+
+	// placeRunNS is the least time a context of a subprocess with many stub
+	// threads ran in its stub thread last for the Sentry to wake that
+	// thread, asleep, for the context while another thread looks for one:
+	// see subprocess.handOff.
+	placeRunNS = uint64(50000)
 )
 
 // deepSleepTimeout and handshakeTimeout are the deepSleepTimeoutNS and
@@ -524,6 +547,7 @@ var (
 	selfPollAlone    uint64
 	selfPollTurn     uint64
 	wakePickyTimeout uint64
+	placeRun         uint64
 )
 
 // initSleepTimeouts converts deepSleepTimeoutNS and handshakeTimeoutNS from
@@ -543,6 +567,7 @@ func initSleepTimeouts() {
 	selfPollAlone = max(1, freq*selfPollAloneNS/nsPerSec)
 	selfPollTurn = max(1, freq*selfPollTurnNS/nsPerSec)
 	wakePickyTimeout = max(1, freq*wakePickyTimeoutNS/nsPerSec)
+	placeRun = max(1, freq*placeRunNS/nsPerSec)
 }
 
 // loop is processing contexts in the queue. Only one instance of it can be
