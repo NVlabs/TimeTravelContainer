@@ -364,7 +364,10 @@ func TestContextKeepsItsSleepingStubThread(t *testing.T) {
 		t.Skipf("the subprocess has %d sysmsg threads; want at least 2", threads)
 	}
 
-	// asleep waits until sysmsg thread tid sleeps for a context.
+	// asleep waits until sysmsg thread tid sleeps for a context, in the host
+	// kernel: a thread that set its state, but has yet to wait on the futex,
+	// misses a wake by its bit, and FUTEX_WAKE then wakes another thread. On
+	// busy host CPUs, a thread can be preempted in between for a while.
 	asleep := func(tid uint32) bool {
 		sp.sysmsgThreadsMu.RLock()
 		thread := sp.sysmsgThreads[tid]
@@ -372,8 +375,9 @@ func TestContextKeepsItsSleepingStubThread(t *testing.T) {
 		if thread == nil {
 			return false
 		}
+		stat := fmt.Sprintf("/proc/%d/task/%d/stat", thread.thread.tgid, thread.thread.tid)
 		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
-			if thread.msg.State.Get() == sysmsg.ThreadStateAsleep {
+			if thread.msg.State.Get() == sysmsg.ThreadStateAsleep && hostSleeps(stat) {
 				return true
 			}
 			runtime.Gosched()
@@ -398,11 +402,22 @@ func TestContextKeepsItsSleepingStubThread(t *testing.T) {
 		}
 	}
 	t.Logf("the context moved to another of %d sysmsg threads at %d of %d system calls", threads, moves, calls)
-	// A thread that is going to sleep can miss its wake, mostly when host
-	// CPUs are busy, and then another thread runs the context.
 	if moves > calls/4 {
 		t.Errorf("the context moved to another of %d sysmsg threads at %d of %d system calls; want at most a quarter", threads, moves, calls)
 	}
+}
+
+// hostSleeps returns whether the host thread whose /proc stat file is stat
+// sleeps, or true if the file cannot be read.
+func hostSleeps(stat string) bool {
+	b, err := os.ReadFile(stat)
+	if err != nil {
+		return true
+	}
+	// The state follows the command name, in parentheses, which may hold
+	// any character.
+	i := bytes.LastIndexByte(b, ')')
+	return i < 0 || i+2 >= len(b) || b[i+2] == 'S'
 }
 
 func TestSpinningQueueLayout(t *testing.T) {
