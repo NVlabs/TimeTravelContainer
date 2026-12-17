@@ -1038,6 +1038,8 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	if ctx.sleeping {
 		ctx.sleeping = false
 		s.incAwakeContexts()
+		// Whoever woke the task chose the processor its goroutine runs on.
+		ctx.dispatcherWoke = false
 	}
 	ctx.setState(sysmsg.ContextStateNone)
 	wake := invalidThreadID
@@ -1142,7 +1144,7 @@ func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
 		s.contextQueue.setFastPathDisabled(!fastpath.stubFastPath())
 		atomic.AddUint32(&s.contextQueue.numActiveContexts, 1)
 		if atomic.CompareAndSwapUint32(&t.msg.Handoff, sysmsg.HandoffOpen, sysmsg.HandoffContext+ctx.contextID) {
-			if atomic.LoadUint32(&s.contextQueue.usedFastPath) != 0 && atomic.SwapUint32(&s.contextQueue.usedFastPath, 0) != 0 {
+			if atomic.LoadUint32(&s.contextQueue.usedFastPath) != 0 && atomic.SwapUint32(&s.contextQueue.usedFastPath, 0) != 0 && !fastpath.usedStubFastPath.Load() {
 				fastpath.usedStubFastPath.Store(true)
 			}
 			return true, invalidThreadID
@@ -1170,8 +1172,11 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
 	if !ctx.kicked && (!s.contextQueue.fastPathEnabled() || atomic.LoadUint32(&s.contextQueue.numActiveThreads) == 0) {
 		ctx.kicked = s.kickSysmsgThread()
 	}
+	s.pollState(ctx)
+	ctx.dispatcherWoke = false
 	for curState := ctx.state(); curState == sysmsg.ContextStateNone; curState = ctx.state() {
 		if !slowPath {
+			ctx.dispatcherWoke = true
 			events := dispatcher.waitFor(ctx)
 			if events&sharedContextKicked != 0 {
 				if ctx.kicked {
@@ -1197,6 +1202,7 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
 				ctx.kicked = s.kickSysmsgThread()
 			}
 
+			ctx.dispatcherWoke = false
 			if err := ctx.sleepOnState(curState); err != nil {
 				return err
 			}
@@ -1204,10 +1210,83 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
 	}
 
 	ctx.recordLatency()
+	ctx.roundTrip = ctx.stubRoundTrip()
 	ctx.resetLatencyMeasures()
 	ctx.enableSentryFastPath()
 
 	return nil
+}
+
+// pollState polls the state of ctx until the stub gives the context back, for
+// at most twice as long as the stub took the last time, if that was shorter
+// than selfPollTimeout; the dispatcher waits for it after that.
+//
+// The dispatcher polls the state of every context a goroutine waits for, and
+// wakes the goroutine of each it finds changed on the processor the
+// dispatcher runs on, to run there next: the goroutines of contexts that
+// stub threads give back fast take turns on that processor, and the Sentry
+// handles the system calls of the whole sandbox as on one CPU. A goroutine
+// that polls itself keeps its processor.
+//
+// It does so only if other contexts wait in the dispatcher already, or if
+// the stub took less than selfPollAlone, when the dispatcher's own work
+// would be a good part of the wait: the goroutine of a context alone in the
+// dispatcher runs the dispatcher, which polls the context much as the
+// goroutine would. And it does so only if its context mayPoll, which spares
+// host CPUs for the contexts' own threads.
+//
+// But where the stub took longer than selfPollAlone, a goroutine the
+// dispatcher woke does not poll: it runs on the dispatcher's processor, where
+// the dispatcher's next round waits to run behind it as long as it polls,
+// and the goroutines of the contexts that come back meanwhile wait for that
+// round; a shorter poll delays them little, and spares its context a wait
+// through the dispatcher. The goroutine is free to poll again once a wait
+// for its context ends without the dispatcher, or once its task sleeps:
+// whoever wakes the task decides where its goroutine runs.
+func (s *subprocess) pollState(ctx *sharedContext) {
+	rt := ctx.roundTrip
+	if rt <= 0 || uint64(rt) > selfPollTimeout || !fastpath.sentryFastPath() || !ctx.mayPoll() ||
+		(uint64(rt) > selfPollAlone && (ctx.dispatcherWoke || !dispatcher.waiting.Load())) {
+		// The goroutine waits through the dispatcher, which lets other
+		// goroutines run on its processor.
+		ctx.polledSince = 0
+		return
+	}
+	budget := min(2*uint64(rt), selfPollTimeout)
+	spun := false
+	now := cputicks()
+	for ctx.state() == sysmsg.ContextStateNone {
+		waited := uint64(now - ctx.startWaitingTS)
+		if waited > budget {
+			ctx.polledSince = 0
+			break
+		}
+		if !ctx.kicked && waited > handshakeTimeout {
+			// As the dispatcher has the goroutine do.
+			if !ctx.isAcked() {
+				s.kickSysmsgThread()
+			}
+			ctx.kicked = true
+		}
+		spun = true
+		spinloop()
+		now = cputicks()
+	}
+	if spun && !fastpath.usedSentryFastPath.Load() {
+		fastpath.usedSentryFastPath.Store(true)
+	}
+	if ctx.state() == sysmsg.ContextStateNone {
+		return
+	}
+	// The goroutine keeps its processor from goroutines that wait for one,
+	// the dispatcher among them, as long as it polls: let them run now and
+	// then.
+	if ctx.polledSince == 0 {
+		ctx.polledSince = now
+	} else if uint64(now-ctx.polledSince) > selfPollYield {
+		ctx.polledSince = now
+		yield()
+	}
 }
 
 // canKickSysmsgThread returns true if a new thread can be kicked.

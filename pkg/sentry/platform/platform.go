@@ -882,6 +882,10 @@ type Options struct {
 	// vCPUs to create.
 	ApplicationCores int
 
+	// CPULimit is the number of host CPUs the sandbox's CPU quota lets it
+	// use, rounded up, or 0 if it has no quota.
+	CPULimit int
+
 	// UseCPUNums is used by KVM to determine whether to use KVM CPU numbers
 	// as CPU numbers in the sentry. This is necessary to support features like
 	// rseq

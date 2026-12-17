@@ -52,6 +52,14 @@ import (
 type latencyBuckets [numLatencyBuckets]atomicbitops.Uint64
 type cpuTicks uint64
 
+// stripedLatencyBuckets are latencyBuckets in stripes, each context recording
+// in one: the goroutines of contexts record at once on different processors,
+// and would all write the few buckets of common latencies.
+type stripedLatencyBuckets [latencyStripes]latencyBuckets
+
+// latencyStripes is the number of stripes of stripedLatencyBuckets.
+const latencyStripes = 8
+
 const (
 	numLatencyBuckets = 80
 	bucketIncrements  = 2048
@@ -67,8 +75,8 @@ var neverEnableFastPath bool
 
 // latencyRecorder is used to collect latency metrics.
 type latencyRecorder struct {
-	stubBound   latencyBuckets
-	sentryBound latencyBuckets
+	stubBound   stripedLatencyBuckets
+	sentryBound stripedLatencyBuckets
 }
 
 // latencies stores the latency counts for the current measurement period.
@@ -85,19 +93,67 @@ func (b *latencyBuckets) record(l cpuTicks) {
 	b[bucket].Add(1)
 }
 
+// record increments the bucket of latency l in stripe.
+//
+//go:nosplit
+func (b *stripedLatencyBuckets) record(stripe uint32, l cpuTicks) {
+	b[stripe%latencyStripes].record(l)
+}
+
+// counts returns the buckets of all stripes added up.
+func (b *stripedLatencyBuckets) counts() latencyCounts {
+	var c latencyCounts
+	for i := range b {
+		b[i].addTo(&c)
+	}
+	return c
+}
+
+// getMedian returns the median of all stripes; see latencyCounts.median.
+func (b *stripedLatencyBuckets) getMedian() cpuTicks {
+	c := b.counts()
+	return c.median()
+}
+
+// mergeInto adds the buckets of all stripes to dst.
+func (b *stripedLatencyBuckets) mergeInto(dst *latencyBuckets) {
+	c := b.counts()
+	dst.add(&c)
+}
+
+// reset zeroes all stripes.
+func (b *stripedLatencyBuckets) reset() {
+	for i := range b {
+		b[i].reset()
+	}
+}
+
+// latencyCounts are the counts of latencyBuckets read out into plain memory,
+// where the fast path monitor adds up stripes and works out medians every
+// recordingPeriod without atomic operations.
+type latencyCounts [numLatencyBuckets]uint64
+
 // getMedian returns a latency measure in the range of
 // [bucketIncrements, numLatencyBuckets * bucketIncrements], or 0 if unable to
 // find a median in the latencyBuckets.
 func (b *latencyBuckets) getMedian() cpuTicks {
+	var c latencyCounts
+	b.addTo(&c)
+	return c.median()
+}
+
+// median returns the median of the latencies counted in c; see
+// latencyBuckets.getMedian.
+func (c *latencyCounts) median() cpuTicks {
 	i := 0
 	j := numLatencyBuckets - 1
 	var totalForwards, totalBackwards uint64
 	for i <= j {
 		if totalForwards < totalBackwards {
-			totalForwards += b[i].Load()
+			totalForwards += c[i]
 			i++
 		} else {
-			totalBackwards += b[j].Load()
+			totalBackwards += c[j]
 			j--
 		}
 	}
@@ -107,17 +163,30 @@ func (b *latencyBuckets) getMedian() cpuTicks {
 	return cpuTicks(max(uint64(i), 1) * bucketIncrements)
 }
 
-// merge combines two latencyBuckets instances.
-func (b *latencyBuckets) merge(other *latencyBuckets) {
-	for i := 0; i < numLatencyBuckets; i++ {
-		b[i].Add(other[i].Load())
+// addTo adds the counts of b to c.
+func (b *latencyBuckets) addTo(c *latencyCounts) {
+	for i := range b {
+		c[i] += b[i].Load()
 	}
 }
 
-// reset zeroes all buckets.
+// add adds the counts of c to b.
+func (b *latencyBuckets) add(c *latencyCounts) {
+	for i, n := range c {
+		if n != 0 {
+			b[i].Add(n)
+		}
+	}
+}
+
+// reset zeroes all buckets. It writes only those that are not zero yet:
+// most are, and a write takes a bucket's cache line from the processors
+// that record latencies.
 func (b *latencyBuckets) reset() {
-	for i := 0; i < numLatencyBuckets; i++ {
-		b[i].Store(0)
+	for i := range b {
+		if b[i].Load() != 0 {
+			b[i].Store(0)
+		}
 	}
 }
 
@@ -133,13 +202,13 @@ func (sc *sharedContext) recordLatency() {
 	// Record stub->sentry latency.
 	sentryBoundLatency := sc.getStateChangedTimeDiff()
 	if sentryBoundLatency != 0 {
-		latencies.sentryBound.record(sentryBoundLatency)
+		latencies.sentryBound.record(sc.latencyStripe, sentryBoundLatency)
 	}
 
 	// Record sentry->stub latency.
 	stubBoundLatency := sc.getAckedTimeDiff()
 	if stubBoundLatency != 0 {
-		latencies.stubBound.record(stubBoundLatency)
+		latencies.stubBound.record(sc.latencyStripe, stubBoundLatency)
 	}
 
 	updateDebugMetrics(stubBoundLatency, sentryBoundLatency)
@@ -525,14 +594,14 @@ func sentryOffStubOff(s *fastPathState) {
 		return
 	}
 	periodStubBoundMedian := latencies.stubBound.getMedian()
-	s.stubBoundBaselineLatency.merge(&latencies.stubBound)
+	latencies.stubBound.mergeInto(&s.stubBoundBaselineLatency)
 	latencies.stubBound.reset()
 	if periodStubBoundMedian != 0 {
 		s.stubFPBackoff = max(s.stubFPBackoff-1, 0)
 	}
 
 	periodSentryBoundMedian := latencies.sentryBound.getMedian()
-	s.sentryBoundBaselineLatency.merge(&latencies.sentryBound)
+	latencies.sentryBound.mergeInto(&s.sentryBoundBaselineLatency)
 	latencies.sentryBound.reset()
 	if periodSentryBoundMedian != 0 {
 		s.sentryFPBackoff = max(s.sentryFPBackoff-1, 0)
@@ -562,7 +631,7 @@ func sentryOnStubOff(s *fastPathState) {
 		s.sentryFPSuccess()
 		// If we are going to keep sentry FP on that means stub latency
 		// was fine; update the baseline.
-		s.stubBoundBaselineLatency.merge(&latencies.stubBound)
+		latencies.stubBound.mergeInto(&s.stubBoundBaselineLatency)
 		latencies.stubBound.reset()
 		s.stubFPBackoff = max(s.stubFPBackoff-1, 0)
 		if s.stubFPBackoff == 0 {
@@ -587,7 +656,7 @@ func sentryOffStubOn(s *fastPathState) {
 	} else {
 		s.stubFPSuccess()
 
-		s.sentryBoundBaselineLatency.merge(&latencies.sentryBound)
+		latencies.sentryBound.mergeInto(&s.sentryBoundBaselineLatency)
 		latencies.sentryBound.reset()
 		s.sentryFPBackoff = max(s.sentryFPBackoff-1, 0)
 		if s.sentryFPBackoff == 0 {

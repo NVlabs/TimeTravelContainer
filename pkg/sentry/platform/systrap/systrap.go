@@ -429,6 +429,10 @@ func New(opts platform.Options) (*Systrap, error) {
 		// Don't use sentry and stub fast paths if here is just one cpu,
 		// or if the fast path has been explicitly disabled.
 		neverEnableFastPath = opts.DisableFastPath || min(runtime.NumCPU(), gomaxprocs.Base()) == 1
+		selfPollCPUs = uint32(min(runtime.NumCPU(), gomaxprocs.Base()))
+		if opts.CPULimit > 0 {
+			selfPollCPUs = min(selfPollCPUs, uint32(opts.CPULimit))
+		}
 
 		// Convert the spin/deep-sleep timeouts into cputicks() units for
 		// the current architecture. Must happen before stubInit(), which

@@ -997,7 +997,7 @@ func New(args Args) (*Loader, error) {
 		}
 		unix.Close(args.CPUDMALatencyFD)
 	}
-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */)
+	p, err := createPlatform(args.Conf, args.NumCPU, l.quotaCPUs(), args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */)
 	if err != nil {
 		return nil, fmt.Errorf("creating platform: %w", err)
 	}
@@ -1611,10 +1611,19 @@ func (l *Loader) restoredKernelPlatform() (platform.Platform, error) {
 	if l.root.conf.Platform == "kvm" {
 		return l.k.Platform, nil
 	}
-	return createPlatform(l.root.conf, l.root.applicationCores, nil, l.sandboxID, nil, nil, 0 /* tscOffset */)
+	return createPlatform(l.root.conf, l.root.applicationCores, l.quotaCPUs(), nil, l.sandboxID, nil, nil, 0 /* tscOffset */)
 }
 
-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64) (platform.Platform, error) {
+// quotaCPUs returns the number of host CPUs the sandbox's CFS quota lets it
+// use, rounded up, or 0 if it has no quota.
+func (l *Loader) quotaCPUs() int {
+	if l.cpuQuota <= 0 || l.cpuPeriod <= 0 {
+		return 0
+	}
+	return int((l.cpuQuota + l.cpuPeriod - 1) / l.cpuPeriod)
+}
+
+func createPlatform(conf *config.Config, numCPU, cpuLimit int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64) (platform.Platform, error) {
 	platformName := conf.Platform
 	p, err := platform.Lookup(conf.Platform)
 	if err != nil {
@@ -1627,6 +1636,7 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 		DisableSyscallPatching: platformName == "systrap" && conf.SystrapDisableSyscallPatching,
 		DisableFastPath:        platformName == "systrap" && conf.SystrapDisableFastPath,
 		ApplicationCores:       numCPU,
+		CPULimit:               cpuLimit,
 		UseCPUNums:             platformName == "kvm" && conf.UseCPUNums,
 		TSCOffset:              tscOffset,
 		SandboxID:              sandboxID,

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -68,6 +69,23 @@ type sharedContext struct {
 	sleeping bool
 	// placementID is the shared.PlacementID the Sentry last wrote.
 	placementID uint32
+	// roundTrip is how long, in cputicks, the stub took to give the context
+	// back the last time, from startWaitingTS to its state change; 0 if
+	// unknown.
+	roundTrip int64
+	// latencyStripe is the stripe of latencies the context records in.
+	latencyStripe uint32
+	// polledSince is when the goroutine of the context last let other
+	// goroutines run on its processor, if it has polled the state of the
+	// context itself since, or 0.
+	polledSince int64
+	// dispatcherWoke is whether the dispatcher woke the goroutine of the
+	// context the last time it waited for the stub: see
+	// subprocess.pollState.
+	dispatcherWoke bool
+	// pollSlot, in [0, 1<<16), places the context among awake contexts
+	// for whether its goroutine may poll: see mayPollIn.
+	pollSlot uint32
 }
 
 // String returns the ID of this shared context.
@@ -99,10 +117,14 @@ func (s *subprocess) getSharedContext() (*sharedContext, error) {
 		return nil, fmt.Errorf("subprocess has too many active tasks (%d); failed to create a new one", maxGuestContexts)
 	}
 	s.IncRef()
+	// Contexts of different subprocesses share IDs.
+	seq := contextSeq.Add(1)
 	sc := sharedContext{
-		subprocess: s,
-		contextID:  uint32(id),
-		shared:     s.getThreadContextFromID(id),
+		subprocess:    s,
+		contextID:     uint32(id),
+		shared:        s.getThreadContextFromID(id),
+		latencyStripe: seq % latencyStripes,
+		pollSlot:      (seq * pollSlotStep) & 0xffff,
 	}
 	sc.shared.Init(invalidThreadID)
 	sc.sync.Init()
@@ -250,6 +272,45 @@ func (sc *sharedContext) getStateChangedTimeDiff() cpuTicks {
 	return cpuTicks(now - changedAt)
 }
 
+// stubRoundTrip returns how long, in cputicks, the stub took to give the
+// context back, from when the Sentry queued it, or 0 if that is unknown.
+func (sc *sharedContext) stubRoundTrip() int64 {
+	// The stub writes the time, in memory the application can write.
+	changedAt := atomic.LoadUint64(&sc.shared.StateChangedTime)
+	if changedAt == stateChangedReset || changedAt < uint64(sc.startWaitingTS) {
+		return 0
+	}
+	return int64(changedAt - uint64(sc.startWaitingTS))
+}
+
+// mayPoll returns whether the goroutine of ctx may poll the state of the
+// context itself (see subprocess.pollState): the goroutine of a context that
+// polls keeps a CPU busy beside the context's stub thread, and of the awake
+// contexts, the goroutines of only so many poll that the host CPUs suffice
+// for them and for the threads of all, in turns: see mayPollIn.
+func (sc *sharedContext) mayPoll() bool {
+	awake := fastpath.nrMaxAwakeStubThreads.Load()
+	if awake >= selfPollCPUs {
+		return false
+	}
+	if 2*awake <= selfPollCPUs {
+		// All may: see mayPollIn.
+		return true
+	}
+	return sc.mayPollIn(uint64(cputicks())/selfPollTurn, awake)
+}
+
+// mayPollIn returns whether the goroutine of ctx may poll in turn, of awake
+// contexts, fewer than selfPollCPUs: those of a share (selfPollCPUs-awake) /
+// awake of them may. The slots of all contexts move by the same step every
+// turn, so that every context polls in as many turns as any other, over a
+// few: a context that polls makes its system calls faster than one that
+// waits through the dispatcher.
+func (sc *sharedContext) mayPollIn(turn uint64, awake uint32) bool {
+	slot := (uint64(sc.pollSlot) + turn*pollSlotStep) & 0xffff
+	return slot*uint64(awake) < uint64(selfPollCPUs-awake)<<16
+}
+
 func (sc *sharedContext) resetLatencyMeasures() {
 	atomic.StoreUint64(&sc.shared.AckedTime, ackReset)
 	atomic.StoreUint64(&sc.shared.StateChangedTime, stateChangedReset)
@@ -365,12 +426,32 @@ type fastPathDispatcher struct {
 	// +checklocks:mu
 	nr int
 
+	// waiting is whether nr is not zero, for goroutines that decide without
+	// mu whether to wait through the dispatcher: see subprocess.pollState.
+	// It is stored only when that changes: a store is a full barrier, in
+	// the critical section of mu, which every waiting goroutine and every
+	// round of the dispatcher takes. It has a cache line of its own: the
+	// goroutines that read it at every switch would otherwise take mu's
+	// from whoever holds mu.
+	_       [hostarch.CacheLineSize]byte
+	waiting atomic.Bool
+	_       [hostarch.CacheLineSize]byte
+
 	// entrants contains new contexts that haven't been added to `list` yet.
 	// +checklocks:mu
 	entrants contextList
 }
 
 var dispatcher fastPathDispatcher
+
+var (
+	// contextSeq counts the contexts made.
+	contextSeq atomic.Uint32
+
+	// selfPollCPUs is the number of host CPUs the sandbox can use, for
+	// mayPoll. It is set once, before any stub thread is created.
+	selfPollCPUs uint32
+)
 
 const (
 	// deepSleepTimeoutNS is the wall-clock duration after which both stub
@@ -387,6 +468,32 @@ const (
 	// handshakeTimeoutNS is the wall-clock duration after which the dispatcher
 	// kicks a stub thread that hasn't acknowledged a context yet.
 	handshakeTimeoutNS = uint64(500)
+
+	// selfPollTimeoutNS is the longest the goroutine of a context polls the
+	// context's state itself, rather than leave the context to the
+	// dispatcher: see subprocess.pollState.
+	selfPollTimeoutNS = uint64(10000)
+
+	// selfPollAloneNS is the longest the stub may have taken to give a
+	// context back for its goroutine to poll the context's state itself
+	// when no other context waits in the dispatcher: see
+	// subprocess.pollState.
+	selfPollAloneNS = uint64(2000)
+
+	// selfPollYieldNS is how long a goroutine that polls the state of its
+	// context itself runs before it lets other goroutines run on its
+	// processor.
+	selfPollYieldNS = uint64(100000)
+
+	// pollSlotStep spreads the pollSlots of contexts, and moves them every
+	// turn: 40503 / (1<<16) is about the golden ratio's inverse, so that
+	// any number of its multiples in a row, mod 1<<16, are about evenly
+	// apart.
+	pollSlotStep = 40503
+
+	// selfPollTurnNS is how long the goroutines of the same contexts poll
+	// before others' do, where only some may: see sharedContext.mayPoll.
+	selfPollTurnNS = uint64(10000000)
 
 	// wakePickyTimeoutNS is how long after the Sentry queued a context and
 	// woke the sleeping stub thread that ran it last other stub threads
@@ -412,6 +519,10 @@ const (
 var (
 	deepSleepTimeout uint64
 	handshakeTimeout uint64
+	selfPollTimeout  uint64
+	selfPollYield    uint64
+	selfPollAlone    uint64
+	selfPollTurn     uint64
 	wakePickyTimeout uint64
 )
 
@@ -427,6 +538,10 @@ func initSleepTimeouts() {
 	const nsPerSec = uint64(1000000000)
 	deepSleepTimeout = max(1, freq*deepSleepTimeoutNS/nsPerSec)
 	handshakeTimeout = max(1, freq*handshakeTimeoutNS/nsPerSec)
+	selfPollTimeout = max(1, freq*selfPollTimeoutNS/nsPerSec)
+	selfPollYield = max(1, freq*selfPollYieldNS/nsPerSec)
+	selfPollAlone = max(1, freq*selfPollAloneNS/nsPerSec)
+	selfPollTurn = max(1, freq*selfPollTurnNS/nsPerSec)
 	wakePickyTimeout = max(1, freq*wakePickyTimeoutNS/nsPerSec)
 }
 
@@ -444,7 +559,12 @@ func (q *fastPathDispatcher) loop(target *sharedContext) {
 		var ctx, next *sharedContext
 
 		q.mu.Lock()
-		q.nr -= processed
+		if processed != 0 {
+			q.nr -= processed
+			if q.nr == 0 {
+				q.waiting.Store(false)
+			}
+		}
 		// Add new contexts to the list.
 		q.list.PushBackList(&q.entrants)
 		ctx = q.list.Front()
@@ -489,7 +609,7 @@ func (q *fastPathDispatcher) loop(target *sharedContext) {
 		if processed != 0 {
 			startedSpinning = now
 			firstTimeout = false
-		} else {
+		} else if !fastpath.usedSentryFastPath.Load() {
 			fastpath.usedSentryFastPath.Store(true)
 		}
 		// If dispatcher has been spinning for too long, send this
@@ -510,6 +630,7 @@ func (q *fastPathDispatcher) waitFor(ctx *sharedContext) syncevent.Set {
 	q.entrants.PushBack(ctx)
 	q.nr++
 	if q.nr == 1 {
+		q.waiting.Store(true)
 		events = sharedContextDispatch
 	}
 	q.mu.Unlock()

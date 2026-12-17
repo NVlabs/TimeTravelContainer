@@ -419,7 +419,7 @@ func (r *restorer) restore(l *Loader) error {
 	if candidate, ok := l.k.Platform.(platform.RestoreReuser); ok {
 		reusable = candidate
 	} else {
-		p, err = createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
+		p, err = createPlatform(l.root.conf, l.root.applicationCores, l.quotaCPUs(), r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
 		if err != nil {
 			return fmt.Errorf("creating platform: %v", err)
 		}

@@ -206,7 +206,7 @@ func (q *contextQueue) add(ctx *sharedContext) *platform.ContextError {
 	// Check before swapping: usedFastPath is usually zero, and the swap's
 	// write would invalidate the cache line for stub threads even when it
 	// does not change the value.
-	if atomic.LoadUint32(&q.usedFastPath) != 0 && atomic.SwapUint32(&q.usedFastPath, 0) != 0 {
+	if atomic.LoadUint32(&q.usedFastPath) != 0 && atomic.SwapUint32(&q.usedFastPath, 0) != 0 && !fastpath.usedStubFastPath.Load() {
 		fastpath.usedStubFastPath.Store(true)
 	}
 	return nil

@@ -389,3 +389,201 @@ func TestInitSyscallThreadPoolExhausted(t *testing.T) {
 		t.Fatalf("initSyscallThread succeeded when pool was exhausted, want error")
 	}
 }
+
+// TestPollState checks when the goroutine of a context polls the state of the
+// context itself, and for how long.
+func TestPollState(t *testing.T) {
+	initSleepTimeouts()
+	defer fastpath.sentryFastPathEnabled.Store(fastpath.sentryFastPathEnabled.Load())
+	fastpath.sentryFastPathEnabled.Store(true)
+	defer fastpath.nrMaxAwakeStubThreads.Store(fastpath.nrMaxAwakeStubThreads.Load())
+	fastpath.nrMaxAwakeStubThreads.Store(1)
+	defer func(cpus uint32) { selfPollCPUs = cpus }(selfPollCPUs)
+	selfPollCPUs = 4
+	// The context is acked: pollState kicks no stub thread.
+	sc := newChildSharedContext(os.Getpid())
+	s := sc.subprocess
+	queue := func(roundTrip int64) {
+		sc.setState(sysmsg.ContextStateNone)
+		sc.startWaitingTS = cputicks()
+		sc.roundTrip = roundTrip
+	}
+
+	// Another context waits in the dispatcher.
+	defer dispatcher.waiting.Store(dispatcher.waiting.Load())
+	dispatcher.waiting.Store(true)
+
+	// The stub gave the context back fast the last time: the goroutine
+	// polls for twice as long before it waits through the dispatcher.
+	rt := int64(selfPollTimeout / 4)
+	queue(rt)
+	sc.polledSince = 1
+	s.pollState(sc)
+	if waited := cputicks() - sc.startWaitingTS; waited < 2*rt {
+		t.Errorf("pollState returned after %d ticks, want at least %d", waited, 2*rt)
+	}
+	if sc.polledSince != 0 {
+		t.Errorf("polledSince = %d after the goroutine went on to wait through the dispatcher, want 0", sc.polledSince)
+	}
+
+	// The stub gives it back while the goroutine polls.
+	queue(rt)
+	sc.setState(sysmsg.ContextStateSyscall)
+	s.pollState(sc)
+	if sc.polledSince == 0 {
+		t.Errorf("polledSince = 0 after the goroutine polled the state itself")
+	}
+
+	// After selfPollYield, the goroutine lets others run, and starts over.
+	sc.polledSince = cputicks() - 2*int64(selfPollYield)
+	queue(rt)
+	sc.setState(sysmsg.ContextStateSyscall)
+	before := cputicks()
+	s.pollState(sc)
+	if sc.polledSince < before {
+		t.Errorf("polledSince = %d after the goroutine yielded, want at least %d", sc.polledSince, before)
+	}
+
+	// The goroutine polls if the stub took less than selfPollAlone, with or
+	// without other contexts in the dispatcher, even if the dispatcher woke
+	// it.
+	sc.dispatcherWoke = true
+	for _, waiting := range []bool{false, true} {
+		dispatcher.waiting.Store(waiting)
+		queue(int64(selfPollAlone / 2))
+		sc.setState(sysmsg.ContextStateSyscall)
+		sc.polledSince = 0
+		s.pollState(sc)
+		if sc.polledSince == 0 {
+			t.Errorf("polledSince = 0 after a fast stub, other contexts in the dispatcher: %t; want the goroutine to have polled", waiting)
+		}
+	}
+
+	// The goroutine does not poll if the stub was slow the last time, or
+	// took no time yet, if the Sentry fast path is off, or if the awake
+	// contexts' threads need all CPUs; nor, if the stub took longer than
+	// selfPollAlone, if the dispatcher woke it or no other context waits
+	// there.
+	for _, c := range []struct {
+		name           string
+		roundTrip      int64
+		fastPath       bool
+		awake          uint32
+		dispatcherWoke bool
+		waiting        bool
+	}{
+		{"slow stub", int64(selfPollTimeout) + 1, true, 1, false, true},
+		{"no round trip yet", 0, true, 1, false, true},
+		{"Sentry fast path off", rt, false, 1, false, true},
+		{"as many awake contexts as CPUs", rt, true, 4, false, true},
+		{"woken by the dispatcher", rt, true, 1, true, true},
+		{"no other context in the dispatcher", rt, true, 1, false, false},
+	} {
+		fastpath.sentryFastPathEnabled.Store(c.fastPath)
+		fastpath.nrMaxAwakeStubThreads.Store(c.awake)
+		sc.dispatcherWoke = c.dispatcherWoke
+		dispatcher.waiting.Store(c.waiting)
+		queue(c.roundTrip)
+		sc.setState(sysmsg.ContextStateSyscall)
+		sc.polledSince = 1
+		s.pollState(sc)
+		if sc.polledSince != 0 {
+			t.Errorf("%s: polledSince = %d, want 0: the goroutine waits through the dispatcher", c.name, sc.polledSince)
+		}
+	}
+}
+
+// TestWaitOnStateRemembersDispatcherWake checks that waitOnState remembers
+// whether the dispatcher woke the goroutine of the context: pollState keeps a
+// goroutine the dispatcher woke from polling for a slow stub.
+func TestWaitOnStateRemembersDispatcherWake(t *testing.T) {
+	initSleepTimeouts()
+	defer fastpath.sentryFastPathEnabled.Store(fastpath.sentryFastPathEnabled.Load())
+	fastpath.sentryFastPathEnabled.Store(true)
+	// The dispatcher does not leave the context to the slow path while the
+	// test waits to give it back.
+	defer func(timeout uint64) { deepSleepTimeout = timeout }(deepSleepTimeout)
+	deepSleepTimeout = 1 << 62
+	sc := newTestSharedContext(t)
+	// The dispatcher notifies the goroutine through sync.
+	sc.sync.Init()
+	s := sc.subprocess
+
+	// The stub gives the context back while the goroutine waits through the
+	// dispatcher. The context is acked: no stub thread is kicked for it.
+	sc.setState(sysmsg.ContextStateNone)
+	done := make(chan error)
+	go func() {
+		done <- s.waitOnState(sc, invalidThreadID)
+	}()
+	for !dispatcher.waiting.Load() {
+		select {
+		case err := <-done:
+			t.Fatalf("waitOnState returned before the stub gave the context back: %v", err)
+		default:
+		}
+		time.Sleep(time.Microsecond)
+	}
+	sc.setState(sysmsg.ContextStateSyscall)
+	if err := <-done; err != nil {
+		t.Fatalf("waitOnState: %v", err)
+	}
+	if !sc.dispatcherWoke {
+		t.Errorf("dispatcherWoke = false after the dispatcher woke the goroutine")
+	}
+
+	// The stub gave the context back already.
+	if err := s.waitOnState(sc, invalidThreadID); err != nil {
+		t.Fatalf("waitOnState: %v", err)
+	}
+	if sc.dispatcherWoke {
+		t.Errorf("dispatcherWoke = true after a wait that ended without the dispatcher")
+	}
+}
+
+// TestMayPollTakesTurns checks that, where only some awake contexts may poll,
+// about as many poll in every turn, and every context polls in about as many
+// turns as any other.
+func TestMayPollTakesTurns(t *testing.T) {
+	defer func(cpus uint32) { selfPollCPUs = cpus }(selfPollCPUs)
+	selfPollCPUs = 64
+	const (
+		awake = 48
+		turns = 300
+	)
+	// Their stub threads leave 16 CPUs to poll on: a third of the awake
+	// contexts poll in every turn, and every context in a third of turns.
+	contexts := make([]sharedContext, awake)
+	for i := range contexts {
+		// Whichever contexts were made before.
+		seq := uint32(i) + 1000
+		contexts[i].pollSlot = (seq * pollSlotStep) & 0xffff
+	}
+	polls := make([]int, awake)
+	for turn := uint64(1 << 40); turn < 1<<40+turns; turn++ {
+		n := 0
+		for i := range contexts {
+			if contexts[i].mayPollIn(turn, awake) {
+				polls[i]++
+				n++
+			}
+		}
+		if n < 15 || n > 18 {
+			t.Errorf("turn %d: %d contexts may poll, want 15 to 18", turn, n)
+		}
+	}
+	for i, n := range polls {
+		if n < 95 || n > 105 {
+			t.Errorf("context %d may poll in %d turns of %d, want 95 to 105", i, n, turns)
+		}
+	}
+
+	// With as many CPUs as their stub threads need and more, all may poll.
+	defer fastpath.nrMaxAwakeStubThreads.Store(fastpath.nrMaxAwakeStubThreads.Load())
+	fastpath.nrMaxAwakeStubThreads.Store(selfPollCPUs / 2)
+	for i := range contexts {
+		if !contexts[i].mayPoll() {
+			t.Errorf("context %d may not poll with %d awake contexts and %d CPUs", i, selfPollCPUs/2, selfPollCPUs)
+		}
+	}
+}
