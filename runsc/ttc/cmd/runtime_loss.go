@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -68,6 +69,40 @@ func (b *runtimeBackend) releaseLostBranchImages(container ttcbundle.ContainerIn
 		if err != nil && b.stderr != nil {
 			fmt.Fprintf(b.stderr, "ttc: warning: releasing the image of lost branch %s@%s: %v\n", container.Name, branch.ID, err)
 		}
+	}
+}
+
+// runtimeExitWait bounds how long a stop waits for a Sentry that cannot be
+// asked to exit: one whose last init exited closes its control socket before
+// its process has ended.
+const runtimeExitWait = 2 * time.Second
+
+// runtimeGoneFor reports whether the runtime that ran target on this node is
+// gone, or lists it no more: its init cannot run. A runtime that cannot be
+// asked while its Sentry's process is still there may be on its way out, and
+// is given runtimeExitWait to go; listed then, as one that might run the
+// branch, it is not gone.
+func (b *runtimeBackend) runtimeGoneFor(target selector) bool {
+	resolved, _, err := b.resolveSelector(target)
+	if err != nil {
+		return false
+	}
+	deadline := time.Now().Add(runtimeExitWait)
+	for {
+		families, err := b.listRuntimeFamiliesOf(resolved.container)
+		if err != nil {
+			return false
+		}
+		if !runtimeListsBranch(families, resolved.container, resolved.branch) {
+			return true
+		}
+		unanswered := slices.ContainsFunc(families, func(family Family) bool {
+			return family.ID == resolved.container && family.Error != ""
+		})
+		if !unanswered || time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

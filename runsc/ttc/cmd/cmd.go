@@ -5404,8 +5404,7 @@ func beginRunningStop(target branchOperationTarget, stopSignal int, backend back
 		stop.finishExplicitStop = finish
 	}
 	if err := backend.prepareStop(target.selector); err != nil {
-		refreshed, refreshErr := branchOperationTargets(target.selector.String(), backend, false)
-		if refreshErr == nil && len(refreshed) == 1 && refreshed[0].state == "exited" {
+		if stopFindsEnded(target.selector, backend) {
 			stop.finishExplicitStop(true)
 			if discardErr := backend.discard(target.selector); discardErr == nil {
 				return nil, queueStopPublication(target, backend, publish)
@@ -5417,11 +5416,33 @@ func beginRunningStop(target branchOperationTarget, stopSignal int, backend back
 	}
 	exited, err := signalStop(target.selector, stopSignal, backend)
 	if err != nil {
-		stop.finishExplicitStop(false)
-		return nil, err
+		if !stopFindsEnded(target.selector, backend) {
+			stop.finishExplicitStop(false)
+			return nil, err
+		}
+		exited = true
 	}
 	stop.exited = exited
 	return stop, nil
+}
+
+// stopFindsEnded reports whether target, which a stop could not prepare,
+// signal or wait for, has ended all the same: its family's listing, read
+// again, shows it exited, or the runtime that ran it is gone. The final
+// physical branch on an elastic node tears down its Sentry as its init exits,
+// and the reply to a wait for it, or the next call to the Sentry, can go with
+// it; and a cluster node shows a branch whose runtime is gone as its placement
+// does, running, until a stop publishes it. A node's stop --stop-all failed
+// so, "preparing ...@b for independent stop: loading container: file does not
+// exist", once the Sentry of a family whose two branches it stopped had
+// exited, and the node's daemon could not stop.
+func stopFindsEnded(target selector, backend backend) bool {
+	refreshed, err := branchOperationTargets(target.String(), backend, false)
+	if err == nil && len(refreshed) == 1 && refreshed[0].state == "exited" {
+		return true
+	}
+	runtime, ok := backend.(interface{ runtimeGoneFor(selector) bool })
+	return ok && runtime.runtimeGoneFor(target)
 }
 
 // finish waits for the branch to exit, killing it at deadline if it is not
@@ -5437,11 +5458,10 @@ func (stop *runningStop) finish(deadline time.Time, backend backend) error {
 			return awaitStop(target.selector, deadline, backend)
 		}); err != nil {
 			// The final physical branch on an elastic node tears down its
-			// control socket as the init exits. If reconciliation confirms the
-			// requested terminal state, treat the lost wait reply as a
-			// committed stop.
-			refreshed, refreshErr := branchOperationTargets(target.selector.String(), backend, false)
-			if refreshErr == nil && len(refreshed) == 1 && refreshed[0].state == "exited" {
+			// control socket as the init exits. If the branch has ended, as
+			// stopFindsEnded finds, treat the lost wait reply as a committed
+			// stop.
+			if stopFindsEnded(target.selector, backend) {
 				initTerminated = true
 				if discardErr := backend.discard(target.selector); discardErr == nil {
 					return queueStopPublication(target, backend, stop.publish)

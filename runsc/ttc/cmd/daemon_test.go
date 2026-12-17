@@ -1490,6 +1490,90 @@ func TestStopDaemonContainersSignalsEveryBranchBeforeWaiting(t *testing.T) {
 	}
 }
 
+// lostRuntimeBackend is a fakeBackend whose Sentry exited with the inits of
+// its branches: a wait for one loses its reply, a stop's preparation fails
+// with prepareErr if set, and the runtime is gone, as runtimeGoneFor finds,
+// if gone.
+type lostRuntimeBackend struct {
+	*fakeBackend
+	prepareErr error
+	gone       bool
+}
+
+func (b *lostRuntimeBackend) prepareStop(target selector) error {
+	if b.prepareErr != nil {
+		return b.prepareErr
+	}
+	return b.fakeBackend.prepareStop(target)
+}
+
+func (b *lostRuntimeBackend) wait(target selector) (uint32, error) {
+	_, _ = b.fakeBackend.wait(target)
+	return 0, errors.New("waiting in live branch: connecting to control server: connection refused")
+}
+
+func (b *lostRuntimeBackend) runtimeGoneFor(selector) bool {
+	return b.gone
+}
+
+// The final physical branch on an elastic node tears down its Sentry as its
+// init exits, and a cluster node shows a branch whose runtime is gone as its
+// placement does, running: a daemon's stop that lost the reply to its wait
+// for a branch, or then could not prepare it, "loading container: file does
+// not exist", failed, and the daemon never stopped. A stop finishes a branch
+// whose runtime is gone, and fails for one whose runtime may still run it.
+func TestStopFinishesABranchWhoseRuntimeIsGone(t *testing.T) {
+	timeout := 10
+	branches := []Branch{
+		{ID: defaultBranchID, State: "running"},
+		{ID: "b", ParentID: defaultBranchID, State: "running"},
+	}
+	var inspected []InspectBranch
+	for _, branch := range branches {
+		inspected = append(inspected, InspectBranch{Metadata: branch})
+	}
+	for _, test := range []struct {
+		name       string
+		prepareErr error
+		gone       bool
+	}{
+		{name: "lost wait, runtime gone", gone: true},
+		{name: "lost wait, runtime there"},
+		{name: "runtime gone before the stop", prepareErr: errors.New("loading container: file does not exist"), gone: true},
+		{name: "preparation failed, runtime there", prepareErr: errors.New("loading container: file does not exist")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &lostRuntimeBackend{
+				fakeBackend: &fakeBackend{
+					families: []Family{{ID: "web", Branches: branches}},
+					inspectInfo: InspectInfo{
+						HostConfig: InspectHostConfig{StopTimeout: &timeout},
+						TTC:        TTCInspectInfo{Branches: inspected},
+					},
+				},
+				prepareErr: test.prepareErr,
+				gone:       test.gone,
+			}
+			err := stopDaemonContainers(b)
+			if test.gone {
+				if err != nil {
+					t.Fatalf("stopDaemonContainers: %v", err)
+				}
+				if len(b.discards) != len(branches) {
+					t.Errorf("discards=%+v, want each of the %d branches released", b.discards, len(branches))
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("a stop that could not end a branch the runtime may still run succeeded")
+			}
+			if len(b.discards) != 0 {
+				t.Errorf("discards=%+v, want none", b.discards)
+			}
+		})
+	}
+}
+
 func TestBranchOwnedByBackendRequiresExplicitBranchOwner(t *testing.T) {
 	backend := &runtimeBackend{nodeID: "node-a"}
 	if branchOwnedByBackend(backend, Family{NodeID: "node-b"}, Branch{ID: "main"}) {

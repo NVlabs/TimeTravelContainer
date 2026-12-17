@@ -36,6 +36,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cputopology"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -3053,9 +3054,11 @@ func stopDaemonContainers(backend backend) error {
 	for i, target := range targets {
 		values[i] = target.selector.String()
 	}
-	if runStop(values, io.Discard, io.Discard, backend) == nil {
+	err = runStop(values, io.Discard, io.Discard, backend)
+	if err == nil {
 		return nil
 	}
+	log.Warningf("Stopping %d branches at once: %v; stopping those left one by one", len(values), err)
 	// A branch that could not be stopped kept those after it from being
 	// signaled: those left are stopped one by one, each failure apart.
 	targets, err = daemonStopTargets(backend)
