@@ -132,6 +132,27 @@ func newSystrapTest(t *testing.T) (*Systrap, platform.AddressSpace, *platformCon
 	return s, as, pctx, ac
 }
 
+// switchApp switches to c until it stops for other than an interrupt, and
+// returns why, as the Sentry's task loop does. The Sentry interrupts a
+// context with both a flag in its memory and a signal to its stub thread.
+// When the stub takes the flag first, the signal stays pending on the
+// thread, which waits for contexts in a signal handler, and then interrupts
+// the next context the thread runs, even in a later test that gets the
+// subprocess from the pool. The Sentry takes that for a misfire.
+func switchApp(ctx pkgcontext.Context, c *platformContext, mm platform.MemoryManager, ac *arch.Context64) error {
+	for {
+		si, _, err := c.Switch(ctx, mm, ac, 0)
+		switch {
+		case err == nil:
+			return nil
+		case err == platform.ErrContextInterrupt:
+		case err == platform.ErrContextSignal && int(si.Signo) == int(platform.SignalInterrupt):
+		default:
+			return fmt.Errorf("%w: signal %+v", err, si)
+		}
+	}
+}
+
 // TestSwitchThreadIDVisibility runs a real Systrap instance and verifies
 // that there is no window during which the ContextState indicates it's being
 // worked on AND there is no thread currently working on it.
@@ -162,9 +183,8 @@ func TestSwitchThreadIDVisibility(t *testing.T) {
 	}
 
 	for i := 0; i < 4000; i++ {
-		si, _, err := pctx.Switch(ctx, mm, ac, 0)
-		if err != nil {
-			t.Fatalf("Switch failed at iteration %d: %v (si: %v)", i, err, si)
+		if err := switchApp(ctx, pctx, mm, ac); err != nil {
+			t.Fatalf("Switch failed at iteration %d: %v", i, err)
 		}
 		if sysno := ac.SyscallNo(); sysno != unix.SYS_GETPID {
 			t.Fatalf("unexpected syscall %d at iteration %d", sysno, i)
@@ -225,7 +245,7 @@ func TestBusyContextsLeaveAThreadForAnother(t *testing.T) {
 	syscalls := func(period time.Duration) int {
 		calls := 0
 		for deadline := time.Now().Add(period); time.Now().Before(deadline); calls++ {
-			if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+			if err := switchApp(ctx, pctx, mm, ac); err != nil {
 				t.Fatalf("Switch failed after %d system calls: %v", calls, err)
 			}
 			if sysno := ac.SyscallNo(); sysno != unix.SYS_GETPID {

@@ -81,14 +81,14 @@ func TestStubGetcpu(t *testing.T) {
 		writePage(t, s, data, make([]byte, 8))
 		regs.Rdi, regs.Rsi, regs.Rdx = uint64(cpu), uint64(node), 0
 		ctx := &stubSyscallsContext{Context: pkgcontext.Background(), ss: ss}
-		if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+		if err := switchApp(ctx, pctx, mm, ac); err != nil {
 			t.Fatalf("Switch: %v", err)
 		}
 		sysno := ac.SyscallNo()
 		ac.SetReturn(0)
 		if sysno == unix.SYS_GETCPU {
 			// Run on to the getpid that follows.
-			if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+			if err := switchApp(ctx, pctx, mm, ac); err != nil {
 				t.Fatalf("Switch: %v", err)
 			}
 			if got := ac.SyscallNo(); got != unix.SYS_GETPID {
@@ -235,7 +235,7 @@ func TestStubSleep(t *testing.T) {
 			}
 		}()
 		start := time.Now()
-		_, _, err := pctx.Switch(ctx, mm, ac, 0)
+		err := switchApp(ctx, pctx, mm, ac)
 		elapsed := time.Since(start)
 		close(done)
 		saw := <-sawSleeping
@@ -249,7 +249,7 @@ func TestStubSleep(t *testing.T) {
 		ac.SetReturn(0)
 		if got == sysno {
 			// Run on to the getpid that follows.
-			if _, _, err := pctx.Switch(ctx, mm, ac, 0); err != nil {
+			if err := switchApp(ctx, pctx, mm, ac); err != nil {
 				t.Fatalf("Switch: %v", err)
 			}
 			if next := ac.SyscallNo(); next != unix.SYS_GETPID {
