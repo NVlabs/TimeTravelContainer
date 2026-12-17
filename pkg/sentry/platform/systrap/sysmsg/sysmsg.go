@@ -361,9 +361,18 @@ type ThreadContext struct {
 	// invalid ID. Other threads leave the context to it for a while after
 	// WakeTime, the cputicks of the queueing.
 	WakeThreadID uint32
-	_            uint32
-	WakeTime     uint64
+	// StubGetrandom is non-zero if the stub thread may complete the
+	// context's getrandom(2) of at most StubGetrandomMax bytes itself, by
+	// calling the host's, rather than the Sentry (see
+	// platform.StubSyscalls).
+	StubGetrandom uint32
+	WakeTime      uint64
 }
+
+// StubGetrandomMax is the most bytes of a getrandom(2) that a stub thread
+// completes: Linux reads up to 256 bytes from its urandom pool at once,
+// without interruption by signals. The Sentry handles longer ones.
+const StubGetrandomMax = 256
 
 // Bits of ThreadContext.StubSleep.
 const (

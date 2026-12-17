@@ -513,6 +513,11 @@ type StubSyscalls struct {
 	// StubSleeper).
 	Nanosleep      bool
 	ClockNanosleep bool
+
+	// Getrandom is true if the thread may complete a short getrandom(2) by
+	// reading the host's urandom pool, as the Sentry's does whatever the
+	// flags, which it only checks.
+	Getrandom bool
 }
 
 // StubSleeper is implemented by a Context whose application thread may sleep

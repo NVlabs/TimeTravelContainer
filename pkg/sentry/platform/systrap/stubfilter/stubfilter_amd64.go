@@ -27,6 +27,10 @@ import (
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 )
 
+// stubGetrandomMax is the most bytes of a getrandom(2) that a stub thread
+// completes: STUB_GETRANDOM_MAX in sysmsg/sysmsg.h.
+const stubGetrandomMax = 256
+
 func setSysmsgThreadArchVars(vars precompiledseccomp.Values, stubStart uint64) {
 	vars.SetUint64(stubStartVar, stubStart)
 }
@@ -56,6 +60,13 @@ func stubProcessArchRules() []seccomp.RuleSet {
 				unix.SYS_CLOCK_NANOSLEEP: seccomp.PerArg{
 					seccomp.EqualTo(linux.CLOCK_MONOTONIC),
 					seccomp.EqualTo(0),
+				},
+				// For sysmsg threads' getrandom(2)s; see
+				// sysmsgThreadArchRules.
+				unix.SYS_GETRANDOM: seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.LessThanOrEqual(stubGetrandomMax),
+					seccomp.EqualTo(unix.GRND_NONBLOCK),
 				},
 			}),
 			Action: seccomp.Allow,
@@ -108,6 +119,17 @@ func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 					seccomp.AnyValue{},
 					seccomp.AnyValue{},
 					seccomp.AnyValue{},
+					seccomp.GreaterThan(stubSysmsgStart), // rip
+				},
+				// For a context's short getrandom(2)s; see
+				// sysmsg/sighandler_amd64.c:stub_getrandom.
+				unix.SYS_GETRANDOM: seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.LessThanOrEqual(stubGetrandomMax),
+					seccomp.EqualTo(unix.GRND_NONBLOCK),
+					seccomp.EqualTo(0),
+					seccomp.EqualTo(0),
+					seccomp.EqualTo(0),
 					seccomp.GreaterThan(stubSysmsgStart), // rip
 				},
 			}),

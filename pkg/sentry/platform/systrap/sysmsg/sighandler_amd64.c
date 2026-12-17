@@ -407,13 +407,56 @@ static bool stub_sleep(struct sysmsg *sysmsg, struct thread_context *ctx,
   return true;
 }
 
+// getrandom(2)'s flags, which the headers that define them would define again
+// with glibc's.
+#define STUB_GRND_NONBLOCK 0x1
+#define STUB_GRND_RANDOM 0x2
+#define STUB_GRND_INSECURE 0x4
+
+// stub_getrandom returns whether the system call sysno of ctx, a 64-bit one,
+// is getrandom(2) of 1 to STUB_GETRANDOM_MAX bytes that the stub thread
+// completed by calling the host's, as the Sentry lets it (see
+// platform.StubSyscalls.Getrandom); *ret is then the call's result. The
+// Sentry's reads the host's urandom pool too, whatever the flags, which it
+// only checks; the stub thread's never blocks, and reads up to
+// STUB_GETRANDOM_MAX bytes at once. It leaves the call to the Sentry, which
+// reads again, if the host does not fill the whole buffer: one that is not
+// the application's, or not mapped writable in the stub process yet.
+static bool stub_getrandom(struct thread_context *ctx, uint64_t sysno,
+                           long *ret) {
+  if (sysno != __NR_getrandom || atomic_load(&ctx->stub_getrandom) == 0) {
+    return false;
+  }
+  uint64_t addr = ctx->ptregs.rdi;
+  uint64_t len = ctx->ptregs.rsi;
+  // The Sentry reads the flags as an int.
+  uint32_t flags = (uint32_t)ctx->ptregs.rdx;
+  if ((flags & ~(STUB_GRND_NONBLOCK | STUB_GRND_RANDOM | STUB_GRND_INSECURE)) !=
+          0 ||
+      len == 0 || len > STUB_GETRANDOM_MAX) {
+    return false;
+  }
+  // The stub process maps nothing below the stub but the application's
+  // memory, and the stub's own memory is not the application's.
+  if (addr > __export_stub_start - len) {
+    return false;
+  }
+  if (__syscall(__NR_getrandom, addr, len, STUB_GRND_NONBLOCK, 0, 0, 0) !=
+      (long)len) {
+    return false;
+  }
+  *ret = len;
+  return true;
+}
+
 // stub_completes returns whether the stub thread completed the system call
-// sysno of ctx, a 64-bit one, itself, rather than the Sentry; its result is
-// then 0.
+// sysno of ctx, a 64-bit one, itself, rather than the Sentry; *ret is then
+// the call's result.
 static bool stub_completes(struct sysmsg *sysmsg, struct thread_context *ctx,
-                           uint64_t sysno) {
+                           uint64_t sysno, long *ret) {
+  *ret = 0;
   return unwaited_futex_wake(ctx, sysno) || stub_getcpu(sysmsg, ctx, sysno) ||
-         stub_sleep(sysmsg, ctx, sysno);
+         stub_sleep(sysmsg, ctx, sysno) || stub_getrandom(ctx, sysno, ret);
 }
 
 // record_frame records the frame the handler resumes a context from, unless
@@ -585,12 +628,13 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
           ctx_state = CONTEXT_STATE_SYSCALL_NEED_TRAP;
         }
       }
+      long ret;
       // A syscall that the Sentry would patch goes to it, which patches it:
       // the patched syscall completes faster, in __syshandler.
       if (ctx_state == CONTEXT_STATE_SYSCALL &&
           siginfo->si_arch == AUDIT_ARCH_X86_64 &&
-          stub_completes(sysmsg, ctx, ctx->ptregs.rax)) {
-        ucontext->uc_mcontext.gregs[REG_RAX] = 0;
+          stub_completes(sysmsg, ctx, ctx->ptregs.rax, &ret)) {
+        ucontext->uc_mcontext.gregs[REG_RAX] = ret;
         return;
       }
       ctx->ptregs.orig_rax = ctx->ptregs.rax;
@@ -658,13 +702,14 @@ void __syshandler() {
   ctx->ptregs.fs_base = fs_base;
 
   enum context_state ctx_state = CONTEXT_STATE_SYSCALL_TRAP;
-  if (stub_completes(sysmsg, ctx, ctx->ptregs.rax)) {
+  long ret;
+  if (stub_completes(sysmsg, ctx, ctx->ptregs.rax, &ret)) {
     // Complete the system call here and resume the context, as
     // switch_context_amd64 does when the Sentry gives it back at once: from
     // THREAD_STATE_NONE, the signal handler can take the context, whose
     // state is complete; and an interrupt postponed meanwhile is the
     // Sentry's to handle.
-    ctx->ptregs.rax = 0;
+    ctx->ptregs.rax = ret;
     atomic_store(&ctx->fpstate_changed, 0);
     atomic_store(&sysmsg->state, THREAD_STATE_NONE);
     if (atomic_load(&ctx->interrupt) == 0) {

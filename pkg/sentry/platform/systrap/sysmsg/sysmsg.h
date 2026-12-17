@@ -169,9 +169,17 @@ struct thread_context {
   // INVALID_THREAD_ID. Other threads leave the context to it until
   // WAKE_PICKY_TICKS after wake_time, the rdtsc ticks of the queueing.
   uint32_t wake_thread_id;
-  uint32_t unused;
+  // stub_getrandom is non-zero if the stub thread may complete the context's
+  // getrandom(2) of at most STUB_GETRANDOM_MAX bytes itself, by calling the
+  // host's, rather than the Sentry.
+  uint32_t stub_getrandom;
   uint64_t wake_time;
 };
+
+// STUB_GETRANDOM_MAX is the most bytes of a getrandom(2) that a stub thread
+// completes: Linux reads up to 256 bytes from its urandom pool at once,
+// without interruption by signals. The Sentry handles longer ones.
+#define STUB_GETRANDOM_MAX 256
 
 #define STUB_SLEEP_NANOSLEEP (1U << 0)
 #define STUB_SLEEP_CLOCK_NANOSLEEP (1U << 1)

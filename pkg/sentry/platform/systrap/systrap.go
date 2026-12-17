@@ -247,9 +247,10 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 		atomic.StoreUint32(&shared.GuestGS, 0)
 	}
 	// A stub thread completes the context's private FUTEX_WAKEs that would
-	// wake no one, answers its getcpu(2), and sleeps its short sleeps,
-	// unless the task's system calls must all reach the Sentry.
-	futexWake, getcpu, sleep := uint32(0), uint32(0), uint32(0)
+	// wake no one, answers its getcpu(2), sleeps its short sleeps, and
+	// reads its short getrandom(2)s, unless the task's system calls must
+	// all reach the Sentry.
+	futexWake, getcpu, sleep, getrandom := uint32(0), uint32(0), uint32(0), uint32(0)
 	if stubCompletesSyscalls {
 		if sc, ok := ctx.(platform.StubSyscallContext); ok {
 			ss := sc.StubSyscalls()
@@ -258,6 +259,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 			}
 			getcpu = sysmsg.StubGetcpuOf(&ss)
 			sleep = sysmsg.StubSleepOf(&ss)
+			if ss.Getrandom {
+				getrandom = 1
+			}
 		}
 	}
 	if atomic.LoadUint32(&shared.StubFutexWake) != futexWake {
@@ -268,6 +272,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	}
 	if atomic.LoadUint32(&shared.StubSleep) != sleep {
 		atomic.StoreUint32(&shared.StubSleep, sleep)
+	}
+	if atomic.LoadUint32(&shared.StubGetrandom) != getrandom {
+		atomic.StoreUint32(&shared.StubGetrandom, getrandom)
 	}
 	// No stub thread sleeps for the context while the Sentry has it; one
 	// whose stub process died while it slept left the mark behind.

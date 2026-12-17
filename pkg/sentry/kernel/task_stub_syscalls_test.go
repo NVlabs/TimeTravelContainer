@@ -24,7 +24,7 @@ func (p cpuNumbersPlatform) HasCPUNumbers() bool {
 }
 
 func TestStubSyscalls(t *testing.T) {
-	const readNo, futexNo, getcpuNo, nanosleepNo, clockNanosleepNo = 0, 202, 309, 35, 230
+	const readNo, futexNo, getcpuNo, nanosleepNo, clockNanosleepNo, getrandomNo = 0, 202, 309, 35, 230, 318
 	s := &SyscallTable{
 		OS:          abi.Linux,
 		Arch:        arch.AMD64,
@@ -35,13 +35,14 @@ func TestStubSyscalls(t *testing.T) {
 			getcpuNo:         {Name: "getcpu"},
 			nanosleepNo:      {Name: "nanosleep"},
 			clockNanosleepNo: {Name: "clock_nanosleep"},
+			getrandomNo:      {Name: "getrandom"},
 		},
 	}
 	s.Init()
 	k := &Kernel{Platform: cpuNumbersPlatform{}}
 	task := &Task{k: k, image: TaskImage{st: s}}
 	task.cpu.Store(3)
-	all := platform.StubSyscalls{FutexWake: true, Getcpu: true, CPU: 3, Nanosleep: true, ClockNanosleep: true}
+	all := platform.StubSyscalls{FutexWake: true, Getcpu: true, CPU: 3, Nanosleep: true, ClockNanosleep: true, Getrandom: true}
 	// without returns all but what the system call sysno lets the thread
 	// complete.
 	without := func(sysno uintptr) platform.StubSyscalls {
@@ -55,6 +56,8 @@ func TestStubSyscalls(t *testing.T) {
 			ss.Nanosleep = false
 		case clockNanosleepNo:
 			ss.ClockNanosleep = false
+		case getrandomNo:
+			ss.Getrandom = false
 		}
 		return ss
 	}
@@ -68,7 +71,7 @@ func TestStubSyscalls(t *testing.T) {
 	}
 	s.FeatureEnable.Enable(StraceEnableLog, nil, false)
 	for _, bit := range []uint32{StraceEnableLog, StraceEnableEvent, ExternalBeforeEnable, ExternalAfterEnable, SecCheckEnter, SecCheckExit, SecCheckRawEnter, SecCheckRawExit} {
-		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo} {
+		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo, getrandomNo} {
 			s.FeatureEnable.Enable(bit, map[uintptr]bool{sysno: true}, false)
 			if got, want := task.StubSyscalls(), without(sysno); got != want {
 				t.Errorf("StubSyscalls() = %+v with system call %d traced by flag %#x, want %+v", got, sysno, bit, want)
@@ -98,7 +101,7 @@ func TestStubSyscalls(t *testing.T) {
 		{"failed", linux.AUDIT_ARCH_X86_64, linux.SECCOMP_RET_ERRNO | 1, false},
 		{"trapped", linux.AUDIT_ARCH_X86_64, linux.SECCOMP_RET_TRAP, false},
 	} {
-		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo} {
+		for _, sysno := range []uintptr{futexNo, getcpuNo, nanosleepNo, clockNanosleepNo, getrandomNo} {
 			ts := &taskSeccomp{cacheAuditNumber: tc.auditNumber}
 			for i := range ts.cache {
 				ts.cache[i] = linux.SECCOMP_RET_ALLOW
@@ -133,7 +136,7 @@ func TestStubSyscalls(t *testing.T) {
 	}
 	k.useHostCores = false
 	k.hostTopology = &hostCPUTopology{Topology: cputopology.Topology{Mode: cputopology.Host, CPUs: make([]cputopology.CPU, 6)}}
-	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true, Getcpu: true, HostCPU: true, CPUs: 6, Nanosleep: true, ClockNanosleep: true}); got != want {
+	if got, want := task.StubSyscalls(), (platform.StubSyscalls{FutexWake: true, Getcpu: true, HostCPU: true, CPUs: 6, Nanosleep: true, ClockNanosleep: true, Getrandom: true}); got != want {
 		t.Errorf("StubSyscalls() = %+v under the host topology, want %+v", got, want)
 	}
 	k.hostTopology = nil

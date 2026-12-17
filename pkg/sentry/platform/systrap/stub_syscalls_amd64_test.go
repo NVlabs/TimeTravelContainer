@@ -325,6 +325,142 @@ func TestStubSleep(t *testing.T) {
 	}
 }
 
+// getrandomCode is user code that calls getrandom(%rdi, %rsi, %rdx), stores
+// its result at %r8, then calls getpid(), forever.
+var getrandomCode = []byte{
+	0xb8, 0x3e, 0x01, 0x00, 0x00, // mov $SYS_getrandom, %eax
+	0x0f, 0x05, // syscall
+	0x49, 0x89, 0x00, // mov %rax, (%r8)
+	0xb8, 0x27, 0x00, 0x00, 0x00, // mov $SYS_getpid, %eax
+	0x0f, 0x05, // syscall
+	0xeb, 0xed, // jmp back to the first mov
+}
+
+// TestStubGetrandom runs getrandomCode in a stub process: a stub thread
+// completes a short getrandom(2) itself as the Sentry lets it, filling the
+// buffer, and leaves the others to the Sentry.
+func TestStubGetrandom(t *testing.T) {
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	code, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the code page: %v", err)
+	}
+	writePage(t, s, code, getrandomCode)
+	as.Unmap(userCodeAddr, hostarch.PageSize)
+	if err := as.MapFile(userCodeAddr, s.memoryFile, code, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
+		t.Fatalf("mapping the code page: %v", err)
+	}
+	data, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the data page: %v", err)
+	}
+	if err := as.MapFile(userDataAddr, s.memoryFile, data, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mapping the data page: %v", err)
+	}
+	regs := &ac.StateData().Regs
+	// The Sentry's result, which the test gives a getrandom that reaches it,
+	// and where the code stores the result.
+	const sentryResult = 0x77
+	resultAddr := userDataAddr + hostarch.PageSize/2
+
+	// call runs getrandom(buf, n, flags) until the next system call that
+	// reaches the Sentry, and returns whether the stub thread completed it,
+	// the result the code stored, and the data page's first bytes.
+	call := func(ss platform.StubSyscalls, buf hostarch.Addr, n, flags uint64) (bool, uint64, []byte) {
+		t.Helper()
+		writePage(t, s, data, make([]byte, hostarch.PageSize))
+		regs.Rip = uint64(userCodeAddr)
+		regs.Rdi, regs.Rsi, regs.Rdx, regs.R8 = uint64(buf), n, flags, uint64(resultAddr)
+		ctx := &stubSyscallsContext{Context: pkgcontext.Background(), ss: ss}
+		if err := switchApp(ctx, pctx, mm, ac); err != nil {
+			t.Fatalf("Switch: %v", err)
+		}
+		sysno := ac.SyscallNo()
+		if sysno == unix.SYS_GETRANDOM {
+			// Run on to the getpid that follows.
+			ac.SetReturn(sentryResult)
+			if err := switchApp(ctx, pctx, mm, ac); err != nil {
+				t.Fatalf("Switch: %v", err)
+			}
+			if got := ac.SyscallNo(); got != unix.SYS_GETPID {
+				t.Fatalf("system call %d after getrandom, want getpid", got)
+			}
+		} else if sysno != unix.SYS_GETPID {
+			t.Fatalf("system call %d, want getrandom or getpid", sysno)
+		}
+		ac.SetReturn(0)
+		page := readPage(t, s, data, hostarch.PageSize)
+		off := int(resultAddr - userDataAddr)
+		return sysno == unix.SYS_GETPID, binary.LittleEndian.Uint64(page[off:]), page[:off]
+	}
+
+	on := platform.StubSyscalls{Getrandom: true}
+	for _, tc := range []struct {
+		name      string
+		ss        platform.StubSyscalls
+		buf       hostarch.Addr
+		n, flags  uint64
+		completed bool
+	}{
+		{"read", on, userDataAddr, 32, 0, true},
+		{"read at most", on, userDataAddr, sysmsg.StubGetrandomMax, 0, true},
+		{"read of a byte", on, userDataAddr + 5, 1, 0, true},
+		{"read with every flag", on, userDataAddr, 32, unix.GRND_NONBLOCK | unix.GRND_RANDOM | 0x4, true},
+		// The Sentry reads the flags as an int, as Linux does.
+		{"read with flags beyond an int", on, userDataAddr, 32, 1 << 32, true},
+		{"left to the Sentry", platform.StubSyscalls{FutexWake: true}, userDataAddr, 32, 0, false},
+		{"too long", on, userDataAddr, sysmsg.StubGetrandomMax + 1, 0, false},
+		{"of nothing", on, userDataAddr, 0, 0, false},
+		{"with an unknown flag", on, userDataAddr, 32, 0x8, false},
+		{"to a faulting buffer", on, userDataAddr + hostarch.PageSize, 32, 0, false},
+		{"to a buffer half faulting", on, userDataAddr + hostarch.PageSize - 16, 32, 0, false},
+		{"to read-only memory", on, userCodeAddr, 32, 0, false},
+		// The bottom of a stub thread's private stack, which it maps
+		// writable: not the application's.
+		{"to stub memory", on, hostarch.Addr(stubSysmsgStack + sysmsg.PerThreadPrivateStackOffset), 32, 0, false},
+	} {
+		completed, result, page := call(tc.ss, tc.buf, tc.n, tc.flags)
+		if completed != tc.completed {
+			t.Errorf("%s: the stub thread completed it: %t, want %t", tc.name, completed, tc.completed)
+			continue
+		}
+		if !completed {
+			if result != sentryResult {
+				t.Errorf("%s: the code stored %#x, want the Sentry's %#x", tc.name, result, sentryResult)
+			}
+			// The host may fill the part of a buffer that it can before
+			// the stub thread leaves the call to the Sentry.
+			end := userDataAddr + hostarch.PageSize
+			partly := tc.buf < end && tc.buf+hostarch.Addr(tc.n) > end
+			if !partly && !bytes.Equal(page, make([]byte, len(page))) {
+				t.Errorf("%s: the stub thread wrote to the data page, leaving the call to the Sentry", tc.name)
+			}
+			continue
+		}
+		if result != tc.n {
+			t.Errorf("%s: the code stored %d, want %d", tc.name, result, tc.n)
+		}
+		start := int(tc.buf - userDataAddr)
+		end := start + int(tc.n)
+		zero := make([]byte, len(page))
+		// A byte of random data is zero once in 256 reads, 32 bytes never.
+		if tc.n >= 32 && bytes.Equal(page[start:end], zero[start:end]) {
+			t.Errorf("%s: the buffer holds only zeros", tc.name)
+		}
+		if !bytes.Equal(page[:start], zero[:start]) || !bytes.Equal(page[end:], zero[end:]) {
+			t.Errorf("%s: the stub thread wrote outside the buffer", tc.name)
+		}
+	}
+
+	// Each read is new.
+	_, _, a := call(on, userDataAddr, 32, 0)
+	_, _, b := call(on, userDataAddr, 32, 0)
+	if bytes.Equal(a[:32], b[:32]) {
+		t.Errorf("two reads gave the same bytes: %x", a[:32])
+	}
+}
+
 func writePage(t *testing.T, s *Systrap, fr memmap.FileRange, b []byte) {
 	t.Helper()
 	bs, err := s.memoryFile.MapInternal(fr, hostarch.Write)

@@ -28,7 +28,8 @@ import (
 
 // stubCompletesSyscalls is true: stub threads complete private FUTEX_WAKEs
 // that would wake no one, from the futex waiter bits that the Sentry keeps in
-// the context queue, and answer getcpu(2) (see sighandler_amd64.c).
+// the context queue, answer getcpu(2), sleep short sleeps, and read short
+// getrandom(2)s (see sighandler_amd64.c).
 const stubCompletesSyscalls = true
 
 // SupportsGuestGSBase implements platform.GuestGSBaseSupport. Systrap starts
