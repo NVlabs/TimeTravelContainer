@@ -387,6 +387,12 @@ const (
 	// handshakeTimeoutNS is the wall-clock duration after which the dispatcher
 	// kicks a stub thread that hasn't acknowledged a context yet.
 	handshakeTimeoutNS = uint64(500)
+
+	// wakePickyTimeoutNS is how long after the Sentry queued a context and
+	// woke the sleeping stub thread that ran it last other stub threads
+	// leave the context to that thread: about the time the host takes to
+	// wake a thread. See sysmsg.ThreadContext.WakeThreadID.
+	wakePickyTimeoutNS = uint64(30000)
 )
 
 // deepSleepTimeout and handshakeTimeout are the deepSleepTimeoutNS and
@@ -406,6 +412,7 @@ const (
 var (
 	deepSleepTimeout uint64
 	handshakeTimeout uint64
+	wakePickyTimeout uint64
 )
 
 // initSleepTimeouts converts deepSleepTimeoutNS and handshakeTimeoutNS from
@@ -420,6 +427,7 @@ func initSleepTimeouts() {
 	const nsPerSec = uint64(1000000000)
 	deepSleepTimeout = max(1, freq*deepSleepTimeoutNS/nsPerSec)
 	handshakeTimeout = max(1, freq*handshakeTimeoutNS/nsPerSec)
+	wakePickyTimeout = max(1, freq*wakePickyTimeoutNS/nsPerSec)
 }
 
 // loop is processing contexts in the queue. Only one instance of it can be

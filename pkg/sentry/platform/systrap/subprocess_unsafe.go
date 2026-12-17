@@ -119,6 +119,7 @@ func (s *subprocess) freeSentryMemory() {
 		t.unmapStackFromSentry()
 		s.memoryFile.DecRef(t.stackRange)
 		delete(s.sysmsgThreads, id)
+		s.stubThreads[id].Store(nil)
 	}
 	s.sysmsgThreadsMu.Unlock()
 	if t := s.syscallThread; t != nil {

@@ -87,7 +87,22 @@ struct sysmsg {
   void *frame;
   void *frame_siginfo;
   uint32_t frame_scrubbed;
+  // handoff is HANDOFF_OPEN while the thread spins for a context after it
+  // gave its last one to the Sentry. The Sentry then hands it the context it
+  // last ran (HANDOFF_CONTEXT plus the context's ID) without the context
+  // queue, so that the context keeps its host thread, and with it the host
+  // CPU the host's scheduler placed the thread on. It is HANDOFF_CLOSED
+  // otherwise.
+  uint32_t handoff;
 };
+
+#define HANDOFF_CLOSED 0
+#define HANDOFF_OPEN 1
+#define HANDOFF_CONTEXT 2
+
+// WAKE_BITSET is the futex bitset a sleeping stub thread waits with, so the
+// Sentry can wake it rather than any sleeping thread.
+#define WAKE_BITSET(thread_id) (1u << ((thread_id) % 32))
 
 enum context_state {
   CONTEXT_STATE_NONE,
@@ -149,6 +164,13 @@ struct thread_context {
   // stub_sleeping is non-zero while the stub thread sleeps for the context:
   // the Sentry counts its task as sleeping then, not running.
   uint32_t stub_sleeping;
+  // wake_thread_id is the sleeping stub thread the Sentry woke for the
+  // context as it queued it, the thread that ran it last, or
+  // INVALID_THREAD_ID. Other threads leave the context to it until
+  // WAKE_PICKY_TICKS after wake_time, the rdtsc ticks of the queueing.
+  uint32_t wake_thread_id;
+  uint32_t unused;
+  uint64_t wake_time;
 };
 
 #define STUB_SLEEP_NANOSLEEP (1U << 0)
@@ -219,6 +241,7 @@ enum stub_error {
 
 extern uint64_t __export_pr_sched_core;
 extern uint64_t __export_deep_sleep_timeout;
+extern uint64_t __export_wake_picky_timeout;
 extern struct arch_state __export_arch_state;
 struct context_queue;
 extern struct context_queue* __export_context_queue_addr;

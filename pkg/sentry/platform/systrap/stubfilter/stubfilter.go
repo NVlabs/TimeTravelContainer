@@ -127,6 +127,13 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 					seccomp.AnyValue{},
 					seccomp.AnyValue{},
 				},
+				// A sleeping sysmsg thread; see sysmsg.WakeBitset.
+				seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.EqualTo(linux.FUTEX_WAIT_BITSET),
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+				},
 				seccomp.PerArg{
 					seccomp.AnyValue{},
 					seccomp.EqualTo(linux.FUTEX_WAKE),
@@ -198,6 +205,17 @@ func SysmsgThread(vars precompiledseccomp.Values) *seccomp.Program {
 					seccomp.EqualTo(0),
 					seccomp.EqualTo(0),
 					seccomp.EqualTo(0),
+					seccomp.GreaterThan(stubSysmsgStart), // rip
+				},
+				// A sleeping sysmsg thread waits with its bit; see
+				// sysmsg.WakeBitset.
+				seccomp.PerArg{
+					seccomp.GreaterThan(stubSysmsgStart),
+					seccomp.EqualTo(linux.FUTEX_WAIT_BITSET),
+					seccomp.EqualTo(0),
+					seccomp.EqualTo(0),
+					seccomp.EqualTo(0),
+					seccomp.AnyValue{},
 					seccomp.GreaterThan(stubSysmsgStart), // rip
 				},
 			},

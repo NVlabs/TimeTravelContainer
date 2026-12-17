@@ -35,6 +35,13 @@
 // polling and fall asleep.
 uint64_t __export_deep_sleep_timeout;
 
+// __export_wake_picky_timeout is how long, in rdtsc ticks after the Sentry
+// queued a context and woke the sleeping stub thread that ran it last, other
+// threads leave the context to that thread (see
+// thread_context.wake_thread_id): about the time the host takes to wake a
+// thread.
+uint64_t __export_wake_picky_timeout;
+
 // LINT.IfChange
 #define MAX_GUEST_CONTEXTS (4095)
 #define MAX_CONTEXT_QUEUE_ENTRIES (MAX_GUEST_CONTEXTS + 1)
@@ -344,7 +351,8 @@ static bool spinning_queue_remove_first(uint64_t timeout) {
 #define PICKY_TICKS 10000
 
 // queue_get_context takes the next context from the queue. If picky is true,
-// it leaves one with a placement other than the thread's.
+// it leaves one with a placement other than the thread's, and one the Sentry
+// woke another thread for.
 struct thread_context* queue_get_context(struct sysmsg* sysmsg, bool picky) {
   struct context_queue* queue = __export_context_queue_addr;
 
@@ -361,9 +369,15 @@ struct thread_context* queue_get_context(struct sysmsg* sysmsg, bool picky) {
     // recycled.
     if ((v >> CQ_INDEX_SHIFT) != idx) continue;
     if (picky && (v & CQ_CONTEXT_MASK) <= MAX_GUEST_CONTEXTS) {
-      uint32_t placement_id =
-          atomic_load(&thread_context_addr(v & CQ_CONTEXT_MASK)->placement_id);
+      struct thread_context* c = thread_context_addr(v & CQ_CONTEXT_MASK);
+      uint32_t placement_id = atomic_load(&c->placement_id);
       if (placement_id != 0 && placement_id != sysmsg->placement_id) {
+        return NULL;
+      }
+      uint32_t wake_thread_id = atomic_load(&c->wake_thread_id);
+      if (wake_thread_id != INVALID_THREAD_ID &&
+          wake_thread_id != sysmsg->thread_id &&
+          rdtsc() - atomic_load(&c->wake_time) < __export_wake_picky_timeout) {
         return NULL;
       }
     }
@@ -388,26 +402,66 @@ struct thread_context* queue_get_context(struct sysmsg* sysmsg, bool picky) {
   return NULL;
 }
 
+// take_handoff returns the context the Sentry handed the thread, if any (see
+// sysmsg.handoff), and closes the handoff.
+static struct thread_context* take_handoff(struct sysmsg* sysmsg) {
+  uint32_t h = atomic_load(&sysmsg->handoff);
+  if (h < HANDOFF_CONTEXT) return NULL;
+  atomic_store(&sysmsg->handoff, HANDOFF_CLOSED);
+  uint32_t context_id = h - HANDOFF_CONTEXT;
+  if (context_id > MAX_GUEST_CONTEXTS) {
+    panic(STUB_ERROR_BAD_CONTEXT_ID, context_id);
+  }
+  struct thread_context* ctx = thread_context_addr(context_id);
+  sysmsg->context = ctx;
+  atomic_store(&ctx->thread_id, sysmsg->thread_id);
+  atomic_store(&ctx->acked_time, rdtsc());
+  return ctx;
+}
+
+// close_handoff stops the Sentry from handing the thread a context. It
+// returns false if the Sentry handed it one first, which take_handoff takes.
+static bool close_handoff(struct sysmsg* sysmsg) {
+  uint32_t h = HANDOFF_OPEN;
+  if (atomic_compare_exchange(&sysmsg->handoff, &h, HANDOFF_CLOSED)) {
+    return true;
+  }
+  return h < HANDOFF_CONTEXT;
+}
+
 // get_context_fast sets nr_active_threads_p only if it deactivates the thread.
 static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
                                                struct context_queue* queue,
                                                uint32_t* nr_active_threads_p) {
   uint32_t nr_active_threads, nr_awake_contexts;
+  struct thread_context* ctx;
 
   if (!spinning_queue_push(0)) return NULL;
   atomic_store(&queue->used_fast_path, 1);
 
+  // The Sentry may hand this thread a context while it spins; it closes the
+  // handoff before it takes a context of the queue or stops spinning.
+  atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
   uint64_t spin_start = rdtsc();
   while (1) {
-    struct thread_context* ctx;
-
-    ctx = queue_get_context(sysmsg, rdtsc() - spin_start < PICKY_TICKS);
+    ctx = take_handoff(sysmsg);
     if (ctx) {
       spinning_queue_pop();
       return ctx;
     }
 
+    if (!is_empty(queue)) {
+      if (!close_handoff(sysmsg)) continue;
+      ctx = queue_get_context(sysmsg, rdtsc() - spin_start < PICKY_TICKS);
+      if (ctx) {
+        spinning_queue_pop();
+        return ctx;
+      }
+      atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+    }
+
     if (atomic_load(&queue->fast_path_disabled) != 0) {
+      if (!close_handoff(sysmsg)) continue;
       if (!spinning_queue_remove_first(0))
         panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
       break;
@@ -417,6 +471,7 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
     nr_awake_contexts = atomic_load(&queue->num_awake_contexts);
 
     if (nr_awake_contexts < nr_active_threads) {
+      if (!close_handoff(sysmsg)) continue;
       if (atomic_compare_exchange(&queue->num_active_threads,
                                   &nr_active_threads, nr_active_threads - 1)) {
         nr_active_threads -= 1;
@@ -425,9 +480,13 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
         *nr_active_threads_p = nr_active_threads;
         break;
       }
+      atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
     }
 
     if (spinning_queue_remove_first(__export_deep_sleep_timeout)) {
+      // This thread no longer counts as spinning; a context handed to it
+      // in the meantime is still its to run.
+      if (!close_handoff(sysmsg)) return take_handoff(sysmsg);
       break;
     }
     spinloop();
@@ -511,7 +570,10 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
 
     while (1) {
       if (!try_to_dec_threads_to_wakeup(queue)) {
-        sys_futex(&queue->num_threads_to_wakeup, FUTEX_WAIT, 0, NULL, NULL, 0);
+        // The Sentry can wake this thread by its bit, for a context it ran
+        // last (see thread_context.wake_thread_id).
+        sys_futex(&queue->num_threads_to_wakeup, FUTEX_WAIT_BITSET, 0, NULL,
+                  NULL, WAKE_BITSET(sysmsg->thread_id));
         continue;
       }
       // Mark this thread as being active only if it can get a context.

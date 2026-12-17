@@ -200,6 +200,9 @@ type subprocess struct {
 	// sysmsgThreads is a collection of all active sysmsg threads in the
 	// subprocess.
 	sysmsgThreads map[uint32]*sysmsgThread
+	// stubThreads has the threads of sysmsgThreads by ID, which is below
+	// maxChildThreads, for switchToApp to read without sysmsgThreadsMu.
+	stubThreads []atomic.Pointer[sysmsgThread]
 
 	// kickSysmsgMu protects numSysmsgThreads and sentry-side write access to
 	// s.contextQueue.numThreadsToWakeup
@@ -470,6 +473,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		threadContextPool: pool.Pool{Start: 0, Limit: maxGuestContexts},
 		memoryFile:        memoryFile,
 		sysmsgThreads:     make(map[uint32]*sysmsgThread),
+		stubThreads:       make([]atomic.Pointer[sysmsgThread], maxChildThreads),
 	}
 	sp.subprocessRefs.InitRefs()
 	runtime.LockOSThread()
@@ -1036,11 +1040,19 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		s.incAwakeContexts()
 	}
 	ctx.setState(sysmsg.ContextStateNone)
-	if err := s.contextQueue.add(ctx); err != nil {
-		return false, false, hostarch.NoAccess, err
+	wake := invalidThreadID
+	if handedOff, sleeper := s.handOff(ctx); !handedOff {
+		wake = sleeper
+		// A thread that takes the context from the queue sees whom it is
+		// left to.
+		atomic.StoreUint64(&ctx.shared.WakeTime, uint64(cputicks()))
+		atomic.StoreUint32(&ctx.shared.WakeThreadID, wake)
+		if err := s.contextQueue.add(ctx); err != nil {
+			return false, false, hostarch.NoAccess, err
+		}
 	}
 
-	if err := s.waitOnState(ctx); err != nil {
+	if err := s.waitOnState(ctx, wake); err != nil {
 		if errors.Is(err, errDeadSubprocess) {
 			return false, false, hostarch.NoAccess, errDeadSubprocessContext
 		}
@@ -1102,13 +1114,60 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	return false, false, at, nil
 }
 
-func (s *subprocess) waitOnState(ctx *sharedContext) error {
+// handOff gives ctx to the sysmsg thread that ran it last if that thread spins
+// for a context, as it does for a while after it gives one to the Sentry, so
+// that the context keeps its host thread and the host CPU the host's
+// scheduler placed the thread on, as a host thread keeps its own across a
+// system call. A thread that takes the next context in the queue instead takes
+// the place of another context's: two application threads that wake each
+// other end up on the sibling hardware threads of one core while another core
+// idles, and run at half speed. Otherwise handOff returns that thread if it
+// sleeps, for waitOnState to wake it rather than any thread, or
+// invalidThreadID.
+func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
+	// The stub writes the ID, in memory the application can write.
+	tid := ctx.lastThreadID()
+	if tid >= uint32(len(s.stubThreads)) {
+		return false, invalidThreadID
+	}
+	t := s.stubThreads[tid].Load()
+	if t == nil {
+		return false, invalidThreadID
+	}
+	if atomic.LoadUint32(&t.msg.Handoff) == sysmsg.HandoffOpen {
+		// As contextQueue.add accounts a context it queues, and tells the
+		// stub threads whether to spin.
+		ctx.startWaitingTS = cputicks()
+		fastpath.recordActivity()
+		s.contextQueue.setFastPathDisabled(!fastpath.stubFastPath())
+		atomic.AddUint32(&s.contextQueue.numActiveContexts, 1)
+		if atomic.CompareAndSwapUint32(&t.msg.Handoff, sysmsg.HandoffOpen, sysmsg.HandoffContext+ctx.contextID) {
+			if atomic.LoadUint32(&s.contextQueue.usedFastPath) != 0 && atomic.SwapUint32(&s.contextQueue.usedFastPath, 0) != 0 {
+				fastpath.usedStubFastPath.Store(true)
+			}
+			return true, invalidThreadID
+		}
+		atomic.AddUint32(&s.contextQueue.numActiveContexts, ^uint32(0))
+	}
+	if t.msg.State.Get() == sysmsg.ThreadStateAsleep {
+		return false, tid
+	}
+	return false, invalidThreadID
+}
+
+// waitOnState waits for the stub to run ctx until it traps back. If wake is a
+// thread ID, the thread sleeps and the context, queued, is left to it: it is
+// woken first.
+func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
 	if s.dead.Load() {
 		return errDeadSubprocess
 	}
 	ctx.kicked = false
 	slowPath := false
-	if !s.contextQueue.fastPathEnabled() || atomic.LoadUint32(&s.contextQueue.numActiveThreads) == 0 {
+	if wake != invalidThreadID {
+		ctx.kicked = s.wakeSysmsgThread(ctx, wake)
+	}
+	if !ctx.kicked && (!s.contextQueue.fastPathEnabled() || atomic.LoadUint32(&s.contextQueue.numActiveThreads) == 0) {
 		ctx.kicked = s.kickSysmsgThread()
 	}
 	for curState := ctx.state(); curState == sysmsg.ContextStateNone; curState = ctx.state() {
@@ -1209,6 +1268,24 @@ func (s *subprocess) kickSysmsgThread() bool {
 	}
 	s.contextQueue.wakeupSysmsgThread()
 
+	return true
+}
+
+// wakeSysmsgThread wakes the sleeping sysmsg thread tid for ctx, which is queued
+// and left to it. If the thread is not waiting to be woken, it leaves ctx to any
+// thread, and wakes any.
+func (s *subprocess) wakeSysmsgThread(ctx *sharedContext, tid uint32) bool {
+	s.kickSysmsgMu.Lock()
+	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
+	s.kickSysmsgMu.Unlock()
+	numTimesStubKicked.Increment()
+	if s.contextQueue.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0 {
+		return true
+	}
+	// The thread is not waiting yet, or no longer: any thread can take ctx,
+	// and the token.
+	atomic.StoreUint32(&ctx.shared.WakeThreadID, invalidThreadID)
+	s.contextQueue.wakeupSysmsgThread()
 	return true
 }
 
@@ -1497,12 +1574,14 @@ func (s *subprocess) createSysmsgThreadLocked() error {
 	}
 	s.sysmsgThreadsMu.Lock()
 	s.sysmsgThreads[threadID] = sysThread
+	s.stubThreads[threadID].Store(sysThread)
 	s.sysmsgThreadsMu.Unlock()
 
 	// Resume the BPF process.
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(p.tid), 0); errno != 0 {
 		s.sysmsgThreadsMu.Lock()
 		delete(s.sysmsgThreads, threadID)
+		s.stubThreads[threadID].Store(nil)
 		s.sysmsgThreadsMu.Unlock()
 		return fmt.Errorf("can't detach new clone: %w", errno)
 	}

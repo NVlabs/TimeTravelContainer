@@ -176,6 +176,24 @@ type Msg struct {
 	Frame         uint64
 	FrameSigInfo  uint64
 	FrameScrubbed uint32
+	// Handoff is HandoffOpen while the thread spins for a context after it
+	// gave its last one to the Sentry, which can then hand it the context it
+	// last ran (HandoffContext plus the context's ID) without the context
+	// queue; HandoffClosed otherwise. See sysmsg.h.
+	Handoff uint32
+}
+
+// Values of Msg.Handoff.
+const (
+	HandoffClosed  = 0
+	HandoffOpen    = 1
+	HandoffContext = 2
+)
+
+// WakeBitset is the futex bitset that the sleeping sysmsg thread threadID
+// waits with on the context queue's wakeup counter.
+func WakeBitset(threadID uint32) uint32 {
+	return 1 << (threadID % 32)
 }
 
 // ContextState defines the reason the context has exited back to the sentry,
@@ -338,6 +356,13 @@ type ThreadContext struct {
 	// StubSleeping is non-zero while the stub thread sleeps for the
 	// context.
 	StubSleeping uint32
+	// WakeThreadID is the sleeping sysmsg thread that the Sentry woke for
+	// the context as it queued it, the thread that ran it last, or an
+	// invalid ID. Other threads leave the context to it for a while after
+	// WakeTime, the cputicks of the queueing.
+	WakeThreadID uint32
+	_            uint32
+	WakeTime     uint64
 }
 
 // Bits of ThreadContext.StubSleep.
@@ -431,6 +456,7 @@ func (m *Msg) Init(threadID uint32) {
 	m.Context = 0
 	m.ThreadName = [linux.TASK_COMM_LEN]byte{}
 	m.PlacementID = 0
+	m.Handoff = HandoffClosed
 }
 
 // Init initializes the ThreadContext instance.
@@ -448,6 +474,8 @@ func (c *ThreadContext) Init(initialThreadID uint32) {
 	c.PlacementID = 0
 	c.StubFutexWake = 0
 	c.StubGetcpu = 0
+	c.WakeThreadID = initialThreadID
+	c.WakeTime = 0
 }
 
 // ConvertSysmsgErr converts m.Err to platform.ContextError.

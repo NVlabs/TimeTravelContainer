@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -100,6 +103,16 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 			},
 		},
 		unix.SYS_TGKILL: seccomp.MatchAll{},
+		// Waking the sleeping sysmsg thread that ran a context last; see
+		// subprocess.wakeSysmsgThread.
+		unix.SYS_FUTEX: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(linux.FUTEX_WAKE_BITSET),
+			seccomp.EqualTo(1),
+			seccomp.EqualTo(0),
+			seccomp.EqualTo(0),
+			seccomp.AnyValue{},
+		},
 		unix.SYS_RT_TGSIGQUEUEINFO: seccomp.PerArg{
 			seccomp.EqualTo(vars.GetUint64(selfPIDVarName)),
 			seccomp.AnyValue{}, // tid

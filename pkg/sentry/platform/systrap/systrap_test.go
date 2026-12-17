@@ -312,6 +312,99 @@ func TestBusyContextsLeaveAThreadForAnother(t *testing.T) {
 	}
 }
 
+// TestContextKeepsItsSleepingStubThread runs one context that makes system
+// calls in a subprocess that has several sleeping sysmsg threads, each call
+// long enough for the thread that ran the context to go to sleep, as a
+// blocking call is. Each time the context returns from the Sentry, that thread
+// runs it again, as a host thread keeps its CPU across a system call. A
+// FUTEX_WAKE of any sleeping thread wakes the one that has slept longest, and
+// so moved the context to another thread, and another host CPU, at every
+// system call.
+func TestContextKeepsItsSleepingStubThread(t *testing.T) {
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	ctx := pkgcontext.Background()
+
+	getpid := func(c *platformContext, cac *arch.Context64) error {
+		if err := switchApp(ctx, c, mm, cac); err != nil {
+			return err
+		}
+		if sysno := cac.SyscallNo(); sysno != unix.SYS_GETPID {
+			return fmt.Errorf("unexpected syscall %d", sysno)
+		}
+		cac.SetReturn(0)
+		return nil
+	}
+
+	// Contexts that make system calls at the same time make the subprocess
+	// start sysmsg threads for them, which sleep once the contexts stop.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		c := s.NewContext(ctx).(*platformContext)
+		t.Cleanup(c.Release)
+		cac := arch.New(arch.Host)
+		cac.SetIP(uintptr(userCodeAddr))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 2000; j++ {
+				if err := getpid(c, cac); err != nil {
+					t.Errorf("Switch failed after %d system calls: %v", j, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	sp := as.(*subprocess)
+	sp.sysmsgThreadsMu.RLock()
+	threads := len(sp.sysmsgThreads)
+	sp.sysmsgThreadsMu.RUnlock()
+	if threads < 2 {
+		t.Skipf("the subprocess has %d sysmsg threads; want at least 2", threads)
+	}
+
+	// asleep waits until sysmsg thread tid sleeps for a context.
+	asleep := func(tid uint32) bool {
+		sp.sysmsgThreadsMu.RLock()
+		thread := sp.sysmsgThreads[tid]
+		sp.sysmsgThreadsMu.RUnlock()
+		if thread == nil {
+			return false
+		}
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+			if thread.msg.State.Get() == sysmsg.ThreadStateAsleep {
+				return true
+			}
+			runtime.Gosched()
+		}
+		return false
+	}
+
+	const calls = 1000
+	moves := 0
+	last := invalidThreadID
+	for i := 0; i < calls; i++ {
+		if err := getpid(pctx, ac); err != nil {
+			t.Fatalf("Switch failed after %d system calls: %v", i, err)
+		}
+		tid := pctx.sharedContext.Load().lastThreadID()
+		if last != invalidThreadID && tid != last {
+			moves++
+		}
+		last = tid
+		if !asleep(tid) {
+			t.Fatalf("sysmsg thread %d did not go to sleep after %d system calls", tid, i+1)
+		}
+	}
+	t.Logf("the context moved to another of %d sysmsg threads at %d of %d system calls", threads, moves, calls)
+	// A thread that is going to sleep can miss its wake, mostly when host
+	// CPUs are busy, and then another thread runs the context.
+	if moves > calls/4 {
+		t.Errorf("the context moved to another of %d sysmsg threads at %d of %d system calls; want at most a quarter", threads, moves, calls)
+	}
+}
+
 func TestSpinningQueueLayout(t *testing.T) {
 	newSystrapTest(t)
 	queueStart := stubContextQueueRegion + stubContextQueueRegionLen

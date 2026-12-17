@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -218,7 +221,7 @@ func TestWaitOnStateDeadSubprocess(t *testing.T) {
 	sc := newTestSharedContext(t)
 	sc.subprocess.dead.Store(true)
 
-	err := sc.subprocess.waitOnState(sc)
+	err := sc.subprocess.waitOnState(sc, invalidThreadID)
 	if !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("waitOnState got error %v, want %v", err, errDeadSubprocess)
 	}
