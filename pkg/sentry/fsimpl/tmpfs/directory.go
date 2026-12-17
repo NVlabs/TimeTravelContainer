@@ -120,6 +120,23 @@ type directoryFD struct {
 	// Protected by directory.iterMu.
 	iter *dentry
 	off  int64
+
+	// diskDirents is the listing of a directory on a disk volume, from the
+	// first read after the file description was opened or rewound, which
+	// the reads that follow continue: a listing made anew at each read
+	// shifted under a program that removed what it had read, which then
+	// missed as many entries (busybox's rm -rf left half of a directory).
+	// A restore lists the directory anew, from the same offset.
+	//
+	// Protected by directory.iterMu.
+	diskDirents []diskDirent `state:"nosave"`
+}
+
+// diskDirent is an entry of directoryFD.diskDirents.
+type diskDirent struct {
+	name string
+	ino  uint64
+	typ  uint8
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -172,20 +189,27 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 	}
 
 	if fs.diskVolume != nil {
-		items, err := fs.diskVolume.Repository.ListDirectoryItems(fs.diskVolume.Branch, dir.inode.ino)
-		if err != nil {
-			return diskVolumeError("list directory", err)
+		if fd.diskDirents == nil {
+			items, err := fs.diskVolume.Repository.ListDirectoryItems(fs.diskVolume.Branch, dir.inode.ino)
+			if err != nil {
+				return diskVolumeError("list directory", err)
+			}
+			dirents := make([]diskDirent, len(items))
+			for i, item := range items {
+				dirents[i] = diskDirent{name: item.Entry.Name, ino: item.Entry.Inode, typ: diskDirentType(item.Inode.Type)}
+			}
+			fd.diskDirents = dirents
 		}
 		start := fd.off - 2
 		if start < 0 {
 			start = 0
 		}
-		for idx := start; idx < int64(len(items)); idx++ {
-			item := items[idx]
+		for idx := start; idx < int64(len(fd.diskDirents)); idx++ {
+			dirent := &fd.diskDirents[idx]
 			if err := cb.Handle(vfs.Dirent{
-				Name:    item.Entry.Name,
-				Type:    diskDirentType(item.Inode.Type),
-				Ino:     item.Entry.Inode,
+				Name:    dirent.name,
+				Type:    dirent.typ,
+				Ino:     dirent.ino,
 				NextOff: fd.off + 1,
 			}); err != nil {
 				return err
@@ -272,6 +296,11 @@ func (fd *directoryFD) Seek(ctx context.Context, offset int64, whence int32) (in
 	}
 	if fd.filesystem().diskVolume != nil {
 		fd.off = offset
+		// A rewind lists the directory anew; a seek elsewhere, to where
+		// telldir(3) was, stays in the listing that it was in.
+		if offset == 0 {
+			fd.diskDirents = nil
+		}
 		return offset, nil
 	}
 

@@ -182,6 +182,7 @@ go_test(
         "ctime_test.go",
         "disk_acl_test.go",
         "disk_ahead_test.go",
+        "disk_dirents_test.go",
         "disk_io_concurrency_test.go",
         "disk_read_test.go",
         "disk_tail_test.go",
