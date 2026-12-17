@@ -1266,9 +1266,37 @@ func (s *subprocess) kickSysmsgThread() bool {
 	} else {
 		s.kickSysmsgMu.Unlock()
 	}
-	s.contextQueue.wakeupSysmsgThread()
+	if !s.wakeRecentSleeper() {
+		s.contextQueue.wakeupSysmsgThread()
+	}
 
 	return true
+}
+
+// wakeRecentSleeper wakes the stub thread that went to sleep last and still
+// sleeps, of the last recentSleeperSlots that did, and returns whether it
+// woke one. The thread's host CPU is likely still awake and fast, and its
+// caches warm; FUTEX_WAKE would wake the thread that sleeps longest, and
+// spread the subprocess's work over every thread it ever had, each on its
+// own host CPU.
+func (s *subprocess) wakeRecentSleeper() bool {
+	q := s.contextQueue
+	// Stub threads write the slots, in memory the application can write.
+	idx := atomic.LoadUint32(&q.recentSleeperIdx)
+	for i := uint32(1); i <= recentSleeperSlots; i++ {
+		tid := atomic.LoadUint32(&q.recentSleepers[(idx-i)%recentSleeperSlots])
+		if tid >= uint32(len(s.stubThreads)) {
+			continue
+		}
+		t := s.stubThreads[tid].Load()
+		if t == nil || t.msg.State.Get() != sysmsg.ThreadStateAsleep {
+			continue
+		}
+		if q.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // wakeSysmsgThread wakes the sleeping sysmsg thread tid for ctx, which is queued
@@ -1285,7 +1313,9 @@ func (s *subprocess) wakeSysmsgThread(ctx *sharedContext, tid uint32) bool {
 	// The thread is not waiting yet, or no longer: any thread can take ctx,
 	// and the token.
 	atomic.StoreUint32(&ctx.shared.WakeThreadID, invalidThreadID)
-	s.contextQueue.wakeupSysmsgThread()
+	if !s.wakeRecentSleeper() {
+		s.contextQueue.wakeupSysmsgThread()
+	}
 	return true
 }
 

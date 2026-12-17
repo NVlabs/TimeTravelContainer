@@ -54,6 +54,7 @@ uint64_t __export_wake_picky_timeout;
 #define CQ_CONTEXT_MASK ((1UL << CQ_INDEX_SHIFT) - 1)
 
 #define CACHE_LINE_SIZE 64
+#define RECENT_SLEEPER_SLOTS 8
 
 // See `systrap/context_queue.go` for the bye layout of this struct and the
 // semantics of the fields.
@@ -76,6 +77,11 @@ struct context_queue {
   uint8_t _pad_both_written[CACHE_LINE_SIZE - 8];
   uint64_t ringbuffer[MAX_CONTEXT_QUEUE_ENTRIES];
   uint32_t futex_waiters[FUTEX_BUCKETS / 32];
+  // recent_sleepers has the IDs of the last RECENT_SLEEPER_SLOTS stub
+  // threads that went to sleep, the newest at (recent_sleeper_idx - 1) %
+  // RECENT_SLEEPER_SLOTS, for the Sentry to wake one of them first.
+  uint32_t recent_sleeper_idx;
+  uint32_t recent_sleepers[RECENT_SLEEPER_SLOTS];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct context_queue* __export_context_queue_addr;
@@ -553,6 +559,9 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     // A thread scrubs its stacks before it says it sleeps.
     scrub_stacks(sysmsg);
     atomic_store(&sysmsg->state, THREAD_STATE_ASLEEP);
+    uint32_t slot = atomic_add(&queue->recent_sleeper_idx, 1) - 1;
+    atomic_store(&queue->recent_sleepers[slot % RECENT_SLEEPER_SLOTS],
+                 sysmsg->thread_id);
     uint32_t nr_active_contexts = atomic_load(&queue->num_active_contexts);
     // We have to make another attempt to get a context here to prevent TOCTTOU
     // races with waitOnState and kickSysmsgThread. There are two assumptions:
@@ -670,8 +679,12 @@ void verify_offsets() {
   BUILD_BUG_ON(offsetof(struct context_queue, futex_waiters) !=
                6 * CACHE_LINE_SIZE +
                    MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t));
-  BUILD_BUG_ON(sizeof(struct context_queue) !=
+  BUILD_BUG_ON(offsetof(struct context_queue, recent_sleeper_idx) !=
                6 * CACHE_LINE_SIZE +
                    MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t) +
                    FUTEX_BUCKETS / 8);
+  BUILD_BUG_ON(offsetof(struct context_queue, recent_sleepers) !=
+               6 * CACHE_LINE_SIZE +
+                   MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t) +
+                   FUTEX_BUCKETS / 8 + 4);
 }

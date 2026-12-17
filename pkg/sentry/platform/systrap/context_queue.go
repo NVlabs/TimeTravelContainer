@@ -121,7 +121,17 @@ type contextQueue struct {
 	// FUTEX_WAKEs that would wake no one. They start on a cache line of
 	// their own, after the ringbuffer's.
 	futexWaiters [futexWaiterWords]atomicbitops.Uint32
+
+	// recentSleeperIdx counts the stub threads that went to sleep. The IDs
+	// of the last recentSleeperSlots of them are in recentSleepers, the
+	// newest at (recentSleeperIdx-1) % recentSleeperSlots. Stub threads
+	// write them; the Sentry reads them (see subprocess.wakeRecentSleeper).
+	recentSleeperIdx uint32
+	recentSleepers   [recentSleeperSlots]uint32
 }
+
+// recentSleeperSlots is the length of contextQueue.recentSleepers.
+const recentSleeperSlots = 8
 
 // futexWaiterWords is the number of words of contextQueue.futexWaiters: a bit
 // for each of a futex.Manager's 1024 private buckets.

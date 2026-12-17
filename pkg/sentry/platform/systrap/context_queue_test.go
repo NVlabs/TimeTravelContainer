@@ -45,12 +45,15 @@ func TestContextQueueLayout(t *testing.T) {
 		{"usedFastPath", unsafe.Offsetof(q.usedFastPath), 5*line + 4},
 		{"ringbuffer", unsafe.Offsetof(q.ringbuffer), 6 * line},
 		{"futexWaiters", unsafe.Offsetof(q.futexWaiters), 6*line + uintptr(maxContextQueueEntries)*8},
+		{"recentSleeperIdx", unsafe.Offsetof(q.recentSleeperIdx), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4},
+		{"recentSleepers", unsafe.Offsetof(q.recentSleepers), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4 + 4},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("unsafe.Offsetof(contextQueue.%s) = %d, want %d", tc.field, tc.got, tc.want)
 		}
 	}
-	if got, want := unsafe.Sizeof(q), 6*line+uintptr(maxContextQueueEntries)*8+futexWaiterWords*4; got != want {
+	// The size is rounded up to the alignment of the ring buffer's words.
+	if got, want := unsafe.Sizeof(q), (6*line+uintptr(maxContextQueueEntries)*8+futexWaiterWords*4+4+recentSleeperSlots*4+7)&^7; got != want {
 		t.Errorf("unsafe.Sizeof(contextQueue{}) = %d, want %d", got, want)
 	}
 	// Go's sync/atomic requires 64-bit words to be 8-byte aligned.
