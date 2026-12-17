@@ -991,8 +991,8 @@ func NewMemfd(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, al
 	return &fd.vfsfd, nil
 }
 
-// truncate grows or shrinks the file to the given size. It unconditionally
-// updates mtime and ctime.
+// truncate grows or shrinks the file to the given size, for open(2) with
+// O_TRUNC. It unconditionally updates mtime and ctime.
 func (rf *regularFile) truncate(newSize uint64) error {
 	rf.inode.mu.Lock()
 	defer rf.inode.mu.Unlock()
@@ -1000,9 +1000,13 @@ func (rf *regularFile) truncate(newSize uint64) error {
 		return err
 	}
 	rf.inode.touchCMtimeLocked()
-	if rf.inode.fs.diskVolume != nil {
-		return rf.inode.fs.persistDiskMetadata(&rf.inode)
-	}
+	// A disk volume has the new size already. The times wait for the file's
+	// coalesced metadata, as a write's do: the file description being opened
+	// publishes them when it is closed or synced, and a live fork or a
+	// checkpoint before that does (see flushDiskWriteMetadataRaw). They took
+	// a repository operation of their own, one in three of an open(O_TRUNC),
+	// write and close.
+	rf.markDiskMetadataDirtyLocked()
 	return nil
 }
 
