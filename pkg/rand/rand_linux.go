@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package rand
 
 import (
@@ -47,17 +50,21 @@ func (r *reader) Read(p []byte) (int, error) {
 	return rand.Read(p)
 }
 
-// bufferedReader implements a threadsafe buffered io.Reader.
+// bufferedReader implements a threadsafe buffered io.Reader. Each read takes a
+// buffer of its own from a pool, so that reads at once, as the system calls
+// of an application's threads make them, do not wait for each other.
 type bufferedReader struct {
-	mu sync.Mutex
+	// pool holds *bufio.Readers of src.
+	pool sync.Pool
+}
 
-	// +checklocks:mu
-	r *bufio.Reader
+// newBufferedReader returns a bufferedReader of src, which must be safe for
+// concurrent use.
+func newBufferedReader(src io.Reader) *bufferedReader {
+	return &bufferedReader{pool: sync.Pool{New: func() any { return bufio.NewReader(src) }}}
 }
 
 // Read implements io.Reader.Read.
-//
-// +checklocksexclude:b.mu
 func (b *bufferedReader) Read(p []byte) (int, error) {
 	// In Linux, reads of up to page size bytes will always complete fully.
 	// See drivers/char/random.c:get_random_bytes_user().
@@ -67,13 +74,13 @@ func (b *bufferedReader) Read(p []byte) (int, error) {
 	if min > pageSize {
 		min = pageSize
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return io.ReadAtLeast(b.r, p, min)
+	r := b.pool.Get().(*bufio.Reader)
+	defer b.pool.Put(r)
+	return io.ReadAtLeast(r, p, min)
 }
 
 // Reader is the default reader.
-var Reader io.Reader = &bufferedReader{r: bufio.NewReader(&reader{})}
+var Reader io.Reader = newBufferedReader(&reader{})
 
 // Read reads from the default reader.
 func Read(b []byte) (int, error) {

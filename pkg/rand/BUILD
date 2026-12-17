@@ -21,6 +21,9 @@ go_library(
 
 go_test(
     name = "rand_test",
-    srcs = ["rng_test.go"],
+    srcs = [
+        "rand_linux_test.go",
+        "rng_test.go",
+    ],
     embed = [":rand"],
 )
