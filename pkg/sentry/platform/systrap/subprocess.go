@@ -1044,9 +1044,8 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		ctx.dispatcherWoke = false
 	}
 	ctx.setState(sysmsg.ContextStateNone)
-	wake := invalidThreadID
-	if handedOff, sleeper := s.handOff(ctx); !handedOff {
-		wake = sleeper
+	handedOff, wake := s.handOff(ctx)
+	if !handedOff {
 		// A thread that takes the context from the queue sees whom it is
 		// left to. Each store is a full barrier, which waits for the
 		// stores of the registers before it: store only what changes.
@@ -1061,7 +1060,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		}
 	}
 
-	if err := s.waitOnState(ctx, wake); err != nil {
+	if err := s.waitOnState(ctx, wake, handedOff); err != nil {
 		if errors.Is(err, errDeadSubprocess) {
 			return false, false, hostarch.NoAccess, errDeadSubprocessContext
 		}
@@ -1189,12 +1188,14 @@ func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
 
 // waitOnState waits for the stub to run ctx until it traps back. If wake is a
 // thread ID, the thread sleeps and the context, queued, is left to it: it is
-// woken first.
-func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32) error {
+// woken first. If handedOff, handOff gave the context to a stub thread, which
+// alone can take it: no thread is kicked for it, which would find nothing to
+// run, and go back to sleep.
+func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool) error {
 	if s.dead.Load() {
 		return errDeadSubprocess
 	}
-	ctx.kicked = false
+	ctx.kicked = handedOff
 	slowPath := false
 	if wake != invalidThreadID {
 		ctx.kicked = s.wakeSysmsgThread(ctx, wake)

@@ -221,9 +221,33 @@ func TestWaitOnStateDeadSubprocess(t *testing.T) {
 	sc := newTestSharedContext(t)
 	sc.subprocess.dead.Store(true)
 
-	err := sc.subprocess.waitOnState(sc, invalidThreadID)
+	err := sc.subprocess.waitOnState(sc, invalidThreadID, false)
 	if !errors.Is(err, errDeadSubprocess) {
 		t.Fatalf("waitOnState got error %v, want %v", err, errDeadSubprocess)
+	}
+}
+
+// TestWaitOnStateKicksNoThreadForHandedOffContext checks that waitOnState
+// kicks a stub thread for a queued context, but not for one that handOff
+// gave a stub thread, which alone can take it.
+func TestWaitOnStateKicksNoThreadForHandedOffContext(t *testing.T) {
+	sc := newTestSharedContext(t)
+	s := sc.subprocess
+	q := s.contextQueue
+	// A context is active, and no stub thread: waitOnState kicks one, of
+	// the one the subprocess has.
+	atomic.StoreUint32(&q.numActiveContexts, 1)
+	s.numSysmsgThreads = 1
+	for _, handedOff := range []bool{false, true} {
+		atomic.StoreUint32(&q.numThreadsToWakeup, 0)
+		// The stub gave the context back already.
+		sc.setState(sysmsg.ContextStateSyscall)
+		if err := s.waitOnState(sc, invalidThreadID, handedOff); err != nil {
+			t.Fatalf("handedOff %t: waitOnState: %v", handedOff, err)
+		}
+		if kicked := atomic.LoadUint32(&q.numThreadsToWakeup) != 0; kicked == handedOff {
+			t.Errorf("handedOff %t: waitOnState kicked a stub thread: %t, want %t", handedOff, kicked, !handedOff)
+		}
 	}
 }
 
@@ -566,7 +590,7 @@ func TestWaitOnStateRemembersDispatcherWake(t *testing.T) {
 	sc.setState(sysmsg.ContextStateNone)
 	done := make(chan error)
 	go func() {
-		done <- s.waitOnState(sc, invalidThreadID)
+		done <- s.waitOnState(sc, invalidThreadID, false)
 	}()
 	for !dispatcher.waiting.Load() {
 		select {
@@ -585,7 +609,7 @@ func TestWaitOnStateRemembersDispatcherWake(t *testing.T) {
 	}
 
 	// The stub gave the context back already.
-	if err := s.waitOnState(sc, invalidThreadID); err != nil {
+	if err := s.waitOnState(sc, invalidThreadID, false); err != nil {
 		t.Fatalf("waitOnState: %v", err)
 	}
 	if sc.dispatcherWoke {
