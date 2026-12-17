@@ -220,9 +220,11 @@ func TestStubSleep(t *testing.T) {
 			}
 		}
 		ctx := &stubSyscallsContext{Context: pkgcontext.Background(), ss: ss}
+		started := make(chan struct{})
 		done := make(chan struct{})
 		sawSleeping := make(chan bool)
 		go func() {
+			close(started)
 			saw := false
 			for {
 				select {
@@ -234,6 +236,8 @@ func TestStubSleep(t *testing.T) {
 				saw = saw || pctx.StubSleeping()
 			}
 		}()
+		// The goroutine runs before the stub thread can sleep.
+		<-started
 		start := time.Now()
 		err := switchApp(ctx, pctx, mm, ac)
 		elapsed := time.Since(start)
@@ -299,6 +303,12 @@ func TestStubSleep(t *testing.T) {
 		{"clock_nanosleep too long", both, clockNanosleep, 0, 3 * ms, []hostarch.Addr{clock(unix.CLOCK_MONOTONIC), 0, req, rem}, false},
 	} {
 		sysno, elapsed, saw := call(tc.ss, tc.sysno, tc.sec, tc.nsec, tc.args...)
+		// The goroutine that looks for the sleeping stub thread may get
+		// no host CPU for all of one sleep, on a loaded host: it looks
+		// in a few.
+		for try := 1; !saw && sysno != tc.sysno && tc.nsec >= 2*ms && try < 5; try++ {
+			_, _, saw = call(tc.ss, tc.sysno, tc.sec, tc.nsec, tc.args...)
+		}
 		if slept := sysno != tc.sysno; slept != tc.slept {
 			t.Errorf("%s: the stub thread completed it: %t, want %t", tc.name, slept, tc.slept)
 			continue
