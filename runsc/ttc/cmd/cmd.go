@@ -7035,6 +7035,9 @@ type runtimeBackend struct {
 	// lifecycleHold is the request's hold on the lifecycle lock, which it
 	// gives up while it waits for another request's long operation.
 	lifecycleHold *lifecycleHold
+	// repairing is set while b repairs what a reconciliation or a listing
+	// found, keeping the lifecycle lock throughout: see repairUnderLock.
+	repairing bool
 	// heldFamilies are the IDs of the families whose locks the request
 	// holds. On a standalone daemon, lockFamily takes a family's lock, and
 	// lockSharedLifecycle the lifecycle lock shared, for background work on
@@ -7281,7 +7284,7 @@ func (b *runtimeBackend) activeDataRoot() string {
 // family failed so, once that dehydration's publication no longer waited
 // seconds for a shared reference coordinator.
 func (b *runtimeBackend) queueBranchPublication(target selector, kind string) error {
-	deadline := time.Now().Add(forkHandoffWait)
+	deadline := time.Now().Add(b.handoffWait())
 	delay := 100 * time.Millisecond
 	for {
 		err := b.queueBranchPublicationOnce(target, kind)
@@ -15962,7 +15965,7 @@ func (b *runtimeBackend) prepareStop(target selector) error {
 // refused, "snapshot ... references are frozen for authority handoff", as
 // another branch's publication handed off an origin the two share.
 func (b *runtimeBackend) preparePausedStop(target selector) error {
-	deadline := time.Now().Add(forkHandoffWait)
+	deadline := time.Now().Add(b.handoffWait())
 	delay := 100 * time.Millisecond
 	for {
 		err := b.preparePausedStopOnce(target)

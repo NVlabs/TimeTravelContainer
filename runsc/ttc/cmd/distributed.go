@@ -784,6 +784,10 @@ func (b *runtimeBackend) beginForegroundCapture(info ttcbundle.ContainerInfo, op
 	if finish, ok := b.distributedSource.tryBeginCapture(); ok {
 		return finish, nil
 	}
+	if b.repairing {
+		// A repair keeps the lock: see repairUnderLock.
+		return nil, errors.New("the snapshot handoff gate is held for a final switch; a later command repairs again")
+	}
 	var finish func()
 	if err := b.withoutLifecycleLock(info, op, func() error {
 		finish = b.distributedSource.beginCapture()

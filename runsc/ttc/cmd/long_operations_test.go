@@ -17,6 +17,61 @@ import (
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 )
 
+// A listing repairs with a lock it took aside, which its request's hold, which
+// holds none, cannot give up: a long operation of the repair gave the hold up,
+// which released nothing, and took the lock again, waiting for itself, and
+// every request after it waited too. A repair keeps the lock through its long
+// operations, and one that would wait without it fails.
+func TestRepairKeepsTheLifecycleLock(t *testing.T) {
+	server := &daemonServer{}
+	root := t.TempDir()
+	hold := &lifecycleHold{acquire: func() func() { return server.lockDataRoot(root) }, release: func() {}}
+	b := &runtimeBackend{}
+	server.configureLongOperations(b, hold)
+	unlock, locked := server.tryLockDataRoot(root)
+	if !locked {
+		t.Fatal("tryLockDataRoot did not take a free lock")
+	}
+	defer unlock()
+	b.lifecycleLockHeld = true
+	restore := b.repairUnderLock()
+	info := ttcbundle.ContainerInfo{ID: "0123abcd", Name: "big"}
+	done := make(chan error, 1)
+	go func() {
+		done <- b.withoutLifecycleLock(info, longOperation{branch: "main", state: "stopping"}, func() error {
+			if _, locked := server.tryLockDataRoot(root); locked {
+				return errors.New("the repair gave the lifecycle lock up")
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a long operation of the repair waits for the lock the repair holds")
+	}
+	if _, busy := server.operations.lookup("big"); busy {
+		t.Error("the repair's long operation marked its family busy")
+	}
+	b.distributedSource = &distributedSourceRuntime{}
+	b.distributedSource.handoffGate.Lock()
+	if _, err := b.beginForegroundCapture(info, longOperation{branch: "main", state: "stopping"}); err == nil {
+		t.Error("a capture of the repair waited for the snapshot handoff gate")
+	}
+	b.distributedSource.handoffGate.Unlock()
+	if got := b.handoffWait(); got != 0 {
+		t.Errorf("the repair waits out authority handoffs for %v", got)
+	}
+	restore()
+	if b.repairing || b.suspendLifecycle == nil || b.lifecycleHold != hold || b.handoffWait() != forkHandoffWait {
+		t.Error("the request's long operations were not restored after the repair")
+	}
+	b.lifecycleLockHeld = false
+}
+
 // A long operation gives the lifecycle lock up while it works, so other
 // requests go on, and takes it back to finish. Meanwhile a request that would
 // change its family waits for it to finish, and it alone may change it.

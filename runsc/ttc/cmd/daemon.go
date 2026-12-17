@@ -8895,12 +8895,16 @@ func (s *daemonServer) runListing(dataRoot string, args []string, backend *runti
 	status := runCommand(args, &stdout, &stderr, backend)
 	if backend.inventoryRepairWanted || !s.reconciledRoots(backend) {
 		if unlock, locked := s.tryLockDataRoot(dataRoot); locked {
+			// The request's hold has not taken this lock: see
+			// repairUnderLock.
+			restore := backend.repairUnderLock()
 			backend.inventoryReadOnly, backend.inventoryRepairWanted, backend.lifecycleLockHeld = false, false, true
 			s.reconcile(backend)
 			stdout.Reset()
 			stderr.Reset()
 			status = runCommand(args, &stdout, &stderr, backend)
 			backend.lifecycleLockHeld = false
+			restore()
 			unlock()
 		}
 	}
@@ -9530,6 +9534,7 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	if s.reconciled[key] {
 		return
 	}
+	defer backend.repairUnderLock()()
 	// A family a long operation is working on is left to it, and so are the
 	// node-wide repairs, which could take a runtime it is building, or an
 	// offline copy's helper, for a stale one; and the graph-wide repairs below,

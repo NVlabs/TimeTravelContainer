@@ -502,6 +502,25 @@ func (s *daemonServer) configureLongOperations(b *runtimeBackend, hold *lifecycl
 	b.lifecycleHold = hold
 }
 
+// repairUnderLock has b keep the lifecycle lock it holds while it repairs what
+// a reconciliation or a listing found, until what it returns is called. A
+// repair holds the daemon's reconcileMu, which every request's reconciliation
+// takes holding the lock: a long operation of the repair that gave the lock up
+// would wait, to take it back, for a request that waits for reconcileMu. And a
+// listing repairs with a lock it took aside, which its request's hold, which
+// holds none, cannot give up: a long operation that gave the hold up took the
+// lock again, and waited for itself. So no long operation of a repair gives
+// the lock up, nor does a wait for another request's operation, and a repair
+// that would have to wait, for the snapshot handoff gate or out an authority
+// handoff, fails instead: the next command repairs again.
+func (b *runtimeBackend) repairUnderLock() func() {
+	suspend, hold, repairing := b.suspendLifecycle, b.lifecycleHold, b.repairing
+	b.suspendLifecycle, b.lifecycleHold, b.repairing = nil, nil, true
+	return func() {
+		b.suspendLifecycle, b.lifecycleHold, b.repairing = suspend, hold, repairing
+	}
+}
+
 // lockDataRootIdle is lockDataRoot for background work across families, which
 // must not act on one a long operation is working on: it waits, without the
 // lock, until no long operation is in progress.
@@ -729,12 +748,21 @@ func frozenForAuthorityHandoff(err error) bool {
 // publication queue's backoff, which grows to 256 seconds.
 const forkHandoffWait = 5 * time.Minute
 
+// handoffWait is how long b waits out authority handoffs: forkHandoffWait,
+// or not at all while it repairs (see repairUnderLock).
+func (b *runtimeBackend) handoffWait() time.Duration {
+	if b.repairing {
+		return 0
+	}
+	return forkHandoffWait
+}
+
 // forkThroughHandoffs runs fork, and while it is refused because a snapshot
 // the source shares is frozen for an authority handoff, waits without the
 // lifecycle lock and runs it again. A refused fork changes nothing, and the
 // publication that ends a handoff runs in its own worker.
 func (b *runtimeBackend) forkThroughHandoffs(info ttcbundle.ContainerInfo, branch string, fork func() ([]byte, func(bool) error, error)) ([]byte, func(bool) error, error) {
-	deadline := time.Now().Add(forkHandoffWait)
+	deadline := time.Now().Add(b.handoffWait())
 	delay := 100 * time.Millisecond
 	for {
 		output, finish, err := fork()
@@ -775,7 +803,7 @@ func throughAuthorityHandoffs(op func() error) error {
 // without the lifecycle lock, as op, and runs it again, as a fork does; see
 // forkThroughHandoffs. run must change nothing when refused.
 func (b *runtimeBackend) waitOutHandoffs(info ttcbundle.ContainerInfo, op longOperation, run func() error) error {
-	deadline := time.Now().Add(forkHandoffWait)
+	deadline := time.Now().Add(b.handoffWait())
 	delay := 100 * time.Millisecond
 	for {
 		err := run()
