@@ -213,9 +213,9 @@ var spinCode = map[string][]byte{
 
 // TestBusyContextsLeaveAThreadForAnother runs, in one address space, as many
 // contexts busy in user code as the Sentry has CPUs (maxSysmsgThreads) beside
-// one that makes system calls. The latter must get a sysmsg thread whenever
-// it returns from the Sentry, rather than wait until a busy one is
-// interrupted, which took up to 10 ms a system call.
+// one that makes system calls. The subprocess must start a sysmsg thread for
+// the latter rather than leave it, whenever it returns from the Sentry, to
+// wait until a busy one is interrupted, which took up to 10 ms a system call.
 func TestBusyContextsLeaveAThreadForAnother(t *testing.T) {
 	code, ok := spinCode[runtime.GOARCH]
 	if !ok {
@@ -297,10 +297,18 @@ func TestBusyContextsLeaveAThreadForAnother(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	beside := syscalls(period)
-	// With a thread of its own it made 35% as many as alone, on a host of 4
-	// CPUs; waiting for a busy one to be interrupted, 1.4%.
-	if beside < alone/10 {
-		t.Errorf("%d system calls in %v beside %d busy contexts, against %d alone; want at least a tenth", beside, period, maxSysmsgThreads, alone)
+	sp := as.(*subprocess)
+	sp.sysmsgThreadsMu.RLock()
+	threads := len(sp.sysmsgThreads)
+	sp.sysmsgThreadsMu.RUnlock()
+	t.Logf("%d system calls in %v beside %d busy contexts, against %d alone, on %d sysmsg threads", beside, period, maxSysmsgThreads, alone, threads)
+	// Waiting for a busy context to be interrupted, the context made 1% to 2%
+	// as many system calls as alone, on a host of 4 CPUs; with a thread of its
+	// own, 0.5% to 60%, as the host's scheduler made its thread and the
+	// Sentry's wait for a CPU beside the busy contexts' threads, often until
+	// the next tick. How many it makes does not tell the two apart.
+	if threads <= maxSysmsgThreads {
+		t.Errorf("%d sysmsg threads ran %d busy contexts and one that makes system calls; want more", threads, maxSysmsgThreads)
 	}
 }
 
