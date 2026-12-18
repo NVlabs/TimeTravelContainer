@@ -330,6 +330,51 @@ func TestResidentSetReusesLongCounts(t *testing.T) {
 	}
 }
 
+// A copy of a page that was discarded before a fork reads it as zeroes, and
+// the host does not allocate the original, which the other side of the fork
+// still maps: as on Linux, neither holds a page there until it writes one.
+func TestCopiesOfDiscardedPagesLeaveThemUnallocated(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages = 16
+	const page = hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	if err := memMgr.Decommit(addr, pages*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	child, err := memMgr.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	// The child writes the first half, the parent the second.
+	writeEachPage(ctx, t, child, addr, pages/2)
+	writeEachPage(ctx, t, memMgr, addr+pages/2*page, pages/2)
+	for _, m := range []struct {
+		name   string
+		memMgr *MemoryManager
+		wrote  int
+	}{{"parent", memMgr, pages / 2}, {"child", child, 0}} {
+		if got, want := countedRSS(m.memMgr)-base, uint64(pages/2*page); got != want {
+			t.Errorf("%s's resident set: %d bytes, want %d", m.name, got, want)
+		}
+		for i := 0; i < pages; i++ {
+			var b [1]byte
+			if _, err := m.memMgr.CopyIn(ctx, addr+hostarch.Addr(i)*page, b[:], usermem.IOOpts{}); err != nil {
+				t.Fatalf("%s reading page %d: %v", m.name, i, err)
+			}
+			want := byte(0)
+			if i >= m.wrote && i < m.wrote+pages/2 {
+				want = 2
+			}
+			if b[0] != want {
+				t.Errorf("%s's page %d holds %d, want %d", m.name, i, b[0], want)
+			}
+		}
+	}
+}
+
 // A range noted after its pmas went, or over pages that the host holds, as
 // when its pmas went or moved while its discarding was noted (see decommit),
 // leaves the resident set as it is, and is pruned.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
@@ -34,6 +35,12 @@ import (
 // that pmas map in the ranges, and that the host holds none of, leave the
 // resident set, which is thus never smaller than the pages that the host
 // holds.
+//
+// A copy for a write reads the pages of the ranges with pread(2), which reads
+// a page that the host holds none of as zeroes and leaves it unallocated in
+// the original, which the other side of a fork still maps; a read through the
+// Sentry's mappings would make the host allocate it (see
+// discardedReaderLocked).
 //
 // Each segment of mm.discarded lies within one huge page's range. A segment
 // may hold pages between discarded ranges too: asking the host about a few
@@ -268,6 +275,39 @@ func (mm *MemoryManager) copyDiscardedLocked(from *MemoryManager) {
 	for _, ar := range ars {
 		mm.addDiscardedLocked(ar)
 	}
+}
+
+// discardedReaderLocked returns a reader, for a copy, of the pages that mm's
+// pmas map at ar from pseg, if ar holds discarded pages: it reads those that
+// the host holds none of as zeroes, and leaves them unallocated in the
+// original, which the other side of a fork still maps. ok is false otherwise,
+// or if pmas of another file map ar.
+//
+// +checklocksread:mm.activeMu
+// +checklocksexclude:mm.discardedMu
+func (mm *MemoryManager) discardedReaderLocked(pseg pmaIterator, ar hostarch.AddrRange) (safemem.ReaderFunc, bool) {
+	if mm.discardedBytes.Load() == 0 {
+		return nil, false
+	}
+	mm.discardedMu.RLock()
+	discarded := mm.discarded.SpanRange(ar) != 0
+	mm.discardedMu.RUnlock()
+	if !discarded {
+		return nil, false
+	}
+	var frs []memmap.FileRange
+	for seg := pseg; seg.Ok() && seg.Start() < ar.End; seg = seg.NextSegment() {
+		if seg.ValuePtr().file != memmap.File(mm.mf) {
+			return nil, false
+		}
+		fr := seg.fileRangeOf(seg.Range().Intersect(ar))
+		if n := len(frs); n != 0 && frs[n-1].End == fr.Start {
+			frs[n-1].End = fr.End
+		} else {
+			frs = append(frs, fr)
+		}
+	}
+	return mm.mf.HoleReader(frs)
 }
 
 // discardedLookup is what looking up discarded ranges found.

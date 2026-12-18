@@ -709,6 +709,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					var readerFunc safemem.ReaderFunc
 					if buffered {
 						readerFunc = bufferedReader(oldpma.file, pseg.fileRangeOf(copyAR).Start)
+					} else if r, ok := mm.discardedReaderLocked(pseg, copyAR); ok {
+						// Pages that mm discarded read as zeroes, and
+						// stay unallocated in the original, which the
+						// other side of a fork still maps.
+						readerFunc = r
 					} else {
 						reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(pseg, copyAR)}
 						readerFunc = reader.ReadToBlocks
