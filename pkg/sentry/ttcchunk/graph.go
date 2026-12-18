@@ -1300,8 +1300,10 @@ func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot
 // GraphChunkReader exposes graph-native raw 1 MiB chunks in the dense stream
 // assigned by InstallManifestSet. It owns data when ownData is true.
 type GraphChunkReader struct {
-	data    *ttcsnapshot.LocalDataStore
-	chunks  []ttcsnapshot.ObjectID
+	data   *ttcsnapshot.LocalDataStore
+	chunks []ttcsnapshot.ObjectID
+	// huge holds, for each of chunks, whether it is a half of a 2 MiB page.
+	huge    []bool
 	remote  *ttcsnapshot.ObjectRelayClient
 	ownData bool
 	fetcher objectFetcher
@@ -1398,6 +1400,7 @@ func NewGraphChunkReaderWithRelay(data *ttcsnapshot.LocalDataStore, chunkObjects
 		return fail(errors.New("nil TTC graph memory data store"))
 	}
 	chunks := make([]ttcsnapshot.ObjectID, len(installed))
+	huge := make([]bool, len(installed))
 	for index, chunk := range installed {
 		if chunk.StreamOffset != uint64(index)*pgalloc.SparseChunkBytes || chunk.Target.Length() != pgalloc.SparseChunkBytes {
 			return fail(fmt.Errorf("invalid graph installed chunk %d: %+v", index, chunk))
@@ -1407,8 +1410,9 @@ func NewGraphChunkReaderWithRelay(data *ttcsnapshot.LocalDataStore, chunkObjects
 			return fail(fmt.Errorf("graph installed chunk %s has no bulk object", chunk.Object))
 		}
 		chunks[index] = object
+		huge[index] = chunk.Huge
 	}
-	return &GraphChunkReader{data: data, chunks: chunks, remote: remote, ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
+	return &GraphChunkReader{data: data, chunks: chunks, huge: huge, remote: remote, ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
 }
 
 // Close prevents future reads and releases a donated data directory.
@@ -1436,6 +1440,12 @@ func (r *GraphChunkReader) openChunk(id ttcsnapshot.ObjectID) (*os.File, error) 
 // ReadAt reads each touched chunk completely before exposing any of its bytes
 // to the asynchronous installer.
 func (r *GraphChunkReader) ReadAt(dst []byte, off int64) (int, error) {
+	return r.readAt(dst, off, false)
+}
+
+// readAt is ReadAt. If zeroed is true, dst holds zeroes, and the zero pages of
+// the chunks of base pages are left unwritten in it.
+func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.closed {
@@ -1465,7 +1475,12 @@ func (r *GraphChunkReader) ReadAt(dst []byte, off int64) (int, error) {
 		if closeErr != nil {
 			return written, closeErr
 		}
-		n := copy(dst, data[within:])
+		var n int
+		if zeroed && !r.huge[index] {
+			n = copyNonzeroPages(dst, data[within:], within)
+		} else {
+			n = copy(dst, data[within:])
+		}
 		written += n
 		dst = dst[n:]
 		off += int64(n)
@@ -1476,13 +1491,51 @@ func (r *GraphChunkReader) ReadAt(dst []byte, off int64) (int, error) {
 	return written, nil
 }
 
+// copyNonzeroPages copies src to dst as copy does, but leaves unwritten in
+// dst the whole pages of src that are zero; off is where src begins in its
+// chunk.
+func copyNonzeroPages(dst, src []byte, off uint64) int {
+	n := min(len(dst), len(src))
+	for i := 0; i < n; {
+		end := min(n, i+int(hostarch.PageSize-(off+uint64(i))%hostarch.PageSize))
+		if end-i != hostarch.PageSize || !bytes.Equal(src[i:end], zeroGraphCapturePage[:]) {
+			copy(dst[i:end], src[i:end])
+		}
+		i = end
+	}
+	return n
+}
+
 // AsyncReader wraps graph chunks with the same atomic 1 MiB demand geometry
-// as the existing sparse loader.
+// as the existing sparse loader. It reads into the units that an
+// installation allocated for them, which read as zero until loaded (see
+// pgalloc.MemoryFile.InstallSparseChunks), and leaves the zero pages of a
+// chunk of base pages unwritten there: the host allocates none of them then,
+// as it held none of those that a process discarded before they were
+// captured, and the first page of a unit that the process touched no longer
+// brought back the whole unit allocated. A half of a 2 MiB page is written
+// whole, as it was committed whole.
 func (r *GraphChunkReader) AsyncReader(parallel int) stateio.AsyncReader {
 	if parallel <= 0 {
 		parallel = 1
 	}
-	return stateio.NewIOReader(r, pgalloc.SparseChunkBytes, 16, parallel)
+	return stateio.NewIOReader(zeroedUnitReader{r}, pgalloc.SparseChunkBytes, 16, parallel)
+}
+
+// zeroedUnitReader reads r's chunks into units that read as zero; see
+// GraphChunkReader.AsyncReader.
+type zeroedUnitReader struct {
+	r *GraphChunkReader
+}
+
+// ReadAt implements io.ReaderAt.ReadAt.
+func (z zeroedUnitReader) ReadAt(dst []byte, off int64) (int, error) {
+	return z.r.readAt(dst, off, true)
+}
+
+// Close implements io.Closer.Close, which stateio.IOReader.Close calls.
+func (z zeroedUnitReader) Close() error {
+	return z.r.Close()
 }
 
 // RangeLoaded is a no-op: graph roots, rather than per-reader consumption

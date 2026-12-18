@@ -27,6 +27,8 @@ type InstalledChunk struct {
 	MemoryFile   *pgalloc.MemoryFile
 	Target       memmap.FileRange
 	StreamOffset uint64
+	// Huge is true if the chunk is a half of a 2 MiB page.
+	Huge bool
 }
 
 // InstallSetResult is the process-local product of installing one manifest
@@ -255,8 +257,8 @@ func installManifest(mf *pgalloc.MemoryFile, manifest Manifest, kind usage.Memor
 		if pair, ok := halves[unit]; ok {
 			middle := target.Start + SparseHalfBytes
 			chunks = append(chunks,
-				InstalledChunk{Object: pair[0], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: target.Start, End: middle}},
-				InstalledChunk{Object: pair[1], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: middle, End: target.End}})
+				InstalledChunk{Object: pair[0], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: target.Start, End: middle}, Huge: true},
+				InstalledChunk{Object: pair[1], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: middle, End: target.End}, Huge: true})
 			continue
 		}
 		chunks = append(chunks, InstalledChunk{Object: unit, ResourceID: mf.ResourceID(), MemoryFile: mf, Target: target})
