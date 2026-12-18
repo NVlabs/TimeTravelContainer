@@ -357,3 +357,32 @@ func TestLeftOverDiscardedRangesKeepResidentSet(t *testing.T) {
 		t.Errorf("after pruning: %d discarded bytes in %d ranges, want none", discardedBytes, kept)
 	}
 }
+
+// An address space loaded from a saved one leaves the pages that the saved one
+// discarded out of its resident set, as the saved one does.
+func TestDiscardedRangesAreSaved(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages, first, freed = 64, 8, 16
+	const page = hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	if err := memMgr.Decommit(addr+first*page, freed*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	loaded, err := cloneMemoryManagerMetadata(ctx, memMgr)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer loaded.DecUsers(ctx)
+	if got, _, _ := discardedState(loaded); got != freed*page {
+		t.Errorf("loaded %d discarded bytes, want %d", got, freed*page)
+	}
+	want := uint64((pages - freed) * page)
+	if got := countedRSS(loaded) - base; got != want {
+		t.Errorf("loaded resident set: %d bytes, want %d", got, want)
+	}
+	if got := countedRSS(memMgr) - base; got != want {
+		t.Errorf("saved resident set: %d bytes, want %d", got, want)
+	}
+}

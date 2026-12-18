@@ -4,6 +4,8 @@
 package mm
 
 import (
+	goContext "context"
+	"fmt"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -23,14 +25,15 @@ import (
 // the one a process reached would mislead more than one above it.
 //
 // A range leaves mm.discarded when its pmas go (see removeRSSLocked), moves
-// with them (see movePMAsLocked), and is copied to a fork's child, which maps
-// the same pages. It is noted after the host discarded its pages, with
-// mm.discardedMu locked but not mm.activeMu (see decommit), so that mm's
-// faults do not wait for it. If its pmas went or moved meanwhile, the range is
-// left over until pruned, and the pages that moved count as they did before
-// they were discarded: only the pages of mm.mf that pmas map in the ranges,
-// and that the host holds none of, leave the resident set, which is thus never
-// smaller than the pages that the host holds.
+// with them (see movePMAsLocked), is copied to a fork's child, which maps the
+// same pages, and is saved with mm (see saveDiscarded). It is noted after the
+// host discarded its pages, with mm.discardedMu locked but not mm.activeMu
+// (see decommit), so that mm's faults do not wait for it. If its pmas went or
+// moved meanwhile, the range is left over until pruned, and the pages that
+// moved count as they did before they were discarded: only the pages of mm.mf
+// that pmas map in the ranges, and that the host holds none of, leave the
+// resident set, which is thus never smaller than the pages that the host
+// holds.
 //
 // Each segment of mm.discarded lies within one huge page's range. A segment
 // may hold pages between discarded ranges too: asking the host about a few
@@ -410,4 +413,30 @@ func (mm *MemoryManager) pruneDiscardedRangeLocked(ar hostarch.AddrRange, budget
 		dseg = dseg.NextSegment()
 	}
 	return kept, keptResident, ar.End, cost
+}
+
+// saveDiscarded is invoked by stateify. A save leaves out the pages that the
+// host holds none of, which the host holds none of where mm is restored until
+// they are touched, so mm.discarded is saved for the restored mm's resident set
+// to leave them out too. It is copied with mm.discardedMu locked:
+// ResidentSetSize may prune it from outside mm's kernel while mm is saved, as
+// the memory limiter may, choosing a process to kill as the kernel pauses.
+//
+// +checklocksexclude:mm.discardedMu
+func (mm *MemoryManager) saveDiscarded() []discardedFlatSegment {
+	mm.discardedMu.RLock()
+	defer mm.discardedMu.RUnlock()
+	saved := mm.discarded.ExportSlice()
+	// The encoding keeps a slice's spare capacity, as zero values.
+	return saved[:len(saved):len(saved)]
+}
+
+// loadDiscarded is invoked by stateify.
+//
+// +checklocksignore: mm is loaded before anything else uses it.
+func (mm *MemoryManager) loadDiscarded(_ goContext.Context, saved []discardedFlatSegment) {
+	if err := mm.discarded.ImportSlice(saved); err != nil {
+		panic(fmt.Sprintf("loading discarded ranges: %v", err))
+	}
+	mm.discardedBytes.Store(uint64(mm.discarded.Span()))
 }

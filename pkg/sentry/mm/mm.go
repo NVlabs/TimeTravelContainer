@@ -198,14 +198,15 @@ type MemoryManager struct {
 	// them; see discarded.go. decommit locks it without activeMu.
 	discardedMu discardedRWMutex `state:"nosave"`
 
-	// discarded holds the ranges of those pages. discardedNotes is how many
-	// segments were noted since mm last pruned them, and discardedPruneDue
-	// whether a pruning for them is due. discardedKept is how many segments
-	// the last pruning kept, and discardedKeptResident how many bytes of
-	// their pages the host held. discardedGen changes with discarded.
+	// discarded holds the ranges of those pages, and is saved with mm (see
+	// saveDiscarded). discardedNotes is how many segments were noted since mm
+	// last pruned them, and discardedPruneDue whether a pruning for them is
+	// due. discardedKept is how many segments the last pruning kept, and
+	// discardedKeptResident how many bytes of their pages the host held.
+	// discardedGen changes with discarded.
 	//
 	// +checklocks:discardedMu
-	discarded discardedSet `state:"nosave"`
+	discarded discardedSet `state:".([]discardedFlatSegment)"`
 	// +checklocks:discardedMu
 	discardedNotes int `state:"nosave"`
 	// +checklocks:discardedMu
