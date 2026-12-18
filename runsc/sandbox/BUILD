@@ -14,6 +14,7 @@ go_library(
     srcs = [
         "cpulimits.go",
         "gfx.go",
+        "memory_cgroups.go",
         "network.go",
         "network_darwin.go",
         "network_unsafe.go",
@@ -84,6 +85,7 @@ go_test(
     name = "sandbox_test",
     size = "small",
     srcs = [
+        "memory_cgroups_test.go",
         "metrics_test.go",
         "network_test.go",
         "process_state_test.go",

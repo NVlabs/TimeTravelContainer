@@ -36,6 +36,16 @@ func setCgroupFile(t *testing.T, f *os.File, content string) {
 	}
 }
 
+// newTestLimiter returns a memoryLimiter keeping mf within limits, each with
+// slack.
+func newTestLimiter(mf *pgalloc.MemoryFile, slack uint64, limits ...*MemoryLimit) *memoryLimiter {
+	l := &memoryLimiter{mf: mf, kernels: make(map[*Kernel]struct{})}
+	for _, limit := range limits {
+		l.domains = append(l.domains, &memoryDomain{limit: limit, slack: slack})
+	}
+	return l
+}
+
 // What counts against a cgroup's limit is its memory and swap but the file
 // cache and slab its reclaim may take. A family may allocate what its cgroup
 // may still hold, less the slack, before it checks again, and is over its
@@ -56,18 +66,13 @@ func TestMemoryLimiterCheck(t *testing.T) {
 	defer mf.Destroy()
 	const mib = 1 << 20
 	current, stat, swap := cgroupFile(t), cgroupFile(t), cgroupFile(t)
-	l := &memoryLimiter{
-		mf:      mf,
-		limit:   &MemoryLimit{Total: 256 * mib, Current: current, Stat: stat, SwapCurrent: swap},
-		slack:   32 * mib,
-		kernels: make(map[*Kernel]struct{}),
-	}
+	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Current: current, Stat: stat, SwapCurrent: swap})
 	// 150 MiB of memory, 30 MiB of it file cache and slab, and 50 MiB of
 	// swap: 170 MiB counts, 54 MiB short of the limit less the slack.
 	setCgroupFile(t, current, fmt.Sprintf("%d\n", 150*mib))
 	setCgroupFile(t, stat, fmt.Sprintf("anon %d\nfile %d\nactive_file %d\ninactive_file %d\nshmem %d\nslab_reclaimable %d\n", 60*mib, 80*mib, 16*mib, 8*mib, 50*mib, 6*mib))
 	setCgroupFile(t, swap, fmt.Sprintf("%d\n", 50*mib))
-	if used, swap, err := l.used(); err != nil || used != 170*mib || swap != 50*mib {
+	if used, swap, err := l.domains[0].used(); err != nil || used != 170*mib || swap != 50*mib {
 		t.Fatalf("used() = %d MiB, %d MiB of swap, %v; want 170 MiB, 50 MiB of swap", used/mib, swap/mib, err)
 	}
 	if !l.check() {
@@ -116,16 +121,12 @@ func TestMemoryLimiterCountsUncommittedMemory(t *testing.T) {
 	defer mf.Destroy()
 	const mib = 1 << 20
 	current, stat := cgroupFile(t), cgroupFile(t)
-	l := &memoryLimiter{
-		mf:      mf,
-		limit:   &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat},
-		slack:   32 * mib,
-		kernels: make(map[*Kernel]struct{}),
-	}
+	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
 	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 	checkHeld := func(step string, wantMiB uint64, wantWithin bool, wantRoomMiB uint64) {
 		t.Helper()
-		used, _, within := l.checkUsed()
+		c := l.checkUsed()
+		used, within := c.used, c.within
 		if used != wantMiB*mib || within != wantWithin {
 			t.Fatalf("%s: checkUsed() = %d MiB, within %t; want %d MiB, within %t", step, used/mib, within, wantMiB, wantWithin)
 		}
@@ -209,12 +210,7 @@ func TestMemoryLimiterFreesUnusedRestoredMemoryFirst(t *testing.T) {
 	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
 	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 	total := 100*mib + unit/2 + 4*mib
-	l := &memoryLimiter{
-		mf:      mf,
-		limit:   &MemoryLimit{Total: total, Memory: total, Current: current, Stat: stat},
-		slack:   4 * mib,
-		kernels: make(map[*Kernel]struct{}),
-	}
+	l := newTestLimiter(mf, 4*mib, &MemoryLimit{Total: total, Memory: total, Current: current, Stat: stat})
 	if l.check() {
 		t.Fatal("check() says a family that the unit takes over its limit is within it")
 	}
@@ -285,21 +281,21 @@ func TestMemoryLimiterTotal(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			test.limit.Current, test.limit.Stat, test.limit.SwapCurrent, test.limit.HostMeminfo = current, stat, swap, meminfo
-			l := &memoryLimiter{limit: &test.limit, slack: 10 * mib}
+			d := &memoryDomain{limit: &test.limit, slack: 10 * mib}
 			setMeminfo(test.freeMiB + 10)
-			if got, err := l.total(test.swapMiB * mib); err != nil || got != test.want {
+			if got, err := d.total(test.swapMiB * mib); err != nil || got != test.want {
 				t.Errorf("total() = %d MiB, %v; want %d MiB", got/mib, err, test.want/mib)
 			}
 		})
 	}
 	// Without the host's meminfo, or swap, the cgroup's limit is all there is.
-	l := &memoryLimiter{limit: &MemoryLimit{Total: 2048 * mib, Memory: 1024 * mib, Current: current, Stat: stat, SwapCurrent: swap}}
-	if got, err := l.total(0); err != nil || got != 2048*mib {
+	d := &memoryDomain{limit: &MemoryLimit{Total: 2048 * mib, Memory: 1024 * mib, Current: current, Stat: stat, SwapCurrent: swap}}
+	if got, err := d.total(0); err != nil || got != 2048*mib {
 		t.Errorf("total() without meminfo = %d MiB, %v; want 2048 MiB", got/mib, err)
 	}
 	setCgroupFile(t, meminfo, "MemTotal:       16000000 kB\n")
-	l.limit.HostMeminfo = meminfo
-	if _, err := l.total(0); err == nil {
+	d.limit.HostMeminfo = meminfo
+	if _, err := d.total(0); err == nil {
 		t.Error("total() with a meminfo without SwapFree succeeded")
 	}
 }
@@ -323,12 +319,7 @@ func TestMemoryLimiterCheckHostSwap(t *testing.T) {
 	defer mf.Destroy()
 	const mib = 1 << 20
 	current, stat, swap, meminfo := cgroupFile(t), cgroupFile(t), cgroupFile(t), cgroupFile(t)
-	l := &memoryLimiter{
-		mf:      mf,
-		limit:   &MemoryLimit{Total: 2048 * mib, Memory: 256 * mib, Current: current, Stat: stat, SwapCurrent: swap, HostMeminfo: meminfo},
-		slack:   64 * mib,
-		kernels: make(map[*Kernel]struct{}),
-	}
+	l := newTestLimiter(mf, 64*mib, &MemoryLimit{Total: 2048 * mib, Memory: 256 * mib, Current: current, Stat: stat, SwapCurrent: swap, HostMeminfo: meminfo})
 	// 256 MiB of memory and 100 MiB of swap, with 104 MiB of swap free on the
 	// host, 40 MiB of it beyond the slack: the cgroup can hold 396 MiB, and
 	// the family is over its limit from an eighth of that short of it, 346.5
@@ -337,13 +328,13 @@ func TestMemoryLimiterCheckHostSwap(t *testing.T) {
 	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 	setCgroupFile(t, swap, fmt.Sprintf("%d\n", 100*mib))
 	setCgroupFile(t, meminfo, fmt.Sprintf("SwapTotal: %d kB\nSwapFree: %d kB\n", 4096<<10, 104<<10))
-	if used, total, within := l.checkUsed(); within || used != 356*mib || total != 396*mib {
-		t.Errorf("checkUsed() = %d MiB of %d MiB, within %t; want 356 MiB of 396 MiB, over", used/mib, total/mib, within)
+	if c := l.checkUsed(); c.within || c.used != 356*mib || c.total != 396*mib {
+		t.Errorf("checkUsed() = %d MiB of %d MiB, within %t; want 356 MiB of 396 MiB, over", c.used/mib, c.total/mib, c.within)
 	}
 	// With 2 GiB of swap free, the limit is the cgroup's.
 	setCgroupFile(t, meminfo, fmt.Sprintf("SwapTotal: %d kB\nSwapFree: %d kB\n", 4096<<10, 2048<<10))
-	if used, total, within := l.checkUsed(); !within || total != 2048*mib {
-		t.Errorf("checkUsed() = %d MiB of %d MiB, within %t; want within 2048 MiB", used/mib, total/mib, within)
+	if c := l.checkUsed(); !c.within || c.total != 2048*mib {
+		t.Errorf("checkUsed() = %d MiB of %d MiB, within %t; want within 2048 MiB", c.used/mib, c.total/mib, c.within)
 	}
 }
 
@@ -476,5 +467,179 @@ func TestMemoryReclaimWaitsForEarlierVictims(t *testing.T) {
 	}
 	if victims, r := l.startReclaim(at(2000)); len(victims) != 0 || r.killed {
 		t.Errorf("startReclaim() = %d processes, killed %t; want none, 2 s after the process killed before", len(victims), r.killed)
+	}
+}
+
+// newMemfdMemoryFile returns a MemoryFile on a memfd, whose blocks are its
+// committed pages alone.
+func newMemfdMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+	t.Helper()
+	fd, err := unix.MemfdCreate("memory-limit-test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(fd), "memory-limit-test"), pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mf.Destroy)
+	return mf
+}
+
+// A family with no limit of its own keeps within the host's memory and swap,
+// less a slack and a reserve for the host's other processes, as long as it
+// holds at least half of what the host has in use: out of memory, the host
+// would kill the Sentry, holding the most, every branch with it. Holding less,
+// it leaves the host to kill, which kills another process, holding more, as
+// the family would otherwise kill its processes one after another for one
+// that is not its own.
+func TestMemoryLimiterHost(t *testing.T) {
+	const mib = 1 << 20
+	mf := newMemfdMemoryFile(t)
+	// The family commits 160 MiB.
+	if _, err := mf.Allocate(160*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := mf.TotalUsage(); err != nil || committed != 160*mib {
+		t.Skipf("the memfd shows %d MiB committed, %v; want 160 MiB", committed/mib, err)
+	}
+	meminfo := cgroupFile(t)
+	// A host with 512 MiB of memory and no swap: the slack is 16 MiB and the
+	// reserve 8 MiB, so that the family is out of memory with 488 MiB in use.
+	setHost := func(availableMiB uint64) {
+		setCgroupFile(t, meminfo, fmt.Sprintf("MemTotal:         524288 kB\nMemFree:          %d kB\nMemAvailable:     %d kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n", availableMiB<<10, availableMiB<<10))
+	}
+	l := newTestLimiter(mf, 0, &MemoryLimit{Name: "the host's memory", Host: true, Shared: true, HostMeminfo: meminfo})
+	// 312 MiB in use, the family's 160 among them: it may allocate 176 MiB.
+	setHost(200)
+	if c := l.checkUsed(); !c.within || c.used != 312*mib || c.total != 512*mib {
+		t.Fatalf("checkUsed() = %d MiB of %d MiB, within %t; want within, 312 MiB of 512 MiB", c.used/mib, c.total/mib, c.within)
+	}
+	if room, limited := mf.CommitHeadroom(); !limited || room != 176*mib {
+		t.Errorf("CommitHeadroom() = %d MiB, %t; want 176 MiB", room/mib, limited)
+	}
+	// 502 MiB in use, 342 of them not the family's: the host would kill
+	// another process than the Sentry, and the family may allocate as it
+	// would without a limit.
+	setHost(10)
+	if !l.check() {
+		t.Error("check() says a family holding a third of a host out of memory is over its limit")
+	}
+	if _, limited := mf.CommitHeadroom(); limited {
+		t.Error("a family holding a third of a host out of memory may not allocate what the host lets it")
+	}
+	// The family allocates 1 GiB, as a restore does, which it has yet to
+	// load: the host holds none of it, and it is within the host's memory
+	// while the host has some available, ...
+	if _, err := mf.Allocate(1024*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateCallerIndirectCommit}); err != nil {
+		t.Fatal(err)
+	}
+	setHost(200)
+	if c := l.checkUsed(); !c.within || c.used != 312*mib {
+		t.Errorf("checkUsed() = %d MiB, within %t; want within, 312 MiB, with 1 GiB allocated and not committed", c.used/mib, c.within)
+	}
+	// ... and once it commits 200 MiB more of its own, 502 MiB in use, 360
+	// of them its own, more than the rest, it is over it.
+	if _, err := mf.Allocate(200*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	setHost(10)
+	if c := l.checkUsed(); c.within || c.used != 502*mib || c.name != "the host's memory" {
+		t.Errorf("checkUsed() = %d MiB of %q, within %t; want over, with 502 MiB of the host's memory in use", c.used/mib, c.name, c.within)
+	}
+	// Once the host has memory available again, the family may allocate it.
+	setHost(300)
+	if !l.check() {
+		t.Error("check() says a family is over its limit with 300 MiB of the host's memory available")
+	}
+}
+
+// A family keeps within each of its limits: what it may allocate before it
+// checks again is what the limit nearest to full lets it, and it is over its
+// own cgroup's limit whatever else holds memory, but over a shared one only
+// while it holds at least half of what counts against it.
+func TestMemoryLimiterSharedCgroup(t *testing.T) {
+	const mib = 1 << 20
+	mf := newMemfdMemoryFile(t)
+	if _, err := mf.Allocate(64*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := mf.TotalUsage(); err != nil || committed != 64*mib {
+		t.Skipf("the memfd shows %d MiB committed, %v; want 64 MiB", committed/mib, err)
+	}
+	ownCurrent, ownStat, current, stat := cgroupFile(t), cgroupFile(t), cgroupFile(t), cgroupFile(t)
+	noCache := "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n"
+	setCgroupFile(t, ownStat, noCache)
+	setCgroupFile(t, stat, noCache)
+	own := &MemoryLimit{Name: "its cgroup's limit", Total: 256 * mib, Memory: 256 * mib, Current: ownCurrent, Stat: ownStat}
+	enclosing := &MemoryLimit{Name: "the limit of the cgroup holding it", Total: 512 * mib, Memory: 512 * mib, Current: current, Stat: stat, Shared: true}
+	l := newTestLimiter(mf, 16*mib, own, enclosing)
+	// Its own cgroup holds 64 MiB, 176 short of its limit less the slack, and
+	// the enclosing one 400 MiB, 96 short: the enclosing one is nearest.
+	setCgroupFile(t, ownCurrent, fmt.Sprintf("%d\n", 64*mib))
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 400*mib))
+	if c := l.checkUsed(); !c.within || c.name != enclosing.Name {
+		t.Fatalf("checkUsed() = %q, within %t; want within, nearest %q", c.name, c.within, enclosing.Name)
+	}
+	if room, limited := mf.CommitHeadroom(); !limited || room != 96*mib {
+		t.Errorf("CommitHeadroom() = %d MiB, %t; want 96 MiB", room/mib, limited)
+	}
+	// The enclosing cgroup is full, the family's 64 MiB of its 500: the
+	// family is within its limits, and what its own cgroup lets it allocate.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 500*mib))
+	if c := l.checkUsed(); !c.within || c.name != own.Name {
+		t.Errorf("checkUsed() = %q, within %t; want within, nearest %q, leaving the full shared cgroup to the host", c.name, c.within, own.Name)
+	}
+	if room, limited := mf.CommitHeadroom(); !limited || room != 176*mib {
+		t.Errorf("CommitHeadroom() = %d MiB, %t; want 176 MiB", room/mib, limited)
+	}
+	// The family's own cgroup is full: it is over its limit, whatever else
+	// the enclosing cgroup holds.
+	setCgroupFile(t, ownCurrent, fmt.Sprintf("%d\n", 250*mib))
+	if c := l.checkUsed(); c.within || c.name != own.Name {
+		t.Errorf("checkUsed() = %q, within %t; want over %q", c.name, c.within, own.Name)
+	}
+	// With its own cgroup's limit raised to 2 GiB, the family commits 192
+	// MiB more: the enclosing cgroup, full, holds more of the family's memory
+	// than else, and the family is over its limit. Memory it has allocated
+	// and not committed counts against its own cgroup's limit, not the
+	// enclosing one's.
+	own.Total, own.Memory = 2048*mib, 2048*mib
+	if _, err := mf.Allocate(192*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mf.Allocate(100*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateCallerIndirectCommit}); err != nil {
+		t.Fatal(err)
+	}
+	setCgroupFile(t, ownCurrent, fmt.Sprintf("%d\n", 256*mib))
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 500*mib))
+	if c := l.checkUsed(); c.within || c.name != enclosing.Name || c.used != 500*mib {
+		t.Errorf("checkUsed() = %d MiB of %q, within %t; want over %q, 500 MiB", c.used/mib, c.name, c.within, enclosing.Name)
+	}
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 300*mib))
+	if c := l.checkUsed(); !c.within || c.name != enclosing.Name || c.used != 300*mib {
+		t.Errorf("checkUsed() = %d MiB of %q, within %t; want within, nearest %q, 300 MiB", c.used/mib, c.name, c.within, enclosing.Name)
+	}
+}
+
+// A meminfo field is read in bytes, and a meminfo without one of the fields
+// asked for is an error.
+func TestReadMeminfoFields(t *testing.T) {
+	f := cgroupFile(t)
+	setCgroupFile(t, f, "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    2000000 kB\nSwapTotal:       4019196 kB\nSwapFree:        3036312 kB\n")
+	v, err := readMeminfoFields(f, "SwapFree", "MemAvailable", "MemTotal")
+	if err != nil || len(v) != 3 || v[0] != 3036312<<10 || v[1] != 2000000<<10 || v[2] != 16000000<<10 {
+		t.Errorf("readMeminfoFields() = %v, %v; want [%d %d %d]", v, err, 3036312<<10, 2000000<<10, 16000000<<10)
+	}
+	if _, err := readMeminfoFields(f, "MemTotal", "Hugetlb"); err == nil {
+		t.Error("readMeminfoFields() of a field the meminfo lacks succeeded")
+	}
+	used, total, err := hostUsed(f)
+	if err != nil || total != (16000000+4019196)<<10 || used != (16000000-2000000+4019196-3036312)<<10 {
+		t.Errorf("hostUsed() = %d, %d, %v; want %d of %d", used, total, err, (16000000-2000000+4019196-3036312)<<10, (16000000+4019196)<<10)
 	}
 }

@@ -916,9 +916,9 @@ func (s *Sandbox) ProcfsDump() ([]procfs.ProcessProcfsDump, error) {
 }
 
 // donateMemoryCgroupFiles donates the memory.current, memory.stat and, if
-// swap is accounted, memory.swap.current files of the cgroup v2 at path, with
-// the host's /proc/meminfo for the swap it has free, so that the Sentry may
-// keep within the cgroup's limit (see kernel.SetMemoryLimit).
+// swap is accounted, memory.swap.current files of the cgroup v2 at path, so
+// that the Sentry may keep within the cgroup's limit (see
+// kernel.SetMemoryLimits).
 func donateMemoryCgroupFiles(donations *donation.Agency, path string) error {
 	var files []*os.File
 	for _, name := range []string{
@@ -926,7 +926,6 @@ func donateMemoryCgroupFiles(donations *donation.Agency, path string) error {
 		filepath.Join(path, "memory.stat"),
 		// Missing where the kernel does not account swap to cgroups.
 		filepath.Join(path, "memory.swap.current"),
-		"/proc/meminfo",
 	} {
 		f, err := os.Open(name)
 		if err != nil {
@@ -946,9 +945,6 @@ func donateMemoryCgroupFiles(donations *donation.Agency, path string) error {
 	donations.DonateAndClose("memory-stat-fd", files[1])
 	if len(files) > 2 {
 		donations.DonateAndClose("memory-swap-current-fd", files[2])
-	}
-	if len(files) > 3 {
-		donations.DonateAndClose("host-meminfo-fd", files[3])
 	}
 	return nil
 }
@@ -1695,6 +1691,17 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 				log.Warningf("The host will keep sandbox %q within its memory limit, as the Sentry cannot read its cgroup: %v", s.ID, err)
 			}
 		}
+	}
+	if conf.SentryOOMKill {
+		// The cgroups holding the sandbox's, or the sandbox if it has none,
+		// and the host itself may run out of memory first, when the host
+		// kills the Sentry, holding the most.
+		own := ""
+		if s.CgroupJSON.Cgroup != nil {
+			own = s.CgroupJSON.Cgroup.MakePath("memory")
+		}
+		donateEnclosingMemoryCgroup(&donations, cmd, own)
+		donateHostMeminfo(&donations)
 	}
 	cmd.Args = append(cmd.Args, "--total-memory", strconv.FormatUint(mem, 10))
 

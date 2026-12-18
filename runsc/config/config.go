@@ -423,9 +423,10 @@ type Config struct {
 	MemoryHomes bool `flag:"memory-homes"`
 
 	// SentryOOMKill has the Sentry keep its processes within the memory and
-	// swap limit of the sandbox's cgroup (cgroup v2), as the host's
-	// out-of-memory killer would, by killing the process holding the most
-	// memory before the cgroup runs out (see kernel.SetMemoryLimit).
+	// swap limit of the sandbox's cgroup (cgroup v2), of the cgroup with the
+	// tightest limit holding it, and of the host, as the host's out-of-memory
+	// killer would, by killing the process holding the most memory before
+	// the cgroup or the host runs out (see kernel.SetMemoryLimits).
 	SentryOOMKill bool `flag:"sentry-oom-kill"`
 
 	// NVProxy enables support for Nvidia GPUs.

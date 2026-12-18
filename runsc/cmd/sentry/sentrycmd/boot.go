@@ -151,8 +151,20 @@ type Boot struct {
 	memorySwapCurrentFD int
 
 	// hostMeminfoFD is the host's /proc/meminfo, from which the Sentry learns
-	// how much swap the host has free.
+	// how much memory and swap the host has available.
 	hostMeminfoFD int
+
+	// enclosingMemoryCurrentFD, enclosingMemoryStatFD and
+	// enclosingMemorySwapCurrentFD are the memory.current, memory.stat and
+	// memory.swap.current files of the cgroup with the tightest memory limit
+	// of those holding the sandbox's, or holding the sandbox if it has none
+	// of its own; enclosingMemoryMax and enclosingMemorySwapMax are its
+	// memory.max and memory.swap.max, -1 if unlimited.
+	enclosingMemoryCurrentFD     int
+	enclosingMemoryStatFD        int
+	enclosingMemorySwapCurrentFD int
+	enclosingMemoryMax           int64
+	enclosingMemorySwapMax       int64
 
 	// applyCaps determines if capabilities defined in the spec should be applied
 	// to the process.
@@ -337,6 +349,11 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.memoryStatFD, "memory-stat-fd", -1, "the sandbox cgroup's memory.stat file")
 	f.IntVar(&b.memorySwapCurrentFD, "memory-swap-current-fd", -1, "the sandbox cgroup's memory.swap.current file")
 	f.IntVar(&b.hostMeminfoFD, "host-meminfo-fd", -1, "the host's /proc/meminfo")
+	f.IntVar(&b.enclosingMemoryCurrentFD, "enclosing-memory-current-fd", -1, "memory.current of the cgroup with the tightest memory limit holding the sandbox")
+	f.IntVar(&b.enclosingMemoryStatFD, "enclosing-memory-stat-fd", -1, "memory.stat of the cgroup with the tightest memory limit holding the sandbox")
+	f.IntVar(&b.enclosingMemorySwapCurrentFD, "enclosing-memory-swap-current-fd", -1, "memory.swap.current of the cgroup with the tightest memory limit holding the sandbox")
+	f.Int64Var(&b.enclosingMemoryMax, "enclosing-memory-max", -1, "memory.max of the cgroup with the tightest memory limit holding the sandbox, -1 if none")
+	f.Int64Var(&b.enclosingMemorySwapMax, "enclosing-memory-swap-max", -1, "memory.swap.max of the cgroup with the tightest memory limit holding the sandbox, -1 if unlimited")
 	f.Var(&b.goferFilestoreFDs, "gofer-filestore-fds", "FDs to the regular files that will back the overlayfs or tmpfs mount if a gofer mount is to be overlaid.")
 	f.Var(&b.ttcVolumeFDs, "ttc-volume-fds", "ordered TTC managed-volume repository directory FDs")
 	f.IntVar(&b.gfxFD, "ttc-gfx-fd", -1, "the Sentry's connection to the GPU renderers' broker")
@@ -754,6 +771,13 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		MemoryStatFD:        b.memoryStatFD,
 		MemorySwapCurrentFD: b.memorySwapCurrentFD,
 		HostMeminfoFD:       b.hostMeminfoFD,
+
+		EnclosingMemoryCurrentFD:     b.enclosingMemoryCurrentFD,
+		EnclosingMemoryStatFD:        b.enclosingMemoryStatFD,
+		EnclosingMemorySwapCurrentFD: b.enclosingMemorySwapCurrentFD,
+		EnclosingMemoryMax:           b.enclosingMemoryMax,
+		EnclosingMemorySwapMax:       b.enclosingMemorySwapMax,
+
 		GoferFilestoreFDs:   b.goferFilestoreFDs.GetArray(),
 		GoferMountConfs:     b.goferMountConfs.GetArray(),
 		NumCPU:              b.cpuNum,

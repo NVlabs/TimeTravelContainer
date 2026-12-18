@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -18,9 +19,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
-// MemoryLimit is the memory limit of the host cgroup that holds the Sentry and
-// its application processes; see SetMemoryLimit.
+// MemoryLimit is a limit on the memory of the Sentry and its application
+// processes: that of the host cgroup that holds them, or of the host itself;
+// see SetMemoryLimits.
 type MemoryLimit struct {
+	// Name says whose limit it is, as in "the host's limit".
+	Name string
+
 	// Total is the most memory and swap the cgroup may hold, or
 	// math.MaxUint64 if its swap is unlimited.
 	Total uint64
@@ -37,6 +42,19 @@ type MemoryLimit struct {
 	// may swap holds no more than the swap free on the host lets it; see
 	// memoryLimiter.total.
 	HostMeminfo *os.File
+
+	// Host is true if the limit is the host's memory and swap, which
+	// HostMeminfo tells, rather than a cgroup's: Total, Memory, Current, Stat
+	// and SwapCurrent are unused.
+	Host bool
+
+	// Shared is true if processes other than the sandbox's count against the
+	// limit, as they do against the host's, or a cgroup's that holds the
+	// daemon and other sandboxes. Out of memory, the host kills the process
+	// holding the most, which is the Sentry if the sandbox holds at least
+	// half of what counts, and otherwise likely another, so the sandbox kills
+	// one of its processes only then; see memoryLimiter.checkUsed.
+	Shared bool
 }
 
 const (
@@ -75,10 +93,10 @@ const (
 var memoryLimits struct {
 	mu sync.Mutex
 
-	// limit is what SetMemoryLimit set, or nil.
+	// limits are what SetMemoryLimits set.
 	//
 	// +checklocks:mu
-	limit *MemoryLimit
+	limits []*MemoryLimit
 
 	// limiters are the memoryLimiters of the application MemoryFiles of the
 	// started Kernels.
@@ -87,27 +105,32 @@ var memoryLimits struct {
 	limiters map[*pgalloc.MemoryFile]*memoryLimiter
 }
 
-// SetMemoryLimit has each Kernel that starts afterwards keep its processes,
+// SetMemoryLimits has each Kernel that starts afterwards keep its processes,
 // with those of the other Kernels sharing its application MemoryFile, within
-// limit, as Linux keeps a cgroup's processes within the cgroup's memory
-// limit: when they would hold more than the limit allows, it kills the
-// process holding the most memory, and they run no application code until
-// they hold less.
+// limits, as Linux keeps a cgroup's processes within the cgroup's memory
+// limit: when they would hold more than a limit allows, it kills the process
+// holding the most memory, and they run no application code until they hold
+// less.
 //
-// The host enforces the limit, and its out-of-memory killer would kill a
+// The host enforces the limits, and its out-of-memory killer would kill a
 // process too, the stub of the one holding the most memory resident under
 // systrap. But killing a stub frees nothing: the process's pages are in the
 // MemoryFile until the Sentry releases them, and meanwhile the cgroup stays
 // full, so that the host went on killing processes, a family's init among
 // them, before the Sentry could free the first's. Under KVM, which has no
-// stubs, it kills the Sentry, and every process of the sandbox with it. The
+// stubs, it kills the Sentry, and every process of the sandbox with it, as it
+// did under systrap too once the Sentry had mapped the most memory: a family
+// with no limit of its own whose branches filled the host lost them all. The
 // Sentry allocates each page an application may use before the application
 // uses it, so it can kill first, and the processes it kills free their memory
 // at once.
-func SetMemoryLimit(limit MemoryLimit) {
+func SetMemoryLimits(limits ...MemoryLimit) {
 	memoryLimits.mu.Lock()
 	defer memoryLimits.mu.Unlock()
-	memoryLimits.limit = &limit
+	memoryLimits.limits = nil
+	for i := range limits {
+		memoryLimits.limits = append(memoryLimits.limits, &limits[i])
+	}
 	if memoryLimits.limiters == nil {
 		memoryLimits.limiters = make(map[*pgalloc.MemoryFile]*memoryLimiter)
 	}
@@ -119,7 +142,7 @@ func SetMemoryLimit(limit MemoryLimit) {
 // Preconditions: k is starting.
 func (k *Kernel) limitMemory() {
 	memoryLimits.mu.Lock()
-	if memoryLimits.limit == nil || k.memoryLimiter != nil {
+	if len(memoryLimits.limits) == 0 || k.memoryLimiter != nil {
 		memoryLimits.mu.Unlock()
 		return
 	}
@@ -127,9 +150,14 @@ func (k *Kernel) limitMemory() {
 	if l == nil {
 		l = &memoryLimiter{
 			mf:      k.mf,
-			limit:   memoryLimits.limit,
-			slack:   memorySlack(memoryLimits.limit.Total, k.applicationCores),
 			kernels: make(map[*Kernel]struct{}),
+		}
+		for _, limit := range memoryLimits.limits {
+			l.domains = append(l.domains, &memoryDomain{
+				limit: limit,
+				slack: memorySlack(limit.Total, k.applicationCores),
+				cores: k.applicationCores,
+			})
 		}
 		memoryLimits.limiters[k.mf] = l
 	}
@@ -165,14 +193,52 @@ func memorySlack(total uint64, cores uint) uint64 {
 	return min(16<<20+2<<20*uint64(cores), total/8)
 }
 
-// memoryLimiter keeps the processes of the Kernels sharing an application
-// MemoryFile within the memory limit of their cgroup; see SetMemoryLimit.
-type memoryLimiter struct {
-	mf    *pgalloc.MemoryFile
-	limit *MemoryLimit
-	slack uint64
+// hostMemoryReserve is what a family leaves the host of its memory and swap,
+// besides the slack: its other processes allocate too, which the family does
+// not see until it checks again, and the host kills once it has none left.
+func hostMemoryReserve(total uint64) uint64 {
+	return min(total/64, 1<<30)
+}
 
-	// checkMu serializes checks, which read the cgroup's files.
+// memoryDomain is one of the limits a memoryLimiter keeps its family within.
+type memoryDomain struct {
+	limit *MemoryLimit
+
+	// slack is memorySlack's for the limit's Total, and cores the family's
+	// application cores, for the host's, whose total the limiter learns as
+	// it checks.
+	slack uint64
+	cores uint
+
+	// failed is true once reading the limit's files failed, when the limiter
+	// leaves it to the host.
+	failed bool
+
+	// leftToHost is true while the family is over the limit, shared, holding
+	// less than half of what counts against it, which the limiter leaves to
+	// the host.
+	leftToHost bool
+}
+
+// slackFor returns the slack of the domain, with total the most it can hold.
+func (d *memoryDomain) slackFor(total uint64) uint64 {
+	if d.limit.Host {
+		return memorySlack(total, d.cores) + hostMemoryReserve(total)
+	}
+	return d.slack
+}
+
+// memoryLimiter keeps the processes of the Kernels sharing an application
+// MemoryFile within the memory limits of their cgroup, the cgroups that hold
+// it and the host; see SetMemoryLimits.
+type memoryLimiter struct {
+	mf *pgalloc.MemoryFile
+
+	// domains are the limits. Only checks, serialized by checkMu, use their
+	// mutable fields.
+	domains []*memoryDomain
+
+	// checkMu serializes checks, which read the limits' files.
 	checkMu sync.Mutex
 
 	mu sync.Mutex
@@ -194,8 +260,8 @@ type memoryLimiter struct {
 	// +checklocks:mu
 	oom chan struct{}
 
-	// failed is true once reading the cgroup's files failed, when the
-	// limiter leaves the limit to the host.
+	// failed is true once reading what the MemoryFile has committed failed,
+	// when the limiter leaves every limit to the host.
 	//
 	// +checklocks:mu
 	failed bool
@@ -284,16 +350,17 @@ func (k *Kernel) waitForMemory(t *Task) {
 	_ = t.Block(oom)
 }
 
-// used returns what the cgroup holds that counts against its limit: its memory
-// and swap, but the file cache and slab its memory reclaim may take. It also
-// returns the swap.
-func (l *memoryLimiter) used() (uint64, uint64, error) {
-	current, err := readCgroupUint(l.limit.Current)
+// used returns what the cgroup of d's limit holds that counts against it: its
+// memory and swap, but the file cache and slab its memory reclaim may take. It
+// also returns the swap.
+func (d *memoryDomain) used() (uint64, uint64, error) {
+	limit := d.limit
+	current, err := readCgroupUint(limit.Current)
 	if err != nil {
 		return 0, 0, fmt.Errorf("reading memory.current: %w", err)
 	}
 	var stat [16 << 10]byte
-	n, err := l.limit.Stat.ReadAt(stat[:], 0)
+	n, err := limit.Stat.ReadAt(stat[:], 0)
 	if err != nil && n == 0 {
 		return 0, 0, fmt.Errorf("reading memory.stat: %w", err)
 	}
@@ -314,8 +381,8 @@ func (l *memoryLimiter) used() (uint64, uint64, error) {
 	}
 	used := current - min(reclaimable, current)
 	var swap uint64
-	if l.limit.SwapCurrent != nil {
-		swap, err = readCgroupUint(l.limit.SwapCurrent)
+	if limit.SwapCurrent != nil {
+		swap, err = readCgroupUint(limit.SwapCurrent)
 		if err != nil {
 			return 0, 0, fmt.Errorf("reading memory.swap.current: %w", err)
 		}
@@ -324,38 +391,79 @@ func (l *memoryLimiter) used() (uint64, uint64, error) {
 	return used, swap, nil
 }
 
-// total returns the most memory and swap the cgroup can hold, holding swap
-// already: its limit, or, if the host has less swap free than the cgroup may
-// yet use, its memory limit, the swap it holds and the host's free swap but
-// the slack. Docker's default swap limit is as much again as the memory
-// limit, which a host with little swap cannot give: a family limited to 8 GiB
-// on a host with 3 GiB of swap free filled its cgroup at 11 GiB, long before
-// the 16 GiB the Sentry kept it within, and the host's out-of-memory killer
-// killed the Sentry, every branch with it. The swap held back is for what
-// the cgroup's kernel memory grows by while the family is over its limit,
-// besides the slack it has for that: four processes at once filling a cgroup
-// that way left the host 10 MiB of swap with a slack of 24 MiB, and the host
-// kills once it has none.
-func (l *memoryLimiter) total(swap uint64) (uint64, error) {
-	if l.limit.HostMeminfo == nil || l.limit.SwapCurrent == nil {
-		return l.limit.Total, nil
+// total returns the most memory and swap the cgroup of d's limit can hold,
+// holding swap already: its limit, or, if the host has less swap free than
+// the cgroup may yet use, its memory limit, the swap it holds and the host's
+// free swap but the slack. Docker's default swap limit is as much again as
+// the memory limit, which a host with little swap cannot give: a family
+// limited to 8 GiB on a host with 3 GiB of swap free filled its cgroup at 11
+// GiB, long before the 16 GiB the Sentry kept it within, and the host's
+// out-of-memory killer killed the Sentry, every branch with it. The swap held
+// back is for what the cgroup's kernel memory grows by while the family is
+// over its limit, besides the slack it has for that: four processes at once
+// filling a cgroup that way left the host 10 MiB of swap with a slack of 24
+// MiB, and the host kills once it has none.
+func (d *memoryDomain) total(swap uint64) (uint64, error) {
+	limit := d.limit
+	if limit.HostMeminfo == nil || limit.SwapCurrent == nil {
+		return limit.Total, nil
 	}
-	free, err := readMeminfo(l.limit.HostMeminfo, "SwapFree")
+	free, err := readMeminfo(limit.HostMeminfo, "SwapFree")
 	if err != nil {
 		return 0, fmt.Errorf("reading the host's free swap: %w", err)
 	}
-	free -= min(free, l.slack)
-	if l.limit.Memory+swap+free < l.limit.Total {
-		return l.limit.Memory + swap + free, nil
+	free -= min(free, d.slack)
+	if limit.Memory+swap+free < limit.Total {
+		return limit.Memory + swap + free, nil
 	}
-	return l.limit.Total, nil
+	return limit.Total, nil
 }
 
-// held returns what counts against the family's limit: what its cgroup holds
-// that counts, as used returns, and what its MemoryFile has allocated but not
-// committed, which the cgroup holds once the family's processes touch it. It
-// also returns the bytes the MemoryFile accounts, from which a commit limit
-// counts, and the most the cgroup can hold; see total.
+// hostUsed returns what counts against the host's memory and swap, which its
+// /proc/meminfo f tells: what the host does not have available, as the file
+// cache and slab its memory reclaim may take are. It also returns the most
+// they hold.
+func hostUsed(f *os.File) (uint64, uint64, error) {
+	v, err := readMeminfoFields(f, "MemTotal", "MemAvailable", "SwapTotal", "SwapFree")
+	if err != nil {
+		return 0, 0, fmt.Errorf("reading the host's memory: %w", err)
+	}
+	total := v[0] + v[2]
+	return total - min(v[1], v[0]) - min(v[3], v[2]), total, nil
+}
+
+// use returns what counts against d's limit, as used or hostUsed returns, and
+// the most it can hold.
+func (d *memoryDomain) use() (uint64, uint64, error) {
+	if d.limit.Host {
+		return hostUsed(d.limit.HostMeminfo)
+	}
+	used, swap, err := d.used()
+	if err != nil {
+		return 0, 0, err
+	}
+	total, err := d.total(swap)
+	if err != nil {
+		return 0, 0, err
+	}
+	return used, total, nil
+}
+
+// domainUse is what counts against one of a family's limits, and the most it
+// can hold, or why the family could not read them; see memoryLimiter.held.
+type domainUse struct {
+	used, total uint64
+	err         error
+}
+
+// held returns what counts against each of the family's limits, with the most
+// each can hold: what the cgroup, or the host, holds that counts, as use
+// returns, and, against a limit of the family's own, what the family's
+// MemoryFile has allocated but not committed, which the cgroup holds once the
+// family's processes touch it. It also returns the bytes the MemoryFile
+// accounts, from which a commit limit counts, and the bytes the family holds,
+// those the MemoryFile has committed. A limit the limiter has left to the host
+// for good counts nothing.
 //
 // The MemoryFile accounts a page from its allocation, and the cgroup from its
 // commit, which may come much later: under KVM, the application commits the
@@ -364,51 +472,81 @@ func (l *memoryLimiter) total(swap uint64) (uint64, error) {
 // application loads as it touches it. A family that had allocated an 865 MiB
 // populated mapping within its limit of 1 GiB, which its cgroup showed none
 // of, was let allocate as much again by the next check, and the host killed
-// the Sentry.
-func (l *memoryLimiter) held() (used, accounted, total uint64, err error) {
-	// What the MemoryFile has committed is read before what the cgroup
-	// holds, which a commit grows first, and what it accounts after both,
-	// so that a commit or an allocation meanwhile makes the family seem to
-	// hold more, not less.
+// the Sentry. A shared limit, which the family has not set, counts only what
+// the host holds: a family restored onto a host with less memory available
+// than it restored would otherwise lose a process at once, though it may
+// never load most of it, and under KVM a populated mapping is committed when
+// it is mapped (see kvm's MapFile).
+func (l *memoryLimiter) held() (uses []domainUse, accounted, family uint64, err error) {
+	// What the MemoryFile has committed is read before what the limits'
+	// files show, which a commit grows first, and what it accounts after
+	// all of them, so that a commit or an allocation meanwhile makes the
+	// family seem to hold more, not less.
 	committed, err := l.mf.TotalUsage()
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("reading the memory committed: %w", err)
+		return nil, 0, 0, fmt.Errorf("reading the memory committed: %w", err)
 	}
-	used, swap, err := l.used()
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	if total, err = l.total(swap); err != nil {
-		return 0, 0, 0, err
+	uses = make([]domainUse, len(l.domains))
+	for i, d := range l.domains {
+		if !d.failed {
+			uses[i].used, uses[i].total, uses[i].err = d.use()
+		}
 	}
 	accounted = l.mf.AccountedBytes()
-	return used + accounted - min(committed, accounted), accounted, total, nil
+	uncommitted := accounted - min(committed, accounted)
+	for i, d := range l.domains {
+		if !d.limit.Shared {
+			uses[i].used += uncommitted
+		}
+	}
+	return uses, accounted, committed, nil
 }
 
 // readMeminfo returns the field of a /proc/meminfo, in bytes.
 func readMeminfo(f *os.File, field string) (uint64, error) {
+	v, err := readMeminfoFields(f, field)
+	if err != nil {
+		return 0, err
+	}
+	return v[0], nil
+}
+
+// readMeminfoFields returns the fields of a /proc/meminfo, in bytes, in the
+// order given.
+func readMeminfoFields(f *os.File, fields ...string) ([]uint64, error) {
 	var buf [8 << 10]byte
 	n, err := f.ReadAt(buf[:], 0)
 	if err != nil && n == 0 {
-		return 0, err
+		return nil, err
 	}
+	values := make([]uint64, len(fields))
+	found := make([]bool, len(fields))
 	for _, line := range bytes.Split(buf[:n], []byte{'\n'}) {
 		key, value, ok := bytes.Cut(line, []byte{':'})
-		if !ok || string(key) != field {
+		if !ok {
+			continue
+		}
+		i := slices.Index(fields, string(key))
+		if i < 0 {
 			continue
 		}
 		// As in "SwapFree:        3036312 kB".
-		fields := bytes.Fields(value)
-		if len(fields) != 2 || string(fields[1]) != "kB" {
-			return 0, fmt.Errorf("parsing %s %q", field, value)
+		parts := bytes.Fields(value)
+		if len(parts) != 2 || string(parts[1]) != "kB" {
+			return nil, fmt.Errorf("parsing %s %q", fields[i], value)
 		}
-		kib, err := strconv.ParseUint(string(fields[0]), 10, 64)
+		kib, err := strconv.ParseUint(string(parts[0]), 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("parsing %s: %w", field, err)
+			return nil, fmt.Errorf("parsing %s: %w", fields[i], err)
 		}
-		return kib << 10, nil
+		values[i], found[i] = kib<<10, true
 	}
-	return 0, fmt.Errorf("no %s", field)
+	for i, ok := range found {
+		if !ok {
+			return nil, fmt.Errorf("no %s", fields[i])
+		}
+	}
+	return values, nil
 }
 
 func readCgroupUint(f *os.File) (uint64, error) {
@@ -420,42 +558,88 @@ func readCgroupUint(f *os.File) (uint64, error) {
 	return strconv.ParseUint(string(bytes.TrimSpace(buf[:n])), 10, 64)
 }
 
-// check returns false if the family is over its limit. Otherwise it lets the
-// family allocate as much as its cgroup may still hold before it checks again.
+// check returns false if the family is over one of its limits. Otherwise it
+// lets the family allocate as much as it may still hold within all of them
+// before it checks again.
 func (l *memoryLimiter) check() bool {
-	_, _, within := l.checkUsed()
-	return within
+	return l.checkUsed().within
 }
 
-// checkUsed is check, and also returns what counts against the family's limit,
-// and the limit; see held and total.
-func (l *memoryLimiter) checkUsed() (uint64, uint64, bool) {
+// memoryCheck is what a check found of the limit the family is over, or, if
+// it is within all of them, of the one it is nearest: what counts against the
+// limit, the most it can hold, and whose it is. within is false in the first
+// case; the limit is unknown if the family is within no limit.
+type memoryCheck struct {
+	used, total uint64
+	name        string
+	within      bool
+}
+
+// checkUsed is check, and also returns what it found of the limit the family
+// is over or nearest; see held.
+//
+// A family over a shared limit holding less than half of what counts against
+// it is within it, which it leaves to the host until it is within it again:
+// the host would kill one of its other processes, holding more than the
+// Sentry, or the family would kill one process after another, all of them
+// holding less than what fills the limit.
+func (l *memoryLimiter) checkUsed() memoryCheck {
 	l.checkMu.Lock()
 	defer l.checkMu.Unlock()
 	l.mu.Lock()
 	failed := l.failed
 	l.mu.Unlock()
 	if failed {
-		return 0, 0, true
+		return memoryCheck{within: true}
 	}
-	used, accounted, total, err := l.held()
+	uses, accounted, family, err := l.held()
 	if err != nil {
-		log.Warningf("Leaving the memory limit of %d MiB to the host: %v", l.limit.Memory>>20, err)
+		log.Warningf("Leaving the family's memory limits to the host: %v", err)
 		l.mu.Lock()
 		l.failed = true
 		l.mu.Unlock()
 		l.mf.SetCommitLimit(0)
-		return 0, 0, true
+		return memoryCheck{within: true}
 	}
-	threshold := total - min(l.slack, total/8)
-	if used >= threshold {
-		return used, total, false
+	nearest := memoryCheck{within: true}
+	room := uint64(math.MaxUint64)
+	for i, d := range l.domains {
+		if d.failed {
+			continue
+		}
+		u := uses[i]
+		if u.err != nil {
+			log.Warningf("Leaving %s to the host: %v", d.limit.Name, u.err)
+			d.failed = true
+			continue
+		}
+		threshold := u.total - min(d.slackFor(u.total), u.total/8)
+		if u.used >= threshold {
+			if !d.limit.Shared || family >= u.used-min(family, u.used) {
+				d.leftToHost = false
+				return memoryCheck{used: u.used, total: u.total, name: d.limit.Name}
+			}
+			if !d.leftToHost {
+				log.Warningf("Out of memory, %d MiB counting against %s of %d MiB, %d MiB of them the family's: leaving it to the host", u.used>>20, d.limit.Name, u.total>>20, family>>20)
+				d.leftToHost = true
+			}
+			continue
+		}
+		d.leftToHost = false
+		if threshold-u.used < room {
+			room = threshold - u.used
+			nearest = memoryCheck{used: u.used, total: u.total, name: d.limit.Name, within: true}
+		}
 	}
-	l.mf.SetCommitLimit(accounted + threshold - used)
+	if room == math.MaxUint64 {
+		l.mf.SetCommitLimit(0)
+	} else {
+		l.mf.SetCommitLimit(accounted + room)
+	}
 	l.mu.Lock()
 	l.gaveUp = false
 	l.mu.Unlock()
-	return used, total, true
+	return nearest
 }
 
 // outOfMemory starts bringing the family back within its limit, unless it is
@@ -495,18 +679,18 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		close(done)
 	}()
 	for {
-		used, total, within := l.checkUsed()
-		if within {
+		c := l.checkUsed()
+		if c.within {
 			return
 		}
 		now := time.Now()
 		// What the units free is released as waste, which stalled waits
 		// for.
-		if r.stalled(now, used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 {
-			killed := l.kill(total)
+		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 {
+			killed := l.kill(c)
 			if len(killed) == 0 {
 				// Nothing more to kill: the host's limit decides.
-				log.Warningf("Out of memory, with no process to kill: leaving the limit of %d MiB to the host", total>>20)
+				log.Warningf("Out of memory, with no process to kill: leaving %s of %d MiB to the host", c.name, c.total>>20)
 				l.mu.Lock()
 				l.gaveUp = true
 				l.mu.Unlock()
@@ -514,7 +698,7 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 				return
 			}
 			victims = killed
-			r = memoryReclaim{killed: true, killedAt: now, least: used, progressAt: now}
+			r = memoryReclaim{killed: true, killedAt: now, least: c.used, progressAt: now}
 		}
 		time.Sleep(memoryKillPollInterval)
 	}
@@ -594,11 +778,13 @@ func allExited(tgs []*ThreadGroup) bool {
 	return true
 }
 
-// kill kills the process Linux's out-of-memory killer would, with the cgroup
-// holding no more than total: the one with the most memory resident, as its
-// oom_score_adj weighs it, of those it may kill, in Kernels that are not
-// paused, and every other process sharing its memory. It returns them.
-func (l *memoryLimiter) kill(total uint64) []*ThreadGroup {
+// kill kills the process Linux's out-of-memory killer would, out of memory
+// within the limit c found the family over: the one with the most memory
+// resident, as its oom_score_adj weighs it, of those it may kill, in Kernels
+// that are not paused, and every other process sharing its memory. It
+// returns them.
+func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
+	total := c.total
 	l.mu.Lock()
 	kernels := make([]*Kernel, 0, len(l.kernels))
 	for k := range l.kernels {
@@ -663,6 +849,6 @@ func (l *memoryLimiter) kill(total uint64) []*ThreadGroup {
 			killed = append(killed, c.tg)
 		}
 	}
-	log.Warningf("Out of memory: killed process %d with %d MiB resident, and %d others sharing its memory, to keep within the limit of %d MiB", victim.tg.ID(), victimRSS>>20, len(killed)-1, total>>20)
+	log.Warningf("Out of memory: killed process %d with %d MiB resident, and %d others sharing its memory, to keep within %s of %d MiB", victim.tg.ID(), victimRSS>>20, len(killed)-1, c.name, total>>20)
 	return killed
 }

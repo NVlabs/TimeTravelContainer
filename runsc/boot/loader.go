@@ -569,8 +569,20 @@ type Args struct {
 	MemoryStatFD        int
 	MemorySwapCurrentFD int
 	// HostMeminfoFD is the host's /proc/meminfo, from which the Sentry learns
-	// how much swap the host has free, or -1.
+	// how much memory and swap the host has available, or -1.
 	HostMeminfoFD int
+	// EnclosingMemoryCurrentFD, EnclosingMemoryStatFD and
+	// EnclosingMemorySwapCurrentFD are the memory.current, memory.stat and
+	// memory.swap.current files of the cgroup with the tightest memory limit
+	// of those holding the sandbox's, or holding the sandbox if it has none
+	// of its own, or -1; EnclosingMemoryMax and EnclosingMemorySwapMax are
+	// its memory.max and memory.swap.max, or -1 if unlimited. See
+	// Config.SentryOOMKill.
+	EnclosingMemoryCurrentFD     int
+	EnclosingMemoryStatFD        int
+	EnclosingMemorySwapCurrentFD int
+	EnclosingMemoryMax           int64
+	EnclosingMemorySwapMax       int64
 	// GoferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int

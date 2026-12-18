@@ -64,3 +64,56 @@ func TestSandboxMemoryLimit(t *testing.T) {
 		})
 	}
 }
+
+// The Sentry keeps a sandbox within the limit of the cgroup with the tightest
+// memory limit holding it, which holds other processes too, and its swap: none
+// without swap accounting or with no swap allowed, the swap limit given, or,
+// unlimited, as far as the host has swap. It keeps none it cannot read the
+// cgroup for.
+func TestEnclosingMemoryLimit(t *testing.T) {
+	file := func() *os.File {
+		f, err := os.CreateTemp(t.TempDir(), "cgroup-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	const gib = 1 << 30
+	all := map[string]*os.File{"enclosing/memory.current": file(), "enclosing/memory.stat": file(), "enclosing/memory.swap.current": file(), "meminfo": file()}
+	noMeminfo := map[string]*os.File{"enclosing/memory.current": all["enclosing/memory.current"], "enclosing/memory.stat": all["enclosing/memory.stat"], "enclosing/memory.swap.current": all["enclosing/memory.swap.current"]}
+	noSwap := map[string]*os.File{"enclosing/memory.current": all["enclosing/memory.current"], "enclosing/memory.stat": all["enclosing/memory.stat"]}
+	for _, test := range []struct {
+		name    string
+		max     int64
+		swapMax int64
+		files   map[string]*os.File
+		ok      bool
+		total   uint64
+		swap    bool
+		meminfo bool
+	}{
+		{name: "no enclosing limit", max: -1, swapMax: -1, files: all},
+		{name: "no swap allowed", max: 4 * gib, swapMax: 0, files: all, ok: true, total: 4 * gib},
+		{name: "swap not accounted", max: 4 * gib, swapMax: -1, files: noSwap, ok: true, total: 4 * gib},
+		{name: "swap limited", max: 4 * gib, swapMax: gib, files: all, ok: true, total: 5 * gib, swap: true},
+		{name: "unlimited swap", max: 4 * gib, swapMax: -1, files: all, ok: true, total: math.MaxUint64, swap: true, meminfo: true},
+		{name: "unlimited swap, no meminfo", max: 4 * gib, swapMax: -1, files: noMeminfo},
+		{name: "no cgroup files", max: 4 * gib, swapMax: 0, files: map[string]*os.File{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			args := &Args{EnclosingMemoryMax: test.max, EnclosingMemorySwapMax: test.swapMax}
+			got, ok := enclosingMemoryLimit(args, test.files)
+			if ok != test.ok {
+				t.Fatalf("enclosingMemoryLimit() = %t; want %t", ok, test.ok)
+			}
+			if !ok {
+				return
+			}
+			if !got.Shared || got.Host || got.Total != test.total || got.Memory != 4*gib || (got.SwapCurrent != nil) != test.swap || (got.HostMeminfo != nil) != test.meminfo {
+				t.Errorf("enclosingMemoryLimit() = shared %t, host %t, total %d, memory %d, swap file %t, meminfo %t; want shared, total %d, memory %d, swap file %t, meminfo %t",
+					got.Shared, got.Host, got.Total, got.Memory, got.SwapCurrent != nil, got.HostMeminfo != nil, test.total, uint64(4*gib), test.swap, test.meminfo)
+			}
+		})
+	}
+}
