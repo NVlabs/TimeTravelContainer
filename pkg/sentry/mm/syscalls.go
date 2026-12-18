@@ -1319,9 +1319,39 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 	if mm.isSealedLocked(ar) {
 		return linuxerr.EPERM
 	}
+	// The host discards the pages that are decommitted in place after
+	// mm.activeMu is unlocked: mm's other threads fault and do I/O while it
+	// does, as Linux's do while it zaps pages under mmap_lock held for
+	// reading. Until it has, mm.decommitMu keeps a fork from sharing the pages
+	// and a fold from moving them, and a reference of the decommit's own keeps
+	// anything else from freeing them, or from copying them elsewhere (see
+	// MemoryFile.Movable): a copy that read them while the host discarded them
+	// could keep what the application discarded.
+	mm.decommitMu.RLock()
+	defer mm.decommitMu.RUnlock()
 	mm.activeMu.Lock()
-	defer mm.activeMu.Unlock()
+	discard, err := mm.decommitPMAsLocked(ar, lazyFree)
+	mm.activeMu.Unlock()
+	for _, fr := range discard {
+		mm.mf.Decommit(fr)
+		mm.mf.DecRef(fr)
+	}
+	return err
+}
 
+// decommitPMAsLocked decommits the pmas of ar for decommit. It returns the
+// ranges of mm.mf that it decommits in place, which its caller must Decommit
+// and then DecRef, without mm.activeMu: it took a reference on each.
+//
+// Preconditions:
+//   - mm.mappingMu must be locked.
+//   - mm.decommitMu must be locked for reading.
+//   - mm.activeMu must be locked for writing.
+//
+// +checklocksread:mm.mappingMu
+// +checklocksread:mm.decommitMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool) ([]memmap.FileRange, error) {
 	// This is invalidateLocked(invalidatePrivate=true, invalidateShared=true),
 	// but:
 	//
@@ -1341,20 +1371,21 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 	//	decommitted page's frame, which the pma and its internal mappings would
 	//	go on referring to, so its pages are unmapped as any other.
 	inPlace := mm.mf.DecommitKeepsMappings()
+	var discard []memmap.FileRange
 	didUnmapAS := false
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	if !vseg.Ok() {
-		return linuxerr.ENOMEM
+		return nil, linuxerr.ENOMEM
 	}
 	hadvgap := ar.Start < vseg.Start()
 	for vseg.Ok() && vseg.Start() < ar.End {
 		vma := vseg.ValuePtr()
 		if vma.mlockMode != memmap.MLockNone {
-			return linuxerr.EINVAL
+			return discard, linuxerr.EINVAL
 		}
 		if lazyFree && (vma.mappable != nil || !vma.private) {
-			return linuxerr.EINVAL
+			return discard, linuxerr.EINVAL
 		}
 		vsegAR := vseg.Range().Intersect(ar)
 		// pseg should already correspond to either this vma or a later one,
@@ -1368,7 +1399,15 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 			if inPlace && vma.mappable == nil && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				// A huge page that this covers in part splits into base
 				// pages; see MemoryFile.Decommit.
-				mm.decommitInPlaceLocked(pseg, pseg.Range().Intersect(vsegAR))
+				dar := pseg.Range().Intersect(vsegAR)
+				fr := pseg.fileRangeOf(dar)
+				mm.mf.IncRef(fr, 0 /* memCgID: unused by MemoryFile */)
+				if n := len(discard); n != 0 && discard[n-1].End == fr.Start {
+					discard[n-1].End = fr.End
+				} else {
+					discard = append(discard, fr)
+				}
+				mm.noteDecommittedLocked(dar)
 				pseg = pseg.NextSegment()
 				continue
 			}
@@ -1400,9 +1439,9 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 	// to the rest (but returns ENOMEM from the system call, as it should)." -
 	// madvise(2)
 	if hadvgap {
-		return linuxerr.ENOMEM
+		return discard, linuxerr.ENOMEM
 	}
-	return nil
+	return discard, nil
 }
 
 // RemoveFileData implements madvise(MADV_REMOVE), as Linux's
@@ -1491,18 +1530,6 @@ func (mm *MemoryManager) RemoveFileData(ctx context.Context, addr hostarch.Addr,
 		return linuxerr.ENOMEM
 	}
 	return nil
-}
-
-// decommitInPlaceLocked decommits the pages that pseg maps at ar, which mm
-// owns, keeping pseg and its AddressSpace mapping, and notes their 2 MiB as a
-// candidate for collapse once they are written again.
-//
-// Preconditions: mm.activeMu must be locked for writing.
-//
-// +checklocks:mm.activeMu
-func (mm *MemoryManager) decommitInPlaceLocked(pseg pmaIterator, ar hostarch.AddrRange) {
-	mm.mf.Decommit(pseg.fileRangeOf(ar))
-	mm.noteDecommittedLocked(ar)
 }
 
 // madviseMutateVMAs is similar to mm.vmas.MutateRange(), but:

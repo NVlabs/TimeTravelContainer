@@ -32,6 +32,13 @@ declare_rwmutex(
 )
 
 declare_rwmutex(
+    name = "decommit_mutex",
+    out = "decommit_mutex.go",
+    package = "mm",
+    prefix = "decommit",
+)
+
+declare_rwmutex(
     name = "active_mutex",
     out = "active_mutex.go",
     nested_lock_names = ["forked"],
@@ -133,6 +140,7 @@ go_library(
         "aio_mappable_refs.go",
         "collapse.go",
         "debug.go",
+        "decommit_mutex.go",
         "fold.go",
         "home.go",
         "io.go",
@@ -193,6 +201,7 @@ go_test(
     name = "mm_test",
     size = "small",
     srcs = [
+        "decommit_test.go",
         "densify_test.go",
         "exhaustible_darwin_test.go",
         "exhaustible_linux_test.go",

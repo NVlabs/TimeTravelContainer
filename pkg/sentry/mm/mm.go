@@ -26,10 +26,11 @@
 //				Locks taken by memmap.MappingIdentity and memmap.Mappable methods other
 //				than Translate
 //					kernel.TaskSet.mu
-//						mm.MemoryManager.activeMu
-//							Locks taken by memmap.Mappable.Translate
-//								platform.AddressSpace locks
-//									memmap.File locks
+//						mm.MemoryManager.decommitMu
+//							mm.MemoryManager.activeMu
+//								Locks taken by memmap.Mappable.Translate
+//									platform.AddressSpace locks
+//										memmap.File locks
 //					mm.aioManager.mu
 //						mm.AIOContext.mu
 //
@@ -145,6 +146,13 @@ type MemoryManager struct {
 	//
 	// +checklocks:mappingMu
 	defMLockMode memmap.MLockMode
+
+	// decommitMu is locked for reading while the host discards pages that
+	// madvise(MADV_DONTNEED or MADV_FREE) decommits in place, without
+	// activeMu, and for writing by what must not see the pages while it does:
+	// a fork, which would share them, and a fold, which would move them. See
+	// decommit.
+	decommitMu decommitRWMutex `state:"nosave"`
 
 	// activeMu is loosely analogous to Linux's struct
 	// mm_struct::page_table_lock.

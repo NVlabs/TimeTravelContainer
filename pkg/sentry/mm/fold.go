@@ -158,6 +158,10 @@ func (mm *MemoryManager) markFoldableLocked() {
 func (mm *MemoryManager) FoldStep(limit uint64) (uint64, bool) {
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
+	// A page that the host discards for madvise is not moved meanwhile; see
+	// decommit.
+	mm.decommitMu.Lock()
+	defer mm.decommitMu.Unlock()
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 	fs := &mm.fold
