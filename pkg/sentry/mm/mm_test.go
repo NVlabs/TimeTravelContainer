@@ -2957,19 +2957,18 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	return mf
 }
 
-// TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
-// being loaded asynchronously does not wait for the rest of the pma to load.
+// asyncLoadingMapping returns a MemoryManager that maps size bytes of pages
+// that hold 1s at the returned address, with one private pma of a MemoryFile
+// that loads them asynchronously: those past offset gated once gate is
+// closed. The load's result is sent on the returned channel. If cow is true,
+// the pma is copy-on-write, and another reference is held on its pages, as a
+// fork's child holds them.
 //
 // +checklocksignore: the test inspects MemoryManagers that nothing else uses.
-func TestIODuringAsyncPageLoad(t *testing.T) {
-	const (
-		size  = 2 * asyncLoadMapUnit
-		gated = asyncLoadMapUnit
-	)
-	ctx := contexttest.Context(t)
-
+func asyncLoadingMapping(ctx context.Context, t *testing.T, size, gated int, cow bool) (*MemoryManager, hostarch.Addr, chan struct{}, chan error) {
+	t.Helper()
 	src := newTestMemoryFile(t)
-	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	fr, err := src.Allocate(uint64(size), pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
 	}
@@ -2993,7 +2992,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	mf := newTestMemoryFile(t)
 	gate := make(chan struct{})
 	loadDone := make(chan error, 1)
-	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
+	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), int64(gated), gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileLoad got err %v want nil", err)
 	}
@@ -3005,9 +3004,9 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	// Map the restored pages with a single pma.
 	mm := testMemoryManager(ctx, t)
 	mm.mf = mf // mm has no mappings yet.
-	defer mm.DecUsers(ctx)
+	t.Cleanup(func() { mm.DecUsers(ctx) })
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   size,
+		Length:   uint64(size),
 		Private:  true,
 		Perms:    hostarch.ReadWrite,
 		MaxPerms: hostarch.AnyAccess,
@@ -3015,25 +3014,44 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MMap got err %v want nil", err)
 	}
-	ar := hostarch.AddrRange{addr, addr + size}
-	mm.activeMu.Lock()
-	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, pma{
+	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(size)}
+	p := pma{
 		file:           mf,
 		off:            fr.Start,
 		translatePerms: hostarch.AnyAccess,
 		effectivePerms: hostarch.ReadWrite,
 		maxPerms:       hostarch.AnyAccess,
 		private:        true,
-	})
+	}
+	if cow {
+		mf.IncRef(fr, 0)
+		p.effectivePerms.Write = false
+		p.maxPerms.Write = false
+		p.needCOW = true
+	}
+	mm.activeMu.Lock()
+	mm.pmas.Insert(mm.pmas.FindGap(ar.Start), ar, p)
 	mm.addRSSLocked(ar)
 	mm.activeMu.Unlock()
+	return mm, addr, gate, loadDone
+}
+
+// TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
+// being loaded asynchronously does not wait for the rest of the pma to load.
+func TestIODuringAsyncPageLoad(t *testing.T) {
+	const (
+		size  = 2 * asyncLoadMapUnit
+		gated = asyncLoadMapUnit
+	)
+	ctx := contexttest.Context(t)
+	mm, addr, gate, loadDone := asyncLoadingMapping(ctx, t, size, gated, false /* cow */)
 
 	timer := time.AfterFunc(10*time.Second, func() {
 		t.Errorf("CopyIn waited for pages past offset %#x", gated)
 		close(gate)
 	})
 	b := make([]byte, 8)
-	_, err = mm.CopyIn(ctx, addr+pageSizeAddr, b, usermem.IOOpts{})
+	_, err := mm.CopyIn(ctx, addr+pageSizeAddr, b, usermem.IOOpts{})
 	if timer.Stop() {
 		close(gate)
 	}
@@ -3044,6 +3062,52 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 		t.Fatalf("CopyIn got err %v want nil", err)
 	}
 	if want := bytes.Repeat([]byte{1}, len(b)); !bytes.Equal(b, want) {
+		t.Errorf("CopyIn got %v want %v", b, want)
+	}
+}
+
+// TestCopyOnWriteDuringAsyncPageLoad tests that a write that copies part of a
+// pma whose pages are being loaded asynchronously waits only for the pages
+// that it copies to load. A copy for a write once mapped the whole pma, and
+// waited for all of it: the first write to memory that a rehydrate restored
+// loaded all of its pma, and the host allocated it.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestCopyOnWriteDuringAsyncPageLoad(t *testing.T) {
+	const (
+		size  = 2 * asyncLoadMapUnit
+		gated = asyncLoadMapUnit
+	)
+	ctx := contexttest.Context(t)
+	mm, addr, gate, loadDone := asyncLoadingMapping(ctx, t, size, gated, true /* cow */)
+
+	timer := time.AfterFunc(10*time.Second, func() {
+		t.Errorf("CopyOut waited for pages past offset %#x", gated)
+		close(gate)
+	})
+	_, err := mm.CopyOut(ctx, addr+pageSizeAddr, []byte{2}, usermem.IOOpts{})
+	if timer.Stop() {
+		close(gate)
+	}
+	if err := <-loadDone; err != nil {
+		t.Errorf("async page load got err %v want nil", err)
+	}
+	if err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+	// The written page is a copy, and the rest of the pma is the original.
+	mm.activeMu.RLock()
+	for _, page := range []hostarch.Addr{addr, addr + pageSizeAddr, addr + 2*pageSizeAddr} {
+		if got, want := mm.pmas.FindSegment(page).ValuePtr().needCOW, page != addr+pageSizeAddr; got != want {
+			t.Errorf("pma at %#x has needCOW %t, want %t", page, got, want)
+		}
+	}
+	mm.activeMu.RUnlock()
+	b := make([]byte, 3)
+	if _, err := mm.CopyIn(ctx, addr+pageSizeAddr-1, b, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn got err %v want nil", err)
+	}
+	if want := []byte{1, 2, 1}; !bytes.Equal(b, want) {
 		t.Errorf("CopyIn got %v want %v", b, want)
 	}
 }

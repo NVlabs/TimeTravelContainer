@@ -60,10 +60,10 @@ func (mm *MemoryManager) PageNode(ctx context.Context, addr hostarch.Addr, alloc
 			return 0, err
 		}
 	}
-	if err := pseg.ensureInternalMappingsLocked(); err != nil {
+	ims, err := pseg.getInternalMappingsLocked(pseg.Range().Intersect(ar))
+	if err != nil {
 		return 0, err
 	}
-	ims := mm.internalMappingsLocked(pseg, ar)
 	if ims.IsEmpty() {
 		return 0, linuxerr.EFAULT
 	}

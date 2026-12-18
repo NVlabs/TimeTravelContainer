@@ -668,10 +668,13 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// see writeFaultRangeLocked.
 						copyAR = pseg.Range().Intersect(ar)
 					}
-					// Get internal mappings from the pma to copy from, or read
-					// a file that the Sentry does not map.
+					// Get internal mappings of the pages to copy, or read a file
+					// that the Sentry does not map. Only theirs: a mapping of
+					// the whole pma waits for all of it to load while its file
+					// loads, as after a rehydrate, when the first write to a
+					// page of a large pma loaded, and allocated, all of it.
 					buffered := false
-					if err := pseg.ensureInternalMappingsLocked(); err != nil {
+					if _, err := pseg.getInternalMappingsLocked(copyAR); err != nil {
 						if _, ok := err.(memmap.BufferedIOFallbackErr); !ok {
 							return pstart, pseg.PrevGap(), err
 						}
@@ -699,10 +702,14 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					copyAR.End = min(copyAR.End, limit)
 					for next := pseg.NextSegment(); !buffered && next.Ok() && next.Start() == copyAR.End && copyAR.End < limit; next = next.NextSegment() {
-						if !mm.isPMACopyOnWriteLocked(vseg, next) || next.ensureInternalMappingsLocked() != nil {
+						nextAR := hostarch.AddrRange{Start: next.Start(), End: min(next.End(), limit)}
+						if !mm.isPMACopyOnWriteLocked(vseg, next) {
 							break
 						}
-						copyAR.End = min(next.End(), limit)
+						if _, err := next.getInternalMappingsLocked(nextAR); err != nil {
+							break
+						}
+						copyAR.End = nextAR.End
 					}
 					// Copy contents.
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
@@ -715,7 +722,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// other side of a fork still maps.
 						readerFunc = r
 					} else {
-						reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(pseg, copyAR)}
+						ims, err := mm.getInternalMappingsOfLocked(pseg, copyAR)
+						if err != nil {
+							return pstart, pseg.PrevGap(), err
+						}
+						reader := safemem.BlockSeqReader{Blocks: ims}
 						readerFunc = reader.ReadToBlocks
 					}
 					fr, err := mm.allocatePrivateLocked(copyAR, pgalloc.AllocOpts{
@@ -1029,16 +1040,21 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 	for seg := first; seg.Ok() && seg.Start() < block.End; seg = seg.NextSegment() {
 		// A part that mm owns, which a device's DMA may use, stays; see
 		// prepareLiveFork.
-		if !seg.ValuePtr().needCOW || seg.ensureInternalMappingsLocked() != nil {
+		if !seg.ValuePtr().needCOW {
 			return pmaIterator{}, false
 		}
+	}
+	// Mapping the page waits for it to load, as its huge view does not.
+	ims, err := mm.getInternalMappingsOfLocked(first, block)
+	if err != nil {
+		return pmaIterator{}, false
 	}
 	// The original is read through its home's huge view where it has one,
 	// with one page table entry, rather than 512 through the Sentry's own
 	// mapping of the home.
 	original, viewed := source.HugePageMapping(page)
 	if !viewed {
-		original = mm.internalMappingsLocked(first, block)
+		original = ims
 	}
 	reader := safemem.BlockSeqReader{Blocks: original}
 	huge := mm.mf.HugepagesEnabled()
@@ -1171,10 +1187,11 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 		if !seg.ValuePtr().needCOW && !mm.mf.Movable(fr) {
 			return pmaIterator{}, false
 		}
-		if seg.ensureInternalMappingsLocked() != nil {
-			return pmaIterator{}, false
-		}
 		writable = writable || seg.ValuePtr().effectivePerms.Write
+	}
+	ims, err := mm.getInternalMappingsOfLocked(first, block)
+	if err != nil {
+		return pmaIterator{}, false
 	}
 	// The pages that mm holds alone are copied too, and the AddressSpace may
 	// map them writable: a store that another of mm's threads made to one
@@ -1187,7 +1204,7 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 	if writable {
 		mm.unmapASLocked(block)
 	}
-	reader := safemem.BlockSeqReader{Blocks: mm.internalMappingsLocked(first, block)}
+	reader := safemem.BlockSeqReader{Blocks: ims}
 	fr, err := mm.allocatePrivateLocked(block, pgalloc.AllocOpts{
 		Kind:       usage.Anonymous,
 		MemCgID:    memCgID,
@@ -1734,6 +1751,32 @@ func (pseg pmaIterator) getInternalMappingsLocked(ar hostarch.AddrRange) (safeme
 		}
 	}
 	return pma.internalMappings.DropFirst64(uint64(ar.Start - pseg.Start())).TakeFirst64(uint64(ar.Length())), nil
+}
+
+// getInternalMappingsOfLocked returns internal mappings for addresses in ar,
+// of the pmas from pseg on, as getInternalMappingsLocked does each pma's.
+//
+// Preconditions:
+//   - mm.activeMu is held for writing.
+//   - pseg.Range().Contains(ar.Start), and pmas exist for all of ar.
+//   - ar.Length() != 0.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) getInternalMappingsOfLocked(pseg pmaIterator, ar hostarch.AddrRange) (safemem.BlockSeq, error) {
+	if ar.End <= pseg.End() {
+		return pseg.getInternalMappingsLocked(ar)
+	}
+	var ims []safemem.Block
+	for ; pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		pims, err := pseg.getInternalMappingsLocked(pseg.Range().Intersect(ar))
+		if err != nil {
+			return safemem.BlockSeq{}, err
+		}
+		for ; !pims.IsEmpty(); pims = pims.Tail() {
+			ims = append(ims, pims.Head())
+		}
+	}
+	return safemem.BlockSeqFromSlice(ims), nil
 }
 
 // ensureInternalMappingsLocked ensures that pseg.ValuePtr().internalMappings
