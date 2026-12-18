@@ -12782,6 +12782,7 @@ func (b *runtimeBackend) runConfiguredCommandWithArgs(configured []string, args 
 func (b *runtimeBackend) runConfiguredCommandWithArgsAndDiagnostic(configured []string, args ...string) (int, string, error) {
 	if bundle := bundleOf(args); bundle != "" {
 		triggerBindMountSources(bundle)
+		configured = withoutOwnCgroup(configured, bundle)
 	}
 	args = append(configured, args...)
 	stdout, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -12988,6 +12989,24 @@ func preflightHostResourceLimits(bundleDir string) error {
 		return fmt.Errorf("hard %s limits require host cgroups, which macOS does not have; omit --memory and CPU limit options", strings.Join(required, " and "))
 	}
 	return preflightCgroupV2Delegation("/proc/self/cgroup", "/sys/fs/cgroup", required)
+}
+
+// withoutOwnCgroup returns configured, the runsc arguments to create the
+// sandbox of bundleDir, with --ignore-cgroups if its spec gives it no cgroup:
+// only a family with hard resource limits has a cgroup of its own, and runsc
+// would otherwise create one at the root of the hierarchy, where no limit of
+// the daemon's cgroup, as a batch job's or a service's, holds it. A family
+// with no limit of its own outside its daemon's 4 GiB cgroup took 4.5 GiB.
+func withoutOwnCgroup(configured []string, bundleDir string) []string {
+	data, err := os.ReadFile(filepath.Join(bundleDir, "config.json"))
+	if err != nil {
+		return configured
+	}
+	var spec specs.Spec
+	if json.Unmarshal(data, &spec) != nil || (spec.Linux != nil && spec.Linux.CgroupsPath != "") {
+		return configured
+	}
+	return append(slices.Clip(configured), "--ignore-cgroups=true")
 }
 
 // delegatedCgroupParent returns the cgroup v2 directory in which runsc creates

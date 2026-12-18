@@ -4789,6 +4789,46 @@ func TestPreflightCgroupV2Delegation(t *testing.T) {
 	}
 }
 
+// A sandbox with no cgroup of its own in its spec, a family with no hard
+// limits, stays in the daemon's cgroup rather than runsc's default at the root
+// of the hierarchy, outside any limit of the daemon's; one with a cgroup keeps
+// runsc's placement, and the arguments given are left as they were.
+func TestWithoutOwnCgroup(t *testing.T) {
+	bundle := func(t *testing.T, spec *specs.Spec) string {
+		t.Helper()
+		dir := t.TempDir()
+		if spec != nil {
+			data, err := json.Marshal(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	configured := make([]string, 2, 8)
+	configured[0], configured[1] = "--root", "/runtime"
+	got := withoutOwnCgroup(configured, bundle(t, &specs.Spec{Linux: &specs.Linux{}}))
+	if want := []string{"--root", "/runtime", "--ignore-cgroups=true"}; !slices.Equal(got, want) {
+		t.Errorf("withoutOwnCgroup() without a cgroup = %q; want %q", got, want)
+	}
+	if extended := configured[:3]; extended[2] != "" {
+		t.Errorf("withoutOwnCgroup() wrote %q into the caller's arguments", extended[2])
+	}
+	if got := withoutOwnCgroup(configured, bundle(t, &specs.Spec{})); !slices.Contains(got, "--ignore-cgroups=true") {
+		t.Errorf("withoutOwnCgroup() of a spec without Linux = %q; want --ignore-cgroups", got)
+	}
+	limited := &specs.Spec{Linux: &specs.Linux{CgroupsPath: "ttc/abc"}}
+	if got := withoutOwnCgroup(configured, bundle(t, limited)); !slices.Equal(got, configured) {
+		t.Errorf("withoutOwnCgroup() with a cgroup = %q; want %q", got, configured)
+	}
+	if got := withoutOwnCgroup(configured, bundle(t, nil)); !slices.Equal(got, configured) {
+		t.Errorf("withoutOwnCgroup() without a spec = %q; want %q", got, configured)
+	}
+}
+
 func TestPreflightHostResourceLimitsRefusesHardLimitsOnMacOS(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS only: Linux preflight depends on the host's cgroups")
