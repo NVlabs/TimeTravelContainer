@@ -1536,6 +1536,7 @@ func (mm *MemoryManager) movePMAsLocked(oldAR, newAR hostarch.AddrRange) {
 		pmaNewAR := hostarch.AddrRange{mpma.oldAR.Start + off, mpma.oldAR.End + off}
 		pgap = mm.pmas.Insert(pgap, pmaNewAR, mpma.pma).NextGap()
 	}
+	mm.moveDiscarded(oldAR, newAR)
 
 	mm.unmapASLocked(oldAR)
 }
@@ -1632,6 +1633,7 @@ func (mm *MemoryManager) addRSSLocked(ar hostarch.AddrRange) {
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) removeRSSLocked(ar hostarch.AddrRange) {
 	mm.curRSS -= uint64(ar.Length())
+	mm.forgetDiscarded(ar)
 }
 
 // pmaSetFunctions implements segment.Functions for pmaSet.

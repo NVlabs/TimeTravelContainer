@@ -19,6 +19,7 @@ package mm
 
 import (
 	"fmt"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -1328,20 +1329,27 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 	// MemoryFile.Movable): a copy that read them while the host discarded them
 	// could keep what the application discarded.
 	mm.decommitMu.RLock()
-	defer mm.decommitMu.RUnlock()
 	mm.activeMu.Lock()
-	discard, err := mm.decommitPMAsLocked(ar, lazyFree)
+	discard, dars, err := mm.decommitPMAsLocked(ar, lazyFree)
 	mm.activeMu.Unlock()
 	for _, fr := range discard {
 		mm.mf.Decommit(fr)
 		mm.mf.DecRef(fr)
+	}
+	// A page is noted as discarded once the host has discarded it; see
+	// pruneDiscarded.
+	prune := len(dars) != 0 && mm.noteDiscarded(dars)
+	mm.decommitMu.RUnlock()
+	if prune {
+		mm.pruneDiscarded(nil)
 	}
 	return err
 }
 
 // decommitPMAsLocked decommits the pmas of ar for decommit. It returns the
 // ranges of mm.mf that it decommits in place, which its caller must Decommit
-// and then DecRef, without mm.activeMu: it took a reference on each.
+// and then DecRef, without mm.activeMu: it took a reference on each; and where
+// mm maps them, which its caller must note as discarded after.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked.
@@ -1351,7 +1359,7 @@ func (mm *MemoryManager) decommit(addr hostarch.Addr, length uint64, lazyFree bo
 // +checklocksread:mm.mappingMu
 // +checklocksread:mm.decommitMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool) ([]memmap.FileRange, error) {
+func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool) (discard []memmap.FileRange, dars []hostarch.AddrRange, err error) {
 	// This is invalidateLocked(invalidatePrivate=true, invalidateShared=true),
 	// but:
 	//
@@ -1371,21 +1379,20 @@ func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool
 	//	decommitted page's frame, which the pma and its internal mappings would
 	//	go on referring to, so its pages are unmapped as any other.
 	inPlace := mm.mf.DecommitKeepsMappings()
-	var discard []memmap.FileRange
 	didUnmapAS := false
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	if !vseg.Ok() {
-		return nil, linuxerr.ENOMEM
+		return nil, nil, linuxerr.ENOMEM
 	}
 	hadvgap := ar.Start < vseg.Start()
 	for vseg.Ok() && vseg.Start() < ar.End {
 		vma := vseg.ValuePtr()
 		if vma.mlockMode != memmap.MLockNone {
-			return discard, linuxerr.EINVAL
+			return discard, dars, linuxerr.EINVAL
 		}
 		if lazyFree && (vma.mappable != nil || !vma.private) {
-			return discard, linuxerr.EINVAL
+			return discard, dars, linuxerr.EINVAL
 		}
 		vsegAR := vseg.Range().Intersect(ar)
 		// pseg should already correspond to either this vma or a later one,
@@ -1406,6 +1413,11 @@ func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool
 					discard[n-1].End = fr.End
 				} else {
 					discard = append(discard, fr)
+				}
+				if n := len(dars); n != 0 && dars[n-1].End == dar.Start {
+					dars[n-1].End = dar.End
+				} else {
+					dars = append(dars, dar)
 				}
 				mm.noteDecommittedLocked(dar)
 				pseg = pseg.NextSegment()
@@ -1439,9 +1451,9 @@ func (mm *MemoryManager) decommitPMAsLocked(ar hostarch.AddrRange, lazyFree bool
 	// to the rest (but returns ENOMEM from the system call, as it should)." -
 	// madvise(2)
 	if hadvgap {
-		return discard, linuxerr.ENOMEM
+		return discard, dars, linuxerr.ENOMEM
 	}
-	return discard, nil
+	return discard, dars, nil
 }
 
 // RemoveFileData implements madvise(MADV_REMOVE), as Linux's
@@ -1820,13 +1832,45 @@ func (mm *MemoryManager) VirtualMemorySizeRange(ar hostarch.AddrRange) uint64 {
 	return uint64(mm.vmas.SpanRange(ar))
 }
 
-// ResidentSetSize returns the value advertised as mm's RSS in bytes.
+// ResidentSetSize returns the value advertised as mm's RSS in bytes: curRSS,
+// less the discarded pages that the host holds none of (see discarded.go).
 //
 // +checklocksexclude:mm.activeMu
+// +checklocksexclude:mm.discardedMu
 func (mm *MemoryManager) ResidentSetSize() uint64 {
 	mm.activeMu.RLock()
-	defer mm.activeMu.RUnlock()
-	return mm.curRSS
+	if mm.discardedBytes.Load() == 0 {
+		defer mm.activeMu.RUnlock()
+		return mm.curRSS
+	}
+	mm.discardedMu.RLock()
+	if c := mm.discardedCount.Load(); c != nil && c.gen == mm.discardedGen && time.Now().Before(c.until) {
+		rss := mm.curRSS - min(mm.curRSS, c.nonResident)
+		mm.discardedMu.RUnlock()
+		mm.activeMu.RUnlock()
+		return rss
+	}
+	start := time.Now()
+	l := mm.discardedResidencyLocked(hostarch.AddrRange{Start: 0, End: ^hostarch.Addr(0)}, true)
+	if took := time.Since(start); took >= discardedCountReuseMin {
+		mm.discardedCount.Store(&discardedCount{
+			gen:         mm.discardedGen,
+			nonResident: l.nonResident,
+			until:       start.Add(took + min(discardedCountReuse*took, discardedCountReuseMax)),
+		})
+	}
+	rss := mm.curRSS - min(mm.curRSS, l.nonResident)
+	keptCost := discardedCost(mm.discardedKept, mm.discardedKeptResident)
+	mm.discardedMu.RUnlock()
+	mm.activeMu.RUnlock()
+	// Discarded pages that the host holds again are looked up on every count
+	// until they are forgotten.
+	if discardedCost(l.lookups, l.resident) >= max(pruneDiscardedGrowth, 2*keptCost) {
+		mm.pruneDiscarded(nil)
+	} else if discardedCost(len(l.stale), l.staleResident) >= pruneDiscardedStale {
+		mm.pruneDiscarded(l.stale)
+	}
+	return rss
 }
 
 // AppendResidentFileRanges appends to ranges the MemoryFile ranges whose pages

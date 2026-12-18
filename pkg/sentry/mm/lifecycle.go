@@ -595,6 +595,8 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		mm2.addRSSLocked(addrRange)
 		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()
 	}
+	// The child shares the pages that mm discarded, as the host holds them.
+	mm2.copyDiscardedLocked(mm)
 
 	// Between when we call memmap.Mappable.AddMapping while copying vmas and
 	// when we lock mm2.activeMu to copy pmas, calls to mm2.Invalidate() are

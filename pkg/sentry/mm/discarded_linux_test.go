@@ -1,0 +1,359 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package mm
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/memutil"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+// shmemTestMemoryManager returns a MemoryManager whose MemoryFile has homes,
+// in a memfd, as the Sentry's does: shmem, which allocates a page where one
+// is written, where a file on disk reads ahead a run of them.
+func shmemTestMemoryManager(t *testing.T) (context.Context, *MemoryManager) {
+	t.Helper()
+	const name = "mm-discarded-test"
+	memfd, err := memutil.CreateMemFD(name, 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD: %v", err)
+	}
+	file := os.NewFile(uintptr(memfd), name)
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+		MaxHomes:                16,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatalf("NewMemoryFile: %v", err)
+	}
+	t.Cleanup(mf.Destroy)
+	ctx := context.WithValues(contexttest.Context(t), map[any]any{pgalloc.CtxMemoryFile: mf})
+	return ctx, testMemoryManager(ctx, t)
+}
+
+// smapsRss returns the Rss, in bytes, that /proc/[pid]/smaps shows for the
+// mapping of memMgr at addr.
+func smapsRss(ctx context.Context, t *testing.T, memMgr *MemoryManager, addr hostarch.Addr) uint64 {
+	t.Helper()
+	var buf bytes.Buffer
+	memMgr.ReadSmapsDataInto(ctx, &buf)
+	in := false
+	sc := bufio.NewScanner(&buf)
+	for sc.Scan() {
+		line := sc.Text()
+		var start, end uint64
+		if n, _ := fmt.Sscanf(line, "%x-%x", &start, &end); n == 2 && !strings.HasSuffix(strings.Fields(line)[0], ":") {
+			in = start <= uint64(addr) && uint64(addr) < end
+			continue
+		}
+		if in && strings.HasPrefix(line, "Rss:") {
+			var kb uint64
+			if _, err := fmt.Sscanf(strings.TrimPrefix(line, "Rss:"), "%d", &kb); err != nil {
+				t.Fatalf("parsing %q: %v", line, err)
+			}
+			return kb << 10
+		}
+	}
+	t.Fatalf("no smaps entry for %#x in:\n%s", addr, buf.String())
+	return 0
+}
+
+// writeEachPage writes to each of the pages pages of memMgr from addr.
+func writeEachPage(ctx context.Context, t *testing.T, memMgr *MemoryManager, addr hostarch.Addr, pages int) {
+	t.Helper()
+	for i := 0; i < pages; i++ {
+		if _, err := memMgr.CopyOut(ctx, addr+hostarch.Addr(i)*hostarch.PageSize, []byte{2}, usermem.IOOpts{}); err != nil {
+			t.Fatalf("writing page %d from %#x: %v", i, addr, err)
+		}
+	}
+}
+
+// countedRSS returns memMgr's resident set size from a count of its own,
+// rather than one that ResidentSetSize reuses.
+func countedRSS(memMgr *MemoryManager) uint64 {
+	memMgr.discardedCount.Store(nil)
+	return memMgr.ResidentSetSize()
+}
+
+// discardedState returns memMgr's discardedBytes, discardedKept and
+// discardedKeptResident.
+func discardedState(memMgr *MemoryManager) (uint64, int, uint64) {
+	memMgr.discardedMu.RLock()
+	defer memMgr.discardedMu.RUnlock()
+	return memMgr.discardedBytes.Load(), memMgr.discardedKept, memMgr.discardedKeptResident
+}
+
+// Pages that madvise(MADV_DONTNEED) decommits in place leave the resident set
+// at once, as Linux's do, although their pmas stay; those written again return
+// to it. The high water mark stays. A forked child holds the same pages; a
+// moved mapping's discarded pages stay out; and the resident set falls to
+// nothing when the mapping goes.
+func TestDiscardedPagesLeaveResidentSet(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages, first, freed, rewritten = 64, 8, 16, 4
+	const page = hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page // the stack and such
+	if err := memMgr.Decommit(addr+first*page, freed*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if got, want := countedRSS(memMgr)-base, uint64((pages-freed)*page); got != want {
+		t.Errorf("resident set after discarding %d of %d pages: %d bytes, want %d", freed, pages, got, want)
+	}
+	writeEachPage(ctx, t, memMgr, addr+first*page, rewritten)
+	want := uint64((pages - freed + rewritten) * page)
+	if got := countedRSS(memMgr) - base; got != want {
+		t.Errorf("resident set after writing %d discarded pages again: %d bytes, want %d", rewritten, got, want)
+	}
+	if got := smapsRss(ctx, t, memMgr, addr); got != want {
+		t.Errorf("smaps Rss: %d bytes, want %d", got, want)
+	}
+	if got := memMgr.MaxResidentSetSize() - base; got != pages*page {
+		t.Errorf("high water mark: %d bytes, want %d", got, pages*page)
+	}
+
+	child, err := memMgr.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if got := countedRSS(child) - base; got != want {
+		t.Errorf("forked child's resident set: %d bytes, want %d", got, want)
+	}
+	child.DecUsers(ctx)
+
+	dst := mapPrivate(ctx, t, memMgr, pages*page)
+	if got, err := memMgr.MRemap(ctx, addr, pages*page, pages*page, MRemapOpts{Move: MRemapMustMove, NewAddr: dst}); err != nil || got != dst {
+		t.Fatalf("MRemap to %#x: %#x, %v", dst, got, err)
+	}
+	if got := countedRSS(memMgr) - base; got != want {
+		t.Errorf("resident set after moving the mapping: %d bytes, want %d", got, want)
+	}
+	if got := smapsRss(ctx, t, memMgr, dst); got != want {
+		t.Errorf("smaps Rss after moving the mapping: %d bytes, want %d", got, want)
+	}
+	if err := memMgr.MUnmap(ctx, dst, pages*page); err != nil {
+		t.Fatalf("MUnmap: %v", err)
+	}
+	if got := countedRSS(memMgr); got != base {
+		t.Errorf("resident set after unmapping the mapping: %d bytes, want %d", got, base)
+	}
+	if discardedBytes, _, _ := discardedState(memMgr); discardedBytes != 0 {
+		t.Errorf("%d discarded bytes left after unmapping all of them", discardedBytes)
+	}
+}
+
+// Discarded ranges are pruned once many more have been noted: those written
+// again are forgotten.
+func TestDiscardedRangesArePruned(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const page = hostarch.PageSize
+	// Far enough apart that no two ranges join.
+	const apart = 2 * discardedJoin / page
+	const pages = apart * pruneDiscardedNotes
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	for i := 0; i < pages; i += apart {
+		p := addr + hostarch.Addr(i)*page
+		if err := memMgr.Decommit(p, page); err != nil {
+			t.Fatalf("Decommit: %v", err)
+		}
+		// Written again at once: resident.
+		writeEachPage(ctx, t, memMgr, p, 1)
+	}
+	if got := countedRSS(memMgr) - base; got != pages*page {
+		t.Errorf("resident set: %d bytes, want %d", got, pages*page)
+	}
+	// The pruning forgot all but the range that the last decommit noted.
+	if discardedBytes, kept, _ := discardedState(memMgr); discardedBytes != page || kept != 1 {
+		t.Errorf("%d discarded bytes noted, %d ranges kept, want %d bytes in 1 range after pruning", discardedBytes, kept, page)
+	}
+}
+
+// Discarded ranges near each other in one huge page's range are noted as one,
+// with the pages between, which are resident.
+func TestNearbyDiscardedRangesJoin(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const page = hostarch.PageSize
+	const hugePages = hostarch.HugePageSize / page
+	const pages = 2 * hugePages
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	start, _ := addr.HugeRoundUp()
+	far := hostarch.Addr(discardedJoin/page + 2)
+	for _, i := range []hostarch.Addr{0, 2, 4, 4 + far} {
+		if err := memMgr.Decommit(start+i*page, page); err != nil {
+			t.Fatalf("Decommit: %v", err)
+		}
+	}
+	memMgr.discardedMu.RLock()
+	segments := 0
+	for dseg := memMgr.discarded.FirstSegment(); dseg.Ok(); dseg = dseg.NextSegment() {
+		segments++
+	}
+	discardedBytes := memMgr.discardedBytes.Load()
+	memMgr.discardedMu.RUnlock()
+	if segments != 2 || discardedBytes != 6*page {
+		t.Errorf("%d segments of %d bytes noted, want 2 of %d", segments, discardedBytes, 6*page)
+	}
+	if got, want := countedRSS(memMgr)-base, uint64((pages-4)*page); got != want {
+		t.Errorf("resident set: %d bytes, want %d", got, want)
+	}
+}
+
+// Pruning forgets discarded pages in pieces of one huge page's range: what
+// the host holds all of again.
+func TestDiscardedRangesArePrunedPerHugePage(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const page = hostarch.PageSize
+	const hugePages = hostarch.HugePageSize / page
+	const pages = 3 * hugePages
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	start, _ := addr.HugeRoundUp()
+	if err := memMgr.Decommit(start, 2*hostarch.HugePageSize); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	writeEachPage(ctx, t, memMgr, start, hugePages+1)
+	memMgr.pruneDiscarded(nil)
+	discardedBytes, kept, keptResident := discardedState(memMgr)
+	if discardedBytes != hostarch.HugePageSize || kept != 1 || keptResident != page {
+		t.Errorf("after pruning: %d discarded bytes in %d ranges, of which %d resident; want %d in 1, of which %d", discardedBytes, kept, keptResident, hostarch.HugePageSize, page)
+	}
+	if got, want := countedRSS(memMgr)-base, uint64((pages-hugePages+1)*page); got != want {
+		t.Errorf("resident set: %d bytes, want %d", got, want)
+	}
+}
+
+// Counting the resident set prunes discarded ranges when it looked up many
+// pages that the host holds again.
+func TestCountingResidentSetPrunesDiscardedRanges(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const page = hostarch.PageSize
+	const pages = pruneDiscardedGrowth * discardedLookupBytes / page
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	if err := memMgr.Decommit(addr, pages*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if got := countedRSS(memMgr) - base; got != 0 {
+		t.Errorf("resident set after discarding the mapping: %d bytes, want 0", got)
+	}
+	writeEachPage(ctx, t, memMgr, addr, pages)
+	if got := countedRSS(memMgr) - base; got != pages*page {
+		t.Errorf("resident set after writing the mapping again: %d bytes, want %d", got, pages*page)
+	}
+	if discardedBytes, _, _ := discardedState(memMgr); discardedBytes != 0 {
+		t.Errorf("%d discarded bytes noted after counting the resident set, want 0", discardedBytes)
+	}
+}
+
+// Counting the resident set forgets discarded ranges whose pages were all
+// written again, when looking them up costs enough.
+func TestCountingResidentSetForgetsRangesWrittenAgain(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const page = hostarch.PageSize
+	// Runs of 8 pages, too far apart to join.
+	const runs, every, run = 2 * pruneDiscardedStale, 64, 8
+	const pages = runs * every
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := countedRSS(memMgr) - pages*page
+	for i := 0; i < runs; i++ {
+		if err := memMgr.Decommit(addr+hostarch.Addr(i*every)*page, run*page); err != nil {
+			t.Fatalf("Decommit: %v", err)
+		}
+	}
+	if got, want := countedRSS(memMgr)-base, uint64((pages-runs*run)*page); got != want {
+		t.Errorf("resident set after discarding: %d bytes, want %d", got, want)
+	}
+	if discardedBytes, _, _ := discardedState(memMgr); discardedBytes != runs*run*page {
+		t.Errorf("%d discarded bytes noted, want %d", discardedBytes, runs*run*page)
+	}
+	writeEachPage(ctx, t, memMgr, addr, pages)
+	if got := countedRSS(memMgr) - base; got != pages*page {
+		t.Errorf("resident set after writing all again: %d bytes, want %d", got, pages*page)
+	}
+	if discardedBytes, _, _ := discardedState(memMgr); discardedBytes != 0 {
+		t.Errorf("%d discarded bytes noted after counting the resident set, want 0", discardedBytes)
+	}
+}
+
+// Counting the resident set reuses a count that took long while no discarded
+// range changes, missing what was written again meanwhile, and counts again
+// once one does.
+func TestResidentSetReusesLongCounts(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages, freed, rewritten = 64, 16, 4
+	const page = hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	base := memMgr.ResidentSetSize() - pages*page
+	if err := memMgr.Decommit(addr, freed*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if got, want := memMgr.ResidentSetSize()-base, uint64((pages-freed)*page); got != want {
+		t.Errorf("resident set after discarding: %d bytes, want %d", got, want)
+	}
+	// As if that count took long.
+	memMgr.discardedMu.RLock()
+	memMgr.discardedCount.Store(&discardedCount{gen: memMgr.discardedGen, nonResident: freed * page, until: time.Now().Add(time.Hour)})
+	memMgr.discardedMu.RUnlock()
+	writeEachPage(ctx, t, memMgr, addr, rewritten)
+	if got, want := memMgr.ResidentSetSize()-base, uint64((pages-freed)*page); got != want {
+		t.Errorf("resident set reusing the count: %d bytes, want %d", got, want)
+	}
+	if err := memMgr.Decommit(addr+(pages-1)*page, page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if got, want := memMgr.ResidentSetSize()-base, uint64((pages-freed+rewritten-1)*page); got != want {
+		t.Errorf("resident set after discarding again: %d bytes, want %d", got, want)
+	}
+}
+
+// A range noted after its pmas went, or over pages that the host holds, as
+// when its pmas went or moved while its discarding was noted (see decommit),
+// leaves the resident set as it is, and is pruned.
+func TestLeftOverDiscardedRangesKeepResidentSet(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages = 16
+	const page = hostarch.PageSize
+	addr := populatedPrivateMapping(ctx, t, memMgr, 2*pages*page)
+	if err := memMgr.MUnmap(ctx, addr+pages*page, pages*page); err != nil {
+		t.Fatalf("MUnmap: %v", err)
+	}
+	rss := countedRSS(memMgr)
+	if memMgr.noteDiscarded([]hostarch.AddrRange{{Start: addr, End: addr + 2*pages*page}}) {
+		t.Errorf("noting one range asked for a pruning")
+	}
+	if got := countedRSS(memMgr); got != rss {
+		t.Errorf("resident set: %d bytes, want %d", got, rss)
+	}
+	if got := smapsRss(ctx, t, memMgr, addr); got != pages*page {
+		t.Errorf("smaps Rss: %d bytes, want %d", got, pages*page)
+	}
+	memMgr.pruneDiscarded(nil)
+	if discardedBytes, kept, _ := discardedState(memMgr); discardedBytes != 0 || kept != 0 {
+		t.Errorf("after pruning: %d discarded bytes in %d ranges, want none", discardedBytes, kept)
+	}
+}

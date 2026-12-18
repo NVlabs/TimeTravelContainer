@@ -39,6 +39,13 @@ declare_rwmutex(
 )
 
 declare_rwmutex(
+    name = "discarded_mutex",
+    out = "discarded_mutex.go",
+    package = "mm",
+    prefix = "discarded",
+)
+
+declare_rwmutex(
     name = "active_mutex",
     out = "active_mutex.go",
     nested_lock_names = ["forked"],
@@ -95,6 +102,26 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "discarded_set",
+    out = "discarded_set.go",
+    consts = {
+        "minDegree": "8",
+    },
+    imports = {
+        "hostarch": "gvisor.dev/gvisor/pkg/hostarch",
+    },
+    package = "mm",
+    prefix = "discarded",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "hostarch.Addr",
+        "Range": "hostarch.AddrRange",
+        "Value": "discardedInfo",
+        "Functions": "discardedSetFunctions",
+    },
+)
+
+go_template_instance(
     name = "io_list",
     out = "io_list.go",
     package = "mm",
@@ -141,6 +168,9 @@ go_library(
         "collapse.go",
         "debug.go",
         "decommit_mutex.go",
+        "discarded.go",
+        "discarded_mutex.go",
+        "discarded_set.go",
         "fold.go",
         "home.go",
         "io.go",
@@ -203,6 +233,7 @@ go_test(
     srcs = [
         "decommit_test.go",
         "densify_test.go",
+        "discarded_linux_test.go",
         "exhaustible_darwin_test.go",
         "exhaustible_linux_test.go",
         "fold_test.go",

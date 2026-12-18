@@ -193,6 +193,15 @@ func (mm *MemoryManager) vmaSmapsEntryIntoLocked(ctx context.Context, vseg vmaIt
 			anon += size
 		}
 	}
+	// Discarded pages are private, and those that the host holds none of are
+	// not resident; see discarded.go.
+	if mm.discardedBytes.Load() != 0 {
+		mm.discardedMu.RLock()
+		n := mm.discardedResidencyLocked(vsegAR, false).nonResident
+		mm.discardedMu.RUnlock()
+		rss -= min(rss, n)
+		anon -= min(anon, n)
+	}
 	mm.activeMu.RUnlock()
 
 	fmt.Fprintf(b, "Size:           %8d kB\n", vseg.Range().Length()/1024)

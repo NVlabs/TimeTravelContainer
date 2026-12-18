@@ -164,6 +164,52 @@ func (f *MemoryFile) Resident(fr memmap.FileRange) bool {
 	return resident
 }
 
+// residentNoCachestat is non-zero once cachestat(2) failed for ResidentBytes,
+// which then asks mincore(2).
+var residentNoCachestat atomicbitops.Uint32
+
+// ResidentBytes returns how many bytes of fr's pages are in memory; all of
+// them if f cannot tell, as for a backing's. A page of shmem that is swapped
+// out is not.
+//
+// cachestat(2) looks up only the pages that the host holds, without the
+// file's lock, and mincore(2), which a host without it is asked, every page,
+// holes too.
+func (f *MemoryFile) ResidentBytes(fr memmap.FileRange) uint64 {
+	if f.file == nil || f.backing != nil {
+		return fr.Length()
+	}
+	if residentNoCachestat.Load() == 0 {
+		cached, _, err := hostCachestat(int(f.file.Fd()), fr)
+		if err == nil {
+			// A page of the host's that fr has only part of counts whole.
+			return min(cached*uint64(unix.Getpagesize()), fr.Length())
+		}
+		log.Infof("Counting resident pages with mincore: cachestat(%v) failed: %v", fr, err)
+		residentNoCachestat.Store(1)
+	}
+	var n uint64
+	hostPageSize := unix.Getpagesize()
+	var vec []byte
+	f.forEachMappingSlice(fr, func(s []byte) {
+		pages := (len(s) + hostPageSize - 1) / hostPageSize
+		if cap(vec) < pages {
+			vec = make([]byte, pages)
+		}
+		vec = vec[:pages]
+		if mincore(s, vec) != nil {
+			n += uint64(len(s))
+			return
+		}
+		for i, v := range vec {
+			if v&1 != 0 {
+				n += uint64(min(hostPageSize, len(s)-i*hostPageSize))
+			}
+		}
+	})
+	return n
+}
+
 // SlotsFull returns true if every page of fr, in a home chunk, is in use.
 func (f *MemoryFile) SlotsFull(fr memmap.FileRange) bool {
 	f.mu.Lock()

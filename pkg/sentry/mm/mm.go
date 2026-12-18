@@ -31,6 +31,7 @@
 //								Locks taken by memmap.Mappable.Translate
 //									platform.AddressSpace locks
 //										memmap.File locks
+//								mm.MemoryManager.discardedMu
 //					mm.aioManager.mu
 //						mm.AIOContext.mu
 //
@@ -183,13 +184,47 @@ type MemoryManager struct {
 	pmas pmaSet `state:".([]pmaFlatSegment)"`
 
 	// curRSS is pmas.Span(), cached to accelerate updates to maxRSS. It is
-	// reported as the MemoryManager's RSS.
+	// reported as the MemoryManager's RSS, less the discarded pages that the
+	// host holds none of (see ResidentSetSize).
 	//
 	// curRSS should be modified only via addRSSLocked and removeRSSLocked, not
 	// directly.
 	//
 	// +checklocks:activeMu
 	curRSS uint64
+
+	// discardedMu protects the record of the pages that madvise decommitted
+	// in place, whose pmas count in curRSS although the host may hold none of
+	// them; see discarded.go. decommit locks it without activeMu.
+	discardedMu discardedRWMutex `state:"nosave"`
+
+	// discarded holds the ranges of those pages. discardedNotes is how many
+	// segments were noted since mm last pruned them, and discardedPruneDue
+	// whether a pruning for them is due. discardedKept is how many segments
+	// the last pruning kept, and discardedKeptResident how many bytes of
+	// their pages the host held. discardedGen changes with discarded.
+	//
+	// +checklocks:discardedMu
+	discarded discardedSet `state:"nosave"`
+	// +checklocks:discardedMu
+	discardedNotes int `state:"nosave"`
+	// +checklocks:discardedMu
+	discardedPruneDue bool `state:"nosave"`
+	// +checklocks:discardedMu
+	discardedKept int `state:"nosave"`
+	// +checklocks:discardedMu
+	discardedKeptResident uint64 `state:"nosave"`
+	// +checklocks:discardedMu
+	discardedGen uint64 `state:"nosave"`
+
+	// discardedBytes is the length of discarded's ranges. It changes with
+	// discardedMu locked, and is read without it where a record of no pages
+	// is all that matters.
+	discardedBytes atomicbitops.Uint64 `state:"nosave"`
+
+	// discardedCount is the last count of the discarded pages that the host
+	// holds none of that took long enough to reuse (see ResidentSetSize).
+	discardedCount atomic.Pointer[discardedCount] `state:"nosave"`
 
 	// maxRSS is the maximum resident set size in bytes of a MemoryManager.
 	// It is tracked as the application adds and removes mappings to pmas.
