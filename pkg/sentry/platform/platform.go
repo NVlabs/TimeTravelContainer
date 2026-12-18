@@ -354,6 +354,14 @@ type MappingPressure interface {
 	MappingPressure() bool
 }
 
+// MappedRange is implemented by AddressSpaces that know which of their
+// addresses they map.
+type MappedRange interface {
+	// MappedRange returns the smallest range that contains every address in
+	// ar that the address space may map, which is empty if it maps none.
+	MappedRange(ar hostarch.AddrRange) hostarch.AddrRange
+}
+
 // MemoryManager represents an abstraction above the platform address space
 // which manages memory mappings and their contents.
 type MemoryManager interface {

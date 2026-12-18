@@ -647,10 +647,17 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 		ar.End = vendaddr
 	}
 
-	// Ensure that we have usable pmas.
+	// Ensure that we have usable pmas. Pages that a write replaces are mapped
+	// again at once where mm.as maps them (see mapInsertedLocked).
 	mm.activeMu.Lock()
-	pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
+	var remapBuf faultRemap
+	remap := mm.writeRemapLocked(&remapBuf, ar, at)
+	if remap != nil {
+		defer remap.release()
+	}
+	pseg, pend, perr := mm.getPMAsRemappingLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */, remap)
 	mm.mappingMu.RUnlock()
+	mm.mapInsertedLocked(ctx, remap)
 	if pendaddr := pend.Start(); pendaddr < ar.End {
 		if pendaddr <= ar.Start {
 			mm.activeMu.Unlock()

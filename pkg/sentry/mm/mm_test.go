@@ -1093,6 +1093,188 @@ func (as *noRoomAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	as.AddressSpace.Unmap(addr, length)
 }
 
+// mapRecordingAddressSpace records the mappings and unmappings it is asked
+// for, and knows which pages it maps (platform.MappedRange), as systrap does.
+type mapRecordingAddressSpace struct {
+	platform.AddressSpace
+	maps   []recordedMapping
+	unmaps []hostarch.AddrRange
+	mapped map[hostarch.Addr]bool
+}
+
+// recordedMapping is a mapping that a mapRecordingAddressSpace was asked for.
+type recordedMapping struct {
+	ar hostarch.AddrRange
+	at hostarch.AccessType
+}
+
+// MapFile implements platform.AddressSpace.MapFile.
+func (as *mapRecordingAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(fr.Length())}
+	as.maps = append(as.maps, recordedMapping{ar: ar, at: at})
+	for page := ar.Start; page < ar.End; page += hostarch.PageSize {
+		as.mapped[page] = true
+	}
+	return as.AddressSpace.MapFile(addr, f, fr, at, precommit)
+}
+
+// Unmap implements platform.AddressSpace.Unmap.
+func (as *mapRecordingAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(length)}
+	as.unmaps = append(as.unmaps, ar)
+	for page := range as.mapped {
+		if ar.Contains(page) {
+			delete(as.mapped, page)
+		}
+	}
+	as.AddressSpace.Unmap(addr, length)
+}
+
+// MappedRange implements platform.MappedRange.MappedRange.
+func (as *mapRecordingAddressSpace) MappedRange(ar hostarch.AddrRange) hostarch.AddrRange {
+	var mapped hostarch.AddrRange
+	for page := range as.mapped {
+		pageAR := hostarch.AddrRange{Start: page, End: page + hostarch.PageSize}.Intersect(ar)
+		switch {
+		case pageAR.Length() == 0:
+		case mapped.Length() == 0:
+			mapped = pageAR
+		default:
+			mapped = hostarch.AddrRange{Start: min(mapped.Start, pageAR.Start), End: max(mapped.End, pageAR.End)}
+		}
+	}
+	return mapped
+}
+
+// checkMapped fails t unless as was asked to map the page at addr with
+// access at, and never to unmap it.
+func (as *mapRecordingAddressSpace) checkMapped(t *testing.T, what string, addr hostarch.Addr, at hostarch.AccessType) {
+	t.Helper()
+	page := hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}
+	for _, ar := range as.unmaps {
+		if ar.Overlaps(page) {
+			t.Errorf("%s: the page at %#x was unmapped (%v)", what, addr, ar)
+		}
+	}
+	for _, m := range as.maps {
+		if m.ar.IsSupersetOf(page) {
+			if m.at != at {
+				t.Errorf("%s: the page at %#x was mapped %v, want %v", what, addr, m.at, at)
+			}
+			return
+		}
+	}
+	t.Errorf("%s: the page at %#x was not mapped; mappings %v", what, addr, as.maps)
+}
+
+// checkUntouched fails t if as was asked to map or unmap the page at addr.
+func (as *mapRecordingAddressSpace) checkUntouched(t *testing.T, what string, addr hostarch.Addr) {
+	t.Helper()
+	page := hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}
+	for _, ar := range as.unmaps {
+		if ar.Overlaps(page) {
+			t.Errorf("%s: the page at %#x was unmapped (%v)", what, addr, ar)
+		}
+	}
+	for _, m := range as.maps {
+		if m.ar.Overlaps(page) {
+			t.Errorf("%s: the page at %#x was mapped (%v)", what, addr, m.ar)
+		}
+	}
+}
+
+// A write by the Sentry that copies a page on write, as a read(2) into a
+// buffer that a fork shares does, maps the copy into an address space that
+// maps the page it copied at once, as a write fault does, rather than
+// unmapping that page: the application's next access to it does not fault,
+// and one call to the platform replaces two. A write to code that the
+// application cannot write, as systrap's syscall patching makes, maps the
+// copy without write permission. A copy of a page that the address space
+// does not map needs no call at all, a read maps nothing, and a page nobody
+// wrote stays shared.
+func TestSentryWriteMapsWhatItCopies(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent := testMemoryManager(ctx, t)
+	defer parent.DecUsers(ctx)
+	const pages = 4
+	data := populatedPrivateMapping(ctx, t, parent, pages*hostarch.PageSize)
+	code, err := parent.MMap(ctx, memmap.MMapOpts{
+		Length:   hostarch.PageSize,
+		Private:  true,
+		Perms:    hostarch.ReadExecute,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	if _, err := parent.CopyOut(ctx, code, []byte{0x90}, usermem.IOOpts{IgnorePermissions: true}); err != nil {
+		t.Fatalf("writing the code: %v", err)
+	}
+	child, err := parent.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	// The child has touched its code and pages 0 to 2 of data, which the
+	// address space maps, and not page 3.
+	as := &mapRecordingAddressSpace{AddressSpace: child.as, mapped: map[hostarch.Addr]bool{code: true}}
+	for i := 0; i < 3; i++ {
+		as.mapped[data+hostarch.Addr(i)*hostarch.PageSize] = true
+	}
+	child.as = as
+	defer func() { child.as = as.AddressSpace }()
+
+	if _, err := child.CopyIn(ctx, data, make([]byte, 8), usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn: %v", err)
+	}
+	if len(as.maps) != 0 {
+		t.Errorf("a read mapped %v", as.maps)
+	}
+
+	page := data + hostarch.PageSize
+	if _, err := child.CopyOut(ctx, page+16, []byte{2}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut: %v", err)
+	}
+	as.checkMapped(t, "a write to a shared page", page, hostarch.ReadWrite)
+
+	if _, err := child.CopyOut(ctx, code+1, []byte{0xcc}, usermem.IOOpts{IgnorePermissions: true}); err != nil {
+		t.Fatalf("writing the child's code: %v", err)
+	}
+	as.checkMapped(t, "a write to code", code, hostarch.ReadExecute)
+
+	ars := hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{Start: data + 2*hostarch.PageSize, End: data + 2*hostarch.PageSize + 8},
+		{Start: data + 3*hostarch.PageSize, End: data + 3*hostarch.PageSize + 8},
+	})
+	if _, err := child.CopyOutFrom(ctx, ars, safemem.FromIOReader{Reader: bytes.NewReader(make([]byte, 16))}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOutFrom: %v", err)
+	}
+	as.checkMapped(t, "a vectored write", data+2*hostarch.PageSize, hostarch.ReadWrite)
+	as.checkUntouched(t, "a vectored write to a page the address space does not map", data+3*hostarch.PageSize)
+	if sharesPage(t, parent, child, data+3*hostarch.PageSize) {
+		t.Error("a vectored write to a page the address space does not map did not copy it")
+	}
+
+	if !sharesPage(t, parent, child, data) {
+		t.Error("a page that nobody wrote is not shared")
+	}
+	as.checkUntouched(t, "a page that nobody wrote", data)
+	got := make([]byte, 17)
+	if _, err := child.CopyIn(ctx, page, got, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn: %v", err)
+	}
+	if got[0] != 1 || got[16] != 2 {
+		t.Errorf("the child's copy holds %d at its start and %d where it wrote, want 1 and 2", got[0], got[16])
+	}
+	want := make([]byte, 2)
+	if _, err := parent.CopyIn(ctx, code, want, usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyIn: %v", err)
+	}
+	if want[0] != 0x90 || want[1] != 0 {
+		t.Errorf("the child's write to its code changed the parent's: %x", want)
+	}
+}
+
 // A fault on a host that has no room for another mapping, as small, scattered
 // pmas leave a host whose vm.max_map_count is low, unmaps the address space,
 // which faults then map again, rather than failing.

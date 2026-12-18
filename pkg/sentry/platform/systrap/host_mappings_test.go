@@ -129,6 +129,99 @@ func TestHostMappingsCountAsHost(t *testing.T) {
 	check("all unmapped", 0)
 }
 
+// MappedRange tells what the stub maps, so that an Unmap of addresses that it
+// maps none of may skip the munmap: the stub has no mapping that the set does
+// not hold, even after a MapFile fails.
+func TestHostMappingsMappedRange(t *testing.T) {
+	s, sp := newBudgetTest(t, 1<<30, 1<<29)
+	fr := allocate(t, s, 16)
+	base := hostarch.Addr(0x10000000)
+	pages := func(i, n uint64) hostarch.AddrRange {
+		return hostarch.AddrRange{base + hostarch.Addr(i*hostarch.PageSize), base + hostarch.Addr((i+n)*hostarch.PageSize)}
+	}
+	mapPages := func(i, n uint64) {
+		t.Helper()
+		ar := pages(i, n)
+		if err := sp.MapFile(ar.Start, s.memoryFile, memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+n)*hostarch.PageSize}, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("MapFile: %v", err)
+		}
+	}
+	// check checks that MappedRange returns want for ar, and agrees with
+	// the host.
+	check := func(what string, ar, want hostarch.AddrRange) {
+		t.Helper()
+		var host hostarch.AddrRange
+		for _, m := range stubAppMappings(t, sp) {
+			if m = m.Intersect(ar); m.Length() == 0 {
+				continue
+			}
+			if host.Length() == 0 {
+				host = m
+			} else {
+				host = hostarch.AddrRange{min(host.Start, m.Start), max(host.End, m.End)}
+			}
+		}
+		if got := sp.MappedRange(ar); got != want || host != want {
+			t.Errorf("%s: MappedRange(%v) = %v, the host maps %v, want %v", what, ar, got, host, want)
+		}
+	}
+	all := pages(0, 16)
+	check("nothing mapped", all, hostarch.AddrRange{})
+	mapPages(2, 2)
+	mapPages(6, 1)
+	check("all", all, pages(2, 5))
+	check("below", pages(0, 2), hostarch.AddrRange{})
+	check("between", pages(4, 2), hostarch.AddrRange{})
+	check("across an end", pages(3, 2), pages(3, 1))
+	check("within", pages(6, 1), pages(6, 1))
+	count := countOf(sp)
+	sp.Unmap(pages(8, 4).Start, uint64(pages(8, 4).Length()))
+	check("after unmapping what it did not map", all, pages(2, 5))
+	if got := countOf(sp); got != count {
+		t.Errorf("unmapping what it did not map: the set counts %d mappings, want %d", got, count)
+	}
+	sp.Unmap(pages(3, 1).Start, hostarch.PageSize)
+	check("after unmapping a page", pages(3, 3), hostarch.AddrRange{})
+	check("after unmapping a page", all, pages(2, 5))
+	// mmap refuses an offset that is not page-aligned, leaving what it was
+	// to replace mapped; MapFile unmaps it.
+	if err := sp.MapFile(pages(6, 1).Start, s.memoryFile, memmap.FileRange{fr.Start + 1, fr.Start + 1 + hostarch.PageSize}, hostarch.ReadWrite, false); err == nil {
+		t.Fatalf("MapFile of an unaligned offset succeeded")
+	}
+	check("after a failed MapFile", all, pages(2, 1))
+	sp.Unmap(all.Start, uint64(all.Length()))
+	check("all unmapped", all, hostarch.AddrRange{})
+}
+
+// A stub maps none of the addresses of the address space that it served
+// before, when it serves another from the pool.
+func TestHostMappingsPooledStubMapsNothing(t *testing.T) {
+	s, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
+	if err != nil {
+		t.Fatalf("failed to create Systrap platform: %v", err)
+	}
+	fr := allocate(t, s, 4)
+	base := hostarch.Addr(0x10000000)
+	all := hostarch.AddrRange{base, base + 4*hostarch.PageSize}
+	for i := 0; i < 2; i++ {
+		as, err := s.NewAddressSpace()
+		if err != nil {
+			t.Fatalf("NewAddressSpace: %v", err)
+		}
+		sp := as.(*subprocess)
+		if n := len(stubAppMappings(t, sp)); n != 0 {
+			t.Errorf("address space %d: its stub has %d mappings of application addresses", i, n)
+		}
+		if got := sp.MappedRange(all); got.Length() != 0 {
+			t.Errorf("address space %d: MappedRange(%v) = %v, want nothing", i, all, got)
+		}
+		if err := sp.MapFile(base, s.memoryFile, memmap.FileRange{fr.Start, fr.Start + 4*hostarch.PageSize}, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("MapFile: %v", err)
+		}
+		as.Release()
+	}
+}
+
 // A stub that maps more than its budget of mappings that do not merge keeps
 // within it, unmapping those that it mapped longest ago.
 func TestHostMappingsStayWithinBudget(t *testing.T) {

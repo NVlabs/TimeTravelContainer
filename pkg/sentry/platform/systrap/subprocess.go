@@ -621,10 +621,14 @@ func (s *subprocess) mapPrivateRegions() {
 //
 // This will panic on failure (which should never happen).
 func (s *subprocess) unmap() {
-	s.Unmap(0, uint64(stubStart))
-	if maximumUserAddress != stubEnd {
-		s.Unmap(hostarch.Addr(stubEnd), uint64(maximumUserAddress-stubEnd))
+	s.hostMaps.mu.Lock()
+	defer s.hostMaps.mu.Unlock()
+	// Not by Unmap, which skips addresses that hostMaps holds no mappings of:
+	// a new stub may have mappings that it inherited.
+	if err := s.unmapApplicationAddresses(); err != nil && err != errDeadSubprocess {
+		panic(fmt.Sprintf("unmapping application addresses: %v", err))
 	}
+	s.hostMaps.resetLocked()
 }
 
 // FutexWaiterBits implements
@@ -1520,11 +1524,19 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 		arch.SyscallArgument{Value: uintptr(fr.Start)})
 	if err == nil {
 		s.hostMaps.mappedLocked(ar, fd, fr.Start, at)
-	} else {
-		// A failed mmap may have unmapped what it was to replace.
-		s.hostMaps.unmappedLocked(ar)
+	} else if err != errDeadSubprocess {
+		// A failed mmap may have unmapped what it was to replace, or not:
+		// unmap it, so that hostMaps holds all that the stub maps.
+		s.unmapLocked(ar)
 	}
 	return err
+}
+
+// MappedRange implements platform.MappedRange.MappedRange.
+func (s *subprocess) MappedRange(ar hostarch.AddrRange) hostarch.AddrRange {
+	s.hostMaps.mu.Lock()
+	defer s.hostMaps.mu.Unlock()
+	return s.hostMaps.mappedRangeLocked(ar)
 }
 
 // Unmap implements platform.AddressSpace.Unmap.
@@ -1532,9 +1544,21 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(length)}
 	s.hostMaps.mu.Lock()
 	defer s.hostMaps.mu.Unlock()
+	if s.hostMaps.mappedRangeLocked(ar).Length() == 0 {
+		// The stub maps none of ar, as when mm replaces pages that it never
+		// faulted: spare it the munmap.
+		return
+	}
+	s.unmapLocked(ar)
+}
+
+// unmapLocked unmaps ar in s's stub.
+//
+// +checklocks:s.hostMaps.mu
+func (s *subprocess) unmapLocked(ar hostarch.AddrRange) {
 	// Unmapping part of a host mapping splits it in two.
 	s.hostMaps.makeRoomLocked(s, ar)
-	err := s.munmap(addr, length)
+	err := s.munmap(ar.Start, uint64(ar.Length()))
 	if err == unix.ENOMEM {
 		// Unmapping part of a host mapping splits it in two, which the host
 		// refuses to a process that has as many mappings as it allows
@@ -1548,7 +1572,7 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	}
 	if err != nil && err != errDeadSubprocess {
 		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", ar.Start, ar.Length(), err))
 	}
 }
 

@@ -169,6 +169,61 @@ func (remap *faultRemap) release() {
 	remap.decRefs = nil
 }
 
+// writeRemapLocked sets remap up for a write by the Sentry to ar, so that the
+// pages the write replaces where mm.as maps them are mapped again at once (see
+// mapInsertedLocked), and returns it, or nil if nothing would map them: the
+// access does not write, or mm has no AddressSpace, or one that does not know
+// what it maps (see platform.MappedRange).
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) writeRemapLocked(remap *faultRemap, ar hostarch.AddrRange, at hostarch.AccessType) *faultRemap {
+	if !at.Write || mm.as == nil {
+		return nil
+	}
+	if _, ok := mm.as.(platform.MappedRange); !ok {
+		return nil
+	}
+	end, ok := ar.End.RoundUp()
+	if !ok {
+		end = ar.End.RoundDown()
+	}
+	*remap = faultRemap{ar: hostarch.AddrRange{Start: ar.Start.RoundDown(), End: end}}
+	return remap
+}
+
+// mapInsertedLocked maps into mm.as what getPMAsRemappingLocked inserted in
+// remap.ar for a write by the Sentry, where mm.as maps the pages that it
+// replaced (see faultRemap). Such a write copies on write a page that the
+// application may have touched: a buffer that a read fills, a stack that the
+// Sentry writes a result or a signal frame to, code that systrap patches.
+// Where mm.as maps the page it copied, mapping the copy replaces that mapping
+// with one call to the platform, where unmapping it would take one and the
+// fault on it that follows another (two calls through a stub thread each, on
+// systrap); and where mm.as maps nothing, the pages need neither, and stay
+// for faults to map: a forked child that the Sentry writes results to may
+// never touch them.
+//
+// Preconditions: remap is nil, or getPMAsRemappingLocked or
+// getPMAsInternalLocked has returned since it was lent remap.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) mapInsertedLocked(ctx context.Context, remap *faultRemap) {
+	if remap == nil {
+		return
+	}
+	ar := remap.inserted.Intersect(remap.ar)
+	if ar.Length() == 0 {
+		return
+	}
+	if ar = mm.as.(platform.MappedRange).MappedRange(ar); ar.Length() == 0 {
+		return
+	}
+	if err := mm.mapASWindowLocked(ctx, mm.pmas.LowerBoundSegment(ar.Start), ar, memmap.PlatformEffectDefault, ar); err != nil {
+		// Leave nothing in remap.ar mapped to a page that was replaced.
+		mm.unmapASLocked(remap.ar)
+	}
+}
+
 // getPMAsRemappingLocked is getPMAsLocked for a caller that maps remap.ar into
 // the AddressSpace as soon as it returns. See faultRemap.
 //
@@ -224,6 +279,7 @@ func (mm *MemoryManager) getPMAsRemappingLocked(ctx context.Context, vseg vmaIte
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.AddrRangeSeq, at hostarch.AccessType, callerIndirectCommit bool) (hostarch.AddrRangeSeq, error) {
+	var remapBuf faultRemap
 	for arsit := ars; !arsit.IsEmpty(); arsit = arsit.Tail() {
 		ar := arsit.Head()
 		if ar.Length() == 0 {
@@ -244,7 +300,12 @@ func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.Addr
 		}
 		ar = hostarch.AddrRange{ar.Start.RoundDown(), end}
 
-		_, pend, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */, nil)
+		remap := mm.writeRemapLocked(&remapBuf, ar, at)
+		_, pend, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */, remap)
+		if remap != nil {
+			mm.mapInsertedLocked(ctx, remap)
+			remap.release()
+		}
 		if perr != nil {
 			return truncatedAddrRangeSeq(ars, arsit, pend.Start()), perr
 		}

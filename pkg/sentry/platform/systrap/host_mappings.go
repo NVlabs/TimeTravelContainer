@@ -34,6 +34,14 @@ import (
 // Every fault of every stub records what it maps, so the common cases cost one
 // lookup of the set: a mapping of addresses that the stub has not mapped, as
 // a fault makes, and an unmapping of addresses that it has not.
+//
+// The set holds every mapping that the stub has of application addresses,
+// and may hold some that it no longer has, never fewer: so an unmapping of
+// addresses that it holds none of needs no munmap (see subprocess.Unmap),
+// and mm maps the pages that replace others at once only where the stub
+// maps them (see subprocess.MappedRange). Every path that unmaps from the
+// set unmaps in the stub first, and a stub unmaps all that it inherited
+// before it serves an address space (see subprocess.unmap).
 
 const (
 	// maxHostMappingReserve is the most mappings that the budget leaves to
@@ -165,6 +173,22 @@ func (h *hostMappings) aroundLocked(ar hostarch.AddrRange) int {
 		n++
 	}
 	return n
+}
+
+// mappedRangeLocked returns the smallest range that contains every address in
+// ar that the set holds a mapping of, which is empty if it holds none.
+//
+// +checklocks:h.mu
+func (h *hostMappings) mappedRangeLocked(ar hostarch.AddrRange) hostarch.AddrRange {
+	if ar.Length() == 0 {
+		return hostarch.AddrRange{}
+	}
+	first := h.set.LowerBoundSegment(ar.Start)
+	if !first.Ok() || first.Start() >= ar.End {
+		return hostarch.AddrRange{}
+	}
+	last := h.set.UpperBoundSegment(ar.End - 1)
+	return hostarch.AddrRange{Start: max(first.Start(), ar.Start), End: min(last.End(), ar.End)}
 }
 
 // resetLocked records that the stub has no mappings of application
@@ -326,7 +350,9 @@ func (h *hostMappings) evictLocked(s *subprocess, n int, keep hostarch.AddrRange
 	}
 	for _, run := range runs {
 		if err := s.munmap(run.Start, uint64(run.Length())); err != nil && err != errDeadSubprocess {
+			// The stub may map them still, so the set keeps them.
 			log.Warningf("Unmapping %v to stay within the host's limit on mappings: %v", run, err)
+			continue
 		}
 		h.unmappedLocked(run)
 	}
