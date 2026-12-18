@@ -109,6 +109,12 @@ var (
 	// contains the code and precompiled seccomp rules.
 	stubROMapEnd uintptr
 
+	// stubDataStart is the start of the stub's stacks, queues and thread
+	// contexts, which end at stubEnd. Between the guard page after
+	// stubROMapEnd and stubDataStart is a gap of random length that the
+	// stub's processes leave unmapped (see stubRanges).
+	stubDataStart uintptr
+
 	// stubEnd is the first byte past the end of the stub, as with
 	// stubStart this is valid only after a call to stubInit.
 	stubEnd uintptr

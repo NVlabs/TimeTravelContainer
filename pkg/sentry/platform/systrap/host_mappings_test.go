@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -17,8 +18,20 @@ import (
 )
 
 // stubAppMappings returns the host mappings of sp's stub at application
-// addresses: their ranges, in order.
+// addresses, around the stub's own memory: their ranges, in order.
 func stubAppMappings(t *testing.T, sp *subprocess) []hostarch.AddrRange {
+	t.Helper()
+	var ars []hostarch.AddrRange
+	for _, ar := range stubMappings(t, sp) {
+		if ar.Start < hostarch.Addr(maximumUserAddress) && !overlapsStub(ar) {
+			ars = append(ars, ar)
+		}
+	}
+	return ars
+}
+
+// stubMappings returns all of the host mappings of sp's stub, in order.
+func stubMappings(t *testing.T, sp *subprocess) []hostarch.AddrRange {
 	t.Helper()
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/maps", sp.syscallThread.thread.tid))
 	if err != nil {
@@ -30,9 +43,7 @@ func stubAppMappings(t *testing.T, sp *subprocess) []hostarch.AddrRange {
 		if _, err := fmt.Sscanf(line, "%x-%x", &start, &end); err != nil {
 			t.Fatalf("parsing %q: %v", line, err)
 		}
-		if end <= uint64(stubStart) || start >= uint64(stubEnd) && start < uint64(maximumUserAddress) {
-			ars = append(ars, hostarch.AddrRange{hostarch.Addr(start), hostarch.Addr(end)})
-		}
+		ars = append(ars, hostarch.AddrRange{hostarch.Addr(start), hostarch.Addr(end)})
 	}
 	return ars
 }
@@ -296,6 +307,133 @@ func TestHostMappingsEvictSmallFirst(t *testing.T) {
 	if !found {
 		t.Errorf("the large mapping, made first, was unmapped before small ones made after it")
 	}
+}
+
+// aroundTheStub returns application addresses of a page each around the
+// stub's own memory, as an address space that KVM laid out has them: below
+// the stub, in the gap between its ranges, and above it (the gap and the
+// addresses above are missing if the stub's random placement left none).
+func aroundTheStub() []hostarch.Addr {
+	sr := stubRanges()
+	addrs := []hostarch.Addr{sr[0].Start - hostarch.PageSize}
+	if sr[0].End < sr[1].Start {
+		addrs = append(addrs, sr[0].End)
+	}
+	if sr[1].End < hostarch.Addr(maximumUserAddress) {
+		addrs = append(addrs, sr[1].End)
+	}
+	return addrs
+}
+
+// checkStubIntact checks that sp's stub still maps its own memory, all of
+// what it mapped before (want), and still runs system calls.
+func checkStubIntact(t *testing.T, sp *subprocess, what string, want []hostarch.AddrRange) {
+	t.Helper()
+	var got []hostarch.AddrRange
+	for _, ar := range stubMappings(t, sp) {
+		if overlapsStub(ar) {
+			got = append(got, ar)
+		}
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("%s: the stub maps %v of its own memory, want %v", what, got, want)
+	}
+	if _, err := sp.syscall(unix.SYS_GETPID); err != nil {
+		t.Fatalf("%s: the stub cannot run a system call: %v", what, err)
+	}
+}
+
+// A stub maps the application's memory around its own, which an address
+// space that KVM laid out has (KVM's addresses reach above the stub's), and
+// refuses to map it over its own. An unmap of all of the address space
+// unmaps all of the application's, and none of the stub's.
+func TestHostMappingsAroundTheStub(t *testing.T) {
+	s, sp := newBudgetTest(t, 1<<30, 1<<29)
+	fr := allocate(t, s, 4)
+	page := memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize}
+	own := []hostarch.AddrRange{}
+	for _, ar := range stubMappings(t, sp) {
+		if overlapsStub(ar) {
+			own = append(own, ar)
+		}
+	}
+	if len(own) < 2 {
+		t.Fatalf("the stub maps %v of its own memory, want its code and its data", own)
+	}
+	sr := stubRanges()
+	addrs := aroundTheStub()
+	mapAround := func() {
+		t.Helper()
+		for _, addr := range addrs {
+			if err := sp.MapFile(addr, s.memoryFile, page, hostarch.ReadWrite, false); err != nil {
+				t.Fatalf("MapFile at %#x: %v", addr, err)
+			}
+		}
+		if got := stubAppMappings(t, sp); len(got) != len(addrs) {
+			t.Fatalf("mapped pages at %#x, the stub maps %v", addrs, got)
+		}
+	}
+	mapAround()
+	for _, addr := range []hostarch.Addr{sr[0].Start, sr[0].End - hostarch.PageSize, sr[1].Start, sr[1].End - hostarch.PageSize} {
+		if err := sp.MapFile(addr, s.memoryFile, page, hostarch.ReadWrite, false); err != unix.EFAULT {
+			t.Errorf("MapFile over the stub's memory at %#x: got %v, want EFAULT", addr, err)
+		}
+	}
+	// A mapping from below the stub into it.
+	if err := sp.MapFile(sr[0].Start-hostarch.PageSize, s.memoryFile, memmap.FileRange{fr.Start, fr.Start + 2*hostarch.PageSize}, hostarch.ReadWrite, false); err != unix.EFAULT {
+		t.Errorf("MapFile into the stub's memory from below it: got %v, want EFAULT", err)
+	}
+	checkStubIntact(t, sp, "after mapping around the stub", own)
+	sp.Unmap(0, uint64(maximumUserAddress))
+	if got := stubAppMappings(t, sp); len(got) != 0 {
+		t.Errorf("after unmapping all, the stub maps %v", got)
+	}
+	checkStubIntact(t, sp, "after unmapping all", own)
+	mapAround()
+	sp.hostMaps.mu.Lock()
+	err := sp.unmapApplicationAddresses()
+	sp.hostMaps.resetLocked()
+	sp.hostMaps.mu.Unlock()
+	if err != nil {
+		t.Fatalf("unmapApplicationAddresses: %v", err)
+	}
+	if got := stubAppMappings(t, sp); len(got) != 0 {
+		t.Errorf("after unmapping the application's addresses, the stub maps %v", got)
+	}
+	checkStubIntact(t, sp, "after unmapping the application's addresses", own)
+}
+
+// A stub that unmaps mappings to stay within its budget unmaps runs of them
+// that never span its own memory.
+func TestHostMappingsEvictAroundTheStub(t *testing.T) {
+	s, sp := newBudgetTest(t, 3, 1)
+	addrs := aroundTheStub()
+	if len(addrs) < 3 {
+		t.Skipf("the stub left no gap between its ranges, or no addresses above it")
+	}
+	fr := allocate(t, s, 4)
+	own := []hostarch.AddrRange{}
+	for _, ar := range stubMappings(t, sp) {
+		if overlapsStub(ar) {
+			own = append(own, ar)
+		}
+	}
+	for i, addr := range addrs {
+		page := memmap.FileRange{fr.Start + uint64(i)*hostarch.PageSize, fr.Start + uint64(i+1)*hostarch.PageSize}
+		if err := sp.MapFile(addr, s.memoryFile, page, hostarch.ReadWrite, false); err != nil {
+			t.Fatalf("MapFile at %#x: %v", addr, err)
+		}
+	}
+	// One more mapping makes room: the stub unmaps those around its own
+	// memory.
+	last := memmap.FileRange{fr.Start + 3*hostarch.PageSize, fr.Start + 4*hostarch.PageSize}
+	if err := sp.MapFile(addrs[0]-hostarch.PageSize, s.memoryFile, last, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("MapFile: %v", err)
+	}
+	if got := countOf(sp); got > 2 {
+		t.Errorf("the stub keeps %d mappings, want at most 2", got)
+	}
+	checkStubIntact(t, sp, "after evicting mappings around the stub", own)
 }
 
 // BenchmarkHostMappingsMapped measures what recording a mapping costs: pages

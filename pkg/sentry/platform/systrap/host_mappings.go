@@ -332,7 +332,7 @@ func (h *hostMappings) evictLocked(s *subprocess, n int, keep hostarch.AddrRange
 					quota--
 				}
 			}
-			if !victim || run.End <= hostarch.Addr(stubStart) && ar.Start >= hostarch.Addr(stubEnd) {
+			if !victim || run.Length() != 0 && overlapsStub(hostarch.AddrRange{run.End, ar.Start}) {
 				endRun()
 			}
 			if !victim {

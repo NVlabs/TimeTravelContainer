@@ -322,6 +322,7 @@ func stubInit() {
 	stubContextQueueRegion += stubStart
 	stubSpinningThreadQueueAddr += stubStart
 	stubContextRegion += stubStart
+	stubDataStart = stubSysmsgStack
 
 	// Align stubSysmsgStack to the per-thread stack size.
 	// Look at sysmsg/sighandler.c:sysmsg_addr() for more details.

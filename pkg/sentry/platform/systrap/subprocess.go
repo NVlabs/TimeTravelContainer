@@ -1511,6 +1511,16 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 		flags |= unix.MAP_POPULATE
 	}
 	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(fr.Length())}
+	if overlapsStub(ar) {
+		// The stub's own memory is there, in an address space laid out
+		// with more addresses than systrap gives (see stubRanges), and
+		// mapping over it would break the stub: the application's
+		// faults there fail instead.
+		stubOverlapWarning.Do(func() {
+			log.Warningf("The application's memory at %v overlaps the systrap stub's in an address space that another platform laid out; faults there fail", ar)
+		})
+		return unix.EFAULT
+	}
 	s.hostMaps.mu.Lock()
 	defer s.hostMaps.mu.Unlock()
 	s.hostMaps.makeRoomLocked(s, ar)
@@ -1544,12 +1554,65 @@ func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
 	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(length)}
 	s.hostMaps.mu.Lock()
 	defer s.hostMaps.mu.Unlock()
+	// The application's addresses may lie on both sides of the stub's own
+	// memory (see stubRanges), which an unmap of all of the address space
+	// spans: unmap only the application's.
+	for _, sr := range stubRanges() {
+		if ar.End <= sr.Start {
+			break
+		}
+		if ar.Start < sr.Start {
+			s.unmapMappedLocked(hostarch.AddrRange{ar.Start, sr.Start})
+		}
+		if ar.Start = max(ar.Start, sr.End); ar.Start >= ar.End {
+			return
+		}
+	}
+	s.unmapMappedLocked(ar)
+}
+
+// unmapMappedLocked unmaps ar, a range of the application's addresses, in
+// s's stub if the stub maps any of it.
+//
+// +checklocks:s.hostMaps.mu
+func (s *subprocess) unmapMappedLocked(ar hostarch.AddrRange) {
 	if s.hostMaps.mappedRangeLocked(ar).Length() == 0 {
 		// The stub maps none of ar, as when mm replaces pages that it never
 		// faulted: spare it the munmap.
 		return
 	}
 	s.unmapLocked(ar)
+}
+
+// stubOverlapWarning logs the first application mapping that MapFile refuses
+// because the stub's own memory is there.
+var stubOverlapWarning sync.Once
+
+// stubRanges returns the stub's own memory in its processes, in address
+// order: its code and read-only data, with the guard page after them, and
+// its stacks, queues and thread contexts. The stub's processes leave the gap
+// between them unmapped, as they do the rest of [maxStubUserAddress,
+// maximumUserAddress). Applications have no addresses there, but for an
+// address space laid out with more addresses than systrap gives, as KVM's
+// were (they reached maximumUserAddress), which keeps its mappings there.
+func stubRanges() [2]hostarch.AddrRange {
+	return [2]hostarch.AddrRange{
+		{hostarch.Addr(stubStart), hostarch.Addr(stubROMapEnd) + hostarch.PageSize},
+		{hostarch.Addr(stubDataStart), hostarch.Addr(stubEnd)},
+	}
+}
+
+// overlapsStub returns true if ar overlaps the stub's own memory.
+func overlapsStub(ar hostarch.AddrRange) bool {
+	if ar.Length() == 0 {
+		return false
+	}
+	for _, sr := range stubRanges() {
+		if ar.Overlaps(sr) {
+			return true
+		}
+	}
+	return false
 }
 
 // unmapLocked unmaps ar in s's stub.
@@ -1577,13 +1640,22 @@ func (s *subprocess) unmapLocked(ar hostarch.AddrRange) {
 }
 
 // unmapApplicationAddresses unmaps all of the application's addresses in s's
-// stub, which splits none of its mappings.
+// stub, which splits none of its mappings: those below the stub's own memory,
+// and those between and above its ranges (see stubRanges).
 func (s *subprocess) unmapApplicationAddresses() error {
-	err := s.munmap(0, uint64(stubStart))
-	if err == nil && maximumUserAddress != stubEnd {
-		err = s.munmap(hostarch.Addr(stubEnd), uint64(maximumUserAddress-stubEnd))
+	var start hostarch.Addr
+	for _, sr := range stubRanges() {
+		if start < sr.Start {
+			if err := s.munmap(start, uint64(sr.Start-start)); err != nil {
+				return err
+			}
+		}
+		start = sr.End
 	}
-	return err
+	if end := hostarch.Addr(maximumUserAddress); start < end {
+		return s.munmap(start, uint64(end-start))
+	}
+	return nil
 }
 
 // munmap unmaps length bytes at addr in s's stub.
