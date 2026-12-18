@@ -45,6 +45,11 @@
 // sysmsg_lib.c.
 struct arch_state __export_arch_state;
 uint64_t __export_stub_start;
+// __export_stub_code_end is the end of the stub's code, which starts at
+// __export_stub_start. The application's code may lie above the stub, in an
+// address space laid out with more addresses than systrap gives, as KVM's
+// were.
+uint64_t __export_stub_code_end;
 uint64_t __export_disable_syscall_patching;
 
 long __syscall(long n, long a1, long a2, long a3, long a4, long a5, long a6) {
@@ -523,9 +528,13 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
   ctx->siginfo = *siginfo;
   // syshandler sets THREAD_STATE_NONE right before it starts resuming a
   // context. It means the context contains the actual state, and the state of
-  // the stub thread is incomplete.
-  if (signo != SIGCHLD ||
-      ucontext->uc_mcontext.gregs[REG_RIP] < __export_stub_start) {
+  // the stub thread is incomplete. That is so while the stub's code runs, not
+  // the application's above the stub (see __export_stub_code_end): an
+  // interrupt there that kept the context's state resumed the thread with the
+  // registers of its last system call.
+  uint64_t rip = ucontext->uc_mcontext.gregs[REG_RIP];
+  if (signo != SIGCHLD || rip < __export_stub_start ||
+      rip >= __export_stub_code_end) {
     ctx->ptregs.fs_base = fs_base;
     if (ctx->guest_gs) {
       ctx->ptregs.gs_base = gs_base;

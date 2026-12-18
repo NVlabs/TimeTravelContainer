@@ -39,6 +39,8 @@
 // sysmsg_lib.c.
 struct arch_state __export_arch_state;
 uint64_t __export_stub_start;
+// Note: ARM64 saves the registers of every signal; see AMD64 equivalent.
+uint64_t __export_stub_code_end;
 // Note: This flag doesn't do anything for ARM. See AMD64 equivalent.
 uint64_t __export_disable_syscall_patching;
 
