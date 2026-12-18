@@ -1310,6 +1310,14 @@ type AllocOpts struct {
 	// identities, as a fold or an installation of residency units does: in a
 	// home, they are not pages allocated afresh (see homeIdentitiesLocked).
 	callerIdentities bool
+
+	// uncommittedHuge is true if a 2 MiB page in a home, whose slots were all
+	// free, is left uncommitted where the home has a huge view, as an
+	// installation of a residency unit leaves it: its loader writes the
+	// unit's data through the view (see HugePageMapping), where the host
+	// commits a huge page at the first write, and leaves a unit that holds
+	// only zeroes, as a 2 MiB page that its process discarded, a hole.
+	uncommittedHuge bool
 }
 
 // Direction is the type of AllocOpts.Dir.

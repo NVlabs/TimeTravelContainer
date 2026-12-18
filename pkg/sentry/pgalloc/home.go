@@ -566,6 +566,11 @@ func (f *MemoryFile) populateHome(fr memmap.FileRange, opts AllocOpts, huge, all
 		return 0, false, nil
 	}
 	if huge && allFree {
+		if opts.uncommittedHuge && view != 0 && opts.ReaderFunc == nil {
+			// Its user commits it through the view; see
+			// AllocOpts.uncommittedHuge.
+			return 0, false, nil
+		}
 		// A 2 MiB page whose slots were all free: commit a huge page.
 		var committed bool
 		if view != 0 {

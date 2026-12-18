@@ -129,8 +129,8 @@ func TestGraphChunkReaderRelaysMissingObject(t *testing.T) {
 }
 
 // TestGraphChunkReaderLeavesZeroPagesUnwritten tests that the reader that
-// loads units leaves the zero pages of a chunk of base pages unwritten, and
-// writes a half of a 2 MiB page whole, while ReadAt writes every page.
+// loads units leaves the zero pages of each chunk unwritten, and writes a
+// chunk that has a huge view through it, while ReadAt writes every page.
 func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 	data, err := ttcsnapshot.OpenLocalDataStore(t.TempDir())
 	if err != nil {
@@ -143,9 +143,11 @@ func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 	for page := 0; page < chunkPages; page += 2 {
 		copy(content[page*hostarch.PageSize:], bytes.Repeat([]byte{0x6d}, hostarch.PageSize))
 	}
+	// A chunk without a huge view, and a half of a 2 MiB page that has one.
+	view := bytes.Repeat([]byte{0xbb}, pgalloc.SparseChunkBytes)
 	objects := make(map[ID]ttcsnapshot.ObjectID)
 	var installed []InstalledChunk
-	for i, huge := range []bool{false, true} {
+	for i := range 2 {
 		var chunk ID
 		chunk[0] = byte(i + 1)
 		object := ttcsnapshot.ObjectID{Snapshot: 17, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: uint64(i + 1)}
@@ -156,15 +158,16 @@ func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 		}
 		objects[chunk] = object
 		start := uint64(i) * pgalloc.SparseChunkBytes
-		installed = append(installed, InstalledChunk{Object: chunk, Target: memmap.FileRange{Start: start, End: start + pgalloc.SparseChunkBytes}, StreamOffset: start, Huge: huge})
+		installed = append(installed, InstalledChunk{Object: chunk, Target: memmap.FileRange{Start: start, End: start + pgalloc.SparseChunkBytes}, StreamOffset: start})
 	}
+	installed[1].HugeView = view
 	reader, err := NewGraphChunkReader(data, objects, installed, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ar := reader.AsyncReader(1)
 	defer ar.Close()
-	got := bytes.Repeat([]byte{0xaa}, 2*pgalloc.SparseChunkBytes)
+	got := bytes.Repeat([]byte{0xaa}, len(installed)*pgalloc.SparseChunkBytes)
 	for i, chunk := range installed {
 		start := chunk.StreamOffset
 		ar.AddRead(0, int64(start), nil, chunk.Target, got[start:start+pgalloc.SparseChunkBytes])
@@ -173,19 +176,27 @@ func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 			t.Fatalf("reading chunk %d: completions %+v, err %v", i, cs, err)
 		}
 	}
-	for page := 0; page < 2*chunkPages; page++ {
+	pageHolds := func(what string, b []byte, want byte) {
+		t.Helper()
+		if !bytes.Equal(b, bytes.Repeat([]byte{want}, hostarch.PageSize)) {
+			t.Fatalf("%s holds %#x, want %#x", what, b[0], want)
+		}
+	}
+	for page := 0; page < len(installed)*chunkPages; page++ {
+		want := byte(0x6d)
+		if page%2 == 1 || page >= chunkPages {
+			// Unwritten: a zero page, or one of the chunk that has a
+			// view.
+			want = 0xaa
+		}
+		pageHolds(fmt.Sprintf("page %d", page), got[page*hostarch.PageSize:(page+1)*hostarch.PageSize], want)
+	}
+	for page := 0; page < chunkPages; page++ {
 		want := byte(0x6d)
 		if page%2 == 1 {
-			// Unwritten in the chunk of base pages, and written in the half
-			// of a 2 MiB page.
-			want = 0xaa
-			if page >= chunkPages {
-				want = 0
-			}
+			want = 0xbb
 		}
-		if b := got[page*hostarch.PageSize : (page+1)*hostarch.PageSize]; !bytes.Equal(b, bytes.Repeat([]byte{want}, hostarch.PageSize)) {
-			t.Fatalf("page %d holds %#x, want %#x", page, b[0], want)
-		}
+		pageHolds(fmt.Sprintf("page %d of the view", page), view[page*hostarch.PageSize:(page+1)*hostarch.PageSize], want)
 	}
 	// A read that begins and ends in pages writes the parts of them that it
 	// reads.
@@ -197,13 +208,17 @@ func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 	if want := slices.Concat(bytes.Repeat([]byte{0x6d}, half), bytes.Repeat([]byte{0xaa}, hostarch.PageSize), bytes.Repeat([]byte{0x6d}, half)); !bytes.Equal(part, want) {
 		t.Error("a read that begins in a page wrote what it should not have, or not what it should")
 	}
-	// ReadAt writes every page.
-	plain := bytes.Repeat([]byte{0xaa}, pgalloc.SparseChunkBytes)
+	// ReadAt writes every page, and not through a view.
+	plain := bytes.Repeat([]byte{0xaa}, len(installed)*pgalloc.SparseChunkBytes)
+	clear(view)
 	if _, err := reader.ReadAt(plain, 0); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(plain, content) {
+	if !bytes.Equal(plain, bytes.Repeat(content, len(installed))) {
 		t.Error("ReadAt left pages of a chunk unwritten")
+	}
+	if !bytes.Equal(view, make([]byte, len(view))) {
+		t.Error("ReadAt wrote through a view")
 	}
 }
 

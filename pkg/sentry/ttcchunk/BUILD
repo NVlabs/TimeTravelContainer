@@ -49,5 +49,6 @@ go_test(
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
         "//pkg/ttcsnapshot",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

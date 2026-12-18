@@ -15,6 +15,7 @@ import (
 	"slices"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -41,6 +42,32 @@ func newHugeMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 		DisableIMAWorkAround:    true,
 		DisableMemoryAccounting: true,
 		ExpectHugepages:         true,
+	})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(mf.Destroy)
+	return mf
+}
+
+// newHugeHomeMemoryFile returns a MemoryFile, backed by a memfd, whose huge
+// allocations may be 2 MiB pages, and which installs units in homes, as the
+// Sentry's does under systrap.
+func newHugeHomeMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+	t.Helper()
+	fd, err := unix.MemfdCreate("ttc-chunk-home", 0)
+	if err != nil {
+		t.Fatalf("memfd_create: %v", err)
+	}
+	file := os.NewFile(uintptr(fd), "ttc-chunk-home")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+		ExpectHugepages:         true,
+		AdviseNoHugepage:        true,
+		MaxHomes:                4,
 	})
 	if err != nil {
 		file.Close()
@@ -831,5 +858,139 @@ func TestCaptureImportPlansAHalfAsItsFirstPage(t *testing.T) {
 		if _, _, _, err := planCaptureImport(Manifest{Runs: order}, "plan"); err == nil {
 			t.Errorf("a base page mapped among the pages of a half of a 2 MiB page was planned")
 		}
+	}
+}
+
+// A rehydration installs the 2 MiB pages of a home uncommitted, and its
+// loader writes what one holds through the home's huge view, where the host
+// commits a huge page at the first write; a 2 MiB page that holds only
+// zeroes, as one that its process discarded whole, stays a hole, as it was
+// in the process.
+func TestRehydrationCommits2MiBPagesThatHoldData(t *testing.T) {
+	source := newHugeMemoryFile(t)
+	fr, err := source.Allocate(2*hostarch.HugePageSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndWritePopulate, Huge: true, LogicalHugePages: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.DecRef(fr)
+	pages := [2]memmap.FileRange{{Start: fr.Start, End: fr.Start + hostarch.HugePageSize}, {Start: fr.Start + hostarch.HugePageSize, End: fr.End}}
+	// The first page holds data, the second zeroes.
+	want := hugePageContents()
+	dst, err := source.MapInternal(pages[0], hostarch.Write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := safemem.CopySeq(dst, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(want))); err != nil || n != uint64(len(want)) {
+		t.Fatalf("filling the first 2 MiB page: %d bytes, %v", n, err)
+	}
+	capture := pgalloc.NewMemoryRangeCapture()
+	if err := capture.Record(source, fr); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := capture.HugePageSnapshotLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(layout.Bindings) != 2 || !layout.Bindings[0].Huge || !layout.Bindings[1].Huge {
+		t.Fatalf("the capture binds %+v, want two 2 MiB pages", layout.Bindings)
+	}
+	snapshot, err := pgalloc.NewRemoteSnapshot(layout.Regions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream bytes.Buffer
+	err = WriteGraphCapture(&stream, snapshot, layout.Bindings)
+	snapshot.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := ImportGraphCapture(&stream, graph, data, origin, "memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, err := BuildGraphManifest(graph, result.Roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	target := newHugeHomeMemoryFile(t)
+	installation, err := InstallManifestSet(map[checkpoint.ResourceID]*pgalloc.MemoryFile{{}: target}, built.Manifest, usage.Anonymous, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer installation.Abort()
+	var units [2]memmap.FileRange
+	for i, page := range pages {
+		if units[i], err = installation.Relocation.Range(checkpoint.ResourceID{}, page); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, home := target.HomeOf(units[i].Start); !home || !target.IsHugePages(units[i]) {
+			t.Fatalf("2 MiB page %d is installed at %v, not as a 2 MiB page in a home", i, units[i])
+		}
+		if held := target.ResidentBytes(units[i]); held != 0 {
+			t.Fatalf("the host holds %d bytes of installed 2 MiB page %d, want none", held, i)
+		}
+	}
+	if len(installation.Chunks) != 4 {
+		t.Fatalf("the installation reads %d chunks, want the halves of two 2 MiB pages", len(installation.Chunks))
+	}
+	reader, err := NewGraphChunkReader(data, built.Chunks, installation.Chunks, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ar := reader.AsyncReader(1)
+	defer ar.Close()
+	for i, chunk := range installation.Chunks {
+		if chunk.HugeView == nil {
+			t.Fatalf("chunk %d, %+v, has no huge view", i, chunk)
+		}
+		dsts, err := target.MapInternal(chunk.Target, hostarch.Write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ar.AddRead(0, int64(chunk.StreamOffset), nil, chunk.Target, dsts.Head().ToSlice())
+		if cs, err := ar.Wait(nil, 1); err != nil || len(cs) != 1 || cs[0].Err != nil || cs[0].N != pgalloc.SparseChunkBytes {
+			t.Fatalf("loading chunk %d: completions %+v, err %v", i, cs, err)
+		}
+	}
+	// The pages of the first 2 MiB page that hold data, at least: a host
+	// without huge pages for the file leaves its zero pages holes.
+	var nonzero uint64
+	for off := 0; off < len(want); off += hostarch.PageSize {
+		if !bytes.Equal(want[off:off+hostarch.PageSize], make([]byte, hostarch.PageSize)) {
+			nonzero += hostarch.PageSize
+		}
+	}
+	if held := target.ResidentBytes(units[0]); held < nonzero {
+		t.Errorf("the host holds %d bytes of the loaded 2 MiB page that holds data, want %d at least", held, nonzero)
+	}
+	if held := target.ResidentBytes(units[1]); held != 0 {
+		t.Errorf("the host holds %d bytes of the loaded 2 MiB page of zeroes, want none", held)
+	}
+	got := make([]byte, hostarch.HugePageSize)
+	srcs, err := target.MapInternal(units[0], hostarch.Read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(got)), srcs); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Error("the loaded 2 MiB page differs from the captured one")
 	}
 }

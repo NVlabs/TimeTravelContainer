@@ -1302,8 +1302,8 @@ func BuildGraphManifest(graph ttcsnapshot.MemoryCatalog, roots []GraphMemoryRoot
 type GraphChunkReader struct {
 	data   *ttcsnapshot.LocalDataStore
 	chunks []ttcsnapshot.ObjectID
-	// huge holds, for each of chunks, whether it is a half of a 2 MiB page.
-	huge    []bool
+	// views holds, for each of chunks, its InstalledChunk.HugeView.
+	views   [][]byte
 	remote  *ttcsnapshot.ObjectRelayClient
 	ownData bool
 	fetcher objectFetcher
@@ -1400,9 +1400,10 @@ func NewGraphChunkReaderWithRelay(data *ttcsnapshot.LocalDataStore, chunkObjects
 		return fail(errors.New("nil TTC graph memory data store"))
 	}
 	chunks := make([]ttcsnapshot.ObjectID, len(installed))
-	huge := make([]bool, len(installed))
+	views := make([][]byte, len(installed))
 	for index, chunk := range installed {
-		if chunk.StreamOffset != uint64(index)*pgalloc.SparseChunkBytes || chunk.Target.Length() != pgalloc.SparseChunkBytes {
+		if chunk.StreamOffset != uint64(index)*pgalloc.SparseChunkBytes || chunk.Target.Length() != pgalloc.SparseChunkBytes ||
+			(chunk.HugeView != nil && len(chunk.HugeView) != pgalloc.SparseChunkBytes) {
 			return fail(fmt.Errorf("invalid graph installed chunk %d: %+v", index, chunk))
 		}
 		object, ok := chunkObjects[chunk.Object]
@@ -1410,9 +1411,9 @@ func NewGraphChunkReaderWithRelay(data *ttcsnapshot.LocalDataStore, chunkObjects
 			return fail(fmt.Errorf("graph installed chunk %s has no bulk object", chunk.Object))
 		}
 		chunks[index] = object
-		huge[index] = chunk.Huge
+		views[index] = chunk.HugeView
 	}
-	return &GraphChunkReader{data: data, chunks: chunks, huge: huge, remote: remote, ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
+	return &GraphChunkReader{data: data, chunks: chunks, views: views, remote: remote, ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
 }
 
 // Close prevents future reads and releases a donated data directory.
@@ -1443,8 +1444,9 @@ func (r *GraphChunkReader) ReadAt(dst []byte, off int64) (int, error) {
 	return r.readAt(dst, off, false)
 }
 
-// readAt is ReadAt. If zeroed is true, dst holds zeroes, and the zero pages of
-// the chunks of base pages are left unwritten in it.
+// readAt is ReadAt. If zeroed is true, dst maps the pages that it reads into,
+// which hold zeroes: the zero pages of the chunks are left unwritten in them,
+// and the others of a chunk that has a huge view are written through it.
 func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -1476,10 +1478,15 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 			return written, closeErr
 		}
 		var n int
-		if zeroed && !r.huge[index] {
-			n = copyNonzeroPages(dst, data[within:], within)
-		} else {
+		switch view := r.views[index]; {
+		case !zeroed:
 			n = copy(dst, data[within:])
+		case view != nil:
+			// dst maps the same pages.
+			view = view[within:]
+			n = copyNonzeroPages(view[:min(len(view), len(dst))], data[within:], within)
+		default:
+			n = copyNonzeroPages(dst, data[within:], within)
 		}
 		written += n
 		dst = dst[n:]
@@ -1510,11 +1517,14 @@ func copyNonzeroPages(dst, src []byte, off uint64) int {
 // as the existing sparse loader. It reads into the units that an
 // installation allocated for them, which read as zero until loaded (see
 // pgalloc.MemoryFile.InstallSparseChunks), and leaves the zero pages of a
-// chunk of base pages unwritten there: the host allocates none of them then,
-// as it held none of those that a process discarded before they were
-// captured, and the first page of a unit that the process touched no longer
-// brought back the whole unit allocated. A half of a 2 MiB page is written
-// whole, as it was committed whole.
+// chunk unwritten there: the host allocates none of them then, as it held
+// none of those that a process discarded before they were captured, and the
+// first page of a unit that the process touched no longer brought back the
+// whole unit allocated. A half of a 2 MiB page in a home is written through
+// the home's huge view (see InstalledChunk.HugeView), where the host commits
+// the page whole, as a huge page, at its first write, if the page holds any
+// data: the Sentry's own mapping of the home is advised against huge pages,
+// and a write through it would commit a base page there.
 func (r *GraphChunkReader) AsyncReader(parallel int) stateio.AsyncReader {
 	if parallel <= 0 {
 		parallel = 1

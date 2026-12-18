@@ -708,7 +708,9 @@ func (f *MemoryFile) InstallSparseChunks(installs []SparseChunkInstall) (*Sparse
 			// take their references.
 			length, opts := uint64(SparseChunkBytes), AllocOpts{Kind: usage.PageCache, MemCgID: install.MemCgID}
 			if install.Huge {
-				length, opts.Huge, opts.LogicalHugePages = hostarch.HugePageSize, true, true
+				// Its loader commits it as it writes it; see
+				// AllocOpts.uncommittedHuge.
+				length, opts.Huge, opts.LogicalHugePages, opts.uncommittedHuge = hostarch.HugePageSize, true, true, true
 			}
 			// What an address space restores is in address order, as it was
 			// when it was saved, where the unit's pages are at their slots.

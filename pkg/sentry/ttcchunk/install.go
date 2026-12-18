@@ -27,8 +27,11 @@ type InstalledChunk struct {
 	MemoryFile   *pgalloc.MemoryFile
 	Target       memmap.FileRange
 	StreamOffset uint64
-	// Huge is true if the chunk is a half of a 2 MiB page.
-	Huge bool
+	// HugeView, if not nil, maps Target through the huge view of the home
+	// that holds its 2 MiB page (see pgalloc.MemoryFile.HugePageMapping),
+	// which the installation left uncommitted: a loader writes the page
+	// through it, where the host commits a huge page at the first write.
+	HugeView []byte
 }
 
 // InstallSetResult is the process-local product of installing one manifest
@@ -256,9 +259,14 @@ func installManifest(mf *pgalloc.MemoryFile, manifest Manifest, kind usage.Memor
 		target := newRanges[pgalloc.SparseChunkObjectID(unit)]
 		if pair, ok := halves[unit]; ok {
 			middle := target.Start + SparseHalfBytes
+			var lower, upper []byte
+			if view, ok := mf.HugePageMapping(target); ok && view.NumBlocks() == 1 && view.NumBytes() == hostarch.HugePageSize {
+				whole := view.Head().ToSlice()
+				lower, upper = whole[:SparseHalfBytes:SparseHalfBytes], whole[SparseHalfBytes:]
+			}
 			chunks = append(chunks,
-				InstalledChunk{Object: pair[0], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: target.Start, End: middle}, Huge: true},
-				InstalledChunk{Object: pair[1], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: middle, End: target.End}, Huge: true})
+				InstalledChunk{Object: pair[0], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: target.Start, End: middle}, HugeView: lower},
+				InstalledChunk{Object: pair[1], ResourceID: mf.ResourceID(), MemoryFile: mf, Target: memmap.FileRange{Start: middle, End: target.End}, HugeView: upper})
 			continue
 		}
 		chunks = append(chunks, InstalledChunk{Object: unit, ResourceID: mf.ResourceID(), MemoryFile: mf, Target: target})

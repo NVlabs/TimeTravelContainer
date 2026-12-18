@@ -1154,3 +1154,49 @@ func TestRestored2MiBUnitPagesCountAsTheirUsers(t *testing.T) {
 	delete(all, last)
 	wantUnitAccounting(t, mf, "its last page rewritten", unit, all)
 }
+
+// An installation leaves a 2 MiB unit in a home uncommitted, for its loader
+// to write through the home's huge view, which maps it: committing it would
+// make the host hold a 2 MiB page that the unit's process may have discarded
+// whole, which the loader then leaves zero.
+func TestInstallSparseChunksLeaves2MiBUnitsUncommitted(t *testing.T) {
+	mf := newHomeTestMemFDMemoryFile(t, 4)
+	var allocator LogicalAllocatorID
+	allocator[0] = 1
+	var object SparseChunkObjectID
+	object[0] = 9
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{{
+		Object: object, Kind: usage.Anonymous, Huge: true,
+		Runs: []SparseChunkRun{{
+			Position: 0, Pages: 2 * logicalPagesPerChunk,
+			Page: LogicalPageID{Allocator: allocator, Sequence: 16 * logicalPagesPerChunk}, Version: PageVersionID{Allocator: allocator, Sequence: 64 * logicalPagesPerChunk},
+		}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer installation.Abort()
+	unit, ok := mf.SparseChunkRange(object)
+	if !ok {
+		t.Fatal("installed 2 MiB page is not resident")
+	}
+	if _, _, home := mf.HomeOf(unit.Start); !home || !mf.IsHugePages(unit) {
+		t.Fatalf("the unit %v is not a 2 MiB page in a home", unit)
+	}
+	if held := dataPages(t, mf, unit); len(held) != 0 {
+		t.Fatalf("the host holds pages %v of the installed unit, want none", held)
+	}
+	view, ok := mf.HugePageMapping(unit)
+	if !ok {
+		t.Fatalf("the installed unit %v has no huge view", unit)
+	}
+	// What the loader writes through the view is the unit's.
+	page := view.Head().ToSlice()[3*hostarch.PageSize : 4*hostarch.PageSize]
+	for i := range page {
+		page[i] = 7
+	}
+	fourth := memmap.FileRange{Start: unit.Start + 3*hostarch.PageSize, End: unit.Start + 4*hostarch.PageSize}
+	if !pagesHold(t, mf, fourth, 7) {
+		t.Error("a write through the view did not reach the unit")
+	}
+}
