@@ -1667,7 +1667,8 @@ func (s *RemoteSnapshot) CopyStreamAt(dst []byte, off int64) (int, error) {
 			return written, fmt.Errorf("mapping remote snapshot region %d source range %v for stream offset %#x: %w", region.ID, lease.Range(), streamOff, err)
 		}
 		dstSeq := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(dst[written : written+int(length)]))
-		copied, copyErr := safemem.CopySeq(dstSeq, src)
+		// The holes of a running source stay holes there.
+		copied, copyErr := lease.File().copyPages(dstSeq, lease.Range(), src)
 		if copyErr == nil && copied != length {
 			copyErr = io.ErrUnexpectedEOF
 		}

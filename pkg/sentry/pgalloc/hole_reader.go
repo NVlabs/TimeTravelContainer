@@ -7,6 +7,9 @@ import (
 	"io"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -26,8 +29,12 @@ func (f *MemoryFile) HoleReader(frs []memmap.FileRange) (r safemem.ReaderFunc, o
 			return nil, false
 		}
 	}
-	frs = append([]memmap.FileRange(nil), frs...)
-	fd := int(f.file.Fd())
+	return preadReader(int(f.file.Fd()), append([]memmap.FileRange(nil), frs...)), true
+}
+
+// preadReader returns a reader of the pages of frs in fd, in order, by
+// pread(2). frs is the reader's own.
+func preadReader(fd int, frs []memmap.FileRange) safemem.ReaderFunc {
 	return func(dsts safemem.BlockSeq) (uint64, error) {
 		var done uint64
 		for !dsts.IsEmpty() && len(frs) != 0 {
@@ -55,5 +62,32 @@ func (f *MemoryFile) HoleReader(frs []memmap.FileRange) (r safemem.ReaderFunc, o
 			}
 		}
 		return done, nil
-	}, true
+	}
+}
+
+// noHoleCount is set once the host has failed to count the pages it holds of
+// a range, which copyPages copies through their mappings since.
+var noHoleCount atomicbitops.Uint32
+
+// copyPages copies the pages of fr, which srcs maps, into dsts, as
+// safemem.CopySeq(dsts, srcs) does, but leaves those that the host holds none
+// of, as pages that madvise discarded, unallocated: reading a hole of shmem
+// through a mapping makes the host allocate it, as a capture of a process
+// that discarded 256 MiB brought all of it back. If the host holds, in its
+// cache or swapped out, fewer of fr's pages than fr has (cachestat(2)), they
+// are read with pread(2), which reads a hole as zeroes and leaves it a hole.
+//
+// Preconditions: fr's pages are loaded, as MapInternalWithLease leaves them,
+// and nothing writes them.
+func (f *MemoryFile) copyPages(dsts safemem.BlockSeq, fr memmap.FileRange, srcs safemem.BlockSeq) (uint64, error) {
+	if f.file != nil && f.backing == nil && !f.opts.DiskBackedFile && noHoleCount.Load() == 0 {
+		cached, evicted, err := hostCachestat(int(f.file.Fd()), fr)
+		if err != nil {
+			log.Infof("Copying pages through their mappings: cachestat(%v) failed: %v", fr, err)
+			noHoleCount.Store(1)
+		} else if cached+evicted < fr.Length()/hostarch.PageSize {
+			return preadReader(int(f.file.Fd()), []memmap.FileRange{fr})(dsts)
+		}
+	}
+	return safemem.CopySeq(dsts, srcs)
 }
