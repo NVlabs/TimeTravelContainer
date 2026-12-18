@@ -55,10 +55,10 @@ func stubCall(addr, pid uintptr)
 // seccomp system call to apply these filters.
 //
 //go:nosplit
-func prepareSeccompRules(stubSysmsgStart,
+func prepareSeccompRules(stubSysmsgStart, stubCodeEnd,
 	stubSysmsgRules, stubSysmsgRulesLen,
 	stubSyscallRules, stubSyscallRulesLen uintptr) {
-	vars := stubfilter.SysmsgThreadVars(uint64(stubStart), uint64(stubSysmsgStart))
+	vars := stubfilter.SysmsgThreadVars(uint64(stubStart), uint64(stubSysmsgStart), uint64(stubCodeEnd))
 	instrs := renderStubFilter(stubfilter.SysmsgThreadName, vars)
 	copySeccompRulesToStub(instrs, stubSysmsgRules, stubSysmsgRulesLen)
 
@@ -360,7 +360,7 @@ func stubInit() {
 		*p = 1
 	}
 
-	prepareSeccompRules(stubSysmsgStart,
+	prepareSeccompRules(stubSysmsgStart, stubExecMapEnd,
 		stubSysmsgRules, stubSysmsgRulesLen,
 		stubSyscallRules, stubSyscallRulesLen)
 

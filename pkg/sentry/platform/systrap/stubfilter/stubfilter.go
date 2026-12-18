@@ -48,6 +48,7 @@ const (
 	stubStartVar       = "stub_start"
 	stubROMapLenVar    = "stub_ro_map_len"
 	stubSysmsgStartVar = "stub_sysmsg_start"
+	stubCodeEndVar     = "stub_code_end"
 )
 
 // StubProcessVars returns the variables of the StubProcessName program.
@@ -58,12 +59,42 @@ func StubProcessVars(stubStart, stubROMapLen uint64) precompiledseccomp.Values {
 	return vars
 }
 
-// SysmsgThreadVars returns the variables of the SysmsgThreadName program.
-func SysmsgThreadVars(stubStart, stubSysmsgStart uint64) precompiledseccomp.Values {
+// SysmsgThreadVars returns the variables of the SysmsgThreadName program: the
+// start of the stub, the start of its sysmsg code, and the end of its code.
+func SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd uint64) precompiledseccomp.Values {
 	vars := precompiledseccomp.Values{}
 	vars.SetUint64(stubSysmsgStartVar, stubSysmsgStart)
+	vars.SetUint64(stubCodeEndVar, stubCodeEnd)
 	setSysmsgThreadArchVars(vars, stubStart)
 	return vars
+}
+
+// fromStubCode returns rules restricted to system calls from the stub's code.
+// Each of rules requires that a system call come from above a start in the
+// stub's code; fromStubCode adds that it come from below the end of the
+// stub's code too. The application's code may lie above the stub: an address
+// space that KVM laid out keeps its stacks, shared libraries and vDSO there
+// when it moves to systrap. Syscall user dispatch hands the application's
+// system calls to the stub's signal handler before the program sees them, but
+// a host without it leaves them to the program, which would let the
+// application's rt_sigreturn, futex, clock_nanosleep and others there through
+// to the host.
+func fromStubCode(vars precompiledseccomp.Values, rules map[uintptr]seccomp.SyscallRule) seccomp.SyscallRules {
+	belowEnd := seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		// The instruction pointer follows the system call instruction,
+		// which may end the stub's code.
+		seccomp.LessThanOrEqual(vars.GetUint64(stubCodeEndVar)), // rip
+	}
+	for sysno, rule := range rules {
+		rules[sysno] = seccomp.And{rule, belowEnd}
+	}
+	return seccomp.MakeSyscallRules(rules)
 }
 
 // StubProcess returns the program that allows only the system calls needed by
@@ -170,8 +201,8 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 func SysmsgThread(vars precompiledseccomp.Values) *seccomp.Program {
 	stubSysmsgStart := vars.GetUint64(stubSysmsgStartVar)
 	rules := []seccomp.RuleSet{{
-		// Allow instructions from the sysmsg code stub, which is limited by one page.
-		Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		// Allow system calls from the sysmsg code only.
+		Rules: fromStubCode(vars, map[uintptr]seccomp.SyscallRule{
 			unix.SYS_PRCTL: seccomp.PerArg{
 				seccomp.EqualTo(unix.PR_SET_NAME),
 				seccomp.AnyValue{},
@@ -267,7 +298,7 @@ func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 		fn   func(precompiledseccomp.Values) *seccomp.Program
 	}{
 		{StubProcessName, StubProcessVars(0, 0), StubProcess},
-		{SysmsgThreadName, SysmsgThreadVars(0, 0), SysmsgThread},
+		{SysmsgThreadName, SysmsgThreadVars(0, 0, 0), SysmsgThread},
 		{SyscallThreadName, nil, SyscallThread},
 	} {
 		program, err := precompiledseccomp.Precompile(p.name, slices.Collect(maps.Keys(p.vars)), p.fn)

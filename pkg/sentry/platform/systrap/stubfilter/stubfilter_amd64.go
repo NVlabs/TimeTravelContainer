@@ -89,7 +89,7 @@ func sysmsgThreadArchRules(vars precompiledseccomp.Values) []seccomp.RuleSet {
 			Vsyscall: true,
 		},
 		{
-			Rules: seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+			Rules: fromStubCode(vars, map[uintptr]seccomp.SyscallRule{
 				unix.SYS_ARCH_PRCTL: seccomp.Or{
 					seccomp.PerArg{
 						seccomp.EqualTo(linux.ARCH_SET_FS),
