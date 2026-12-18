@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 #include "funcdata.h"
 #include "textflag.h"
 
@@ -193,7 +196,10 @@ wake_up_sentry:
 	ADDW $1, R13, R13
 	JMP syscall_loop
 seccomp_loop:
-	// SYS_EXIT_GROUP triggers seccomp notifications.
+	// SYS_EXIT_GROUP triggers seccomp notifications. Its first argument,
+	// R0, is the result of the last system call, which the Sentry takes
+	// from the notification: the guest can write stubMessage, but not
+	// this thread's registers.
 	MOVD $SYS_EXIT_GROUP, R8
 	SVC
 

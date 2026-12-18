@@ -632,9 +632,29 @@ func (s *subprocess) unmap() {
 	// Not by Unmap, which skips addresses that hostMaps holds no mappings of:
 	// a new stub may have mappings that it inherited.
 	if err := s.unmapApplicationAddresses(); err != nil && err != errDeadSubprocess {
-		panic(fmt.Sprintf("unmapping application addresses: %v", err))
+		if !s.replyForgeable() {
+			panic(fmt.Sprintf("unmapping application addresses: %v", err))
+		}
+		s.killForgedReply("unmapping application addresses", err)
 	}
 	s.hostMaps.resetLocked()
+}
+
+// replyForgeable returns true if the guest can forge the results that the
+// syscall thread of s gives the Sentry: without a seccomp listener, the
+// thread leaves them in its message, which the guest can write (see
+// syscallThread.syscall).
+func (s *subprocess) replyForgeable() bool {
+	return s.syscallThread.seccompNotify == nil
+}
+
+// killForgedReply kills the stub of s, whose syscall thread reported that op
+// failed although the Sentry never has it fail: the guest may have written
+// the result (see replyForgeable), and the stub may map what the Sentry takes
+// for unmapped.
+func (s *subprocess) killForgedReply(op string, err error) {
+	log.Warningf("%s failed in a stub whose results the guest can write: %v; killing the stub", op, err)
+	s.syscallThread.kill()
 }
 
 // FutexWaiterBits implements
@@ -1653,6 +1673,10 @@ func (s *subprocess) unmapLocked(ar hostarch.AddrRange) {
 		s.hostMaps.unmappedLocked(ar)
 	}
 	if err != nil && err != errDeadSubprocess {
+		if s.replyForgeable() {
+			s.killForgedReply(fmt.Sprintf("munmap(%x, %x)", ar.Start, ar.Length()), err)
+			return
+		}
 		// We never expect this to happen.
 		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", ar.Start, ar.Length(), err))
 	}

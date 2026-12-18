@@ -154,6 +154,7 @@ go_test(
         "shared_context_test.go",
         "stub_syscalls_amd64_test.go",
         "stubfilter_test.go",
+        "syscall_thread_test.go",
         "systrap_test.go",
     ],
     embed = [":systrap"],

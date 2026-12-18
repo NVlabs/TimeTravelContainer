@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build arm64
 // +build arm64
 
@@ -55,7 +58,7 @@ func (t *syscallThread) detach() {
 	runtime.UnlockOSThread()
 
 	if t.seccompNotify != nil {
-		if err := t.waitForSeccompNotify(); err != nil {
+		if _, err := t.waitForSeccompNotify(); err != nil {
 			panic(fmt.Sprintf("%s", err))
 		}
 	}

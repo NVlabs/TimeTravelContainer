@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -99,7 +102,10 @@ func (t *syscallThread) kickSeccompNotify() unix.Errno {
 	return errno
 }
 
-func (t *syscallThread) waitForSeccompNotify() error {
+// waitForSeccompNotify waits for the next notification of the syscall
+// thread, and returns its first argument: the result of the system call that
+// the thread ran last (see seccomp_loop in stub_amd64.s and stub_arm64.s).
+func (t *syscallThread) waitForSeccompNotify() (uint64, error) {
 	for {
 		req := linux.SeccompNotif{}
 		errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(t.seccompNotify.Fd()),
@@ -107,7 +113,7 @@ func (t *syscallThread) waitForSeccompNotify() error {
 			uintptr(unsafe.Pointer(&req)))
 		if errno == 0 {
 			t.seccompNotifyResp.ID = req.ID
-			break
+			return req.Data.Args[0], nil
 		}
 		// ENOENT: the stub thread's notifying syscall was interrupted between
 		// the wakeup and the lookup (by the cgroup freezer, say, which kicks
@@ -118,7 +124,6 @@ func (t *syscallThread) waitForSeccompNotify() error {
 			continue
 		}
 		t.kill()
-		return fmt.Errorf("failed getting response from syscall thread : %w", errno)
+		return 0, fmt.Errorf("failed getting response from syscall thread : %w", errno)
 	}
-	return nil
 }

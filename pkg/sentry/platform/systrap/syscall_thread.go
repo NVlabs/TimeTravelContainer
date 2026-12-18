@@ -227,15 +227,20 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 		}
 	}
 
+	var ret uint64
 	if t.seccompNotify != nil {
 		if err := t.notifySeccompThread(); err != nil {
 			t.thread.Warningf("%s", err)
 			return 0, errDeadSubprocess
 		}
-		if err := t.waitForSeccompNotify(); err != nil {
+		// The thread's next notification carries the result, out of the
+		// reach of the guest, which can write stubMsg.
+		r, err := t.waitForSeccompNotify()
+		if err != nil {
 			t.thread.Warningf("failed waiting for seccomp notify: %s", err)
 			return 0, errDeadSubprocess
 		}
+		ret = r
 	} else {
 		// Notify the syscall thread about a new syscall request.
 		atomic.AddUint32(&sentryMsg.state, 1)
@@ -246,16 +251,18 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 		// futex waits for sentryMsg.state that isn't changed, so it will
 		// returns only only when the other side will call FUTEX_WAKE.
 		futexWaitWake(&sentryMsg.state, atomic.LoadUint32(&sentryMsg.state))
+		// The guest may have written it (see subprocess.replyForgeable).
+		ret = atomic.LoadUint64(&stubMsg.ret)
 	}
 
-	errno := -uintptr(stubMsg.ret)
+	errno := -uintptr(ret)
 	if errno > 0 && errno < maxErrno {
 		err := unix.Errno(errno)
 		stubSyscallErrorLogger.Infof("stub syscall (%x, %#v) failed with %v", sysno, args, err)
 		return 0, err
 	}
 
-	return uintptr(stubMsg.ret), nil
+	return uintptr(ret), nil
 }
 
 // kill marks subproc dead, wakes sleeping contexts, and kills the syscall
@@ -278,7 +285,7 @@ func (t *syscallThread) notifySeccompThread() error {
 			// The notification we are responding to was interrupted before this
 			// response was delivered. The kernel will reissue a notification for the
 			// same blocked syscall, so wait for it and retry with the refreshed ID.
-			if err := t.waitForSeccompNotify(); err != nil {
+			if _, err := t.waitForSeccompNotify(); err != nil {
 				return fmt.Errorf("failed resynchronizing seccomp notify: %w", err)
 			}
 		default:
