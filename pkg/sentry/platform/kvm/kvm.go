@@ -161,8 +161,12 @@ func (*KVM) MinUserAddress() hostarch.Addr {
 }
 
 // MaxUserAddress returns the first address that may not be used.
+//
+// It is systrap's (see platform.MaxPortableUserAddress), so that address
+// spaces that KVM lays out run on systrap too. The address spaces that KVM
+// laid out before have their mappings above it still.
 func (*KVM) MaxUserAddress() hostarch.Addr {
-	return hostarch.Addr(ring0.MaximumUserAddress)
+	return min(hostarch.Addr(ring0.MaximumUserAddress), platform.MaxPortableUserAddress())
 }
 
 // NewAddressSpace returns a new pagetable root.

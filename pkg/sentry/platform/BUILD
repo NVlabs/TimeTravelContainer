@@ -14,6 +14,7 @@ go_library(
         "context.go",
         "cpuid_amd64.go",
         "cpuid_arm64.go",
+        "max_user_address.go",
         "mmap_min_addr.go",
         "mmap_min_addr_darwin.go",
         "mmap_min_addr_linux.go",

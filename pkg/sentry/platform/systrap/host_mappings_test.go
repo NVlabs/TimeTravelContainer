@@ -309,6 +309,15 @@ func TestHostMappingsEvictSmallFirst(t *testing.T) {
 	}
 }
 
+// Other platforms give applications the addresses that systrap gives them at
+// most (platform.MaxPortableUserAddress), so that the address spaces that
+// they lay out move to systrap.
+func TestMaxPortableUserAddress(t *testing.T) {
+	if got, want := platform.MaxPortableUserAddress(), hostarch.Addr(maximumUserAddress-maxRandomOffsetOfStubAddress); got != want {
+		t.Errorf("platform.MaxPortableUserAddress() = %#x, want systrap's %#x", got, want)
+	}
+}
+
 // aroundTheStub returns application addresses of a page each around the
 // stub's own memory, as an address space that KVM laid out has them: below
 // the stub, in the gap between its ranges, and above it (the gap and the
