@@ -63,6 +63,41 @@ func decommitHostFile(fd int, fr memmap.FileRange) error {
 	return unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, int64(fr.Start), int64(fr.Length()))
 }
 
+// hostDataRanges returns the ranges of fr, in fd, that hold data, as lseek(2)'s
+// SEEK_DATA and SEEK_HOLE find them: of shmem, the pages that the host holds
+// or has swapped out, and not its holes.
+func hostDataRanges(fd int, fr memmap.FileRange) ([]memmap.FileRange, error) {
+	var data []memmap.FileRange
+	for off := fr.Start; off < fr.End; {
+		start, err := unix.Seek(fd, int64(off), unix.SEEK_DATA)
+		if err == unix.ENXIO {
+			// No data at or after off.
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if uint64(start) >= fr.End {
+			break
+		}
+		end, err := unix.Seek(fd, start, unix.SEEK_HOLE)
+		if err != nil {
+			return nil, err
+		}
+		r := memmap.FileRange{
+			Start: uint64(start) &^ (hostarch.PageSize - 1),
+			End:   min((uint64(end)+hostarch.PageSize-1)&^(hostarch.PageSize-1), fr.End),
+		}
+		if n := len(data); n != 0 && data[n-1].End >= r.Start {
+			data[n-1].End = r.End
+		} else {
+			data = append(data, r)
+		}
+		off = r.End
+	}
+	return data, nil
+}
+
 // hostCachestat returns how many pages of fr in fd are in the host's page
 // cache, and how many are not that were: of shmem, those swapped out.
 func hostCachestat(fd int, fr memmap.FileRange) (cached, evicted uint64, err error) {
