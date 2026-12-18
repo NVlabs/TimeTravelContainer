@@ -188,7 +188,7 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 	if opts.Fixed {
 		opts.Map32Bit = false
 	}
-	allowedAR := mm.applicationAddrRange()
+	allowedAR := mm.newMappingAddrRange()
 	if opts.Map32Bit {
 		allowedAR = allowedAR.Intersect(hostarch.AddrRange{map32Start, map32End})
 	}
@@ -213,6 +213,18 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 			// Check for the presence of an existing vma or guard page.
 			if vgap.Ok() && vgap.availableRange().IsSupersetOf(ar) {
 				return ar.Start, nil
+			}
+		} else if mm.applicationAddrRange().IsSupersetOf(ar) && opts.Fixed {
+			// ar reaches above the platform's maximum (see
+			// newMappingAddrRange), where a mapping may replace the
+			// mappings that are there, but take no addresses that none
+			// has.
+			above := hostarch.AddrRange{max(ar.Start, allowedAR.End), ar.End}
+			if opts.Unmap && mm.vmasCoverLocked(above) {
+				return ar.Start, nil
+			}
+			if vgap := mm.vmas.FindGap(ar.Start); opts.NoReplace && !(vgap.Ok() && vgap.Range().IsSupersetOf(ar)) {
+				return 0, linuxerr.EEXIST
 			}
 		}
 	}
@@ -252,15 +264,41 @@ func (mm *MemoryManager) applicationAddrRange() hostarch.AddrRange {
 	return hostarch.AddrRange{mm.layout.MinAddr, mm.layout.MaxAddr}
 }
 
+// newMappingAddrRange returns the addresses where mm may make new mappings:
+// the application's, below the maximum of the platform that mm runs on. An
+// address space laid out with more addresses than the platform gives, as
+// KVM's were before KVM gave no more than systrap, keeps its mappings above
+// that maximum, but makes no new ones there: on systrap, the stub's own
+// memory is there.
+func (mm *MemoryManager) newMappingAddrRange() hostarch.AddrRange {
+	ar := mm.applicationAddrRange()
+	ar.End = max(ar.Start, min(ar.End, mm.p.MaxUserAddress()))
+	return ar
+}
+
+// vmasCoverLocked returns true if vmas exist for all addresses in ar.
+//
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) vmasCoverLocked(ar hostarch.AddrRange) bool {
+	addr := ar.Start
+	for vseg := mm.vmas.FindSegment(addr); addr < ar.End; vseg = vseg.NextSegment() {
+		if !vseg.Ok() || vseg.Start() > addr {
+			return false
+		}
+		addr = vseg.End()
+	}
+	return true
+}
+
 // +checklocksread:mm.mappingMu
 func (mm *MemoryManager) findAlignedAvailableLocked(length, alignment uint64, allowedAR hostarch.AddrRange, opts findAvailableOpts) (hostarch.Addr, error) {
 	if opts.Map32Bit {
 		return mm.findLowestAvailableLocked(length, alignment, allowedAR)
 	}
 	if mm.layout.DefaultDirection == arch.MmapBottomUp {
-		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, mm.layout.MaxAddr})
+		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, allowedAR.End})
 	}
-	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.MinAddr, mm.layout.TopDownBase})
+	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.MinAddr, min(mm.layout.TopDownBase, allowedAR.End)})
 }
 
 // +checklocksread:mm.mappingMu

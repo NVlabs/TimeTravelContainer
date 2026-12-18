@@ -2515,6 +2515,95 @@ func pmaAt(t *testing.T, mm *MemoryManager, addr hostarch.Addr) (uint64, bool) {
 	return fr.Start, pseg.ValuePtr().needCOW
 }
 
+// lowerMaxPlatform is a platform whose addresses end below those of the
+// address spaces that a test lays out, as systrap's end below those of an
+// address space that KVM laid out.
+type lowerMaxPlatform struct {
+	platform.Platform
+	max hostarch.Addr
+}
+
+// MaxUserAddress implements platform.Platform.MaxUserAddress.
+func (p lowerMaxPlatform) MaxUserAddress() hostarch.Addr {
+	return p.max
+}
+
+// An address space that a platform with more addresses laid out keeps its
+// mappings above the maximum of the platform that it runs on, which may
+// replace them, but makes no new ones there: on systrap, the stub's own
+// memory is there.
+func TestNewMappingsStayBelowThePlatformMaximum(t *testing.T) {
+	for _, dir := range []arch.MmapDirection{arch.MmapTopDown, arch.MmapBottomUp} {
+		t.Run(fmt.Sprintf("direction%d", dir), func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManagerWithMmapDirection(ctx, t, dir)
+			defer mm.DecUsers(ctx)
+			anon := func(addr hostarch.Addr, length uint64, fixed, unmap, noReplace bool) (hostarch.Addr, error) {
+				return mm.MMap(ctx, memmap.MMapOpts{
+					Length:    length,
+					Addr:      addr,
+					Fixed:     fixed,
+					Unmap:     unmap,
+					NoReplace: noReplace,
+					Private:   true,
+					Perms:     hostarch.ReadWrite,
+					MaxPerms:  hostarch.AnyAccess,
+				})
+			}
+			// The address space has two mappings of 8 pages above the
+			// maximum, made before it moved to the platform.
+			max := mm.layout.MaxAddr - 1<<30
+			high, high2 := max+16*pageSizeAddr, max+64*pageSizeAddr
+			for _, addr := range []hostarch.Addr{high, high2} {
+				if _, err := anon(addr, 8*pageSize, true, true, false); err != nil {
+					t.Fatalf("MMap(%#x) before the move: %v", addr, err)
+				}
+			}
+			mm.p = lowerMaxPlatform{mm.p, max}
+
+			for _, hint := range []hostarch.Addr{0, high + 16*pageSizeAddr} {
+				if addr, err := anon(hint, 4*pageSize, false, false, false); err != nil || addr+4*pageSizeAddr > max {
+					t.Errorf("MMap(hint %#x) = %#x, %v, want an address below %#x", hint, addr, err, max)
+				}
+			}
+			free := high + 32*pageSizeAddr
+			if _, err := anon(free, pageSize, true, true, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MAP_FIXED of free addresses above the maximum: got %v, want ENOMEM", err)
+			}
+			if _, err := anon(free, pageSize, true, false, true); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MAP_FIXED_NOREPLACE of free addresses above the maximum: got %v, want ENOMEM", err)
+			}
+			if _, err := anon(high, pageSize, true, false, true); !linuxerr.Equals(linuxerr.EEXIST, err) {
+				t.Errorf("MAP_FIXED_NOREPLACE of a mapping above the maximum: got %v, want EEXIST", err)
+			}
+			if _, err := anon(max-pageSizeAddr, 2*pageSize, true, true, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MAP_FIXED from below the maximum to free addresses above it: got %v, want ENOMEM", err)
+			}
+			if _, err := anon(high+6*pageSizeAddr, 4*pageSize, true, true, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MAP_FIXED over a mapping above the maximum and past it: got %v, want ENOMEM", err)
+			}
+			if addr, err := anon(high+2*pageSizeAddr, 4*pageSize, true, true, false); err != nil || addr != high+2*pageSizeAddr {
+				t.Errorf("MAP_FIXED over a mapping above the maximum = %#x, %v, want %#x", addr, err, high+2*pageSizeAddr)
+			}
+			// A mapping above the maximum grows by moving below it.
+			if _, err := mm.MRemap(ctx, high2, 8*pageSize, 12*pageSize, MRemapOpts{}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+				t.Errorf("MRemap(grow in place) above the maximum: got %v, want ENOMEM", err)
+			}
+			if _, err := mm.CopyOut(ctx, high2, []byte("kept"), usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyOut above the maximum: %v", err)
+			}
+			moved, err := mm.MRemap(ctx, high2, 8*pageSize, 12*pageSize, MRemapOpts{Move: MRemapMayMove})
+			if err != nil || moved+12*pageSizeAddr > max {
+				t.Fatalf("MRemap(may move) = %#x, %v, want an address below %#x", moved, err, max)
+			}
+			got := make([]byte, 4)
+			if _, err := mm.CopyIn(ctx, moved, got, usermem.IOOpts{}); err != nil || string(got) != "kept" {
+				t.Errorf("CopyIn after the move = %q, %v, want %q", got, err, "kept")
+			}
+		})
+	}
+}
+
 // TestForkSkipsDontForkMappings tests that Fork does not give the child
 // MADV_DONTFORK mappings or the pages in them, and does not mark those pages
 // as COW in the parent.
