@@ -651,10 +651,15 @@ func (s *subprocess) replyForgeable() bool {
 // killForgedReply kills the stub of s, whose syscall thread reported that op
 // failed although the Sentry never has it fail: the guest may have written
 // the result (see replyForgeable), and the stub may map what the Sentry takes
-// for unmapped.
+// for unmapped. It returns once the stub has exited, so that none of its
+// threads runs while the Sentry frees that memory: a SIGKILL stops the
+// threads that run on other CPUs a little after it is sent.
 func (s *subprocess) killForgedReply(op string, err error) {
 	log.Warningf("%s failed in a stub whose results the guest can write: %v; killing the stub", op, err)
 	s.syscallThread.kill()
+	if !s.waitStubExit(time.Second) {
+		log.Warningf("The stub %d did not exit within a second of its SIGKILL", s.syscallThread.thread.tid)
+	}
 }
 
 // FutexWaiterBits implements

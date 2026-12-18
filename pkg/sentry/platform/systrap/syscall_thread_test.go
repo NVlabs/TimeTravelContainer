@@ -110,6 +110,10 @@ func TestForgedResultKillsTheStub(t *testing.T) {
 	}
 	stop()
 	if sp.alive() {
-		t.Errorf("the stub survived 1000 munmaps whose results the guest forged")
+		t.Fatalf("the stub survived 1000 munmaps whose results the guest forged")
+	}
+	// unmapLocked returned only once the stub had exited.
+	if !sp.waitStubExit(0) {
+		t.Errorf("the stub had not exited when unmapLocked returned")
 	}
 }

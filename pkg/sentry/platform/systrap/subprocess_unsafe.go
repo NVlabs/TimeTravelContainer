@@ -26,6 +26,7 @@ package systrap
 
 import (
 	"fmt"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -195,6 +196,34 @@ func (s *subprocess) alive() bool {
 	log.Warningf("the subprocess %d exited (status: %d, err %s)", pid, wstatus, err)
 	s.dead.Store(true)
 	return false
+}
+
+// waitStubExit waits up to timeout for the stub of s, which was killed, to
+// exit, and returns true if it did: then none of its threads runs, and it maps
+// nothing. Its zombie stays for alive or reapDestroyed to collect.
+func (s *subprocess) waitStubExit(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		siginfo := linux.SignalInfo{}
+		_, _, errno := unix.Syscall6(
+			unix.SYS_WAITID,
+			unix.P_PID,
+			uintptr(s.syscallThread.thread.tid),
+			uintptr(unsafe.Pointer(&siginfo)),
+			uintptr(unix.WEXITED|unix.WNOHANG|unix.WNOWAIT),
+			0, 0)
+		if errno != 0 {
+			// ECHILD: it was reaped already.
+			return true
+		}
+		if siginfo.PID() != 0 && (siginfo.Code == linux.CLD_EXITED || siginfo.Code == linux.CLD_KILLED) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Microsecond)
+	}
 }
 
 // wakeAllContexts transitions all active context slots in ContextStateNone to
