@@ -25,6 +25,13 @@ import (
 // is written, where a file on disk reads ahead a run of them.
 func shmemTestMemoryManager(t *testing.T) (context.Context, *MemoryManager) {
 	t.Helper()
+	return shmemTestMemoryManagerHuge(t, false)
+}
+
+// shmemTestMemoryManagerHuge is shmemTestMemoryManager, whose huge
+// allocations are 2 MiB pages if huge.
+func shmemTestMemoryManagerHuge(t *testing.T, huge bool) (context.Context, *MemoryManager) {
+	t.Helper()
 	const name = "mm-discarded-test"
 	memfd, err := memutil.CreateMemFD(name, 0)
 	if err != nil {
@@ -35,6 +42,7 @@ func shmemTestMemoryManager(t *testing.T) (context.Context, *MemoryManager) {
 		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
 		DisableIMAWorkAround:    true,
 		DisableMemoryAccounting: true,
+		ExpectHugepages:         huge,
 		MaxHomes:                16,
 	})
 	if err != nil {
@@ -371,6 +379,120 @@ func TestCopiesOfDiscardedPagesLeaveThemUnallocated(t *testing.T) {
 			if b[0] != want {
 				t.Errorf("%s's page %d holds %d, want %d", m.name, i, b[0], want)
 			}
+		}
+	}
+}
+
+// A write to a 2 MiB page that a fork shares, and that mm discarded whole,
+// copies it whole, reading the original as pread(2) does: the original, which
+// the other side still maps, stays unallocated, as a base page does.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestCopiesOfDiscarded2MiBPagesLeaveThemUnallocated(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManagerHuge(t, true)
+	defer memMgr.DecUsers(ctx)
+	// Two huge pages of address space hold one aligned huge page.
+	addr := populatedPrivateMapping(ctx, t, memMgr, 2*hostarch.HugePageSize)
+	block := hostarch.AddrRange{Start: addr.HugeRoundDown() + hostarch.HugePageSize}
+	block.End = block.Start + hostarch.HugePageSize
+	if _, ok := memMgr.mf.HugePageAt(fileOffsetAt(t, memMgr, block.Start)); !ok {
+		t.Fatal("setup: the huge memory is not a 2 MiB page")
+	}
+	held := countedRSS(memMgr) - hostarch.HugePageSize
+	if err := memMgr.Decommit(block.Start, hostarch.HugePageSize); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if got := countedRSS(memMgr); got != held {
+		t.Fatalf("setup: the resident set is %d bytes after the discard, want %d", got, held)
+	}
+	child, err := memMgr.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	const written = 7
+	writeEachPage(ctx, t, child, block.Start+written*hostarch.PageSize, 1)
+	if pseg := child.pmas.FindSegment(block.Start); !pseg.Ok() || pseg.Range() != block || !pseg.ValuePtr().huge {
+		t.Fatal("setup: the child's write did not copy the 2 MiB page whole")
+	}
+	if got := countedRSS(memMgr); got != held {
+		t.Errorf("the parent's resident set after its child wrote the page: %d bytes, want %d", got, held)
+	}
+	for _, m := range []struct {
+		name   string
+		memMgr *MemoryManager
+		wrote  bool
+	}{{"parent", memMgr, false}, {"child", child, true}} {
+		for n := 0; n < hugePagePages; n++ {
+			var b [1]byte
+			if _, err := m.memMgr.CopyIn(ctx, block.Start+hostarch.Addr(n)*hostarch.PageSize, b[:], usermem.IOOpts{}); err != nil {
+				t.Fatalf("%s reading page %d: %v", m.name, n, err)
+			}
+			want := byte(0)
+			if m.wrote && n == written {
+				want = 2
+			}
+			if b[0] != want {
+				t.Fatalf("%s's page %d holds %d, want %d", m.name, n, b[0], want)
+			}
+		}
+	}
+}
+
+// Under mapping pressure, a fork's write that copies 2 MiB whole reads the
+// pages that it discarded as pread(2) does: they stay unallocated where they
+// are, in the pages that its parent, which discarded them too, still maps.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestDensifyLeavesDiscardedPagesUnallocated(t *testing.T) {
+	ctx, parent := shmemTestMemoryManager(t)
+	defer parent.DecUsers(ctx)
+	addr := mapPrivate(ctx, t, parent, 2*hostarch.HugePageSize)
+	block := (addr + hostarch.HugePageSize - 1).HugeRoundDown()
+	writePagesInRandomOrder(ctx, t, parent, block, hugePagePages, 1)
+	// The parent discards every other page.
+	for n := 1; n < hugePagePages; n += 2 {
+		if err := parent.Decommit(block+hostarch.Addr(n)*hostarch.PageSize, hostarch.PageSize); err != nil {
+			t.Fatalf("Decommit of page %d: %v", n, err)
+		}
+	}
+	held := countedRSS(parent)
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	as := child.as
+	child.as = pressureAddressSpace{as}
+	before := densifiedBlocks.Load()
+	// Every fourth page, which leaves the copies apart until the 2 MiB is
+	// copied whole.
+	for n := 0; n < hugePagePages; n += 4 {
+		if _, err := child.CopyOut(ctx, block+hostarch.Addr(n)*hostarch.PageSize, []byte{2}, usermem.IOOpts{}); err != nil {
+			t.Fatalf("writing page %d: %v", n, err)
+		}
+	}
+	child.as = as
+	if densifiedBlocks.Load() == before {
+		t.Fatal("setup: the fork's writes never copied the 2 MiB whole")
+	}
+	if got := countedRSS(parent); got != held {
+		t.Errorf("the parent's resident set after its fork copied the 2 MiB whole: %d bytes, want %d", got, held)
+	}
+	for n := 0; n < hugePagePages; n++ {
+		pageAddr := block + hostarch.Addr(n)*hostarch.PageSize
+		parentWant, childWant := byte(1), byte(1)
+		if n%2 == 1 {
+			parentWant, childWant = 0, 0
+		} else if n%4 == 0 {
+			childWant = 2
+		}
+		var b [1]byte
+		if _, err := child.CopyIn(ctx, pageAddr, b[:], usermem.IOOpts{}); err != nil || b[0] != childWant {
+			t.Fatalf("the fork reads %d from page %d (%v), want %d", b[0], n, err, childWant)
+		}
+		if _, err := parent.CopyIn(ctx, pageAddr, b[:], usermem.IOOpts{}); err != nil || b[0] != parentWant {
+			t.Fatalf("the parent reads %d from page %d (%v), want %d", b[0], n, err, parentWant)
 		}
 	}
 }

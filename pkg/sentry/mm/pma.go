@@ -1049,14 +1049,20 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 	if err != nil {
 		return pmaIterator{}, false
 	}
-	// The original is read through its home's huge view where it has one,
-	// with one page table entry, rather than 512 through the Sentry's own
-	// mapping of the home.
-	original, viewed := source.HugePageMapping(page)
-	if !viewed {
-		original = ims
+	// Pages that mm discarded read as zeroes, and stay unallocated in the
+	// original, which the other side of a fork still maps (see
+	// discardedReaderLocked). Others are read through the original's home's
+	// huge view where it has one, with one page table entry, rather than 512
+	// through the Sentry's own mapping of the home.
+	readerFunc, discarded := mm.discardedReaderLocked(first, block)
+	if !discarded {
+		original, viewed := source.HugePageMapping(page)
+		if !viewed {
+			original = ims
+		}
+		reader := safemem.BlockSeqReader{Blocks: original}
+		readerFunc = reader.ReadToBlocks
 	}
-	reader := safemem.BlockSeqReader{Blocks: original}
 	huge := mm.mf.HugepagesEnabled()
 	fr, err := mm.allocatePrivateLocked(block, pgalloc.AllocOpts{
 		Kind:             usage.Anonymous,
@@ -1065,7 +1071,7 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 		Huge:             huge,
 		LogicalHugePages: huge,
 		Dir:              allocDir,
-		ReaderFunc:       reader.ReadToBlocks,
+		ReaderFunc:       readerFunc,
 		// A copy goes where the page that the faulting task writes would,
 		// not where the original is.
 		Placement: placementOf(ctx, mm.vmas.FindSegment(addr).ValuePtr(), addr),
@@ -1204,14 +1210,21 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 	if writable {
 		mm.unmapASLocked(block)
 	}
-	reader := safemem.BlockSeqReader{Blocks: ims}
+	// Pages that mm discarded read as zeroes, and stay unallocated where they
+	// are, which the other side of a fork may still map (see
+	// discardedReaderLocked).
+	readerFunc, discarded := mm.discardedReaderLocked(first, block)
+	if !discarded {
+		reader := safemem.BlockSeqReader{Blocks: ims}
+		readerFunc = reader.ReadToBlocks
+	}
 	fr, err := mm.allocatePrivateLocked(block, pgalloc.AllocOpts{
 		Kind:       usage.Anonymous,
 		MemCgID:    memCgID,
 		Mode:       pgalloc.AllocateAndWritePopulate,
 		Huge:       mm.mf.HugepagesEnabled(),
 		Dir:        allocDir,
-		ReaderFunc: reader.ReadToBlocks,
+		ReaderFunc: readerFunc,
 		// A copy goes where the page that the faulting task writes would.
 		Placement: placementOf(ctx, mm.vmas.FindSegment(addr).ValuePtr(), addr),
 	})
