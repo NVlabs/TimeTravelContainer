@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #ifndef THIRD_PARTY_GVISOR_PKG_SENTRY_PLATFORM_SYSTRAP_SYSMSG_ATOMIC_H_
 #define THIRD_PARTY_GVISOR_PKG_SENTRY_PLATFORM_SYSTRAP_SYSMSG_ATOMIC_H_
 
@@ -22,5 +27,8 @@
                               __ATOMIC_ACQUIRE)
 #define atomic_add(p, val) __atomic_add_fetch(p, val, __ATOMIC_ACQ_REL)
 #define atomic_sub(p, val) __atomic_sub_fetch(p, val, __ATOMIC_ACQ_REL)
+// atomic_or and atomic_and order the write before every later load too.
+#define atomic_or(p, val) __atomic_or_fetch(p, val, __ATOMIC_SEQ_CST)
+#define atomic_and(p, val) __atomic_and_fetch(p, val, __ATOMIC_SEQ_CST)
 
 #endif  // THIRD_PARTY_GVISOR_PKG_SENTRY_PLATFORM_SYSTRAP_SYSMSG_ATOMIC_H_

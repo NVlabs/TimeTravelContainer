@@ -55,6 +55,12 @@ uint64_t __export_wake_picky_timeout;
 
 #define CACHE_LINE_SIZE 64
 #define RECENT_SLEEPER_SLOTS 8
+// MAX_STUB_SLEEPERS bounds the IDs of a subprocess's stub threads, a bit of
+// context_queue.sleepers each.
+#define MAX_STUB_SLEEPERS 4096
+#define SLEEPER_WORD(thread_id) \
+  (((thread_id) / 32) % (MAX_STUB_SLEEPERS / 32))
+#define SLEEPER_BIT(thread_id) (1u << ((thread_id) % 32))
 
 // See `systrap/context_queue.go` for the bye layout of this struct and the
 // semantics of the fields.
@@ -82,6 +88,10 @@ struct context_queue {
   // RECENT_SLEEPER_SLOTS, for the Sentry to wake one of them first.
   uint32_t recent_sleeper_idx;
   uint32_t recent_sleepers[RECENT_SLEEPER_SLOTS];
+  // sleepers has the bit of each stub thread that sleeps for a context, for
+  // the Sentry to claim, clearing it, as it wakes the thread (see
+  // stub_thread_sleep).
+  uint32_t sleepers[MAX_STUB_SLEEPERS / 32];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct context_queue* __export_context_queue_addr;
@@ -520,6 +530,40 @@ static bool try_to_dec_threads_to_wakeup(struct context_queue* queue) {
   }
 }
 
+// stub_thread_sleep sleeps until the Sentry wakes the thread for a context, or
+// returns at once if the Sentry asked for a thread to wake up already.
+//
+// The thread sleeps on a futex of its own, sysmsg.wake_seq, and sets its bit
+// in context_queue.sleepers. The Sentry, to wake a thread, adds to
+// num_threads_to_wakeup, claims a thread by clearing its bit, increments the
+// thread's wake_seq, and wakes its futex: a wake costs the Sentry no scan of
+// the threads asleep, and the sleeps and wakes of a subprocess's threads take
+// no lock in common.
+//
+// No wake is lost. The Sentry claims a thread after the thread set its bit,
+// which it did after it read wake_seq: the futex wait of a claimed thread
+// returns at once if the Sentry incremented wake_seq first. And a thread sets
+// its bit before it reads num_threads_to_wakeup, which the Sentry adds to
+// before it looks for a bit: either the Sentry finds the thread's bit, or the
+// thread finds the Sentry's request and does not sleep.
+static void stub_thread_sleep(struct sysmsg *sysmsg,
+                              struct context_queue *queue) {
+  uint32_t thread_id = sysmsg->thread_id;
+  uint32_t *word = &queue->sleepers[SLEEPER_WORD(thread_id)];
+  uint32_t seq = atomic_load(&sysmsg->wake_seq);
+
+  uint32_t slot = atomic_add(&queue->recent_sleeper_idx, 1) - 1;
+  atomic_store(&queue->recent_sleepers[slot % RECENT_SLEEPER_SLOTS],
+               thread_id);
+  atomic_or(word, SLEEPER_BIT(thread_id));
+  if (atomic_load(&queue->num_threads_to_wakeup) == 0) {
+    sys_futex(&sysmsg->wake_seq, FUTEX_WAIT, seq, NULL, NULL, 0);
+  }
+  // The thread may have woken for a request it found itself, or spuriously:
+  // a Sentry that claims it now wakes it to no avail.
+  atomic_and(word, ~SLEEPER_BIT(thread_id));
+}
+
 void init_new_thread() {
   struct context_queue* queue = __export_context_queue_addr;
 
@@ -559,9 +603,6 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     // A thread scrubs its stacks before it says it sleeps.
     scrub_stacks(sysmsg);
     atomic_store(&sysmsg->state, THREAD_STATE_ASLEEP);
-    uint32_t slot = atomic_add(&queue->recent_sleeper_idx, 1) - 1;
-    atomic_store(&queue->recent_sleepers[slot % RECENT_SLEEPER_SLOTS],
-                 sysmsg->thread_id);
     uint32_t nr_active_contexts = atomic_load(&queue->num_active_contexts);
     // We have to make another attempt to get a context here to prevent TOCTTOU
     // races with waitOnState and kickSysmsgThread. There are two assumptions:
@@ -579,10 +620,9 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
 
     while (1) {
       if (!try_to_dec_threads_to_wakeup(queue)) {
-        // The Sentry can wake this thread by its bit, for a context it ran
-        // last (see thread_context.wake_thread_id).
-        sys_futex(&queue->num_threads_to_wakeup, FUTEX_WAIT_BITSET, 0, NULL,
-                  NULL, WAKE_BITSET(sysmsg->thread_id));
+        // The Sentry can wake this thread rather than any, for a context it
+        // ran last (see thread_context.wake_thread_id).
+        stub_thread_sleep(sysmsg, queue);
         continue;
       }
       // Mark this thread as being active only if it can get a context.
@@ -687,4 +727,8 @@ void verify_offsets() {
                6 * CACHE_LINE_SIZE +
                    MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t) +
                    FUTEX_BUCKETS / 8 + 4);
+  BUILD_BUG_ON(offsetof(struct context_queue, sleepers) !=
+               6 * CACHE_LINE_SIZE +
+                   MAX_CONTEXT_QUEUE_ENTRIES * sizeof(uint64_t) +
+                   FUTEX_BUCKETS / 8 + 4 + RECENT_SLEEPER_SLOTS * 4);
 }

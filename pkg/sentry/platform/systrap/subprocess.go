@@ -20,6 +20,7 @@ package systrap
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -406,6 +407,24 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 // for twice deepSleepTimeout at most.
 const stubThreadsAsleepTimeout = time.Second
 
+// resetSleepers sets the bits of the subprocess's stub threads, which sleep,
+// in contextQueue.sleepers, and clears the others: the application of the
+// subprocess's last address space could set or clear any, and a thread whose
+// bit is clear is not woken.
+func (s *subprocess) resetSleepers() {
+	q := s.contextQueue
+	for i := range q.sleepers {
+		atomic.StoreUint32(&q.sleepers[i], 0)
+	}
+	s.sysmsgThreadsMu.RLock()
+	defer s.sysmsgThreadsMu.RUnlock()
+	for tid := range s.sysmsgThreads {
+		// A thread that does not sleep yet sets its bit itself; a Sentry
+		// that claims it before wakes it to no avail.
+		q.setSleeper(tid)
+	}
+}
+
 // waitStubThreadsAsleep waits until every stub thread of s sleeps. A stub
 // thread zeroes what its stacks keep of the contexts it ran before it says it
 // sleeps (see sysmsg_lib.c:scrub_stacks). It reports false if one does not
@@ -456,6 +475,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		sp.memoryFile.Decommit(sp.threadContextFR)
 		// Its old address space's application could set or clear any.
 		sp.contextQueue.clearFutexWaiters()
+		sp.resetSleepers()
 		sp.subprocessRefs.InitRefs()
 		sp.usertrap = usertrap.New()
 		return sp, nil
@@ -1147,10 +1167,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 // a context that runs for less keeps little of its caches worth the wait,
 // and any thread can take it, one that spins at once. Where many threads of
 // a process make system calls, most come back to a thread that fell asleep
-// while the Sentry handled the others' calls; and the wake of one of the
-// threads asleep on the futex they share scans them all, in the kernel,
-// under a lock that their sleeps and wakes all take, which took more of the
-// Sentry's CPU than the calls.
+// while the Sentry handled the others' calls.
 //
 // The context of a subprocess with one stub thread goes back to that thread
 // either way: handOff hands it over if the thread spins, and otherwise leaves
@@ -1385,67 +1402,58 @@ func (s *subprocess) kickSysmsgThread() bool {
 	} else {
 		s.kickSysmsgMu.Unlock()
 	}
-	if !s.wakeRecentSleeper() {
-		s.contextQueue.wakeupSysmsgThread()
-	}
+	s.wakeAnySleeper()
 
 	return true
 }
 
-// wakeRecentSleeper wakes the stub thread that went to sleep last and still
-// sleeps, of the last recentSleeperSlots that did, and returns whether it
-// woke one. The thread's host CPU is likely still awake and fast, and its
-// caches warm; FUTEX_WAKE would wake the thread that sleeps longest, and
-// spread the subprocess's work over every thread it ever had, each on its
-// own host CPU.
-//
-// It does so only while at most recentSleeperSlots threads of the subprocess
-// sleep, or at most recentSleeperSlots of its contexts are awake, and tries
-// one thread. The kernel looks for the thread to wake among the threads
-// asleep on the futex, from the one that went to sleep first, under the lock
-// of the futex's hash bucket, which every sleep and wake of the subprocess's
-// threads takes: where many threads sleep, the wake of the last one scans
-// them all, and where many contexts are awake too, the goroutines that wake
-// threads at once wait for each other's scans. FUTEX_WAKE wakes the first.
-// The few awake contexts of a subprocess wake threads seldom enough for the
-// scans, and keep their work on the threads that ran them last, however
-// many threads the subprocess started for the contexts it once had. A thread
-// that no longer sleeps woke for another context; FUTEX_WAKE then wakes one
-// that does, without another scan.
-func (s *subprocess) wakeRecentSleeper() bool {
-	n := s.nrStubThreads.Load()
-	if n < 2 {
-		// FUTEX_WAKE wakes the one thread there is.
-		return false
-	}
+// wakeAnySleeper wakes a stub thread that sleeps for a context, and returns
+// whether it found one: the thread that went to sleep last and still sleeps,
+// of the last recentSleeperSlots that did, or else any. The host CPU of the
+// last is likely still awake and fast, and its caches warm; and the work of a
+// subprocess stays on the threads it needs, rather than spread over every
+// thread it ever had, each on a host CPU of its own. None sleeps if every
+// thread runs, or is about to sleep and finds the request the caller made
+// for a thread in contextQueue.numThreadsToWakeup.
+func (s *subprocess) wakeAnySleeper() bool {
 	q := s.contextQueue
-	// Stub threads count themselves, in memory the application can write.
-	if n-int32(atomic.LoadUint32(&q.numActiveThreads)) > recentSleeperSlots &&
-		atomic.LoadUint32(&q.numAwakeContexts) > recentSleeperSlots {
-		return false
-	}
-	// Stub threads write the slots, in memory the application can write.
+	// Stub threads write the slots and bits, in memory the application can
+	// write: wakeSleeper checks the IDs.
 	idx := atomic.LoadUint32(&q.recentSleeperIdx)
 	for i := uint32(1); i <= recentSleeperSlots; i++ {
-		slot := &q.recentSleepers[(idx-i)%recentSleeperSlots]
-		tid := atomic.LoadUint32(slot)
-		if tid >= uint32(len(s.stubThreads)) {
-			continue
+		if s.wakeSleeper(atomic.LoadUint32(&q.recentSleepers[(idx-i)%recentSleeperSlots])) {
+			return true
 		}
-		t := s.stubThreads[tid].Load()
-		if t == nil || t.msg.State.Get() != sysmsg.ThreadStateAsleep {
-			continue
+	}
+	words := min((len(s.stubThreads)+31)/32, len(q.sleepers))
+	for i := 0; i < words; i++ {
+		for w := atomic.LoadUint32(&q.sleepers[i]); w != 0; w &= w - 1 {
+			if s.wakeSleeper(uint32(i*32 + bits.TrailingZeros32(w))) {
+				return true
+			}
 		}
-		// Take the slot: the goroutines that wake a recent sleeper at once
-		// would otherwise all pick the same thread, and all but one wake
-		// nobody, each with a system call on the futex every thread of
-		// the subprocess sleeps on.
-		if !atomic.CompareAndSwapUint32(slot, tid, invalidThreadID) {
-			continue
-		}
-		return q.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0
 	}
 	return false
+}
+
+// wakeSleeper wakes the stub thread tid if it sleeps for a context, and returns
+// whether it did. The caller made a request for a thread in
+// contextQueue.numThreadsToWakeup first.
+//
+// The thread sleeps on a futex of its own (see
+// sysmsg_lib.c:stub_thread_sleep): its wake costs the Sentry one system call
+// that finds the thread at once, and takes no lock that the sleeps and wakes
+// of the subprocess's other threads take.
+func (s *subprocess) wakeSleeper(tid uint32) bool {
+	if tid >= uint32(len(s.stubThreads)) {
+		return false
+	}
+	t := s.stubThreads[tid].Load()
+	if t == nil || !s.contextQueue.claimSleeper(tid) {
+		return false
+	}
+	wakeStubThread(t.msg)
+	return true
 }
 
 // wakeSysmsgThread wakes the sleeping sysmsg thread tid for ctx, which is queued
@@ -1456,15 +1464,13 @@ func (s *subprocess) wakeSysmsgThread(ctx *sharedContext, tid uint32) bool {
 	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
 	s.kickSysmsgMu.Unlock()
 	numTimesStubKicked.Increment()
-	if s.contextQueue.wakeupSysmsgThreadOf(sysmsg.WakeBitset(tid)) > 0 {
+	if s.wakeSleeper(tid) {
 		return true
 	}
 	// The thread is not waiting yet, or no longer: any thread can take ctx,
-	// and the token.
+	// and the request.
 	atomic.StoreUint32(&ctx.shared.WakeThreadID, invalidThreadID)
-	if !s.wakeRecentSleeper() {
-		s.contextQueue.wakeupSysmsgThread()
-	}
+	s.wakeAnySleeper()
 	return true
 }
 

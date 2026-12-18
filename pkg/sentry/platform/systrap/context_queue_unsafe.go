@@ -18,28 +18,21 @@
 package systrap
 
 import (
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
-func (q *contextQueue) wakeupSysmsgThread() {
+// wakeStubThread wakes the stub thread of msg, which the caller claimed (see
+// contextQueue.claimSleeper), from its sleep for a context: it increments the
+// thread's wake_seq, and wakes the thread's futex wait on it.
+func wakeStubThread(msg *sysmsg.Msg) {
+	atomic.AddUint32(&msg.WakeSeq, 1)
 	hostsyscall.RawSyscall(unix.SYS_FUTEX,
-		uintptr(unsafe.Pointer(&q.numThreadsToWakeup)),
+		uintptr(unsafe.Pointer(&msg.WakeSeq)),
 		linux.FUTEX_WAKE, 1)
-}
-
-// wakeupSysmsgThreadOf wakes a sysmsg thread that sleeps with a futex bitset
-// that has a bit of bitset (see sysmsg.WakeBitset), and returns how many it
-// woke.
-func (q *contextQueue) wakeupSysmsgThreadOf(bitset uint32) uintptr {
-	n, errno := hostsyscall.RawSyscall6(unix.SYS_FUTEX,
-		uintptr(unsafe.Pointer(&q.numThreadsToWakeup)),
-		linux.FUTEX_WAKE_BITSET, 1, 0, 0, uintptr(bitset))
-	if errno != 0 {
-		return 0
-	}
-	return n
 }

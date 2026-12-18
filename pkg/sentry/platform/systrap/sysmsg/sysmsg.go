@@ -181,6 +181,10 @@ type Msg struct {
 	// last ran (HandoffContext plus the context's ID) without the context
 	// queue; HandoffClosed otherwise. See sysmsg.h.
 	Handoff uint32
+	// WakeSeq is the futex the thread sleeps on for a context, which the
+	// Sentry increments as it wakes the thread; see
+	// sysmsg_lib.c:stub_thread_sleep.
+	WakeSeq uint32
 }
 
 // Values of Msg.Handoff.
@@ -189,12 +193,6 @@ const (
 	HandoffOpen    = 1
 	HandoffContext = 2
 )
-
-// WakeBitset is the futex bitset that the sleeping sysmsg thread threadID
-// waits with on the context queue's wakeup counter.
-func WakeBitset(threadID uint32) uint32 {
-	return 1 << (threadID % 32)
-}
 
 // ContextState defines the reason the context has exited back to the sentry,
 // or ContextStateNone if running/ready-to-run.

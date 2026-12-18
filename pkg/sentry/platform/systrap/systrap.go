@@ -422,7 +422,8 @@ func New(opts platform.Options) (*Systrap, error) {
 		archState.Init()
 		// Base GOMAXPROCS has been set at this point.
 		maxSysmsgThreads = gomaxprocs.Base()
-		maxStubThreads = 2 * maxSysmsgThreads
+		// Stub thread IDs have a bit of contextQueue.sleepers each.
+		maxStubThreads = min(2*maxSysmsgThreads, maxStubSleepers-1)
 		// Account for syscall thread.
 		maxChildThreads = maxStubThreads + 1
 		initHostMappingBudget()

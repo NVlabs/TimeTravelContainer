@@ -94,15 +94,14 @@ struct sysmsg {
   // CPU the host's scheduler placed the thread on. It is HANDOFF_CLOSED
   // otherwise.
   uint32_t handoff;
+  // wake_seq is the futex the thread sleeps on for a context: the Sentry
+  // increments it as it wakes the thread (see stub_thread_sleep).
+  uint32_t wake_seq;
 };
 
 #define HANDOFF_CLOSED 0
 #define HANDOFF_OPEN 1
 #define HANDOFF_CONTEXT 2
-
-// WAKE_BITSET is the futex bitset a sleeping stub thread waits with, so the
-// Sentry can wake it rather than any sleeping thread.
-#define WAKE_BITSET(thread_id) (1u << ((thread_id) % 32))
 
 enum context_state {
   CONTEXT_STATE_NONE,

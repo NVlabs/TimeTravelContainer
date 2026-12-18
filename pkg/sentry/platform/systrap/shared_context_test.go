@@ -251,54 +251,97 @@ func TestWaitOnStateKicksNoThreadForHandedOffContext(t *testing.T) {
 	}
 }
 
-// TestWakeRecentSleeperAmongFew checks that wakeRecentSleeper wakes the
-// thread that went to sleep last only while at most recentSleeperSlots
-// threads sleep or at most recentSleeperSlots contexts are awake, and tries
-// one thread.
-func TestWakeRecentSleeperAmongFew(t *testing.T) {
+// TestWakeAnySleeper checks that wakeAnySleeper wakes the thread that went to
+// sleep last and still sleeps, else any that sleeps, by claiming its bit and
+// incrementing its wake_seq, and wakes nobody whose bit is clear or who is not
+// a thread of the subprocess.
+func TestWakeAnySleeper(t *testing.T) {
 	sc := newTestSharedContext(t)
 	s := sc.subprocess
 	q := s.contextQueue
-	// Threads 1 and 2 went to sleep, 2 last, and sleep, though not on the
-	// futex: a wake of either wakes nobody.
-	s.stubThreads = make([]atomic.Pointer[sysmsgThread], 3)
-	for tid := 1; tid <= 2; tid++ {
-		msg := &sysmsg.Msg{}
-		msg.State.Set(sysmsg.ThreadStateAsleep)
-		s.stubThreads[tid].Store(&sysmsgThread{msg: msg})
+	// Threads 1, 2 and 40 exist; 1 and 2 went to sleep, 2 last, and 3,
+	// whose bit is set, does not exist.
+	s.stubThreads = make([]atomic.Pointer[sysmsgThread], 64)
+	msgs := make(map[uint32]*sysmsg.Msg)
+	for _, tid := range []uint32{1, 2, 40} {
+		msgs[tid] = &sysmsg.Msg{}
+		s.stubThreads[tid].Store(&sysmsgThread{msg: msgs[tid]})
 	}
-	sleep := func(threads int32, contexts uint32) {
-		s.nrStubThreads.Store(threads)
-		atomic.StoreUint32(&q.numAwakeContexts, contexts)
-		atomic.StoreUint32(&q.recentSleepers[0], 1)
-		atomic.StoreUint32(&q.recentSleepers[1], 2)
-		atomic.StoreUint32(&q.recentSleeperIdx, 2)
+	for _, tid := range []uint32{1, 2, 3} {
+		q.setSleeper(tid)
+	}
+	atomic.StoreUint32(&q.recentSleepers[0], 1)
+	atomic.StoreUint32(&q.recentSleepers[1], 2)
+	atomic.StoreUint32(&q.recentSleepers[2], ^uint32(0))
+	atomic.StoreUint32(&q.recentSleeperIdx, 3)
+	woken := func() []uint32 {
+		var tids []uint32
+		for _, tid := range []uint32{1, 2, 40} {
+			if atomic.LoadUint32(&msgs[tid].WakeSeq) != 0 {
+				tids = append(tids, tid)
+				atomic.StoreUint32(&msgs[tid].WakeSeq, 0)
+			}
+		}
+		return tids
 	}
 
-	sleep(recentSleeperSlots+1, recentSleeperSlots+1)
-	if s.wakeRecentSleeper() {
-		t.Errorf("wakeRecentSleeper woke a thread that does not wait on the futex")
+	for _, want := range []uint32{2, 1} {
+		if !s.wakeAnySleeper() {
+			t.Fatalf("wakeAnySleeper woke nobody, want thread %d", want)
+		}
+		if got := woken(); len(got) != 1 || got[0] != want {
+			t.Errorf("wakeAnySleeper woke threads %v, want [%d]", got, want)
+		}
+		if q.claimSleeper(want) {
+			t.Errorf("thread %d still has its bit after its wake", want)
+		}
 	}
-	if got := atomic.LoadUint32(&q.recentSleepers[1]); got != 2 {
-		t.Errorf("with %d threads asleep and as many contexts awake, wakeRecentSleeper took the slot of the last sleeper; want it left to FUTEX_WAKE", recentSleeperSlots+1)
+	if s.wakeAnySleeper() {
+		t.Errorf("wakeAnySleeper woke threads %v, of which none sleeps", woken())
 	}
 
-	for _, c := range []struct {
-		threads  int32
-		contexts uint32
-	}{
-		{threads: recentSleeperSlots, contexts: recentSleeperSlots + 1},
-		{threads: recentSleeperSlots + 1, contexts: recentSleeperSlots},
-	} {
-		sleep(c.threads, c.contexts)
-		if s.wakeRecentSleeper() {
-			t.Errorf("wakeRecentSleeper woke a thread that does not wait on the futex")
-		}
-		if got := atomic.LoadUint32(&q.recentSleepers[1]); got != invalidThreadID {
-			t.Errorf("with %d threads asleep and %d contexts awake, wakeRecentSleeper left the slot of the last sleeper to %#x; want it taken", c.threads, c.contexts, got)
-		}
-		if got := atomic.LoadUint32(&q.recentSleepers[0]); got != 1 {
-			t.Errorf("wakeRecentSleeper took the slot of the sleeper before the last, whose wake woke nobody; want one try")
+	// A thread that sleeps, but not among the last that went to sleep.
+	q.setSleeper(40)
+	if !s.wakeAnySleeper() {
+		t.Fatalf("wakeAnySleeper woke nobody, want thread 40")
+	}
+	if got := woken(); len(got) != 1 || got[0] != 40 {
+		t.Errorf("wakeAnySleeper woke threads %v, want [40]", got)
+	}
+
+	// A context left to thread 2, which does not sleep: wakeSysmsgThread
+	// leaves it to any thread, and wakes thread 1.
+	q.setSleeper(1)
+	atomic.StoreUint32(&sc.shared.WakeThreadID, 2)
+	atomic.StoreUint32(&q.numThreadsToWakeup, 0)
+	s.wakeSysmsgThread(sc, 2)
+	if got := woken(); len(got) != 1 || got[0] != 1 {
+		t.Errorf("wakeSysmsgThread woke threads %v, want [1]", got)
+	}
+	if got := atomic.LoadUint32(&sc.shared.WakeThreadID); got != invalidThreadID {
+		t.Errorf("wakeSysmsgThread left the context to thread %#x, want any", got)
+	}
+	if got := atomic.LoadUint32(&q.numThreadsToWakeup); got != 1 {
+		t.Errorf("wakeSysmsgThread requested %d threads, want 1", got)
+	}
+}
+
+// TestResetSleepers checks that resetSleepers sets the bits of the
+// subprocess's threads, and clears the others.
+func TestResetSleepers(t *testing.T) {
+	sc := newTestSharedContext(t)
+	s := sc.subprocess
+	q := s.contextQueue
+	// The last application cleared the bit of thread 1, and set others.
+	q.setSleeper(0)
+	q.setSleeper(maxStubSleepers - 1)
+	s.resetSleepers()
+	if !q.claimSleeper(1) {
+		t.Errorf("thread 1 has no bit")
+	}
+	for i := range q.sleepers {
+		if w := atomic.LoadUint32(&q.sleepers[i]); w != 0 {
+			t.Errorf("sleepers[%d] = %#x, want 0", i, w)
 		}
 	}
 }

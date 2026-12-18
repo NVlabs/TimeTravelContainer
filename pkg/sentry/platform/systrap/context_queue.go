@@ -98,8 +98,8 @@ type contextQueue struct {
 	// The Sentry increments it and stub threads decrements.
 	// Protected by subprocess.kickSysmsgMu for sentry-side writes.
 	//
-	// It is written by both sides and is also used for `FUTEX_WAIT` in
-	// the stub, `FUTEX_WAKE` in the Sentry. So it gets a line of its own.
+	// It is written by both sides, and read by every stub thread that goes
+	// to sleep. So it gets a line of its own.
 	numThreadsToWakeup uint32
 	_                  [hostarch.CacheLineSize - 4]byte
 
@@ -125,13 +125,26 @@ type contextQueue struct {
 	// recentSleeperIdx counts the stub threads that went to sleep. The IDs
 	// of the last recentSleeperSlots of them are in recentSleepers, the
 	// newest at (recentSleeperIdx-1) % recentSleeperSlots. Stub threads
-	// write them; the Sentry reads them (see subprocess.wakeRecentSleeper).
+	// write them; the Sentry reads them (see subprocess.wakeAnySleeper).
 	recentSleeperIdx uint32
 	recentSleepers   [recentSleeperSlots]uint32
+
+	// sleepers has the bit of each stub thread that sleeps for a context
+	// (bit tid%32 of word tid/32). A stub thread sets its bit as it goes to
+	// sleep and clears it as it wakes up; the Sentry claims a thread to
+	// wake by clearing its bit (see claimSleeper and
+	// sysmsg_lib.c:stub_thread_sleep). They follow recentSleepers, which
+	// a thread writes as it goes to sleep too: the bits of the first
+	// threads share their cache line.
+	sleepers [maxStubSleepers / 32]uint32
 }
 
 // recentSleeperSlots is the length of contextQueue.recentSleepers.
 const recentSleeperSlots = 8
+
+// maxStubSleepers bounds the IDs of a subprocess's stub threads, which have a
+// bit of contextQueue.sleepers each (see maxChildThreads).
+const maxStubSleepers = 4096
 
 // futexWaiterWords is the number of words of contextQueue.futexWaiters: a bit
 // for each of a futex.Manager's 1024 private buckets.
@@ -161,6 +174,28 @@ func (q *contextQueue) init() {
 	atomic.StoreUint32(&q.fastPathDisabled, 1)
 	atomic.StoreUint32(&q.usedFastPath, 0)
 	q.clearFutexWaiters()
+	for i := range q.sleepers {
+		atomic.StoreUint32(&q.sleepers[i], 0)
+	}
+}
+
+// claimSleeper clears the bit of the stub thread tid in q.sleepers, and returns
+// whether it was set: whether the thread sleeps, or is about to, and is the
+// caller's to wake.
+func (q *contextQueue) claimSleeper(tid uint32) bool {
+	w := &q.sleepers[tid/32%uint32(len(q.sleepers))]
+	bit := uint32(1) << (tid % 32)
+	// The write of a claim takes the cache line from the stub threads that
+	// write it as they sleep and wake: look first.
+	if atomic.LoadUint32(w)&bit == 0 {
+		return false
+	}
+	return atomic.AndUint32(w, ^bit)&bit != 0
+}
+
+// setSleeper sets the bit of the stub thread tid in q.sleepers.
+func (q *contextQueue) setSleeper(tid uint32) {
+	atomic.OrUint32(&q.sleepers[tid/32%uint32(len(q.sleepers))], uint32(1)<<(tid%32))
 }
 
 // clearFutexWaiters clears every bit of q.futexWaiters, as no thread of a new
