@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build arm64
 // +build arm64
 
@@ -73,14 +76,16 @@ func createSyscallRegs(initRegs *arch.Registers, sysno uintptr, args ...arch.Sys
 	return regs
 }
 
-// updateSyscallRegs updates registers after finishing sysemu.
-func updateSyscallRegs(regs *arch.Registers, ctxState sysmsg.ContextState) {
+// updateSyscallRegs updates registers after finishing sysemu. It returns
+// whether the syscall returns to an instruction that the Sentry runs
+// (completeXorCmp), never on arm64.
+func updateSyscallRegs(regs *arch.Registers, ctxState sysmsg.ContextState) (xorCmp bool) {
 	// The host kernel only rewinds regs.Pc when delivering SIGSYS on the
 	// sighandler path (sysmsg.ContextStateSyscall). If the syscall fastpath
 	// was used (sysmsg.ContextStateSyscallTrap), no host signal was delivered,
 	// so regs.Pc was not rewound and must not be adjusted.
 	if ctxState == sysmsg.ContextStateSyscallTrap {
-		return
+		return false
 	}
 
 	// In the Linux kernel (arch/arm64/kernel/signal.c:arch_do_signal_or_restart),
@@ -110,7 +115,12 @@ func updateSyscallRegs(regs *arch.Registers, ctxState sysmsg.ContextState) {
 	if sysno := int32(regs.Regs[8]); sysno >= 0 && int32(regs.Regs[0]) == -int32(ERESTARTNOINTR) {
 		regs.Pc += arch.SyscallWidth
 	}
+	return false
 }
+
+// completeXorCmp is never called on arm64, where updateSyscallRegs returns
+// false.
+func completeXorCmp(regs *arch.Registers) {}
 
 // syscallReturnValue extracts a sensible return from registers.
 func syscallReturnValue(regs *arch.Registers) (uintptr, error) {

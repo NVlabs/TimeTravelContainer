@@ -603,6 +603,25 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
                           sysno == siginfo->si_syscall &&
                           sysno == ctx->ptregs.rax) ||
                          is_stack_mov(syscall_code + 1));
+        // The read(2) of glibc 2.26 to 2.40: "xor %eax,%eax; syscall;
+        // cmp $-4096,%rax" (usertrap's xorCmpCode). The cmp, which the patch
+        // replaces too, is read as two loads within it.
+        if (!need_trap && siginfo->si_syscall == 0 && ctx->ptregs.rax == 0 &&
+            *(uint32_t*)(syscall_code + 4) == 0x050fc031) {
+          uint32_t head = 0, tail = 0;
+          atomic_store(&sysmsg->fault_jump, 2);
+          asm volatile("movl (%1), %0\n"
+                       : "+a"(head)
+                       : "b"(rip)
+                       : "cc", "memory");
+          atomic_store(&sysmsg->fault_jump, 2);
+          asm volatile("movl (%1), %0\n"
+                       : "+a"(tail)
+                       : "b"(rip + 2)
+                       : "cc", "memory");
+          atomic_store(&sysmsg->fault_jump, 0);
+          need_trap = head == 0xf0003d48 && tail == 0xfffff000;
+        }
 
         // Restart syscall if it has been patched by another thread.  When a
         // syscall instruction set is replaced on a function call, all threads

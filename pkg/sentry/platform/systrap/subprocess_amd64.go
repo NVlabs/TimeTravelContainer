@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/usertrap"
 )
 
 const (
@@ -80,10 +81,23 @@ func createSyscallRegs(initRegs *arch.Registers, sysno uintptr, args ...arch.Sys
 	return regs
 }
 
-// updateSyscallRegs updates registers after finishing sysemu.
-func updateSyscallRegs(regs *arch.Registers, _ sysmsg.ContextState) {
+// updateSyscallRegs updates registers after finishing sysemu. It returns
+// whether the syscall, read(2), came from a usertrap of the read of glibc 2.26
+// to 2.40, which returns to the cmp that its patch replaced.
+func updateSyscallRegs(regs *arch.Registers, ctxState sysmsg.ContextState) (xorCmp bool) {
+	if ctxState == sysmsg.ContextStateSyscallTrap && regs.Orig_rax == usertrap.XorCmpSysno {
+		regs.Orig_rax = unix.SYS_READ
+		xorCmp = true
+	}
 	// Ptrace puts -ENOSYS in rax on syscall-enter-stop.
 	regs.Rax = regs.Orig_rax
+	return xorCmp
+}
+
+// completeXorCmp runs the cmp that the syscall of a usertrap of the read of
+// glibc 2.26 to 2.40 returned to, as the application would have.
+func completeXorCmp(regs *arch.Registers) {
+	usertrap.CompleteXorCmp(regs)
 }
 
 // syscallReturnValue extracts a sensible return from registers.

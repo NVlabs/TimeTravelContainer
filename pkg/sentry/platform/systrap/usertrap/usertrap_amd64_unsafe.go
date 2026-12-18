@@ -36,7 +36,7 @@ import (
 //
 // mm.UserTrap.Lock has to be taken.
 func (s *State) addTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager, sysno uint32) (uint64, error) {
-	trapAddr, err := s.newTrapLocked(ctx, mm)
+	trapAddr, err := s.newTrapLocked(ctx, mm, false /* guarded */)
 	if err != nil {
 		return 0, err
 	}
@@ -48,11 +48,23 @@ func (s *State) addTrapLocked(ctx context.Context, ac *arch.Context64, mm memory
 //
 // mm.UserTrap.Lock has to be taken.
 func (s *State) addStackMovTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager, mov []byte) (uint64, error) {
-	trapAddr, err := s.newTrapLocked(ctx, mm)
+	trapAddr, err := s.newTrapLocked(ctx, mm, false /* guarded */)
 	if err != nil {
 		return 0, err
 	}
 	return writeTrap(ctx, mm, trapAddr, stackMovTrapCode(uint64(trapAddr), uint64(ac.IP()), mov))
+}
+
+// addXorCmpTrapLocked constructs a trampoline for the syscall of xorCmpCode,
+// which returns to ac.IP().
+//
+// mm.UserTrap.Lock has to be taken.
+func (s *State) addXorCmpTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager) (uint64, error) {
+	trapAddr, err := s.newTrapLocked(ctx, mm, true /* guarded */)
+	if err != nil {
+		return 0, err
+	}
+	return writeTrap(ctx, mm, trapAddr, xorCmpTrapCode(uint64(trapAddr), uint64(ac.IP())))
 }
 
 func writeTrap(ctx context.Context, mm memoryManager, trapAddr hostarch.Addr, trap []byte) (uint64, error) {
@@ -151,5 +163,34 @@ func stackMovTrapCode(trapAddr, retAddr uint64, mov []byte) []byte {
 	binary.LittleEndian.PutUint32(trap[39:43], uint32(unsafe.Offsetof(msg.SyshandlerStack)))
 	binary.LittleEndian.PutUint32(trap[58:62], uint32(unsafe.Offsetof(msg.RetAddr)))
 	binary.LittleEndian.PutUint32(trap[66:70], uint32(unsafe.Offsetof(msg.Syshandler)))
+	return trap
+}
+
+// xorCmpTrapRetAddr is the offset of the return address in a trapXorCmp trap
+// (the immediate of its movabs).
+const xorCmpTrapRetAddr = 40
+
+// xorCmpTrapCode returns the code of the trap at trapAddr that replaces
+// xorCmpCode, whose syscall returns to retAddr, the cmp.
+//
+// It is sysnoTrapCode's, but enters syshandler with XorCmpSysno, which a
+// 7-byte mov sign-extends from its 32-bit immediate. Builds that do not know
+// this kind of trap do not take it for one of another kind.
+func xorCmpTrapCode(trapAddr, retAddr uint64) []byte {
+	// mov    sysmsg.ThreadStatePrep, %gs:offset(msg.State)
+	// mov    %rsp,%gs:0x20 // msg.AppStack
+	// mov    %gs:0x18,%rsp // msg.SyshandlerStack
+	// movabs $ret_addr, %rax
+	// mov    %rax,%gs:0x8  // msg.RetAddr
+	// mov    $XorCmpSysno,%rax
+	// jmpq   *%gs:0x10     // msg.Syshandler
+	trap := sysnoTrapCode(trapAddr, retAddr, 0)[:57]
+	trap = append(trap,
+		/*57*/ 0x48, 0xc7, 0xc0, 0x00, 0x00, 0x00, 0x00, // mov $XorCmpSysno, %rax
+		/*64*/ 0x65, 0xff, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // jmpq *%gs:0x10
+	)
+	binary.LittleEndian.PutUint32(trap[60:64], uint32(XorCmpSysno&0xffffffff))
+	var msg *sysmsg.Msg
+	binary.LittleEndian.PutUint32(trap[68:72], uint32(unsafe.Offsetof(msg.Syshandler)))
 	return trap
 }

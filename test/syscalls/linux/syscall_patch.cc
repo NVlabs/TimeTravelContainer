@@ -7,11 +7,13 @@
 // "mov $sysno, %eax; syscall", that Systrap replaces with a jump to a
 // trampoline: a 64-bit mov between a register and a stack slot, then syscall.
 // glibc 2.41 and later makes every cancellable system call with one of two
-// such sequences, and syscall(3) ends with a third. Every test holds on
-// Linux; under Systrap, the sequences run patched, unless it patches no
-// system call.
+// such sequences, and syscall(3) ends with a third. And "xor %eax,%eax;
+// syscall; cmp $-4096,%rax", with which the read(2) of glibc 2.26 to 2.40
+// reads. Every test holds on Linux; under Systrap, the sequences run patched,
+// unless it patches no system call.
 
 #include <asm/prctl.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -68,6 +70,10 @@ long PatchCall(PatchArgs* args);
 void PatchStore();    // mov %r11, 0x8(%rsp); syscall
 void PatchLoadRax();  // mov 0x20(%rsp), %rax; syscall
 void PatchLoadR9();   // mov 0x8(%rsp), %r9; syscall
+// xor %eax,%eax; syscall; cmp $-4096,%rax; then RFLAGS in %r9.
+void PatchXorCmp();
+// CmpFlags returns RFLAGS after "cmp $-4096, v".
+uint64_t CmpFlags(long v);
 }
 
 asm(R"(
@@ -120,23 +126,61 @@ PatchLoadR9:
   syscall
   ret
   .size PatchLoadR9, .-PatchLoadR9
+
+  .p2align 4
+  .globl PatchXorCmp
+  .type PatchXorCmp, @function
+PatchXorCmp:
+  xor %eax, %eax
+  syscall
+  cmp $-4096, %rax
+  pushfq
+  pop %r9
+  ret
+  .size PatchXorCmp, .-PatchXorCmp
+
+  .p2align 4
+  .globl CmpFlags
+  .type CmpFlags, @function
+CmpFlags:
+  cmp $-4096, %rdi
+  pushfq
+  pop %rax
+  ret
+  .size CmpFlags, .-CmpFlags
   .popsection
 )");
 
-enum Kind { kStore, kLoadRax, kLoadR9, kNumKinds };
+// The kinds of sequences: those with a mov first, kNumMovKinds of them, then
+// kXorCmp, which always makes read(2).
+enum Kind { kStore, kLoadRax, kLoadR9, kXorCmp, kNumKinds };
+constexpr int kNumMovKinds = kXorCmp;
 
-// kCode is the code of each sequence, as the assembler encodes it above.
-constexpr uint8_t kCode[kNumKinds][8] = {
+// kCode is the code of each sequence, as the assembler encodes it above, and
+// kCodeLen its length.
+constexpr uint8_t kCode[kNumKinds][16] = {
     {0x4c, 0x89, 0x5c, 0x24, 0x08, 0x0f, 0x05, 0xc3},
     {0x48, 0x8b, 0x44, 0x24, 0x20, 0x0f, 0x05, 0xc3},
     {0x4c, 0x8b, 0x4c, 0x24, 0x08, 0x0f, 0x05, 0xc3},
+    {0x31, 0xc0, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0xf0, 0xff, 0xff, 0x9c, 0x41,
+     0x59, 0xc3},
 };
+constexpr size_t kCodeLen[kNumKinds] = {8, 8, 8, 14};
+
+// kSyscallAt is the offset of each sequence's syscall instruction, and
+// kPatchLen the length of the code that Systrap replaces.
+constexpr int kSyscallAt[kNumKinds] = {5, 5, 5, 2};
+constexpr int kPatchLen[kNumKinds] = {7, 7, 7, 10};
 
 const char* const kName[kNumKinds] = {
     "mov %r11,0x8(%rsp)",
     "mov 0x20(%rsp),%rax",
     "mov 0x8(%rsp),%r9",
+    "xor %eax,%eax; syscall; cmp $-4096,%rax",
 };
+
+// The arithmetic flags of RFLAGS: CF, PF, AF, ZF, SF and OF.
+constexpr uint64_t kArithFlags = 0x8d5;
 
 // Linked returns the sequence of kind linked into the test.
 void* Linked(Kind kind) {
@@ -145,8 +189,10 @@ void* Linked(Kind kind) {
       return reinterpret_cast<void*>(PatchStore);
     case kLoadRax:
       return reinterpret_cast<void*>(PatchLoadRax);
-    default:
+    case kLoadR9:
       return reinterpret_cast<void*>(PatchLoadR9);
+    default:
+      return reinterpret_cast<void*>(PatchXorCmp);
   }
 }
 
@@ -180,19 +226,21 @@ struct Result {
   long ret;
   // mov_ok is whether the sequence's mov did what it does, and once: it
   // stored %r11 at sp, or loaded the system call number or %r9 from the
-  // stack.
+  // stack. For kXorCmp, it is whether its cmp left the flags that it sets
+  // for ret.
   bool mov_ok;
 };
 
 // Call makes system call nr with the sequence of kind at code, on the stack
-// at sp, and returns the raw result.
+// at sp, and returns the raw result. kXorCmp makes read(2), whatever nr.
 Result Call(Kind kind, void* code, char* sp, long nr, long a1 = 0,
             long a2 = 0, long a3 = 0) {
   const long slot = kSlot;
   memcpy(sp, &slot, sizeof(slot));
   memcpy(sp + 0x18, &nr, sizeof(nr));
-  // kLoadRax must load the number itself.
-  PatchArgs args = {kind == kLoadRax ? -1 : nr, a1, a2, a3, sp, code, kR11, 0};
+  // kLoadRax must load the number itself, and kXorCmp make it 0.
+  PatchArgs args = {kind == kLoadRax || kind == kXorCmp ? -1 : nr,
+                    a1, a2, a3, sp, code, kR11, 0};
   const long ret = PatchCall(&args);
   long stored;
   memcpy(&stored, sp, sizeof(stored));
@@ -206,12 +254,28 @@ Result Call(Kind kind, void* code, char* sp, long nr, long a1 = 0,
     case kLoadRax:
       ok = stored == kSlot;
       break;
-    default:
+    case kLoadR9:
       ok = stored == kSlot && args.r9 == kSlot;
+      break;
+    default:
+      ok = stored == kSlot &&
+           (static_cast<uint64_t>(args.r9) & kArithFlags) ==
+               (CmpFlags(ret) & kArithFlags);
       break;
   }
   return {ret, ok};
 }
+
+// CallSimple makes a system call with the sequence of kind that returns
+// SimpleRet(kind): getppid(2), or read(2) of fd -1 for kXorCmp.
+Result CallSimple(Kind kind, void* code, char* sp) {
+  if (kind == kXorCmp) {
+    return Call(kind, code, sp, SYS_read, -1);
+  }
+  return Call(kind, code, sp, SYS_getppid);
+}
+
+long SimpleRet(Kind kind) { return kind == kXorCmp ? -EBADF : getppid(); }
 
 // FreshCode returns a page with a copy of each sequence, at 64 * kind, which
 // Systrap has not patched.
@@ -221,7 +285,7 @@ char* FreshCode() {
                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
   TEST_PCHECK(code != MAP_FAILED);
   for (int k = 0; k < kNumKinds; k++) {
-    memcpy(code + 64 * k, kCode[k], sizeof(kCode[k]));
+    memcpy(code + 64 * k, kCode[k], kCodeLen[k]);
   }
   TEST_PCHECK(mprotect(code, kPageSize, PROT_READ | PROT_EXEC) == 0);
   return code;
@@ -253,13 +317,14 @@ bool PatchesSyscalls() {
 }
 
 // The sequences are kCode, or, once Systrap patched them, a jmp through the
-// address of a trampoline below 0x70000, then ret.
+// address of a trampoline below 0x70000, invalid instructions up to the end of
+// the code it replaced, and the rest of the sequence.
 TEST(SyscallPatchTest, SequencesMatchTheirCode) {
   for (int k = 0; k < kNumKinds; k++) {
     const uint8_t* const linked =
         static_cast<uint8_t*>(Linked(static_cast<Kind>(k)));
     if (linked[0] != 0xff) {
-      EXPECT_EQ(memcmp(linked, kCode[k], sizeof(kCode[k])), 0) << kName[k];
+      EXPECT_EQ(memcmp(linked, kCode[k], kCodeLen[k]), 0) << kName[k];
       continue;
     }
     EXPECT_TRUE(OnSystrap()) << kName[k];
@@ -267,11 +332,17 @@ TEST(SyscallPatchTest, SequencesMatchTheirCode) {
     EXPECT_EQ(memcmp(linked, jmp, sizeof(jmp)), 0) << kName[k];
     EXPECT_EQ(linked[5], 0x06) << kName[k];
     EXPECT_EQ(linked[6], 0x00) << kName[k];
-    EXPECT_EQ(linked[7], 0xc3) << kName[k];
+    for (int i = 7; i < kPatchLen[k]; i++) {
+      EXPECT_EQ(linked[i], 0x06) << kName[k] << ": byte " << i;
+    }
+    EXPECT_EQ(memcmp(linked + kPatchLen[k], kCode[k] + kPatchLen[k],
+                     kCodeLen[k] - kPatchLen[k]),
+              0)
+        << kName[k];
   }
   for (int k = 0; k < kNumKinds; k++) {
     char* code = FreshCode();
-    EXPECT_EQ(memcmp(code + 64 * k, kCode[k], sizeof(kCode[k])), 0) << k;
+    EXPECT_EQ(memcmp(code + 64 * k, kCode[k], kCodeLen[k]), 0) << k;
     munmap(code, kPageSize);
   }
 }
@@ -280,12 +351,29 @@ TEST(SyscallPatchTest, SequencesMatchTheirCode) {
 // has patched them, whatever the system call.
 TEST(SyscallPatchTest, Sequences) {
   Stack stack;
+  const FileDescriptor zero =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/zero", O_RDONLY));
+  const FileDescriptor null =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
   for (int k = 0; k < kNumKinds; k++) {
     const Kind kind = static_cast<Kind>(k);
     for (int i = 0; i < 10; i++) {
-      Result r = Call(kind, Linked(kind), stack.sp(), SYS_getppid);
-      EXPECT_EQ(r.ret, getppid()) << kName[kind];
+      Result r = CallSimple(kind, Linked(kind), stack.sp());
+      EXPECT_EQ(r.ret, SimpleRet(kind)) << kName[kind];
       EXPECT_TRUE(r.mov_ok) << kName[kind];
+      if (kind == kXorCmp) {
+        char buf[3] = {1, 1, 1};
+        r = Call(kind, Linked(kind), stack.sp(), SYS_read, zero.get(),
+                 reinterpret_cast<long>(buf), sizeof(buf));
+        EXPECT_EQ(r.ret, static_cast<long>(sizeof(buf))) << kName[kind];
+        EXPECT_EQ(buf[0] | buf[1] | buf[2], 0) << kName[kind];
+        EXPECT_TRUE(r.mov_ok) << kName[kind];
+        r = Call(kind, Linked(kind), stack.sp(), SYS_read, null.get(),
+                 reinterpret_cast<long>(buf), sizeof(buf));
+        EXPECT_EQ(r.ret, 0) << kName[kind];
+        EXPECT_TRUE(r.mov_ok) << kName[kind];
+        continue;
+      }
       r = Call(kind, Linked(kind), stack.sp(), SYS_close, -1);
       EXPECT_EQ(r.ret, -EBADF) << kName[kind];
       EXPECT_TRUE(r.mov_ok) << kName[kind];
@@ -332,7 +420,7 @@ TEST(SyscallPatchTest, FaultInMovReportedAtMov) {
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGSEGV, sa));
 
   Stack stack;
-  for (int k = 0; k < kNumKinds; k++) {
+  for (int k = 0; k < kNumMovKinds; k++) {
     const Kind kind = static_cast<Kind>(k);
     void* const code = Linked(kind);
     // Patch the sequence.
@@ -357,7 +445,7 @@ TEST(SyscallPatchTest, FaultInMovReportedAtMov) {
 // access to a stack page, resumes the sequence.
 TEST(SyscallPatchTest, FaultInMovHandled) {
   Stack stack;
-  for (int k = 0; k < kNumKinds; k++) {
+  for (int k = 0; k < kNumMovKinds; k++) {
     const Kind kind = static_cast<Kind>(k);
     void* const code = Linked(kind);
     ASSERT_EQ(Call(kind, code, stack.sp(), SYS_getppid).ret, getppid());
@@ -432,7 +520,7 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       std::thread reader([&] {
         Stack stack;
         // Patch the sequence.
-        Call(kind, code, stack.sp(), SYS_getppid);
+        CallSimple(kind, code, stack.sp());
         tid.store(gettid());
         const Result r = Call(kind, code, stack.sp(), SYS_read, rfd.get(),
                               reinterpret_cast<long>(&c), 1);
@@ -447,7 +535,8 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       // reached it.
       for (int i = 0; i < 100 && !done.load(); i++) {
         absl::SleepFor(absl::Milliseconds(20));
-        if (restart && usr1_ip.load() == reinterpret_cast<uintptr_t>(code + 5)) {
+        if (restart && usr1_ip.load() ==
+                           reinterpret_cast<uintptr_t>(code + kSyscallAt[k])) {
           break;
         }
         if (!done.load()) {
@@ -456,7 +545,8 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
         }
       }
       if (restart) {
-        EXPECT_EQ(usr1_ip.load(), reinterpret_cast<uintptr_t>(code + 5))
+        EXPECT_EQ(usr1_ip.load(),
+                  reinterpret_cast<uintptr_t>(code + kSyscallAt[k]))
             << kName[kind];
         EXPECT_FALSE(done.load()) << kName[kind];
         ASSERT_THAT(write(wfd.get(), "x", 1), SyscallSucceedsWithValue(1));
@@ -466,7 +556,8 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       } else {
         reader.join();
         EXPECT_EQ(ret.load(), -EINTR) << kName[kind];
-        EXPECT_EQ(usr1_ip.load(), reinterpret_cast<uintptr_t>(code + 7))
+        EXPECT_EQ(usr1_ip.load(),
+                  reinterpret_cast<uintptr_t>(code + kSyscallAt[k] + 2))
             << kName[kind];
       }
       EXPECT_TRUE(mov_ok.load()) << kName[kind];
@@ -476,7 +567,7 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
 }
 
 // A stop and continue during a nanosleep made with a sequence resume it
-// through restart_syscall.
+// through restart_syscall, and during a read made with kXorCmp, restart it.
 TEST(SyscallPatchTest, RestartSyscallAfterStop) {
   for (int k = 0; k < kNumKinds; k++) {
     const Kind kind = static_cast<Kind>(k);
@@ -486,12 +577,22 @@ TEST(SyscallPatchTest, RestartSyscallAfterStop) {
     // attempt stops nothing, and is made again.
     bool stopped = false;
     for (int attempt = 0; attempt < 5 && !stopped; attempt++) {
+      int fds[2];
+      ASSERT_THAT(pipe(fds), SyscallSucceeds());
+      FileDescriptor rfd(fds[0]);
+      FileDescriptor wfd(fds[1]);
       const pid_t pid = fork();
       if (pid == 0) {
         Stack stack;
         // Patch the sequence.
-        if (Call(kind, code, stack.sp(), SYS_getppid).ret != getppid()) {
+        if (CallSimple(kind, code, stack.sp()).ret != SimpleRet(kind)) {
           _exit(2);
+        }
+        if (kind == kXorCmp) {
+          char c = 0;
+          const Result r = Call(kind, code, stack.sp(), SYS_read, rfd.get(),
+                                reinterpret_cast<long>(&c), 1);
+          _exit(r.ret == 1 && c == 'x' && r.mov_ok ? 0 : 1);
         }
         struct timespec ts = {.tv_sec = 0, .tv_nsec = 400 * 1000 * 1000};
         const absl::Time start = absl::Now();
@@ -503,6 +604,7 @@ TEST(SyscallPatchTest, RestartSyscallAfterStop) {
                   : 1);
       }
       ASSERT_THAT(pid, SyscallSucceeds());
+      rfd.reset();
       absl::SleepFor(absl::Milliseconds(150));
       ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
       int status;
@@ -512,6 +614,10 @@ TEST(SyscallPatchTest, RestartSyscallAfterStop) {
         stopped = true;
         absl::SleepFor(absl::Milliseconds(50));
         ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+        if (kind == kXorCmp) {
+          absl::SleepFor(absl::Milliseconds(50));
+          ASSERT_THAT(write(wfd.get(), "x", 1), SyscallSucceedsWithValue(1));
+        }
         ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
                     SyscallSucceedsWithValue(pid));
       }
@@ -542,9 +648,10 @@ int PatchRace() {
       while (ready.load() < kThreads) {
         sched_yield();
       }
+      const long want = kind == kXorCmp ? -EBADF : ppid;
       for (int i = 0; i < kCalls; i++) {
-        const Result r = Call(kind, code + 64 * kind, stack.sp(), SYS_getppid);
-        if (r.ret != ppid || !r.mov_ok) {
+        const Result r = CallSimple(kind, code + 64 * kind, stack.sp());
+        if (r.ret != want || !r.mov_ok) {
           failures.fetch_add(1);
         }
       }
@@ -586,7 +693,7 @@ TEST(SyscallPatchTest, ConcurrentPatching) {
 // returns 0 if every call returned what it should and ran its mov once, and
 // the copies are as they were.
 int RetireRound() {
-  constexpr int kThreads = 6;
+  constexpr int kThreads = 8;
   char* const code = FreshCode();
   const pid_t ppid = getppid();
   std::atomic<bool> stop(false);
@@ -596,9 +703,10 @@ int RetireRound() {
     threads.emplace_back([&, t] {
       Stack stack;
       const Kind kind = static_cast<Kind>(t % kNumKinds);
+      const long want = kind == kXorCmp ? -EBADF : ppid;
       while (!stop.load()) {
-        const Result r = Call(kind, code + 64 * kind, stack.sp(), SYS_getppid);
-        if (r.ret != ppid || !r.mov_ok) {
+        const Result r = CallSimple(kind, code + 64 * kind, stack.sp());
+        if (r.ret != want || !r.mov_ok) {
           failures.fetch_add(1);
         }
       }
@@ -615,7 +723,7 @@ int RetireRound() {
     t.join();
   }
   for (int k = 0; k < kNumKinds; k++) {
-    if (memcmp(code + 64 * k, kCode[k], sizeof(kCode[k])) != 0) {
+    if (memcmp(code + 64 * k, kCode[k], kCodeLen[k]) != 0) {
       return 3;
     }
   }

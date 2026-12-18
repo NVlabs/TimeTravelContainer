@@ -39,7 +39,10 @@ go_library(
 go_test(
     name = "usertrap_test",
     size = "small",
-    srcs = ["usertrap_amd64_test.go"],
+    srcs = [
+        "usertrap_amd64_test.go",
+        "usertrap_amd64_test.s",
+    ],
     library = ":usertrap",
     deps = [
         "//pkg/context",

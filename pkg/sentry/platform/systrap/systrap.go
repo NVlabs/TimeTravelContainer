@@ -159,6 +159,13 @@ type platformContext struct {
 	// hostCPU is sysmsg.ThreadContext.HostCPU as the context's last switch
 	// left it.
 	hostCPU atomic.Uint32
+
+	// xorCmpRet is the address that the syscall the context made last
+	// returns to if it came from a usertrap of the read(2) of glibc 2.26 to
+	// 2.40, the address of the cmp that follows the syscall, or 0. If the
+	// context resumes there, the Sentry runs the cmp, which the usertrap's
+	// patch replaced.
+	xorCmpRet uint64
 }
 
 // LastHostCPU implements platform.HostCPUContext.LastHostCPU.

@@ -138,40 +138,76 @@ func TestTrapCode(t *testing.T) {
 		t.Errorf("ret_addr offset %x, want the sysno trap's %x", b, a)
 	}
 
+	// The trapXorCmp trap is the sysno trap up to its mov of the syscall
+	// number, a 7-byte mov of XorCmpSysno, and the same jmp.
+	xorCmpTrap := xorCmpTrapCode(trapAddr, retAddr)
+	if len(xorCmpTrap) > trapSize {
+		t.Fatalf("trapXorCmp trap of %d bytes, more than %d", len(xorCmpTrap), trapSize)
+	}
+	if !bytes.Equal(xorCmpTrap[:57], sysnoTrap[:57]) {
+		t.Errorf("trapXorCmp trap %x, want the sysno trap's %x up to its mov", xorCmpTrap[:57], sysnoTrap[:57])
+	}
+	if got, want := xorCmpTrap[57:60], []byte{0x48, 0xc7, 0xc0}; !bytes.Equal(got, want) {
+		t.Errorf("trapXorCmp mov opcode %x, want %x", got, want)
+	}
+	if got := uint64(int64(int32(binary.LittleEndian.Uint32(xorCmpTrap[60:64])))); got != XorCmpSysno {
+		t.Errorf("trapXorCmp sysno %#x, want %#x", got, XorCmpSysno)
+	}
+	if !bytes.Equal(xorCmpTrap[64:72], sysnoTrap[62:70]) {
+		t.Errorf("trapXorCmp jmp %x, want the sysno trap's %x", xorCmpTrap[64:72], sysnoTrap[62:70])
+	}
+	// Builds before took a trap for a sysno trap by the opcode of its mov,
+	// and for a stack mov trap by its first instruction.
+	if xorCmpTrap[57] == 0xb8 || isStackMov(xorCmpTrap[8:stackMovTrapResume]) {
+		t.Errorf("trapXorCmp trap %x looks like another kind's", xorCmpTrap)
+	}
+
 	pad := func(trap []byte) []byte {
 		return append(append([]byte(nil), trap...), make([]byte, trapSize-len(trap))...)
 	}
 	for _, test := range []struct {
-		name     string
-		trap     []byte
-		kind     trapKind
-		original []byte
+		name string
+		trap []byte
+		want trapInfo
 	}{
-		{name: "sysno", trap: sysnoTrap, kind: trapSysno, original: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}},
-		{name: "stack mov", trap: movTrap, kind: trapStackMov, original: append(append([]byte(nil), mov...), 0x0f, 0x05)},
+		{name: "sysno", trap: sysnoTrap, want: trapInfo{kind: trapSysno, patchAddr: retAddr - 7, retAddr: retAddr, original: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}}},
+		{name: "stack mov", trap: movTrap, want: trapInfo{kind: trapStackMov, patchAddr: retAddr - 7, retAddr: retAddr, original: append(append([]byte(nil), mov...), 0x0f, 0x05)}},
+		{name: "xor cmp", trap: xorCmpTrap, want: trapInfo{kind: trapXorCmp, patchAddr: retAddr - 4, retAddr: retAddr, original: xorCmpCode[:]}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			kind, ret, original := parseTrap(hostarch.Addr(trapAddr), pad(test.trap))
-			if kind != test.kind || ret != retAddr || !bytes.Equal(original[:], test.original) {
-				t.Fatalf("parseTrap = %d, %#x, %x; want %d, %#x, %x", kind, ret, original, test.kind, retAddr, test.original)
+			info := parseTrap(hostarch.Addr(trapAddr), pad(test.trap))
+			if info.kind != test.want.kind || info.patchAddr != test.want.patchAddr || info.retAddr != test.want.retAddr || !bytes.Equal(info.original, test.want.original) {
+				t.Fatalf("parseTrap = %+v, want %+v", info, test.want)
 			}
-			if kind, _, _ := parseTrap(hostarch.Addr(trapAddr+trapSize), pad(test.trap)); kind != trapNone {
-				t.Errorf("parseTrap at another address = %d, want trapNone", kind)
+			if info := parseTrap(hostarch.Addr(trapAddr+trapSize), pad(test.trap)); info.kind != trapNone {
+				t.Errorf("parseTrap at another address = %d, want trapNone", info.kind)
 			}
-			if kind, _, _ := parseTrap(hostarch.Addr(0x70000), pad(test.trap)); kind != trapNone {
-				t.Errorf("parseTrap outside the table = %d, want trapNone", kind)
+			if info := parseTrap(hostarch.Addr(0x70000), pad(test.trap)); info.kind != trapNone {
+				t.Errorf("parseTrap outside the table = %d, want trapNone", info.kind)
 			}
 		})
 	}
-	if kind, _, _ := parseTrap(hostarch.Addr(trapAddr), make([]byte, trapSize)); kind != trapNone {
-		t.Errorf("parseTrap of zeroes = %d, want trapNone", kind)
+	if info := parseTrap(hostarch.Addr(trapAddr), make([]byte, trapSize)); info.kind != trapNone {
+		t.Errorf("parseTrap of zeroes = %d, want trapNone", info.kind)
 	}
 	broken := pad(movTrap)
 	broken[8] = 0x48 // mov 0x8(%rsp),%rsp
 	broken[9] = 0x8b
 	broken[10] = 0x64
-	if kind, _, _ := parseTrap(hostarch.Addr(trapAddr), broken); kind != trapNone {
-		t.Errorf("parseTrap of a trap loading %%rsp = %d, want trapNone", kind)
+	if info := parseTrap(hostarch.Addr(trapAddr), broken); info.kind != trapNone {
+		t.Errorf("parseTrap of a trap loading %%rsp = %d, want trapNone", info.kind)
+	}
+	broken = pad(xorCmpTrap)
+	broken[63] = 0x7f // Another sysno.
+	if info := parseTrap(hostarch.Addr(trapAddr), broken); info.kind != trapNone {
+		t.Errorf("parseTrap of a trapXorCmp trap with another sysno = %d, want trapNone", info.kind)
+	}
+	// A return address below the patch's length.
+	if info := parseTrap(hostarch.Addr(trapAddr), pad(xorCmpTrapCode(trapAddr, 3))); info.kind != trapNone {
+		t.Errorf("parseTrap of a trapXorCmp trap returning to 3 = %d, want trapNone", info.kind)
+	}
+	if info := parseTrap(hostarch.Addr(trapAddr), pad(sysnoTrapCode(trapAddr, 6, 202))); info.kind != trapNone {
+		t.Errorf("parseTrap of a sysno trap returning to 6 = %d, want trapNone", info.kind)
 	}
 }
 
@@ -277,6 +313,21 @@ func TestRetireForeign(t *testing.T) {
 			code: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
 			want: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
 		},
+		{
+			name: "xor cmp",
+			addr: 0x80400,
+			trap: xorCmpTrapCode(uint64(trapAt(4)), 0x80400+4),
+			code: xorCmpPatch(trapAt(4)),
+			want: xorCmpCode[:],
+		},
+		{
+			// The application changed the guard after the jmp.
+			name: "xor cmp changed",
+			addr: 0x80500,
+			trap: xorCmpTrapCode(uint64(trapAt(5)), 0x80500+4),
+			code: append(xorCmpPatch(trapAt(5))[:9], 0x90),
+			want: append(xorCmpPatch(trapAt(5))[:9], 0x90),
+		},
 	}
 	newMM := func(flags uint32) *retireMM {
 		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
@@ -297,8 +348,10 @@ func TestRetireForeign(t *testing.T) {
 		{ip: trapAt(1) + 8, want: sites[0].addr},
 		{ip: trapAt(2) + 8, want: sites[1].addr},
 		{ip: trapAt(2) + stackMovTrapResume, want: sites[1].addr + stackMovLen},
+		{ip: trapAt(4) + 8, want: sites[3].addr},
 		{ip: trapAt(1) + 20, want: trapAt(1) + 20},
 		{ip: sites[0].addr + 7, want: sites[0].addr + 7},
+		{ip: sites[3].addr + 4, want: sites[3].addr + 4},
 		{ip: 0x401000, want: 0x401000},
 	}
 	contexts := func() []*arch.Context64 {
@@ -319,7 +372,7 @@ func TestRetireForeign(t *testing.T) {
 			t.Fatalf("RetireForeign, round %d: %v", round, err)
 		}
 		for _, s := range sites {
-			if got := m.Bytes[s.addr : s.addr+hostarch.Addr(len(jmpInst))]; !bytes.Equal(got, s.want) {
+			if got := m.Bytes[s.addr : s.addr+hostarch.Addr(len(s.want))]; !bytes.Equal(got, s.want) {
 				t.Errorf("round %d, %s: code %x, want %x", round, s.name, got, s.want)
 			}
 		}
@@ -389,7 +442,7 @@ func TestTrapAllocation(t *testing.T) {
 	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
 	traps := 0
 	for {
-		trap, ok := s.freeTrapLocked()
+		trap, ok := s.freeTrapLocked(false /* guarded */)
 		if !ok {
 			break
 		}
@@ -411,7 +464,7 @@ func TestTrapAllocation(t *testing.T) {
 	}
 	// A table full by the count of builds before is full.
 	s.nextTrap = trapNR + 1
-	if trap, ok := s.freeTrapLocked(); ok {
+	if trap, ok := s.freeTrapLocked(false /* guarded */); ok {
 		t.Errorf("handed out trap %d in a full table", trap)
 	}
 }
@@ -430,6 +483,311 @@ func TestValidNextTrap(t *testing.T) {
 	} {
 		if got := validNextTrap(tc.nextTrap); got != tc.want {
 			t.Errorf("validNextTrap(%d) = %t, want %t", tc.nextTrap, got, tc.want)
+		}
+	}
+}
+
+// TestGuardsXorCmp checks that new tables have traps for trapXorCmp patches,
+// and that the patch of each puts invalid code at the cmp.
+func TestGuardsXorCmp(t *testing.T) {
+	for page := 0; page < tablePlacementPages; page++ {
+		s := State{tableAddr: trapTableAddrRange.Start + hostarch.Addr(page)*hostarch.PageSize, nextTrap: 1}
+		guarded := 0
+		for {
+			trap, ok := s.freeTrapLocked(true /* guarded */)
+			if !ok {
+				break
+			}
+			addr := s.trapAddr(trap)
+			if !trapFits(addr) {
+				t.Errorf("table at %#x: trap %d at %#x straddles two pages", s.tableAddr, trap, addr)
+			}
+			if patch := xorCmpPatch(addr); patch[xorCmpRetOffset+1] != faultInst[0] {
+				t.Errorf("table at %#x: the patch for trap %d, %x, does not put faultInst after the cmp's first byte", s.tableAddr, trap, patch)
+			}
+			s.nextTrap = trap + 1
+			guarded++
+		}
+		if guarded < 71 {
+			t.Errorf("table at %#x: %d traps for trapXorCmp patches, want at least 71", s.tableAddr, guarded)
+		}
+	}
+	for _, b := range []byte{0x31, 0x48 - 0x10, 0x0f, 0x62, 0xc4, 0xc5, 0xd6, 0xe8, 0xff, 0x00} {
+		if guardsXorCmp(hostarch.Addr(0x60000) | hostarch.Addr(b)<<8) {
+			t.Errorf("guardsXorCmp(%#x): true, want false", b)
+		}
+	}
+}
+
+func TestXorCmpTrapAllocation(t *testing.T) {
+	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
+	trap, ok := s.allocTrapLocked(true /* guarded */)
+	if !ok || !guardsXorCmp(s.trapAddr(trap)) {
+		t.Fatalf("allocTrapLocked(guarded) = %d, %t", trap, ok)
+	}
+	if s.nextTrap != trap+1 || len(s.spare) != int(trap)-1 {
+		t.Fatalf("after trap %d, next trap %d and %d spare traps, want %d and %d", trap, s.nextTrap, len(s.spare), trap+1, trap-1)
+	}
+	// Other traps take the spare ones, and then the table's next ones.
+	handedOut := map[uint32]bool{trap: true}
+	guarded := 1
+	for {
+		trap, ok := s.allocTrapLocked(guarded%4 == 0)
+		if !ok {
+			if guarded%4 == 0 {
+				if !s.noXorCmpTrap {
+					t.Errorf("no trap for a trapXorCmp patch, but noXorCmpTrap is not set")
+				}
+				guarded++
+				continue
+			}
+			break
+		}
+		if handedOut[trap] {
+			t.Fatalf("trap %d handed out twice", trap)
+		}
+		handedOut[trap] = true
+		if !trapFits(s.trapAddr(trap)) {
+			t.Errorf("trap %d straddles two pages", trap)
+		}
+		if guarded%4 == 0 && !guardsXorCmp(s.trapAddr(trap)) {
+			t.Errorf("trap %d for a trapXorCmp patch does not guard it", trap)
+		}
+		guarded++
+	}
+	// The whole table, without a trap lost: as TestTrapAllocation.
+	if want := trapNR - 1 - 4; len(handedOut) != want || len(s.spare) != 0 {
+		t.Errorf("handed out %d traps with %d spare, want %d with none", len(handedOut), len(s.spare), want)
+	}
+}
+
+// xorCmpRun returns what a thread runs from offset start of code, the code of
+// the site of a trapXorCmp patch while it is written or retired: the
+// instructions up to one it faults on or jumps with, or up to past the site,
+// and the offset of the one it faults on, or -1.
+func xorCmpRun(t *testing.T, code []byte, start int) (ops []string, fault int) {
+	invalid := map[byte]bool{}
+	for _, b := range []byte{0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f, 0x27, 0x2f, 0x37, 0x3f, 0x60, 0x61, 0x82, 0x9a, 0xce, 0xd4, 0xd5, 0xea} {
+		invalid[b] = true
+	}
+	prefix := map[byte]bool{}
+	for _, b := range []byte{0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3} {
+		prefix[b] = true
+	}
+	for b := 0x40; b < 0x50; b++ {
+		prefix[byte(b)] = true
+	}
+	off := start
+	for off < len(code) {
+		c := code[off:]
+		switch {
+		case len(c) >= 2 && c[0] == 0x31 && c[1] == 0xc0:
+			ops = append(ops, "xor")
+			off += 2
+		case len(c) >= 2 && c[0] == 0x0f && c[1] == 0x05:
+			ops = append(ops, "syscall")
+			off += 2
+		case len(c) >= 6 && bytes.Equal(c[:6], xorCmpCode[xorCmpRetOffset:]):
+			ops = append(ops, "cmp")
+			off += 6
+		case len(c) >= 7 && bytes.Equal(c[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen]):
+			return append(ops, "jmp"), -1
+		case len(c) >= 5 && c[0] == 0x25:
+			// and $imm32, %eax
+			ops = append(ops, "and")
+			off += 5
+		case invalid[c[0]], len(c) >= 2 && prefix[c[0]] && invalid[c[1]]:
+			return ops, off
+		default:
+			t.Fatalf("code %x: from %d, at %d, undecoded %x", code, start, off, c)
+		}
+	}
+	return ops, -1
+}
+
+// TestXorCmpSteps checks that each step of a trapXorCmp patch, and of its
+// retirement, leaves code that a thread at each instruction of the code it
+// replaced runs with the same effect, given HandleFault for the instruction
+// it faults on.
+func TestXorCmpSteps(t *testing.T) {
+	// What a thread at each instruction of xorCmpCode has left to do, with
+	// %eax zero after the xor.
+	left := map[int][]string{0: {"syscall", "cmp"}, xorCmpSyscallOffset: {"syscall", "cmp"}, xorCmpRetOffset: {"cmp"}}
+	check := func(t *testing.T, code []byte) {
+		for start, want := range left {
+			ops, fault := xorCmpRun(t, code, start)
+			var did []string
+			for _, op := range ops {
+				switch op {
+				case "syscall", "cmp":
+					did = append(did, op)
+				case "jmp":
+					// The trap makes the syscall, which returns to the
+					// cmp, which the Sentry runs.
+					did = append(did, "syscall", "cmp")
+				case "xor", "and":
+					// %eax zero, as left before the syscall.
+				}
+			}
+			switch fault {
+			case -1:
+			case xorCmpRetOffset:
+				did = append(did, "cmp")
+			case 0, xorCmpSyscallOffset, xorCmpGuardOffset:
+				// HandleFault resumes the thread at the patch's jmp, or
+				// at the code it replaced, from the xor or the syscall.
+				did = append(did, "syscall", "cmp")
+			default:
+				t.Errorf("code %x: from %d, faults at %d, not one of %v", code, start, fault, xorCmpFaultOffsets)
+				continue
+			}
+			if fmt.Sprint(did) != fmt.Sprint(want) {
+				t.Errorf("code %x: from %d, runs %v and faults at %d, doing %v; want %v", code, start, ops, fault, did, want)
+			}
+		}
+	}
+	for b := 0; b < 0x100; b++ {
+		trapAddr := hostarch.Addr(0x60010 | b<<8)
+		if !guardsXorCmp(trapAddr) {
+			continue
+		}
+		patch := xorCmpPatch(trapAddr)
+		t.Run(fmt.Sprintf("trap %#x", trapAddr), func(t *testing.T) {
+			for _, test := range []struct {
+				from, to []byte
+				steps    []codeStep
+			}{
+				{from: xorCmpCode[:], to: patch, steps: xorCmpPatchSteps(patch)},
+				{from: patch, to: xorCmpCode[:], steps: xorCmpRetireSteps()},
+			} {
+				code := append([]byte(nil), test.from...)
+				check(t, code)
+				for _, step := range test.steps {
+					copy(code[step.off:], step.b)
+					check(t, code)
+				}
+				if !bytes.Equal(code, test.to) {
+					t.Errorf("the steps from %x leave %x, want %x", test.from, code, test.to)
+				}
+			}
+		})
+	}
+}
+
+func TestHandleXorCmpFault(t *testing.T) {
+	const (
+		tableAddr = hostarch.Addr(0x60000)
+		trap      = 20 // At 0x60640: the second byte, 0x06, guards.
+		site      = hostarch.Addr(0x80010)
+		other     = hostarch.Addr(0x80100) // A copy of site's patch.
+	)
+	trapAddr := tableAddr + trap*trapSize
+	newMM := func(code []byte) *retireMM {
+		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
+		hdr := header{nextTrap: trap + 2}
+		hdr.MarshalBytes(m.Bytes[tableAddr:])
+		copy(m.Bytes[trapAddr:], xorCmpTrapCode(uint64(trapAddr), uint64(site)+xorCmpRetOffset))
+		copy(m.Bytes[trapAddr+trapSize:], sysnoTrapCode(uint64(trapAddr+trapSize), uint64(other)+7, 0))
+		copy(m.Bytes[site:], code)
+		copy(m.Bytes[other:], xorCmpPatch(trapAddr))
+		return m
+	}
+	ctx := context.Background()
+	const rax, eflags = uint64(17), uint64(0x246)
+	for _, test := range []struct {
+		name    string
+		code    []byte
+		retired bool
+		// ip is where the thread faulted, want where it resumes, ok
+		// whether it resumes there.
+		ip, want hostarch.Addr
+		ok       bool
+	}{
+		{name: "patch xor", code: xorCmpPatch(trapAddr), ip: site, want: site, ok: true},
+		{name: "patch syscall", code: xorCmpPatch(trapAddr), ip: site + 2, want: site, ok: true},
+		{name: "patch cmp", code: xorCmpPatch(trapAddr), ip: site + 4, want: site + 10, ok: true},
+		{name: "patch guard", code: xorCmpPatch(trapAddr), ip: site + 7, want: site, ok: true},
+		{name: "patch elsewhere", code: xorCmpPatch(trapAddr), ip: site + 1},
+		{name: "patch past", code: xorCmpPatch(trapAddr), ip: site + 10},
+		{name: "patch to another trap", code: xorCmpPatch(trapAddr + trapSize), ip: site + 4},
+		{name: "patch of another site", code: xorCmpPatch(trapAddr), ip: other + 4},
+		{name: "retired xor", code: xorCmpCode[:], retired: true, ip: site, want: site, ok: true},
+		{name: "retired syscall", code: xorCmpCode[:], retired: true, ip: site + 2, want: site + 2, ok: true},
+		{name: "retired cmp", code: xorCmpCode[:], retired: true, ip: site + 4, want: site + 4, ok: true},
+		{name: "retired guard", code: xorCmpCode[:], retired: true, ip: site + 7, want: site, ok: true},
+		{name: "retired elsewhere", code: xorCmpCode[:], retired: true, ip: site + 3},
+		{name: "retired patch", code: xorCmpPatch(trapAddr), retired: true, ip: site + 4},
+		{name: "unpatched", code: xorCmpCode[:], ip: site + 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMM(test.code)
+			cc := &usermem.IOCopyContext{Ctx: ctx, IO: m, Opts: usermem.IOOpts{IgnorePermissions: true}}
+			ac := &arch.Context64{}
+			ac.SetIP(uintptr(test.ip))
+			regs := &ac.StateData().Regs
+			regs.Rax, regs.Eflags = rax, eflags
+			if got := handleXorCmpFault(cc, ac, test.retired); got != test.ok {
+				t.Fatalf("handleXorCmpFault = %t, want %t", got, test.ok)
+			}
+			want := test.want
+			if !test.ok {
+				want = test.ip
+			}
+			if got := hostarch.Addr(ac.IP()); got != want {
+				t.Errorf("resumes at %#x, want %#x", got, want)
+			}
+			wantFlags := eflags
+			if test.ok && !test.retired && test.ip == site+4 {
+				wantFlags = cmpFlags(eflags, rax, xorCmpImm)
+			}
+			if regs.Eflags != wantFlags || regs.Rax != rax {
+				t.Errorf("flags %#x and %%rax %#x, want %#x and %#x", regs.Eflags, regs.Rax, wantFlags, rax)
+			}
+		})
+	}
+}
+
+// nativeCmpFlags returns RFLAGS after "cmp b, a", a 64-bit compare of a with
+// b.
+func nativeCmpFlags(a, b uint64) uint64
+
+func TestCmpFlags(t *testing.T) {
+	const arith = flagCF | flagPF | flagAF | flagZF | flagSF | flagOF
+	values := []uint64{0, 1, 2, 0x0f, 0x10, 0x7f, 0x80, 0xff, 4095, 4096, 4097,
+		1<<31 - 1, 1 << 31, 1<<32 - 1, 1 << 32, 1<<63 - 1, 1 << 63, 1<<63 + 1,
+		xorCmpImm - 1, xorCmpImm, xorCmpImm + 1, ^uint64(0) - 1, ^uint64(0)}
+	for _, a := range values {
+		for _, b := range values {
+			want := nativeCmpFlags(a, b) & arith
+			// Other flags are left as they were.
+			for _, before := range []uint64{0x2, 0x2 | arith, 0x246, 0x202 | flagCF | flagOF} {
+				if got := cmpFlags(before, a, b); got != want|before&^arith {
+					t.Errorf("cmpFlags(%#x, %#x, %#x) = %#x, want %#x", before, a, b, got, want|before&^arith)
+				}
+			}
+		}
+	}
+	// The operands' order: 1 - 2 borrows and is negative.
+	if got := nativeCmpFlags(1, 2) & arith; got != flagCF|flagSF|flagAF|flagPF {
+		t.Errorf("nativeCmpFlags(1, 2) = %#x, want %#x", got, flagCF|flagSF|flagAF|flagPF)
+	}
+	rng := uint64(0x9e3779b97f4a7c15)
+	for i := 0; i < 100000; i++ {
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		a := rng
+		rng ^= rng << 13
+		rng ^= rng >> 7
+		rng ^= rng << 17
+		b := rng
+		if i%2 == 0 {
+			// A syscall's results: around the immediate.
+			b = xorCmpImm
+			a = xorCmpImm + uint64(int64(int16(a)))
+		}
+		if got, want := cmpFlags(0x202, a, b), nativeCmpFlags(a, b)&arith|0x202; got != want {
+			t.Fatalf("cmpFlags(0x202, %#x, %#x) = %#x, want %#x", a, b, got, want)
 		}
 	}
 }

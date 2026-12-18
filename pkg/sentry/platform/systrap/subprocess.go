@@ -1018,6 +1018,12 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	// Reset necessary registers.
 	regs := &ac.StateData().Regs
 	s.resetSysemuRegs(regs)
+	if c.xorCmpRet != 0 {
+		if uint64(ac.IP()) == c.xorCmpRet {
+			completeXorCmp(regs)
+		}
+		c.xorCmpRet = 0
+	}
 	ctx := c.sharedContext.Load()
 	ctx.shared.Regs = regs.PtraceRegs
 	restoreArchSpecificState(ctx.shared, ac)
@@ -1109,7 +1115,9 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		if maybePatchSignalInfo(regs, &c.signalInfo) {
 			return false, false, hostarch.Execute, nil
 		}
-		updateSyscallRegs(regs, ctxState)
+		if updateSyscallRegs(regs, ctxState) {
+			c.xorCmpRet = uint64(ac.IP())
+		}
 		return true, shouldPatchSyscall, hostarch.NoAccess, nil
 	} else if ctxState != sysmsg.ContextStateFault {
 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))

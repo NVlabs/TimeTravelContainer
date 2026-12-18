@@ -23,7 +23,9 @@ package usertrap
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"math/bits"
 	"sync/atomic"
 	"time"
 
@@ -85,6 +87,13 @@ type State struct {
 	// trappedOnce holds the patchable system call sites that have trapped
 	// once in this address space (see trappedBeforeLocked).
 	trappedOnce map[hostarch.Addr]struct{} `state:"nosave"`
+	// spare holds traps below nextTrap that newTrapLocked passed over for a
+	// trap of a trapXorCmp patch, for traps of other patches. The table's
+	// header counts only nextTrap: after fork and restore, they stay unused.
+	spare []uint32 `state:"nosave"`
+	// noXorCmpTrap is set once newTrapLocked has found no trap for a
+	// trapXorCmp patch left. None comes back: spare ones are not such traps.
+	noXorCmpTrap bool `state:"nosave"`
 }
 
 // maxTrappedOnce bounds State.trappedOnce: with as many sites pending, a site
@@ -175,7 +184,7 @@ func (s *State) initLocked(ctx context.Context, mm memoryManager, create bool) e
 		}
 		addr = trapTableAddrRange.Start
 		if task.MemoryManager().MmapLayoutRandomized() {
-			addr += hostarch.Addr(rand.Int63n(int64(trapTableAddrRange.Length() - trapTableSize))).RoundDown()
+			addr += hostarch.Addr(rand.Int63n(tablePlacementPages)) * hostarch.PageSize
 		}
 		ctx.Debugf("Map a usertrap vma at %x", addr)
 		if err := loadUsertrap(ctx, mm, addr); err != nil {
@@ -221,23 +230,35 @@ func (s *State) GuestGSMode(ctx context.Context, mm memoryManager) (bool, error)
 	return atomic.LoadUint32(&s.mode) == usertrapModeDisabled, nil
 }
 
-// freeTrapLocked returns the trap newTrapLocked hands out next, and whether
-// it is in the table.
-//
-// Preconditions: s.mu must be locked.
-func (s *State) freeTrapLocked() (uint32, bool) {
-	trap := s.nextTrap
-	// An entire trap has to be on the same page to avoid memory faults.
-	if addr := s.trapAddr(trap); addr/hostarch.PageSize != (addr+trapSize-1)/hostarch.PageSize {
-		trap++
-	}
-	return trap, trap < trapNR
+// trapFits returns whether the trap at trapAddr is on one page. An entire trap
+// has to be on the same page to avoid memory faults.
+func trapFits(trapAddr hostarch.Addr) bool {
+	return trapAddr/hostarch.PageSize == (trapAddr+trapSize-1)/hostarch.PageSize
 }
 
-// newTrapLocked allocates a new trap entry.
+// freeTrapLocked returns the first trap from nextTrap on that newTrapLocked
+// can hand out, one that guards a trapXorCmp patch if guarded, and whether
+// there is one.
 //
 // Preconditions: s.mu must be locked.
-func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.Addr, error) {
+func (s *State) freeTrapLocked(guarded bool) (uint32, bool) {
+	for trap := s.nextTrap; trap < trapNR; trap++ {
+		addr := s.trapAddr(trap)
+		if trapFits(addr) && (!guarded || guardsXorCmp(addr)) {
+			return trap, true
+		}
+	}
+	return 0, false
+}
+
+// errTableFull is newTrapLocked's error when it has no trap to hand out.
+var errTableFull = errors.New("no space in the trap table")
+
+// newTrapLocked allocates a new trap entry, one that guards a trapXorCmp patch
+// if guarded.
+//
+// Preconditions: s.mu must be locked.
+func (s *State) newTrapLocked(ctx context.Context, mm memoryManager, guarded bool) (hostarch.Addr, error) {
 	var hdr header
 	task := kernel.TaskFromContext(ctx)
 	if task == nil {
@@ -250,22 +271,49 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 		return 0, err
 	}
 	ctx.Debugf("Allocate a new trap: %p %d", s, s.nextTrap)
-	trap, ok := s.freeTrapLocked()
+	nextTrap := s.nextTrap
+	trap, ok := s.allocTrapLocked(guarded)
 	if !ok {
-		ctx.Warningf("No space in the trap table")
-		return 0, fmt.Errorf("no space in the trap table")
+		return 0, errTableFull
 	}
-	s.nextTrap = trap + 1
-	if s.nextTrap >= trapNR && tableFullLimiter.Allow() {
+	if s.nextTrap >= trapNR && len(s.spare) == 0 && tableFullLimiter.Allow() {
 		ctx.Infof("The usertrap table is full: further system call sites are not patched")
 	}
-	hdr = header{
-		nextTrap: s.nextTrap,
-	}
-	if _, err := hdr.CopyOut(task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true}), s.tableAddr); err != nil {
-		return 0, err
+	if s.nextTrap != nextTrap {
+		hdr = header{
+			nextTrap: s.nextTrap,
+		}
+		if _, err := hdr.CopyOut(task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true}), s.tableAddr); err != nil {
+			return 0, err
+		}
 	}
 	return s.trapAddr(trap), nil
+}
+
+// allocTrapLocked hands out a trap, one that guards a trapXorCmp patch if
+// guarded, and returns it and whether there was one.
+//
+// Preconditions: s.mu must be locked. s is initialized.
+func (s *State) allocTrapLocked(guarded bool) (uint32, bool) {
+	if !guarded && len(s.spare) > 0 {
+		trap := s.spare[len(s.spare)-1]
+		s.spare = s.spare[:len(s.spare)-1]
+		return trap, true
+	}
+	trap, ok := s.freeTrapLocked(guarded)
+	if !ok {
+		if guarded {
+			s.noXorCmpTrap = true
+		}
+		return 0, false
+	}
+	for passed := s.nextTrap; passed < trap; passed++ {
+		if trapFits(s.trapAddr(passed)) {
+			s.spare = append(s.spare, passed)
+		}
+	}
+	s.nextTrap = trap + 1
+	return trap, true
 }
 
 // trapTableAddrRange is the range where a trap table can be placed.
@@ -279,6 +327,13 @@ const (
 	trapTableSize = hostarch.Addr(trapNR * trapSize)
 
 	tableVMAName = "[usertrap]"
+
+	// tablePlacementPages is the number of pages from the start of
+	// trapTableAddrRange that a new table starts at one of. There, 71 to 95
+	// of a table's traps can be traps of trapXorCmp patches (guardsXorCmp),
+	// the first of them trap 1 or 20; 6 to 26 of the table's traps, in
+	// tables that builds before placed further, up to 0x6b000.
+	tablePlacementPages = 5
 )
 
 // LoadUsertrap maps the usertrap table into the address space.
@@ -347,7 +402,7 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		}
 		return nil
 	}
-	if s.nextTrap >= trapNR {
+	if s.nextTrap >= trapNR && len(s.spare) == 0 {
 		// The trap table is full: the system call stays a trap.
 		return nil
 	}
@@ -359,37 +414,50 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 	}
 
 	prevCode := make([]uint8, len(jmpInst))
-	if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(patchAddr), prevCode); err != nil {
-		return err
-	}
+	_, readErr := primitive.CopyUint8SliceIn(task, hostarch.Addr(patchAddr), prevCode)
 
-	// Only patch exact instruction sequences: "mov $sysno, %eax; syscall", or
-	// one isStackMov instruction and syscall. Checking only the first byte is
-	// unsafe: for a syscall reached through a branch, the 5 bytes before the
-	// syscall instruction are unrelated code and may coincidentally begin with
-	// 0xb8. This is especially common in JIT-generated code. Replacing that
-	// code corrupts the application.
+	// Only patch exact instruction sequences: "mov $sysno, %eax; syscall",
+	// one isStackMov instruction and syscall, or xorCmpCode. Checking only
+	// the first byte is unsafe: for a syscall reached through a branch, the 5
+	// bytes before the syscall instruction are unrelated code and may
+	// coincidentally begin with 0xb8. This is especially common in
+	// JIT-generated code. Replacing that code corrupts the application.
 	var kind trapKind
 	switch {
-	case isPatchableSyscall(prevCode, sysno):
+	case readErr == nil && isPatchableSyscall(prevCode, sysno):
 		kind = trapSysno
-	case isStackMovSyscall(prevCode):
+	case readErr == nil && isStackMovSyscall(prevCode):
 		kind = trapStackMov
+	case sysno == unix.SYS_READ && !s.noXorCmpTrap && isXorCmpSite(task, ac.IP()):
+		kind = trapXorCmp
 	default:
-		return nil
+		return readErr
 	}
 	ctx.Debugf("Found the pattern at ip %x:sysno %d kind %d", patchAddr, sysno, kind)
 
 	var trapAddr uint64
 	var err error
-	if kind == trapSysno {
+	switch kind {
+	case trapSysno:
 		trapAddr, err = s.addTrapLocked(ctx, ac, mm, uint32(sysno))
-	} else {
+	case trapStackMov:
 		trapAddr, err = s.addStackMovTrapLocked(ctx, ac, mm, prevCode[:stackMovLen])
+	case trapXorCmp:
+		trapAddr, err = s.addXorCmpTrapLocked(ctx, ac, mm)
+	}
+	if err == errTableFull {
+		return nil
 	}
 	if trapAddr == 0 || err != nil {
 		ctx.Warningf("Failed to add a new trap: %v", err)
 		return nil
+	}
+
+	ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
+	if kind == trapXorCmp {
+		site := hostarch.Addr(ac.IP() - xorCmpRetOffset)
+		ctx.Debugf("Apply the binary patch addr %x trap addr %x", site, trapAddr)
+		return writeSteps(ignorePermContext, site, xorCmpPatchSteps(xorCmpPatch(hostarch.Addr(trapAddr))))
 	}
 
 	// Replace the instructions with "jmp trapAddr".
@@ -404,7 +472,6 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 
 	ctx.Debugf("Apply the binary patch addr %x trap addr %x (%v -> %v)", patchAddr, trapAddr, prevCode, newCode)
 
-	ignorePermContext := task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true})
 	faultInstB := primitive.ByteSlice(faultInst[:])
 	if kind == trapStackMov {
 		// The mov does not begin with the opcode of "mov sysno, %eax", so
@@ -529,23 +596,30 @@ func retireTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, nextTrap uint3
 		}
 		// parseTrap fully validates the fields needed to reconstruct the
 		// patch; the trap table is guest-mapped and therefore untrusted.
-		kind, returnAddr, original := parseTrap(trapAddr, trapCode)
-		if kind == trapNone || returnAddr < uint64(len(jmpInst)) {
+		info := parseTrap(trapAddr, trapCode)
+		if info.kind == trapNone {
 			continue
 		}
-		patchAddr := hostarch.Addr(returnAddr - uint64(len(jmpInst)))
+		patchAddr := hostarch.Addr(info.patchAddr)
+		original := info.original
 
-		expectedPatch := jmpInst
-		binary.LittleEndian.PutUint32(expectedPatch[jmpInstOpcodeLen:], uint32(trapAddr))
-		current := make([]byte, len(jmpInst))
+		expectedPatch := info.patch(trapAddr)
+		current := make([]byte, len(expectedPatch))
 		if _, err := primitive.CopyUint8SliceIn(cc, patchAddr, current); err != nil {
 			// The patched mapping may have been legitimately unmapped since the
 			// trap was allocated.
 			continue
 		}
-		if !bytes.Equal(current, expectedPatch[:]) {
+		if !bytes.Equal(current, expectedPatch) {
 			// Do not overwrite code that the application changed after TTC
 			// installed the patch.
+			continue
+		}
+
+		if info.kind == trapXorCmp {
+			if err := writeSteps(cc, patchAddr, xorCmpRetireSteps()); err != nil {
+				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+			}
 			continue
 		}
 
@@ -556,7 +630,7 @@ func retireTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, nextTrap uint3
 		if _, err := faultInstB.CopyOut(cc, patchAddr); err != nil {
 			return fmt.Errorf("arming usertrap retirement at %#x: %w", patchAddr, err)
 		}
-		if kind == trapStackMov {
+		if info.kind == trapStackMov {
 			// The syscall's first byte, the jmp's at faultInstOffset, stays
 			// invalid until the rest of the mov and the syscall's second
 			// byte are back: a thread there ran the mov and resumes at the
@@ -686,6 +760,8 @@ const (
 	// trapStackMov replaces "mov; syscall", mov being an isStackMov
 	// instruction (stackMovTrapCode).
 	trapStackMov
+	// trapXorCmp replaces xorCmpCode (xorCmpTrapCode).
+	trapXorCmp
 )
 
 const (
@@ -697,37 +773,305 @@ const (
 	stackMovTrapRetAddr = 45
 )
 
-// parseTrap returns the kind of the trap at trapAddr whose code is trapCode,
-// the address its syscall returns to, and the code its jmp replaced. The trap
-// table is guest-mapped, so everything is validated.
-func parseTrap(trapAddr hostarch.Addr, trapCode []byte) (kind trapKind, retAddr uint64, original [7]byte) {
+// trapInfo is what parseTrap reads from a trap.
+type trapInfo struct {
+	kind trapKind
+	// patchAddr is the address of the patch that jumps to the trap, and
+	// retAddr the address the trap's syscall returns to.
+	patchAddr, retAddr uint64
+	// original is the code the patch replaced.
+	original []byte
+}
+
+// patch returns the code of the patch that jumps to the trap at trapAddr.
+func (info *trapInfo) patch(trapAddr hostarch.Addr) []byte {
+	if info.kind == trapXorCmp {
+		return xorCmpPatch(trapAddr)
+	}
+	code := jmpInst
+	binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAddr))
+	return code[:]
+}
+
+// parseTrap returns what the trap at trapAddr whose code is trapCode is, or a
+// trapInfo of kind trapNone. The trap table is guest-mapped, so everything is
+// validated.
+func parseTrap(trapAddr hostarch.Addr, trapCode []byte) trapInfo {
 	// Padding entries and entries never fully initialized have no self
 	// pointer.
 	if !trapTableAddrRange.Contains(trapAddr) || len(trapCode) != trapSize ||
 		binary.LittleEndian.Uint64(trapCode[:8]) != uint64(trapAddr)+8 {
-		return trapNone, 0, original
+		return trapInfo{}
 	}
 	switch {
 	case trapCode[57] == 0xb8:
-		original = [7]byte{0xb8, 0, 0, 0, 0, 0x0f, 0x05}
+		retAddr := binary.LittleEndian.Uint64(trapCode[40:48])
+		if retAddr < uint64(len(jmpInst)) {
+			return trapInfo{}
+		}
+		original := []byte{0xb8, 0, 0, 0, 0, 0x0f, 0x05}
 		copy(original[1:5], trapCode[58:62])
-		return trapSysno, binary.LittleEndian.Uint64(trapCode[40:48]), original
+		return trapInfo{kind: trapSysno, patchAddr: retAddr - uint64(len(jmpInst)), retAddr: retAddr, original: original}
 	case isStackMov(trapCode[8:stackMovTrapResume]) && trapCode[stackMovTrapResume] == 0x65 &&
 		trapCode[stackMovTrapRetAddr-2] == 0x48 && trapCode[stackMovTrapRetAddr-1] == 0xb9:
+		retAddr := binary.LittleEndian.Uint64(trapCode[stackMovTrapRetAddr : stackMovTrapRetAddr+8])
+		if retAddr < uint64(len(jmpInst)) {
+			return trapInfo{}
+		}
+		original := make([]byte, len(jmpInst))
 		copy(original[:stackMovLen], trapCode[8:stackMovTrapResume])
 		original[stackMovLen], original[stackMovLen+1] = 0x0f, 0x05
-		return trapStackMov, binary.LittleEndian.Uint64(trapCode[stackMovTrapRetAddr : stackMovTrapRetAddr+8]), original
+		return trapInfo{kind: trapStackMov, patchAddr: retAddr - uint64(len(jmpInst)), retAddr: retAddr, original: original}
 	}
-	return trapNone, 0, original
+	retAddr := binary.LittleEndian.Uint64(trapCode[xorCmpTrapRetAddr : xorCmpTrapRetAddr+8])
+	if code := xorCmpTrapCode(uint64(trapAddr), retAddr); retAddr >= xorCmpRetOffset &&
+		bytes.Equal(trapCode[:len(code)], code) {
+		return trapInfo{kind: trapXorCmp, patchAddr: retAddr - xorCmpRetOffset, retAddr: retAddr, original: xorCmpCode[:]}
+	}
+	return trapInfo{}
 }
 
-// readTrap returns the kind of the trap at trapAddr, as parseTrap.
-func readTrap(cc marshal.CopyContext, trapAddr hostarch.Addr) (trapKind, uint64, [7]byte) {
+// readTrap returns what the trap at trapAddr is, as parseTrap.
+func readTrap(cc marshal.CopyContext, trapAddr hostarch.Addr) trapInfo {
 	trapCode := make([]byte, trapSize)
 	if _, err := primitive.CopyUint8SliceIn(cc, trapAddr, trapCode); err != nil {
-		return trapNone, 0, [7]byte{}
+		return trapInfo{}
 	}
 	return parseTrap(trapAddr, trapCode)
+}
+
+// xorCmpCode is the code a trapXorCmp patch replaces: "xor %eax,%eax;
+// syscall; cmp $-4096,%rax", with which read(2) and __read_nocancel of glibc
+// 2.26 to 2.40 make the read syscall, number 0, and test its result.
+var xorCmpCode = [10]byte{0x31, 0xc0, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0xf0, 0xff, 0xff}
+
+const (
+	// xorCmpSyscallOffset is the offset of the syscall in xorCmpCode.
+	xorCmpSyscallOffset = 2
+	// xorCmpRetOffset is the offset of the cmp in xorCmpCode, where the
+	// syscall returns.
+	xorCmpRetOffset = 4
+	// xorCmpCmpLen is the length of the cmp.
+	xorCmpCmpLen = 6
+	// xorCmpImm is the cmp's sign-extended immediate.
+	xorCmpImm = ^uint64(4096 - 1)
+	// xorCmpGuardOffset is the offset of the invalid bytes after the jmp
+	// of a trapXorCmp patch.
+	xorCmpGuardOffset = 7
+)
+
+// XorCmpSysno is the system call number with which a trapXorCmp trap enters
+// syshandler. Its high bits, which "mov sysno, %eax" can not set, tell the
+// Sentry that the syscall, read(2), returns to the cmp of a trapXorCmp
+// patch, which the Sentry runs (CompleteXorCmp) before the thread resumes.
+const XorCmpSysno = uint64(0xffffffff_80000000)
+
+// isXorCmpSite returns whether the syscall that returns to ip is the syscall
+// of xorCmpCode.
+func isXorCmpSite(cc marshal.CopyContext, ip uintptr) bool {
+	if ip < xorCmpRetOffset {
+		return false
+	}
+	code := make([]byte, len(xorCmpCode))
+	if _, err := primitive.CopyUint8SliceIn(cc, hostarch.Addr(ip-xorCmpRetOffset), code); err != nil {
+		return false
+	}
+	return bytes.Equal(code, xorCmpCode[:])
+}
+
+// guardsXorCmp returns whether a trap at trapAddr guards a trapXorCmp patch.
+//
+// The patch, xorCmpPatch, puts the second byte of the trap's address at the
+// cmp's first byte, where the syscall returns, and the third, faultInst, after
+// it. With the second byte one of the invalid opcodes of 64-bit mode, or a
+// prefix, which faultInst then follows, a thread that returns there before
+// the patch is done, or that a signal handler returns there, faults on the
+// cmp, which HandleFault then runs.
+func guardsXorCmp(trapAddr hostarch.Addr) bool {
+	switch b := byte(trapAddr >> 8); b {
+	// Invalid opcodes: push and pop of the segment registers, daa, das,
+	// aaa, aas, pusha, popa, the 82 alias of the 80 group, far call, into,
+	// aam, aad, far jmp.
+	case 0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f, 0x27, 0x2f, 0x37, 0x3f,
+		0x60, 0x61, 0x82, 0x9a, 0xce, 0xd4, 0xd5, 0xea:
+		return true
+	// Prefixes: segment overrides, operand and address size, lock, rep.
+	case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3:
+		return true
+	default:
+		// REX prefixes.
+		return b&0xf0 == 0x40
+	}
+}
+
+// xorCmpPatch returns the code of the trapXorCmp patch that jumps to the trap
+// at trapAddr: "jmp *trapAddr", then faultInst up to the end of xorCmpCode.
+func xorCmpPatch(trapAddr hostarch.Addr) []byte {
+	code := make([]byte, len(xorCmpCode))
+	copy(code, jmpInst[:jmpInstOpcodeLen])
+	binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAddr))
+	for i := len(jmpInst); i < len(code); i++ {
+		code[i] = faultInst[0]
+	}
+	return code
+}
+
+// codeStep is one write of a patch's or its retirement's: b at offset off
+// from the patch's address.
+type codeStep struct {
+	off int
+	b   []byte
+}
+
+// writeSteps makes the writes of steps at addr, in order, through cc.
+func writeSteps(cc marshal.CopyContext, addr hostarch.Addr, steps []codeStep) error {
+	for _, step := range steps {
+		if _, err := primitive.CopyUint8SliceOut(cc, addr+hostarch.Addr(step.off), step.b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// xorCmpPatchSteps returns the writes that replace xorCmpCode with patch, a
+// trapXorCmp patch. Throughout, a thread decodes, from each instruction of
+// either, instructions with the same effects or one invalid instruction, at
+// an offset xorCmpFaultOffsets holds, which HandleFault resumes it from.
+func xorCmpPatchSteps(patch []byte) []codeStep {
+	return []codeStep{
+		// The syscall faults.
+		{xorCmpSyscallOffset, faultInst[:]},
+		// The cmp faults with any byte before patch's at offset 5,
+		// faultInst: the second byte of the trap's address, written next,
+		// may be a prefix.
+		{xorCmpRetOffset + 1, patch[xorCmpRetOffset+1 : xorCmpRetOffset+2]},
+		{xorCmpRetOffset, patch[xorCmpRetOffset : xorCmpRetOffset+1]},
+		// The xor faults, before the bytes after it change.
+		{0, faultInst[:]},
+		// Bytes that no thread decodes.
+		{1, patch[1:2]},
+		{xorCmpSyscallOffset + 1, patch[xorCmpSyscallOffset+1 : xorCmpSyscallOffset+2]},
+		{xorCmpRetOffset + 2, patch[xorCmpRetOffset+2:]},
+		// The syscall becomes "and $imm32, %eax", which leaves %eax, zero
+		// after the xor, and is followed by the guard.
+		{xorCmpSyscallOffset, patch[xorCmpSyscallOffset : xorCmpSyscallOffset+1]},
+		{0, patch[:1]},
+	}
+}
+
+// xorCmpRetireSteps returns the writes that restore xorCmpCode in place of a
+// trapXorCmp patch, which reverse xorCmpPatchSteps.
+func xorCmpRetireSteps() []codeStep {
+	code := xorCmpCode[:]
+	return []codeStep{
+		{0, faultInst[:]},
+		// The "and" becomes the syscall, while followed by the guard.
+		{xorCmpSyscallOffset + 1, code[xorCmpSyscallOffset+1 : xorCmpSyscallOffset+2]},
+		{xorCmpSyscallOffset, code[xorCmpSyscallOffset : xorCmpSyscallOffset+1]},
+		{1, code[1:2]},
+		// The cmp's immediate, then its opcode after its REX prefix: before,
+		// the second byte of the trap's address, which may be a prefix
+		// too, would make another instruction of it.
+		{xorCmpRetOffset + 2, code[xorCmpRetOffset+2:]},
+		{xorCmpRetOffset, code[xorCmpRetOffset : xorCmpRetOffset+1]},
+		{xorCmpRetOffset + 1, code[xorCmpRetOffset+1 : xorCmpRetOffset+2]},
+		{0, code[:1]},
+	}
+}
+
+// xorCmpFaultOffsets are the offsets in a trapXorCmp patch, or in the code it
+// replaced, of the instructions that a thread faults on while PatchSyscall
+// writes the patch or Disable retires it: the xor, the syscall, the cmp, and
+// the guard after the jmp, which a thread that runs the "and" made of the
+// syscall and the jmp reaches.
+var xorCmpFaultOffsets = [...]uintptr{0, xorCmpSyscallOffset, xorCmpRetOffset, xorCmpGuardOffset}
+
+// handleXorCmpFault resumes a context that faulted at a trapXorCmp patch,
+// reading the code through cc, if it did, and returns whether it did. If
+// retired, the patch is retired, and the code it replaced is there.
+func handleXorCmpFault(cc marshal.CopyContext, ac *arch.Context64, retired bool) bool {
+	ip := ac.IP()
+	for _, off := range xorCmpFaultOffsets {
+		if ip < off {
+			continue
+		}
+		site := hostarch.Addr(ip - off)
+		code := make([]byte, len(xorCmpCode))
+		if _, err := primitive.CopyUint8SliceIn(cc, site, code); err != nil {
+			continue
+		}
+		if retired {
+			if !bytes.Equal(code, xorCmpCode[:]) {
+				continue
+			}
+			// Resume at the instruction it faulted on, but in the middle
+			// of the cmp: there the thread ran the "and", not the syscall.
+			if off == xorCmpGuardOffset {
+				ac.SetIP(uintptr(site))
+			}
+			return true
+		}
+		trapAddr, ok := jmpTarget(code[:len(jmpInst)])
+		if !ok || !bytes.Equal(code, xorCmpPatch(trapAddr)) {
+			continue
+		}
+		if info := readTrap(cc, trapAddr); info.kind != trapXorCmp || info.patchAddr != uint64(site) {
+			continue
+		}
+		if off == xorCmpRetOffset {
+			// The thread made the syscall.
+			CompleteXorCmp(&ac.StateData().Regs)
+		} else {
+			// The thread is yet to make the syscall, with %eax zero if it ran
+			// the "and", as the jmp's trap makes it.
+			ac.SetIP(uintptr(site))
+		}
+		return true
+	}
+	return false
+}
+
+// CompleteXorCmp runs the cmp of xorCmpCode for a thread at it, which the
+// syscall before it returned to.
+func CompleteXorCmp(regs *arch.Registers) {
+	regs.Eflags = cmpFlags(regs.Eflags, regs.Rax, xorCmpImm)
+	regs.Rip += xorCmpCmpLen
+}
+
+// The arithmetic flags of RFLAGS.
+const (
+	flagCF = 1 << 0
+	flagPF = 1 << 2
+	flagAF = 1 << 4
+	flagZF = 1 << 6
+	flagSF = 1 << 7
+	flagOF = 1 << 11
+)
+
+// cmpFlags returns flags with the arithmetic flags that "cmp b, a" sets, as
+// a 64-bit compare of a with b.
+func cmpFlags(flags, a, b uint64) uint64 {
+	r := a - b
+	flags &^= flagCF | flagPF | flagAF | flagZF | flagSF | flagOF
+	if a < b {
+		flags |= flagCF
+	}
+	if bits.OnesCount8(uint8(r))%2 == 0 {
+		flags |= flagPF
+	}
+	if (a^b^r)&0x10 != 0 {
+		flags |= flagAF
+	}
+	if r == 0 {
+		flags |= flagZF
+	}
+	if r>>63 != 0 {
+		flags |= flagSF
+	}
+	if ((a^b)&(a^r))>>63 != 0 {
+		flags |= flagOF
+	}
+	return flags
 }
 
 // jmpTarget returns the trap that code, a jmpInst, jumps to.
@@ -768,12 +1112,12 @@ func unwindTrap(cc marshal.CopyContext, ac *arch.Context64) {
 	}
 	// parseTrap checks the self pointer before the first instruction of a
 	// trap, which identifies the trap.
-	if kind, retAddr, _ := readTrap(cc, ip-8); kind != trapNone && retAddr >= uint64(len(jmpInst)) {
-		ac.SetIP(uintptr(retAddr) - uintptr(len(jmpInst)))
+	if info := readTrap(cc, ip-8); info.kind != trapNone {
+		ac.SetIP(uintptr(info.patchAddr))
 		return
 	}
-	if kind, retAddr, _ := readTrap(cc, ip-stackMovTrapResume); kind == trapStackMov && retAddr >= arch.SyscallWidth {
-		ac.SetIP(uintptr(retAddr - arch.SyscallWidth))
+	if info := readTrap(cc, ip-stackMovTrapResume); info.kind == trapStackMov {
+		ac.SetIP(uintptr(info.retAddr - arch.SyscallWidth))
 	}
 }
 
@@ -797,6 +1141,12 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	// A trapXorCmp patch, or the code that replaced it, is recognized by all
+	// of its code, before the patches of the other kinds by part of theirs.
+	if handleXorCmpFault(task, ac, atomic.LoadUint32(&s.mode) == usertrapModeDisabled) {
+		return ErrFaultRestart
+	}
 
 	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
 		// During retirement, a concurrent thread may have decoded the invalid
@@ -836,7 +1186,7 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 		cur := make([]byte, len(jmpInst))
 		if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ac.IP()), cur); err == nil {
 			if trapAddr, ok := jmpTarget(cur); ok {
-				if kind, _, _ := readTrap(task, trapAddr); kind == trapStackMov {
+				if info := readTrap(task, trapAddr); info.kind == trapStackMov {
 					return ErrFaultRestart
 				}
 			}
@@ -860,7 +1210,7 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 	}
 
 	trapAddr, _ := jmpTarget(code)
-	if kind, _, _ := readTrap(task, trapAddr); kind == trapStackMov {
+	if info := readTrap(task, trapAddr); info.kind == trapStackMov {
 		// The thread ran the mov: the original one before the patch, or
 		// the trap's copy before a syscall that the Sentry restarts by
 		// moving it back to the syscall instruction. Resume it past the
