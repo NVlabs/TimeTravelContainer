@@ -48,6 +48,17 @@ const (
 	updaterActive
 )
 
+// calibrationRetryInterval is how soon the Timekeeper updates its clocks again
+// after an update that left one of them uncalibrated; the interval doubles on
+// each such update, up to sentrytime.ApproxUpdateInterval. A clock calibrates
+// from two reference samples, and a new sandbox takes its first when SetClocks
+// reads the time: without the retry, its clocks would be calibrated only an
+// update interval later, and until then every clock read of the guest's VDSO
+// falls back to a system call. Samples 10 ms apart, each bracketing the
+// reference read with about 100 TSC cycles, give the frequency within a few
+// ppm, an error that the next update corrects.
+const calibrationRetryInterval = 10 * time.Millisecond
+
 // Timekeeper manages all of the kernel clocks.
 //
 // +stateify savable
@@ -131,6 +142,11 @@ type Timekeeper struct {
 
 	// timer to periodically update the time calibration
 	timer *time.Timer `state:"nosave"`
+
+	// calibrationRetry is the interval the last update set the timer to if
+	// it left a clock uncalibrated, or zero (see calibrationRetryInterval).
+	// It is guarded by updateMu.
+	calibrationRetry time.Duration `state:"nosave"`
 
 	// vDSO parameter page kept updated by the Timekeeper mechanism
 	params *VDSOParamPage `state:"nosave"`
@@ -289,14 +305,16 @@ func (t *Timekeeper) useClocksToRelease(c sentrytime.Clocks) {
 }
 
 // update samples the backing clocks and writes the new parameters to the VDSO
-// parameter page.
+// parameter page. It returns how soon to update them again.
 //
 // Preconditions: updateMu must be held
-func (t *Timekeeper) update(parked bool) {
+func (t *Timekeeper) update(parked bool) time.Duration {
+	calibrated := true
 	// Call Update within a Write block to prevent the VDSO from using the old
 	// params between Update and Write.
 	if err := t.params.Write(func() vdsoParams {
 		res := t.clocks.Update(parked)
+		calibrated = res.MonotonicOk && res.RealtimeOk && (t.monotonicRawClock == nil || res.MonotonicRawOk)
 
 		var p vdsoParams
 		if res.MonotonicOk {
@@ -325,6 +343,12 @@ func (t *Timekeeper) update(parked bool) {
 	}); err != nil {
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
 	}
+	if calibrated {
+		t.calibrationRetry = 0
+		return sentrytime.ApproxUpdateInterval
+	}
+	t.calibrationRetry = min(max(2*t.calibrationRetry, calibrationRetryInterval), sentrytime.ApproxUpdateInterval)
+	return t.calibrationRetry
 }
 
 // startUpdater starts an update goroutine that keeps the clocks updated.
@@ -351,8 +375,7 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 	// store-then-load to synchronize with addRef
 	t.updaterState.Store(updaterParked)
 	if t.refs.Load() != 0 {
-		t.timer.Reset(sentrytime.ApproxUpdateInterval)
-		t.update(true)
+		t.timer.Reset(t.update(true))
 		t.updaterState.Store(updaterActive)
 	}
 	t.updateMu.Unlock()
@@ -397,8 +420,7 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 				}
 			}
 
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
-			t.update(false)
+			t.timer.Reset(t.update(false))
 			t.updateMu.Unlock()
 		}
 	}()
@@ -419,8 +441,7 @@ func (t *Timekeeper) addRef() {
 		t.updateMu.Lock()
 		cur := t.updaterState.Load()
 		if cur == updaterParked {
-			t.timer.Reset(sentrytime.ApproxUpdateInterval)
-			t.update(true)
+			t.timer.Reset(t.update(true))
 		}
 		if cur != updaterStopped {
 			t.updaterState.Store(updaterActive)

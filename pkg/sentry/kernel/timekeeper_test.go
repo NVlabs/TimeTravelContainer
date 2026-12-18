@@ -108,6 +108,82 @@ func stateTestTimekeeper(tb testing.TB) *Timekeeper {
 	return t
 }
 
+// calibratingClocks is a mockClocks whose Update reports its clocks
+// calibrated from its readyAt'th call on, or never if readyAt is 0.
+type calibratingClocks struct {
+	mockClocks
+	readyAt int
+	updates int
+}
+
+// Update implements sentrytime.Clocks.Update.
+func (c *calibratingClocks) Update(parked bool) sentrytime.UpdateResult {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updates++
+	ok := c.readyAt != 0 && c.updates >= c.readyAt
+	return sentrytime.UpdateResult{MonotonicOk: ok, RealtimeOk: ok}
+}
+
+func (c *calibratingClocks) updateCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.updates
+}
+
+// While an update leaves a clock uncalibrated, the next comes sooner, after
+// an interval that doubles from calibrationRetryInterval up to the update
+// interval.
+func TestTimekeeperCalibrationRetryInterval(t *testing.T) {
+	var want []time.Duration
+	for d := calibrationRetryInterval; d < sentrytime.ApproxUpdateInterval; d *= 2 {
+		want = append(want, d)
+	}
+	want = append(want, sentrytime.ApproxUpdateInterval)
+	clocks := &calibratingClocks{readyAt: len(want) + 1}
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.clocks = clocks
+	tk.params = params
+	tk.updateMu.Lock()
+	defer tk.updateMu.Unlock()
+	for i, w := range want {
+		if got := tk.update(false); got != w {
+			t.Errorf("uncalibrated update %d: next update in %v, want %v", i+1, got, w)
+		}
+	}
+	if got := tk.update(false); got != sentrytime.ApproxUpdateInterval {
+		t.Errorf("calibrated update: next update in %v, want %v", got, sentrytime.ApproxUpdateInterval)
+	}
+	// Clocks that lose their calibration are retried soon again.
+	clocks.mu.Lock()
+	clocks.readyAt = 0
+	clocks.mu.Unlock()
+	if got := tk.update(true); got != calibrationRetryInterval {
+		t.Errorf("update after a reset: next update in %v, want %v", got, calibrationRetryInterval)
+	}
+}
+
+// Until its clocks are calibrated, a running Timekeeper updates them again
+// soon (see calibrationRetryInterval), rather than a whole update interval
+// later. A new sandbox's first update comes when SetClocks reads the time.
+func TestTimekeeperRetriesCalibrationSoon(t *testing.T) {
+	clocks := &calibratingClocks{readyAt: 3}
+	tk, params := stateTestClocklessTimekeeper(t)
+	start := time.Now()
+	tk.SetClocks(clocks, params)
+	defer tk.Destroy()
+	// As a running task does, keep the updater from parking.
+	tk.addRef()
+	defer tk.release()
+	limit := sentrytime.ApproxUpdateInterval / 2
+	for clocks.updateCount() < 3 {
+		if time.Since(start) > limit {
+			t.Fatalf("%d updates within %v of SetClocks, want 3", clocks.updateCount(), limit)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestTimekeeperLoadClearsExecutionState(t *testing.T) {
 	source := stateTestTimekeeper(t)
 	source.Pause()
