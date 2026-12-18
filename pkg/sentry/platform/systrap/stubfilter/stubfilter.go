@@ -49,6 +49,7 @@ const (
 	stubROMapLenVar    = "stub_ro_map_len"
 	stubSysmsgStartVar = "stub_sysmsg_start"
 	stubCodeEndVar     = "stub_code_end"
+	stubFutexStartVar  = "stub_futex_start"
 )
 
 // StubProcessVars returns the variables of the StubProcessName program.
@@ -60,11 +61,14 @@ func StubProcessVars(stubStart, stubROMapLen uint64) precompiledseccomp.Values {
 }
 
 // SysmsgThreadVars returns the variables of the SysmsgThreadName program: the
-// start of the stub, the start of its sysmsg code, and the end of its code.
-func SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd uint64) precompiledseccomp.Values {
+// start of the stub, the start of its sysmsg code, the end of its code, and
+// the start of the memory where its sysmsg threads use futexes (see
+// SysmsgThread).
+func SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd, stubFutexStart uint64) precompiledseccomp.Values {
 	vars := precompiledseccomp.Values{}
 	vars.SetUint64(stubSysmsgStartVar, stubSysmsgStart)
 	vars.SetUint64(stubCodeEndVar, stubCodeEnd)
+	vars.SetUint64(stubFutexStartVar, stubFutexStart)
 	setSysmsgThreadArchVars(vars, stubStart)
 	return vars
 }
@@ -200,6 +204,15 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 // the sysmsg code stub.
 func SysmsgThread(vars precompiledseccomp.Values) *seccomp.Program {
 	stubSysmsgStart := vars.GetUint64(stubSysmsgStartVar)
+	// The sysmsg threads' futexes lie in their own memory and in the
+	// context queue and thread contexts above it, from stubFutexStart on.
+	// Below it is the syscall thread's memory, where the Sentry waits on a
+	// futex for the thread's replies when the thread has no seccomp
+	// listener: a guest that woke it there, with the futex call of the
+	// stub's code, would have the Sentry take a request for done before
+	// the thread made it, and free the memory of a munmap that the stub
+	// still maps.
+	futexAddr := seccomp.GreaterThanOrEqual(vars.GetUint64(stubFutexStartVar))
 	rules := []seccomp.RuleSet{{
 		// Allow system calls from the sysmsg code only.
 		Rules: fromStubCode(vars, map[uintptr]seccomp.SyscallRule{
@@ -214,7 +227,7 @@ func SysmsgThread(vars precompiledseccomp.Values) *seccomp.Program {
 			},
 			unix.SYS_FUTEX: seccomp.Or{
 				seccomp.PerArg{
-					seccomp.GreaterThan(stubSysmsgStart),
+					futexAddr,
 					seccomp.EqualTo(linux.FUTEX_WAKE),
 					seccomp.EqualTo(1),
 					seccomp.EqualTo(0),
@@ -223,7 +236,7 @@ func SysmsgThread(vars precompiledseccomp.Values) *seccomp.Program {
 					seccomp.GreaterThan(stubSysmsgStart), // rip
 				},
 				seccomp.PerArg{
-					seccomp.GreaterThan(stubSysmsgStart),
+					futexAddr,
 					seccomp.EqualTo(linux.FUTEX_WAIT),
 					seccomp.AnyValue{},
 					seccomp.EqualTo(0),
@@ -298,7 +311,7 @@ func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 		fn   func(precompiledseccomp.Values) *seccomp.Program
 	}{
 		{StubProcessName, StubProcessVars(0, 0), StubProcess},
-		{SysmsgThreadName, SysmsgThreadVars(0, 0, 0), SysmsgThread},
+		{SysmsgThreadName, SysmsgThreadVars(0, 0, 0, 0), SysmsgThread},
 		{SyscallThreadName, nil, SyscallThread},
 	} {
 		program, err := precompiledseccomp.Precompile(p.name, slices.Collect(maps.Keys(p.vars)), p.fn)

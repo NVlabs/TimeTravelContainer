@@ -250,6 +250,12 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
 	if !ok {
 		return fmt.Errorf("unable to allocate a sysmsg stub thread")
 	}
+	if id != syscallThreadStackID {
+		// The futex calls of sysmsg threads reach every slot but this
+		// one (see stubFutexStart).
+		s.sysmsgStackPool.Put(id)
+		return fmt.Errorf("the syscall thread took per-thread slot %d, want %d", id, syscallThreadStackID)
+	}
 
 	ptraceThread.sysmsgStackID = id
 	t := syscallThread{
@@ -1600,6 +1606,19 @@ func stubRanges() [2]hostarch.AddrRange {
 		{hostarch.Addr(stubStart), hostarch.Addr(stubROMapEnd) + hostarch.PageSize},
 		{hostarch.Addr(stubDataStart), hostarch.Addr(stubEnd)},
 	}
+}
+
+// syscallThreadStackID is the per-thread slot of a subprocess's syscall
+// thread: the first, which its subprocess takes before any sysmsg thread.
+const syscallThreadStackID = 0
+
+// stubFutexStart returns the start of the stub's memory where its sysmsg
+// threads use futexes: their own per-thread slots, which follow the syscall
+// thread's, and the context queue and thread contexts above them. Their
+// seccomp program keeps their futex calls above it, off the syscall thread's
+// messages (see stubfilter.SysmsgThread).
+func stubFutexStart() uintptr {
+	return stubSysmsgStack + sysmsg.PerThreadMemSize*(syscallThreadStackID+1)
 }
 
 // overlapsStub returns true if ar overlaps the stub's own memory.

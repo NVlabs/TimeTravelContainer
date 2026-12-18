@@ -58,7 +58,7 @@ func stubCall(addr, pid uintptr)
 func prepareSeccompRules(stubSysmsgStart, stubCodeEnd,
 	stubSysmsgRules, stubSysmsgRulesLen,
 	stubSyscallRules, stubSyscallRulesLen uintptr) {
-	vars := stubfilter.SysmsgThreadVars(uint64(stubStart), uint64(stubSysmsgStart), uint64(stubCodeEnd))
+	vars := stubfilter.SysmsgThreadVars(uint64(stubStart), uint64(stubSysmsgStart), uint64(stubCodeEnd), uint64(stubFutexStart()))
 	instrs := renderStubFilter(stubfilter.SysmsgThreadName, vars)
 	copySeccompRulesToStub(instrs, stubSysmsgRules, stubSysmsgRulesLen)
 

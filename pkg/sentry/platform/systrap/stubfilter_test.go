@@ -29,7 +29,9 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
 // TestStubFilterPrecompiled checks that rendering the precompiled stub
@@ -42,13 +44,14 @@ func TestStubFilterPrecompiled(t *testing.T) {
 		stubStart := rand.Uint64N(1<<47) &^ (hostarch.PageSize - 1)
 		stubSysmsgStart := stubStart + 0x5000
 		stubCodeEnd := stubSysmsgStart + 0x3000
+		stubFutexStart := stubCodeEnd + 0x100000
 		for _, test := range []struct {
 			name string
 			vars precompiledseccomp.Values
 			fn   func(precompiledseccomp.Values) *seccomp.Program
 		}{
 			{stubfilter.StubProcessName, stubfilter.StubProcessVars(stubStart, stubROMapLen), stubfilter.StubProcess},
-			{stubfilter.SysmsgThreadName, stubfilter.SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd), stubfilter.SysmsgThread},
+			{stubfilter.SysmsgThreadName, stubfilter.SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd, stubFutexStart), stubfilter.SysmsgThread},
 			{stubfilter.SyscallThreadName, nil, stubfilter.SyscallThread},
 		} {
 			want, _, err := test.fn(test.vars).Build()
@@ -77,10 +80,11 @@ func TestStubFilterAllowsTheStubsCodeOnly(t *testing.T) {
 		stubStart       = 0x7f3a12340000
 		stubSysmsgStart = stubStart + 0x5000
 		stubCodeEnd     = stubSysmsgStart + 0x3000
+		stubFutexStart  = stubCodeEnd + 0x8000
 		// A futex, a buffer or a name of the stub, above its code.
 		stubData = stubCodeEnd + 0x10000
 	)
-	instrs := renderStubFilter(stubfilter.SysmsgThreadName, stubfilter.SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd))
+	instrs := renderStubFilter(stubfilter.SysmsgThreadName, stubfilter.SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd, stubFutexStart))
 	program, err := bpf.Compile(instrs, true /* optimize */)
 	if err != nil {
 		t.Fatalf("cannot compile the program: %v", err)
@@ -132,5 +136,88 @@ func TestStubFilterAllowsTheStubsCodeOnly(t *testing.T) {
 				t.Errorf("%s from %s (%v): got %v, want %v", sc.name, test.where, data, got, test.want)
 			}
 		}
+	}
+}
+
+// TestStubFilterKeepsFutexesOffTheSyscallThread checks that the program of
+// sysmsg threads lets their futex calls through on their own memory and on
+// the thread contexts, but not on the syscall thread's: a guest that woke the
+// Sentry's wait for the syscall thread's reply there, with the futex call of
+// the stub's code, would have the Sentry take a munmap for done before the
+// thread made it.
+func TestStubFilterKeepsFutexesOffTheSyscallThread(t *testing.T) {
+	const (
+		stubStart       = 0x7f3a12340000
+		stubSysmsgStart = stubStart + 0x5000
+		stubCodeEnd     = stubSysmsgStart + 0x3000
+		stubSysmsgStack = 0x7f3b00000000
+		// The futex call of the stub's sysmsg code.
+		rip = stubSysmsgStart + 0x80
+	)
+	futexStart := uint64(stubSysmsgStack + sysmsg.PerThreadMemSize*(syscallThreadStackID+1))
+	syscallThread := uint64(stubSysmsgStack + sysmsg.PerThreadMemSize*syscallThreadStackID)
+	instrs := renderStubFilter(stubfilter.SysmsgThreadName, stubfilter.SysmsgThreadVars(stubStart, stubSysmsgStart, stubCodeEnd, futexStart))
+	program, err := bpf.Compile(instrs, true /* optimize */)
+	if err != nil {
+		t.Fatalf("cannot compile the program: %v", err)
+	}
+	for _, test := range []struct {
+		where string
+		addr  uint64
+		want  linux.BPFAction
+	}{
+		{"the syscall thread's message", syscallThread, linux.SECCOMP_RET_TRAP},
+		{"the end of the syscall thread's slot", futexStart - 4, linux.SECCOMP_RET_TRAP},
+		{"the stub's read-only data", stubCodeEnd + 0x100, linux.SECCOMP_RET_TRAP},
+		{"the first sysmsg thread's memory", futexStart, linux.SECCOMP_RET_ALLOW},
+		{"a later sysmsg thread's memory", futexStart + 5*sysmsg.PerThreadMemSize + 0x40, linux.SECCOMP_RET_ALLOW},
+		{"a thread context", futexStart + 0x40000000, linux.SECCOMP_RET_ALLOW},
+	} {
+		for _, op := range []struct {
+			name string
+			args [6]uint64
+		}{
+			{"wake", [6]uint64{test.addr, linux.FUTEX_WAKE, 1}},
+			{"wait", [6]uint64{test.addr, linux.FUTEX_WAIT, 7}},
+		} {
+			data := linux.SeccompData{
+				Nr:                 int32(unix.SYS_FUTEX),
+				Arch:               seccomp.LINUX_AUDIT_ARCH,
+				InstructionPointer: rip,
+				Args:               op.args,
+			}
+			buf := make([]byte, data.SizeBytes())
+			ret, err := bpf.Exec[bpf.NativeEndian](program, seccomp.DataAsBPFInput(&data, buf))
+			if err != nil {
+				t.Fatalf("futex %s on %s: cannot run the program: %v", op.name, test.where, err)
+			}
+			if got := linux.BPFAction(ret); got != test.want {
+				t.Errorf("futex %s on %s (%v): got %v, want %v", op.name, test.where, data, got, test.want)
+			}
+		}
+	}
+}
+
+// TestSyscallThreadTakesItsSlot checks that the syscall thread of every
+// subprocess, new or pooled, holds the per-thread slot that the futex calls
+// of sysmsg threads cannot reach (see stubFutexStart).
+func TestSyscallThreadTakesItsSlot(t *testing.T) {
+	s, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
+	if err != nil {
+		t.Fatalf("failed to create Systrap platform: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		as, err := s.NewAddressSpace()
+		if err != nil {
+			t.Fatalf("NewAddressSpace: %v", err)
+		}
+		st := as.(*subprocess).syscallThread
+		if id := st.thread.sysmsgStackID; id != syscallThreadStackID {
+			t.Errorf("address space %d: the syscall thread holds slot %d, want %d", i, id, syscallThreadStackID)
+		}
+		if end := st.stubAddr + syscallThreadMessageSize; end > stubFutexStart() {
+			t.Errorf("address space %d: the syscall thread's messages end at %#x, above %#x where futex calls start", i, end, stubFutexStart())
+		}
+		as.Release()
 	}
 }
