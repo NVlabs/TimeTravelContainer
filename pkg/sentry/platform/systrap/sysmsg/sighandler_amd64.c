@@ -613,10 +613,18 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
                           sysno == ctx->ptregs.rax) ||
                          is_stack_mov(syscall_code + 1));
         // The read(2) of glibc 2.26 to 2.40: "xor %eax,%eax; syscall;
-        // cmp $-4096,%rax" (usertrap's xorCmpCode). The cmp, which the patch
-        // replaces too, is read as two loads within it.
-        if (!need_trap && siginfo->si_syscall == 0 && ctx->ptregs.rax == 0 &&
-            *(uint32_t*)(syscall_code + 4) == 0x050fc031) {
+        // cmp $-4096,%rax" (usertrap's xorCmpCode). And the syscalls of Go
+        // 1.19 and later's syscall package: "mov %rbx,%rdi; syscall; cmp
+        // $-4095,%rax" (usertrap's goSyscallCode), below 2 GiB, which the
+        // jmps back from its trap reach. The cmp, which their patches
+        // replace too, is read as two loads within it.
+        bool xor_cmp = !need_trap && siginfo->si_syscall == 0 &&
+                       ctx->ptregs.rax == 0 &&
+                       *(uint32_t*)(syscall_code + 4) == 0x050fc031;
+        bool go_syscall = !need_trap && (uint64_t)rip + 6 <= 0x7fffffffUL &&
+                          *(syscall_code + 3) == 0x48 &&
+                          *(uint32_t*)(syscall_code + 4) == 0x050fdf89;
+        if (xor_cmp || go_syscall) {
           uint32_t head = 0, tail = 0;
           atomic_store(&sysmsg->fault_jump, 2);
           asm volatile("movl (%1), %0\n"
@@ -629,7 +637,8 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
                        : "b"(rip + 2)
                        : "cc", "memory");
           atomic_store(&sysmsg->fault_jump, 0);
-          need_trap = head == 0xf0003d48 && tail == 0xfffff000;
+          need_trap = xor_cmp ? head == 0xf0003d48 && tail == 0xfffff000
+                              : head == 0xf0013d48 && tail == 0xfffff001;
         }
 
         // Restart syscall if it has been patched by another thread.  When a

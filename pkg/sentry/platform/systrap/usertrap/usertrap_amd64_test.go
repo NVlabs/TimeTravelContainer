@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -162,6 +163,99 @@ func TestTrapCode(t *testing.T) {
 		t.Errorf("trapXorCmp trap %x looks like another kind's", xorCmpTrap)
 	}
 
+	// The trapGoSyscall trap runs its copy of the mov, then the sysno
+	// trap's instructions, but with the return address stored as an
+	// immediate and without a mov of the syscall number, and then the code
+	// that its syscall returns to.
+	const goSite = uint64(0x4a1b2c)
+	goTrap, ok := goSyscallTrapCode(trapAddr, goSite)
+	if !ok || len(goTrap) != trapSize {
+		t.Fatalf("goSyscallTrapCode = %d bytes, %t; want %d, true", len(goTrap), ok, trapSize)
+	}
+	if got := binary.LittleEndian.Uint64(goTrap[:8]); got != trapAddr+8 {
+		t.Errorf("trapGoSyscall self pointer %#x, want %#x", got, trapAddr+8)
+	}
+	if got, want := goTrap[8:goSyscallTrapResume], goSyscallCode[:goSyscallMovLen]; !bytes.Equal(got, want) {
+		t.Errorf("trapGoSyscall copy of the mov %x, want %x", got, want)
+	}
+	for _, s := range []struct {
+		name          string
+		sysnoAt, goAt int
+		at            int
+	}{
+		{name: "mov $prep, %gs:state", sysnoAt: 8, goAt: goSyscallTrapResume, at: 12},
+		{name: "mov %rsp, %gs:app_stack", sysnoAt: 20, goAt: 23, at: 9},
+		{name: "mov %gs:syshandler_stack, %rsp", sysnoAt: 29, goAt: 32, at: 9},
+		{name: "jmp *%gs:syshandler", sysnoAt: 62, goAt: 54, at: 8},
+	} {
+		if a, b := sysnoTrap[s.sysnoAt:s.sysnoAt+s.at], goTrap[s.goAt:s.goAt+s.at]; !bytes.Equal(a, b) {
+			t.Errorf("%s: %x in the trapGoSyscall trap, %x in the sysno trap", s.name, b, a)
+		}
+	}
+	// movq $ret_addr, %gs:ret_addr, with the sysno trap's %gs offset.
+	if got, want := goTrap[41:46], []byte{0x65, 0x48, 0xc7, 0x04, 0x25}; !bytes.Equal(got, want) {
+		t.Errorf("trapGoSyscall store of the return address %x, want %x", got, want)
+	}
+	if a, b := sysnoTrap[53:57], goTrap[46:50]; !bytes.Equal(a, b) {
+		t.Errorf("trapGoSyscall ret_addr offset %x, want the sysno trap's %x", b, a)
+	}
+	if got := uint64(int64(int32(binary.LittleEndian.Uint32(goTrap[50:54])))); got != trapAddr+goSyscallTrapRet {
+		t.Errorf("trapGoSyscall return address %#x, want %#x", got, trapAddr+goSyscallTrapRet)
+	}
+	// The Sentry restarts a syscall arch.SyscallWidth before its return
+	// address.
+	if goSyscallTrapRet-goSyscallTrapRestart != arch.SyscallWidth {
+		t.Errorf("trapGoSyscall restarts %d bytes before its return address, want %d", goSyscallTrapRet-goSyscallTrapRestart, arch.SyscallWidth)
+	}
+	if got, want := goTrap[goSyscallTrapRet:goSyscallTrapBack], goSyscallCode[goSyscallRetOffset:]; !bytes.Equal(got, want) {
+		t.Errorf("trapGoSyscall copy of the cmp %x, want %x", got, want)
+	}
+	for _, j := range []struct {
+		name string
+		at   int
+		want uint64
+	}{
+		{name: "restart", at: goSyscallTrapRestart, want: trapAddr + goSyscallTrapToSyscall},
+		{name: "back", at: goSyscallTrapBack, want: goSite + uint64(len(goSyscallCode))},
+		{name: "to the syscall", at: goSyscallTrapToSyscall, want: goSite + goSyscallMovLen},
+	} {
+		var target uint64
+		switch c := goTrap[j.at:]; c[0] {
+		case 0xeb:
+			target = trapAddr + uint64(j.at) + 2 + uint64(int64(int8(c[1])))
+		case 0xe9:
+			target = trapAddr + uint64(j.at) + 5 + uint64(int64(int32(binary.LittleEndian.Uint32(c[1:5]))))
+		default:
+			t.Errorf("trapGoSyscall %s jmp: %x, not a jmp", j.name, c)
+			continue
+		}
+		if target != j.want {
+			t.Errorf("trapGoSyscall %s jmp to %#x, want %#x", j.name, target, j.want)
+		}
+	}
+	if goTrap[57] == 0xb8 || isStackMov(goTrap[8:stackMovTrapResume]) {
+		t.Errorf("trapGoSyscall trap %x looks like another kind's", goTrap)
+	}
+	// The jmps back reach any site below 2 GiB, and none far above.
+	for _, site := range []uint64{0, 0x400000, math.MaxInt32 - uint64(len(goSyscallCode))} {
+		if !goSyscallReachable(site) {
+			t.Errorf("goSyscallReachable(%#x) = false", site)
+		}
+		for _, addr := range []uint64{uint64(trapTableAddrRange.Start), uint64(trapTableAddrRange.End) - trapSize} {
+			if _, ok := goSyscallTrapCode(addr, site); !ok {
+				t.Errorf("goSyscallTrapCode(%#x, %#x) does not reach", addr, site)
+			}
+		}
+	}
+	for _, site := range []uint64{math.MaxInt32 - uint64(len(goSyscallCode)) + 1, 0x7f0000001000} {
+		if goSyscallReachable(site) {
+			t.Errorf("goSyscallReachable(%#x) = true", site)
+		}
+	}
+	if _, ok := goSyscallTrapCode(trapAddr, 0x7f0000001000); ok {
+		t.Errorf("goSyscallTrapCode(%#x, 0x7f0000001000) reaches", trapAddr)
+	}
+
 	pad := func(trap []byte) []byte {
 		return append(append([]byte(nil), trap...), make([]byte, trapSize-len(trap))...)
 	}
@@ -173,6 +267,7 @@ func TestTrapCode(t *testing.T) {
 		{name: "sysno", trap: sysnoTrap, want: trapInfo{kind: trapSysno, patchAddr: retAddr - 7, retAddr: retAddr, original: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}}},
 		{name: "stack mov", trap: movTrap, want: trapInfo{kind: trapStackMov, patchAddr: retAddr - 7, retAddr: retAddr, original: append(append([]byte(nil), mov...), 0x0f, 0x05)}},
 		{name: "xor cmp", trap: xorCmpTrap, want: trapInfo{kind: trapXorCmp, patchAddr: retAddr - 4, retAddr: retAddr, original: xorCmpCode[:]}},
+		{name: "go syscall", trap: goTrap, want: trapInfo{kind: trapGoSyscall, patchAddr: goSite, retAddr: trapAddr + goSyscallTrapRet, original: goSyscallCode[:]}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			info := parseTrap(hostarch.Addr(trapAddr), pad(test.trap))
@@ -208,6 +303,22 @@ func TestTrapCode(t *testing.T) {
 	}
 	if info := parseTrap(hostarch.Addr(trapAddr), pad(sysnoTrapCode(trapAddr, 6, 202))); info.kind != trapNone {
 		t.Errorf("parseTrap of a sysno trap returning to 6 = %d, want trapNone", info.kind)
+	}
+	// A trapGoSyscall trap is checked whole: its jmps to the site must
+	// agree, and its other bytes be the trap's.
+	for _, at := range []int{goSyscallTrapResume - 1, 20, goSyscallTrapRestart + 1, goSyscallTrapBack - 1, goSyscallTrapToSyscall + 1} {
+		broken = append([]byte(nil), goTrap...)
+		broken[at]++
+		if info := parseTrap(hostarch.Addr(trapAddr), broken); info.kind != trapNone {
+			t.Errorf("parseTrap of a trapGoSyscall trap with byte %d changed = %d, want trapNone", at, info.kind)
+		}
+	}
+	// One whose site would be below 0.
+	broken, _ = goSyscallTrapCode(trapAddr, 0)
+	back := int32(-int64(trapAddr) - goSyscallTrapToSyscall)
+	binary.LittleEndian.PutUint32(broken[goSyscallTrapBack+1:], uint32(back))
+	if info := parseTrap(hostarch.Addr(trapAddr), broken); info.kind != trapNone {
+		t.Errorf("parseTrap of a trapGoSyscall trap of a site below 0 = %d, want trapNone", info.kind)
 	}
 }
 
@@ -284,6 +395,13 @@ func TestRetireForeign(t *testing.T) {
 		return code[:]
 	}
 	mov := []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}
+	goTrap := func(trap uint32, site hostarch.Addr) []byte {
+		code, ok := goSyscallTrapCode(uint64(trapAt(trap)), uint64(site))
+		if !ok {
+			t.Fatalf("goSyscallTrapCode(%#x, %#x) does not reach", trapAt(trap), site)
+		}
+		return code
+	}
 	sites := []struct {
 		name string
 		addr hostarch.Addr
@@ -328,6 +446,13 @@ func TestRetireForeign(t *testing.T) {
 			code: append(xorCmpPatch(trapAt(5))[:9], 0x90),
 			want: append(xorCmpPatch(trapAt(5))[:9], 0x90),
 		},
+		{
+			name: "go syscall",
+			addr: 0x80600,
+			trap: goTrap(6, 0x80600),
+			code: goSyscallPatch(trapAt(6)),
+			want: goSyscallCode[:],
+		},
 	}
 	newMM := func(flags uint32) *retireMM {
 		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
@@ -340,8 +465,9 @@ func TestRetireForeign(t *testing.T) {
 		return m
 	}
 	// Threads stopped at a trap's first instruction resume at the restored
-	// code, one past a stack-mov trap's copy of the mov at its syscall;
-	// threads elsewhere stay.
+	// code, one past a stack-mov or trapGoSyscall trap's copy of the mov at
+	// its syscall; threads elsewhere stay, in a trapGoSyscall trap's code
+	// that its syscall returns to too.
 	threads := []struct {
 		ip, want hostarch.Addr
 	}{
@@ -349,6 +475,10 @@ func TestRetireForeign(t *testing.T) {
 		{ip: trapAt(2) + 8, want: sites[1].addr},
 		{ip: trapAt(2) + stackMovTrapResume, want: sites[1].addr + stackMovLen},
 		{ip: trapAt(4) + 8, want: sites[3].addr},
+		{ip: trapAt(6) + 8, want: sites[5].addr},
+		{ip: trapAt(6) + goSyscallTrapResume, want: sites[5].addr + goSyscallMovLen},
+		{ip: trapAt(6) + goSyscallTrapRestart, want: trapAt(6) + goSyscallTrapRestart},
+		{ip: trapAt(6) + goSyscallTrapRet, want: trapAt(6) + goSyscallTrapRet},
 		{ip: trapAt(1) + 20, want: trapAt(1) + 20},
 		{ip: sites[0].addr + 7, want: sites[0].addr + 7},
 		{ip: sites[3].addr + 4, want: sites[3].addr + 4},
@@ -442,7 +572,7 @@ func TestTrapAllocation(t *testing.T) {
 	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
 	traps := 0
 	for {
-		trap, ok := s.freeTrapLocked(false /* guarded */)
+		trap, ok := s.freeTrapLocked(guardNone)
 		if !ok {
 			break
 		}
@@ -464,7 +594,7 @@ func TestTrapAllocation(t *testing.T) {
 	}
 	// A table full by the count of builds before is full.
 	s.nextTrap = trapNR + 1
-	if trap, ok := s.freeTrapLocked(false /* guarded */); ok {
+	if trap, ok := s.freeTrapLocked(guardNone); ok {
 		t.Errorf("handed out trap %d in a full table", trap)
 	}
 }
@@ -494,7 +624,7 @@ func TestGuardsXorCmp(t *testing.T) {
 		s := State{tableAddr: trapTableAddrRange.Start + hostarch.Addr(page)*hostarch.PageSize, nextTrap: 1}
 		guarded := 0
 		for {
-			trap, ok := s.freeTrapLocked(true /* guarded */)
+			trap, ok := s.freeTrapLocked(guardXorCmp)
 			if !ok {
 				break
 			}
@@ -519,46 +649,74 @@ func TestGuardsXorCmp(t *testing.T) {
 	}
 }
 
-func TestXorCmpTrapAllocation(t *testing.T) {
-	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
-	trap, ok := s.allocTrapLocked(true /* guarded */)
-	if !ok || !guardsXorCmp(s.trapAddr(trap)) {
-		t.Fatalf("allocTrapLocked(guarded) = %d, %t", trap, ok)
-	}
-	if s.nextTrap != trap+1 || len(s.spare) != int(trap)-1 {
-		t.Fatalf("after trap %d, next trap %d and %d spare traps, want %d and %d", trap, s.nextTrap, len(s.spare), trap+1, trap-1)
-	}
-	// Other traps take the spare ones, and then the table's next ones.
-	handedOut := map[uint32]bool{trap: true}
-	guarded := 1
-	for {
-		trap, ok := s.allocTrapLocked(guarded%4 == 0)
-		if !ok {
-			if guarded%4 == 0 {
-				if !s.noXorCmpTrap {
-					t.Errorf("no trap for a trapXorCmp patch, but noXorCmpTrap is not set")
+func TestGuardedTrapAllocation(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		guard  trapGuard
+		guards func(hostarch.Addr) bool
+		// none returns whether s has no trap left for the guard.
+		none func(s *State) bool
+	}{
+		{name: "xor cmp", guard: guardXorCmp, guards: guardsXorCmp, none: func(s *State) bool { return s.noXorCmpTrap }},
+		{name: "go syscall", guard: guardGoSyscall, guards: guardsGoSyscall, none: func(s *State) bool { return s.noGoSyscallTrap }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}
+			trap, ok := s.allocTrapLocked(test.guard)
+			if !ok || !test.guards(s.trapAddr(trap)) {
+				t.Fatalf("allocTrapLocked(%d) = %d, %t", test.guard, trap, ok)
+			}
+			if s.nextTrap != trap+1 || len(s.spare) != int(trap)-1 {
+				t.Fatalf("after trap %d, next trap %d and %d spare traps, want %d and %d", trap, s.nextTrap, len(s.spare), trap+1, trap-1)
+			}
+			// Other traps take the spare ones, and then the table's next
+			// ones.
+			handedOut := map[uint32]bool{trap: true}
+			guarded := 1
+			for {
+				guard := guardNone
+				if guarded%4 == 0 {
+					guard = test.guard
+				}
+				trap, ok := s.allocTrapLocked(guard)
+				if !ok {
+					if guard != guardNone {
+						if !test.none(&s) {
+							t.Errorf("no trap for guard %d, but the State does not say so", guard)
+						}
+						guarded++
+						continue
+					}
+					break
+				}
+				if handedOut[trap] {
+					t.Fatalf("trap %d handed out twice", trap)
+				}
+				handedOut[trap] = true
+				if !trapFits(s.trapAddr(trap)) {
+					t.Errorf("trap %d straddles two pages", trap)
+				}
+				if guard != guardNone && !test.guards(s.trapAddr(trap)) {
+					t.Errorf("trap %d for guard %d does not guard its patch", trap, guard)
 				}
 				guarded++
-				continue
 			}
-			break
-		}
-		if handedOut[trap] {
-			t.Fatalf("trap %d handed out twice", trap)
-		}
-		handedOut[trap] = true
-		if !trapFits(s.trapAddr(trap)) {
-			t.Errorf("trap %d straddles two pages", trap)
-		}
-		if guarded%4 == 0 && !guardsXorCmp(s.trapAddr(trap)) {
-			t.Errorf("trap %d for a trapXorCmp patch does not guard it", trap)
-		}
-		guarded++
+			// The whole table, without a trap lost: as TestTrapAllocation.
+			if want := trapNR - 1 - 4; len(handedOut) != want || len(s.spare) != 0 {
+				t.Errorf("handed out %d traps with %d spare, want %d with none", len(handedOut), len(s.spare), want)
+			}
+		})
 	}
-	// The whole table, without a trap lost: as TestTrapAllocation.
-	if want := trapNR - 1 - 4; len(handedOut) != want || len(s.spare) != 0 {
-		t.Errorf("handed out %d traps with %d spare, want %d with none", len(handedOut), len(s.spare), want)
+}
+
+// testInvalidOpcodes returns the opcodes that are invalid in 64-bit mode
+// whatever follows them.
+func testInvalidOpcodes() map[byte]bool {
+	invalid := map[byte]bool{}
+	for _, b := range []byte{0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f, 0x27, 0x2f, 0x37, 0x3f, 0x60, 0x61, 0x82, 0x9a, 0xce, 0xd4, 0xd5, 0xea} {
+		invalid[b] = true
 	}
+	return invalid
 }
 
 // xorCmpRun returns what a thread runs from offset start of code, the code of
@@ -566,10 +724,7 @@ func TestXorCmpTrapAllocation(t *testing.T) {
 // instructions up to one it faults on or jumps with, or up to past the site,
 // and the offset of the one it faults on, or -1.
 func xorCmpRun(t *testing.T, code []byte, start int) (ops []string, fault int) {
-	invalid := map[byte]bool{}
-	for _, b := range []byte{0x06, 0x07, 0x0e, 0x16, 0x17, 0x1e, 0x1f, 0x27, 0x2f, 0x37, 0x3f, 0x60, 0x61, 0x82, 0x9a, 0xce, 0xd4, 0xd5, 0xea} {
-		invalid[b] = true
-	}
+	invalid := testInvalidOpcodes()
 	prefix := map[byte]bool{}
 	for _, b := range []byte{0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3} {
 		prefix[b] = true
@@ -744,6 +899,259 @@ func TestHandleXorCmpFault(t *testing.T) {
 				t.Errorf("flags %#x and %%rax %#x, want %#x and %#x", regs.Eflags, regs.Rax, wantFlags, rax)
 			}
 		})
+	}
+}
+
+// TestGuardsGoSyscall checks that tables have traps for trapGoSyscall patches,
+// and that the patch of each puts invalid code at the syscall and the cmp.
+func TestGuardsGoSyscall(t *testing.T) {
+	invalid := testInvalidOpcodes()
+	for page := 0; page < tablePlacementPages; page++ {
+		s := State{tableAddr: trapTableAddrRange.Start + hostarch.Addr(page)*hostarch.PageSize, nextTrap: 1}
+		guarded := 0
+		for {
+			trap, ok := s.freeTrapLocked(guardGoSyscall)
+			if !ok {
+				break
+			}
+			addr := s.trapAddr(trap)
+			if !trapFits(addr) {
+				t.Errorf("table at %#x: trap %d at %#x straddles two pages", s.tableAddr, trap, addr)
+			}
+			if patch := goSyscallPatch(addr); !invalid[patch[goSyscallMovLen]] || !invalid[patch[goSyscallRetOffset]] {
+				t.Errorf("table at %#x: the patch for trap %d, %x, does not put invalid code at the syscall and the cmp", s.tableAddr, trap, patch)
+			}
+			s.nextTrap = trap + 1
+			guarded++
+		}
+		// One trap in 16, whose first byte is 0x60, past the header.
+		if guarded != 16 {
+			t.Errorf("table at %#x: %d traps for trapGoSyscall patches, want 16", s.tableAddr, guarded)
+		}
+	}
+	for b := 0; b < 0x100; b++ {
+		if got, want := guardsGoSyscall(hostarch.Addr(0x60400|b)), testInvalidOpcodes()[byte(b)]; got != want {
+			t.Errorf("guardsGoSyscall(%#x) = %t, want %t", 0x60400|b, got, want)
+		}
+	}
+}
+
+// goSyscallRun returns what a thread runs from offset start of code, the code
+// of the site of a trapGoSyscall patch while it is written or retired, as
+// xorCmpRun.
+func goSyscallRun(t *testing.T, code []byte, start int) (ops []string, fault int) {
+	invalid := testInvalidOpcodes()
+	off := start
+	for off < len(code) {
+		c := code[off:]
+		switch {
+		case len(c) >= goSyscallMovLen && bytes.Equal(c[:goSyscallMovLen], goSyscallCode[:goSyscallMovLen]):
+			ops = append(ops, "mov")
+			off += goSyscallMovLen
+		case len(c) >= 2 && c[0] == 0x0f && c[1] == 0x05:
+			ops = append(ops, "syscall")
+			off += 2
+		case len(c) >= 6 && bytes.Equal(c[:6], goSyscallCode[goSyscallRetOffset:]):
+			ops = append(ops, "cmp")
+			off += 6
+		case len(c) >= len(jmpInst) && bytes.Equal(c[:jmpInstOpcodeLen], jmpInst[:jmpInstOpcodeLen]):
+			return append(ops, "jmp"), -1
+		case invalid[c[0]]:
+			return ops, off
+		default:
+			t.Fatalf("code %x: from %d, at %d, undecoded %x", code, start, off, c)
+		}
+	}
+	return ops, -1
+}
+
+// TestGoSyscallSteps checks that each step of a trapGoSyscall patch, and of
+// its retirement, leaves code that a thread at each instruction of the code it
+// replaced runs with the same effect, given HandleFault for the instruction
+// it faults on.
+func TestGoSyscallSteps(t *testing.T) {
+	// What a thread at each instruction of goSyscallCode has left to do.
+	left := map[int][]string{
+		0:                  {"mov", "syscall", "cmp"},
+		goSyscallMovLen:    {"syscall", "cmp"},
+		goSyscallRetOffset: {"cmp"},
+	}
+	check := func(t *testing.T, code []byte) {
+		for start, want := range left {
+			ops, fault := goSyscallRun(t, code, start)
+			var did []string
+			for _, op := range ops {
+				if op == "jmp" {
+					// The trap runs its copy of the mov, makes the
+					// syscall, runs its copy of the cmp, and jumps back
+					// past the code.
+					did = append(did, "mov", "syscall", "cmp")
+					continue
+				}
+				did = append(did, op)
+			}
+			switch fault {
+			case -1:
+			case 0, goSyscallMovLen, goSyscallRetOffset:
+				// HandleFault resumes the thread at the patch's jmp, or
+				// in the trap past its copy of the mov or at its copy of
+				// the cmp; or, retired, where it faulted, in the code
+				// restored. Either does what was left there.
+				did = append(did, left[fault]...)
+			default:
+				t.Errorf("code %x: from %d, faults at %d, not one of %v", code, start, fault, goSyscallFaultOffsets)
+				continue
+			}
+			if fmt.Sprint(did) != fmt.Sprint(want) {
+				t.Errorf("code %x: from %d, runs %v and faults at %d, doing %v; want %v", code, start, ops, fault, did, want)
+			}
+		}
+	}
+	for b := 0; b < 0x100; b++ {
+		trapAddr := hostarch.Addr(0x60400 | b)
+		if !guardsGoSyscall(trapAddr) {
+			continue
+		}
+		patch := goSyscallPatch(trapAddr)
+		t.Run(fmt.Sprintf("trap %#x", trapAddr), func(t *testing.T) {
+			for _, test := range []struct {
+				from, to []byte
+				steps    []codeStep
+			}{
+				{from: goSyscallCode[:], to: patch, steps: goSyscallPatchSteps(patch)},
+				{from: patch, to: goSyscallCode[:], steps: goSyscallRetireSteps()},
+			} {
+				code := append([]byte(nil), test.from...)
+				check(t, code)
+				for _, step := range test.steps {
+					copy(code[step.off:], step.b)
+					check(t, code)
+				}
+				if !bytes.Equal(code, test.to) {
+					t.Errorf("the steps from %x leave %x, want %x", test.from, code, test.to)
+				}
+			}
+		})
+	}
+}
+
+func TestHandleGoSyscallFault(t *testing.T) {
+	const (
+		tableAddr = hostarch.Addr(0x60000)
+		trap      = 14 // At 0x60460: the first byte, 0x60, guards.
+		site      = hostarch.Addr(0x80010)
+		other     = hostarch.Addr(0x80100) // A copy of site's patch.
+	)
+	trapAddr := tableAddr + trap*trapSize
+	if !guardsGoSyscall(trapAddr) {
+		t.Fatalf("trap %d at %#x does not guard a trapGoSyscall patch", trap, trapAddr)
+	}
+	goTrap, ok := goSyscallTrapCode(uint64(trapAddr), uint64(site))
+	if !ok {
+		t.Fatalf("goSyscallTrapCode(%#x, %#x) does not reach", trapAddr, site)
+	}
+	newMM := func(code []byte) *retireMM {
+		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
+		hdr := header{nextTrap: trap + 2}
+		hdr.MarshalBytes(m.Bytes[tableAddr:])
+		copy(m.Bytes[trapAddr:], goTrap)
+		copy(m.Bytes[trapAddr+trapSize:], sysnoTrapCode(uint64(trapAddr+trapSize), uint64(other)+7, 0))
+		copy(m.Bytes[site:], code)
+		copy(m.Bytes[other:], goSyscallPatch(trapAddr))
+		return m
+	}
+	ctx := context.Background()
+	const rax, rdi, eflags = uint64(17), uint64(3), uint64(0x246)
+	patch := goSyscallPatch(trapAddr)
+	for _, test := range []struct {
+		name    string
+		code    []byte
+		retired bool
+		// ip is where the thread faulted, want where it resumes, ok
+		// whether it resumes there.
+		ip, want hostarch.Addr
+		ok       bool
+	}{
+		{name: "patch mov", code: patch, ip: site, want: site, ok: true},
+		{name: "patch syscall", code: patch, ip: site + goSyscallMovLen, want: trapAddr + goSyscallTrapResume, ok: true},
+		{name: "patch cmp", code: patch, ip: site + goSyscallRetOffset, want: trapAddr + goSyscallTrapRet, ok: true},
+		{name: "patch elsewhere", code: patch, ip: site + 1},
+		{name: "patch past", code: patch, ip: site + hostarch.Addr(len(goSyscallCode))},
+		{name: "patch to another trap", code: goSyscallPatch(trapAddr + trapSize), ip: site + goSyscallMovLen},
+		{name: "patch of another site", code: patch, ip: other + goSyscallMovLen},
+		{name: "retired mov", code: goSyscallCode[:], retired: true, ip: site, want: site, ok: true},
+		{name: "retired syscall", code: goSyscallCode[:], retired: true, ip: site + goSyscallMovLen, want: site + goSyscallMovLen, ok: true},
+		{name: "retired cmp", code: goSyscallCode[:], retired: true, ip: site + goSyscallRetOffset, want: site + goSyscallRetOffset, ok: true},
+		{name: "retired elsewhere", code: goSyscallCode[:], retired: true, ip: site + 1},
+		{name: "retired patch", code: patch, retired: true, ip: site + goSyscallMovLen},
+		{name: "unpatched", code: goSyscallCode[:], ip: site + goSyscallMovLen},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m := newMM(test.code)
+			cc := &usermem.IOCopyContext{Ctx: ctx, IO: m, Opts: usermem.IOOpts{IgnorePermissions: true}}
+			ac := &arch.Context64{}
+			ac.SetIP(uintptr(test.ip))
+			regs := &ac.StateData().Regs
+			regs.Rax, regs.Rdi, regs.Eflags = rax, rdi, eflags
+			// HandleFault tries the trapXorCmp patches first, whose jmp
+			// and guards are a trapGoSyscall patch's for the same trap.
+			if handleXorCmpFault(cc, ac, test.retired) {
+				t.Fatalf("handleXorCmpFault took the fault at %#x", test.ip)
+			}
+			if got := handleGoSyscallFault(cc, ac, test.retired); got != test.ok {
+				t.Fatalf("handleGoSyscallFault = %t, want %t", got, test.ok)
+			}
+			want := test.want
+			if !test.ok {
+				want = test.ip
+			}
+			if got := hostarch.Addr(ac.IP()); got != want {
+				t.Errorf("resumes at %#x, want %#x", got, want)
+			}
+			if regs.Rax != rax || regs.Rdi != rdi || regs.Eflags != eflags {
+				t.Errorf("%%rax %#x, %%rdi %#x and flags %#x, want %#x, %#x and %#x", regs.Rax, regs.Rdi, regs.Eflags, rax, rdi, eflags)
+			}
+		})
+	}
+}
+
+// TestUnwindGoSyscallTrap checks where unwindTrap moves contexts stopped in a
+// trapGoSyscall trap: those before its deferral of interrupts to the code the
+// patch replaced, the others not at all.
+func TestUnwindGoSyscallTrap(t *testing.T) {
+	const (
+		tableAddr = hostarch.Addr(0x60000)
+		trap      = 14
+		site      = hostarch.Addr(0x80010)
+	)
+	trapAddr := tableAddr + trap*trapSize
+	goTrap, ok := goSyscallTrapCode(uint64(trapAddr), uint64(site))
+	if !ok {
+		t.Fatalf("goSyscallTrapCode(%#x, %#x) does not reach", trapAddr, site)
+	}
+	m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
+	copy(m.Bytes[trapAddr:], goTrap)
+	copy(m.Bytes[site:], goSyscallPatch(trapAddr))
+	cc := &usermem.IOCopyContext{Ctx: context.Background(), IO: m, Opts: usermem.IOOpts{IgnorePermissions: true}}
+	for _, test := range []struct {
+		off  hostarch.Addr
+		want hostarch.Addr
+	}{
+		{off: 8, want: site},
+		{off: goSyscallTrapResume, want: site + goSyscallMovLen},
+		{off: 23, want: trapAddr + 23},
+		{off: 54, want: trapAddr + 54},
+		{off: goSyscallTrapRestart, want: trapAddr + goSyscallTrapRestart},
+		{off: goSyscallTrapRet, want: trapAddr + goSyscallTrapRet},
+		{off: goSyscallTrapBack, want: trapAddr + goSyscallTrapBack},
+		{off: goSyscallTrapToSyscall, want: trapAddr + goSyscallTrapToSyscall},
+	} {
+		ac := &arch.Context64{}
+		ac.SetIP(uintptr(trapAddr + test.off))
+		unwindTrap(cc, ac)
+		if got := hostarch.Addr(ac.IP()); got != test.want {
+			t.Errorf("a context at trap+%d moved to %#x, want %#x", test.off, got, test.want)
+		}
 	}
 }
 

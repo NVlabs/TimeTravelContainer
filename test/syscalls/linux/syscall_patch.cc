@@ -9,8 +9,10 @@
 // glibc 2.41 and later makes every cancellable system call with one of two
 // such sequences, and syscall(3) ends with a third. And "xor %eax,%eax;
 // syscall; cmp $-4096,%rax", with which the read(2) of glibc 2.26 to 2.40
-// reads. Every test holds on Linux; under Systrap, the sequences run patched,
-// unless it patches no system call.
+// reads, and "mov %rbx,%rdi; syscall; cmp $-4095,%rax", with which Go 1.19
+// and later makes the system calls of its syscall package, which Systrap
+// patches below 2 GiB. Every test holds on Linux; under Systrap, the sequences
+// run patched, unless it patches no system call.
 
 #include <asm/prctl.h>
 #include <fcntl.h>
@@ -60,6 +62,7 @@ struct PatchArgs {
   void* code;  // The sequence.
   long r11;    // %r11
   long r9;     // %r9 after the sequence, which PatchCall zeroes before it.
+  long rbx;    // %rbx
 };
 
 extern "C" {
@@ -72,8 +75,12 @@ void PatchLoadRax();  // mov 0x20(%rsp), %rax; syscall
 void PatchLoadR9();   // mov 0x8(%rsp), %r9; syscall
 // xor %eax,%eax; syscall; cmp $-4096,%rax; then RFLAGS in %r9.
 void PatchXorCmp();
+// mov %rbx,%rdi; syscall; cmp $-4095,%rax; then RFLAGS in %r9.
+void PatchGo();
 // CmpFlags returns RFLAGS after "cmp $-4096, v".
 uint64_t CmpFlags(long v);
+// CmpFlagsGo returns RFLAGS after "cmp $-4095, v".
+uint64_t CmpFlagsGo(long v);
 }
 
 asm(R"(
@@ -83,18 +90,21 @@ asm(R"(
 PatchCall:
   push %rbp
   push %rbx
+  push %r12
   mov %rsp, %rbp
-  mov %rdi, %rbx
-  mov 0x20(%rbx), %rsp
-  mov 0x00(%rbx), %rax
-  mov 0x08(%rbx), %rdi
-  mov 0x10(%rbx), %rsi
-  mov 0x18(%rbx), %rdx
-  mov 0x30(%rbx), %r11
+  mov %rdi, %r12
+  mov 0x20(%r12), %rsp
+  mov 0x00(%r12), %rax
+  mov 0x08(%r12), %rdi
+  mov 0x10(%r12), %rsi
+  mov 0x18(%r12), %rdx
+  mov 0x30(%r12), %r11
+  mov 0x40(%r12), %rbx
   xor %r9d, %r9d
-  call *0x28(%rbx)
-  mov %r9, 0x38(%rbx)
+  call *0x28(%r12)
+  mov %r9, 0x38(%r12)
   mov %rbp, %rsp
+  pop %r12
   pop %rbx
   pop %rbp
   ret
@@ -140,6 +150,18 @@ PatchXorCmp:
   .size PatchXorCmp, .-PatchXorCmp
 
   .p2align 4
+  .globl PatchGo
+  .type PatchGo, @function
+PatchGo:
+  mov %rbx, %rdi
+  syscall
+  cmp $-4095, %rax
+  pushfq
+  pop %r9
+  ret
+  .size PatchGo, .-PatchGo
+
+  .p2align 4
   .globl CmpFlags
   .type CmpFlags, @function
 CmpFlags:
@@ -148,12 +170,22 @@ CmpFlags:
   pop %rax
   ret
   .size CmpFlags, .-CmpFlags
+
+  .p2align 4
+  .globl CmpFlagsGo
+  .type CmpFlagsGo, @function
+CmpFlagsGo:
+  cmp $-4095, %rdi
+  pushfq
+  pop %rax
+  ret
+  .size CmpFlagsGo, .-CmpFlagsGo
   .popsection
 )");
 
-// The kinds of sequences: those with a mov first, kNumMovKinds of them, then
-// kXorCmp, which always makes read(2).
-enum Kind { kStore, kLoadRax, kLoadR9, kXorCmp, kNumKinds };
+// The kinds of sequences: those with a mov from or to the stack first,
+// kNumMovKinds of them, then kXorCmp, which always makes read(2), and kGo.
+enum Kind { kStore, kLoadRax, kLoadR9, kXorCmp, kGo, kNumKinds };
 constexpr int kNumMovKinds = kXorCmp;
 
 // kCode is the code of each sequence, as the assembler encodes it above, and
@@ -164,25 +196,39 @@ constexpr uint8_t kCode[kNumKinds][16] = {
     {0x4c, 0x8b, 0x4c, 0x24, 0x08, 0x0f, 0x05, 0xc3},
     {0x31, 0xc0, 0x0f, 0x05, 0x48, 0x3d, 0x00, 0xf0, 0xff, 0xff, 0x9c, 0x41,
      0x59, 0xc3},
+    {0x48, 0x89, 0xdf, 0x0f, 0x05, 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, 0x9c,
+     0x41, 0x59, 0xc3},
 };
-constexpr size_t kCodeLen[kNumKinds] = {8, 8, 8, 14};
+constexpr size_t kCodeLen[kNumKinds] = {8, 8, 8, 14, 15};
 
 // kSyscallAt is the offset of each sequence's syscall instruction, and
 // kPatchLen the length of the code that Systrap replaces.
-constexpr int kSyscallAt[kNumKinds] = {5, 5, 5, 2};
-constexpr int kPatchLen[kNumKinds] = {7, 7, 7, 10};
+constexpr int kSyscallAt[kNumKinds] = {5, 5, 5, 2, 3};
+constexpr int kPatchLen[kNumKinds] = {7, 7, 7, 10, 11};
 
 const char* const kName[kNumKinds] = {
     "mov %r11,0x8(%rsp)",
     "mov 0x20(%rsp),%rax",
     "mov 0x8(%rsp),%r9",
     "xor %eax,%eax; syscall; cmp $-4096,%rax",
+    "mov %rbx,%rdi; syscall; cmp $-4095,%rax",
 };
 
 // The arithmetic flags of RFLAGS: CF, PF, AF, ZF, SF and OF.
 constexpr uint64_t kArithFlags = 0x8d5;
 
-// Linked returns the sequence of kind linked into the test.
+// LowPage returns a writable page below 2 GiB, where Systrap patches kGo
+// too: the jmps back from its trampoline have 32-bit displacements.
+char* LowPage() {
+  char* const page = static_cast<char*>(
+      mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0));
+  TEST_PCHECK(page != MAP_FAILED);
+  return page;
+}
+
+// Linked returns the sequence of kind linked into the test; for kGo, which
+// may be linked above 2 GiB, a copy of it below, the same for every caller.
 void* Linked(Kind kind) {
   switch (kind) {
     case kStore:
@@ -191,8 +237,17 @@ void* Linked(Kind kind) {
       return reinterpret_cast<void*>(PatchLoadRax);
     case kLoadR9:
       return reinterpret_cast<void*>(PatchLoadR9);
-    default:
+    case kXorCmp:
       return reinterpret_cast<void*>(PatchXorCmp);
+    default: {
+      static void* const low = [] {
+        char* const page = LowPage();
+        memcpy(page, reinterpret_cast<void*>(PatchGo), kCodeLen[kGo]);
+        TEST_PCHECK(mprotect(page, kPageSize, PROT_READ | PROT_EXEC) == 0);
+        return static_cast<void*>(page);
+      }();
+      return low;
+    }
   }
 }
 
@@ -226,8 +281,8 @@ struct Result {
   long ret;
   // mov_ok is whether the sequence's mov did what it does, and once: it
   // stored %r11 at sp, or loaded the system call number or %r9 from the
-  // stack. For kXorCmp, it is whether its cmp left the flags that it sets
-  // for ret.
+  // stack. For kXorCmp and kGo, it is whether its cmp left the flags that it
+  // sets for ret; kGo's mov gives the system call its first argument.
   bool mov_ok;
 };
 
@@ -238,9 +293,17 @@ Result Call(Kind kind, void* code, char* sp, long nr, long a1 = 0,
   const long slot = kSlot;
   memcpy(sp, &slot, sizeof(slot));
   memcpy(sp + 0x18, &nr, sizeof(nr));
-  // kLoadRax must load the number itself, and kXorCmp make it 0.
+  // kLoadRax must load the number itself, kXorCmp make it 0, and kGo move
+  // a1 from %rbx.
   PatchArgs args = {kind == kLoadRax || kind == kXorCmp ? -1 : nr,
-                    a1, a2, a3, sp, code, kR11, 0};
+                    kind == kGo ? -1 : a1,
+                    a2,
+                    a3,
+                    sp,
+                    code,
+                    kR11,
+                    0,
+                    a1};
   const long ret = PatchCall(&args);
   long stored;
   memcpy(&stored, sp, sizeof(stored));
@@ -257,10 +320,15 @@ Result Call(Kind kind, void* code, char* sp, long nr, long a1 = 0,
     case kLoadR9:
       ok = stored == kSlot && args.r9 == kSlot;
       break;
-    default:
+    case kXorCmp:
       ok = stored == kSlot &&
            (static_cast<uint64_t>(args.r9) & kArithFlags) ==
                (CmpFlags(ret) & kArithFlags);
+      break;
+    default:
+      ok = stored == kSlot &&
+           (static_cast<uint64_t>(args.r9) & kArithFlags) ==
+               (CmpFlagsGo(ret) & kArithFlags);
       break;
   }
   return {ret, ok};
@@ -277,13 +345,35 @@ Result CallSimple(Kind kind, void* code, char* sp) {
 
 long SimpleRet(Kind kind) { return kind == kXorCmp ? -EBADF : getppid(); }
 
-// FreshCode returns a page with a copy of each sequence, at 64 * kind, which
-// Systrap has not patched.
+// Patch makes system calls with the sequence of kind at code, after which
+// Systrap, which patches a sequence at its second system call, runs it
+// patched.
+void Patch(Kind kind, void* code, char* sp) {
+  for (int i = 0; i < 2; i++) {
+    CallSimple(kind, code, sp);
+  }
+}
+
+// InterruptedIP returns the IP at which a signal handler sees a system call
+// made with the sequence of kind at code that the signal interrupted, and
+// that restarts if restart: as on Linux, at the syscall instruction, or after
+// it. But the syscall of a patched kGo sequence returns to its trampoline's
+// copy of the cmp, and restarts at a jmp before it: Go's signal handlers act
+// on Go's code only (usertrap's goSyscallTrapCode).
+uintptr_t InterruptedIP(Kind kind, const void* code, bool restart) {
+  const uint8_t* const c = static_cast<const uint8_t*>(code);
+  if (kind == kGo && c[0] == 0xff) {
+    uint32_t trap;
+    memcpy(&trap, c + 3, sizeof(trap));
+    return trap + (restart ? 62 : 64);
+  }
+  return reinterpret_cast<uintptr_t>(c + kSyscallAt[kind] + (restart ? 0 : 2));
+}
+
+// FreshCode returns a page below 2 GiB with a copy of each sequence, at 64 *
+// kind, which Systrap has not patched.
 char* FreshCode() {
-  char* code = static_cast<char*>(mmap(nullptr, kPageSize,
-                                       PROT_READ | PROT_WRITE,
-                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-  TEST_PCHECK(code != MAP_FAILED);
+  char* const code = LowPage();
   for (int k = 0; k < kNumKinds; k++) {
     memcpy(code + 64 * k, kCode[k], kCodeLen[k]);
   }
@@ -345,6 +435,9 @@ TEST(SyscallPatchTest, SequencesMatchTheirCode) {
     EXPECT_EQ(memcmp(code + 64 * k, kCode[k], kCodeLen[k]), 0) << k;
     munmap(code, kPageSize);
   }
+  // Linked(kGo) is a copy of PatchGo, which runs nowhere.
+  EXPECT_EQ(memcmp(reinterpret_cast<void*>(PatchGo), kCode[kGo], kCodeLen[kGo]),
+            0);
 }
 
 // The sequences make system calls and run their mov, including once Systrap
@@ -361,7 +454,7 @@ TEST(SyscallPatchTest, Sequences) {
       Result r = CallSimple(kind, Linked(kind), stack.sp());
       EXPECT_EQ(r.ret, SimpleRet(kind)) << kName[kind];
       EXPECT_TRUE(r.mov_ok) << kName[kind];
-      if (kind == kXorCmp) {
+      if (kind == kXorCmp || kind == kGo) {
         char buf[3] = {1, 1, 1};
         r = Call(kind, Linked(kind), stack.sp(), SYS_read, zero.get(),
                  reinterpret_cast<long>(buf), sizeof(buf));
@@ -372,7 +465,9 @@ TEST(SyscallPatchTest, Sequences) {
                  reinterpret_cast<long>(buf), sizeof(buf));
         EXPECT_EQ(r.ret, 0) << kName[kind];
         EXPECT_TRUE(r.mov_ok) << kName[kind];
-        continue;
+        if (kind == kXorCmp) {
+          continue;
+        }
       }
       r = Call(kind, Linked(kind), stack.sp(), SYS_close, -1);
       EXPECT_EQ(r.ret, -EBADF) << kName[kind];
@@ -519,8 +614,13 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       char c = 0;
       std::thread reader([&] {
         Stack stack;
-        // Patch the sequence.
-        CallSimple(kind, code, stack.sp());
+        // Patch the sequence; kGo's before its read, which then runs in
+        // its trampoline.
+        if (kind == kGo) {
+          Patch(kind, code, stack.sp());
+        } else {
+          CallSimple(kind, code, stack.sp());
+        }
         tid.store(gettid());
         const Result r = Call(kind, code, stack.sp(), SYS_read, rfd.get(),
                               reinterpret_cast<long>(&c), 1);
@@ -531,12 +631,12 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       while (tid.load() == 0) {
         absl::SleepFor(absl::Milliseconds(1));
       }
+      const uintptr_t want_ip = InterruptedIP(kind, code, restart);
       // Signal until a signal interrupts the read: the reader may not have
       // reached it.
       for (int i = 0; i < 100 && !done.load(); i++) {
         absl::SleepFor(absl::Milliseconds(20));
-        if (restart && usr1_ip.load() ==
-                           reinterpret_cast<uintptr_t>(code + kSyscallAt[k])) {
+        if (restart && usr1_ip.load() == want_ip) {
           break;
         }
         if (!done.load()) {
@@ -545,9 +645,7 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
         }
       }
       if (restart) {
-        EXPECT_EQ(usr1_ip.load(),
-                  reinterpret_cast<uintptr_t>(code + kSyscallAt[k]))
-            << kName[kind];
+        EXPECT_EQ(usr1_ip.load(), want_ip) << kName[kind];
         EXPECT_FALSE(done.load()) << kName[kind];
         ASSERT_THAT(write(wfd.get(), "x", 1), SyscallSucceedsWithValue(1));
         reader.join();
@@ -556,9 +654,7 @@ TEST(SyscallPatchTest, SignalInterruptsBlockedSyscall) {
       } else {
         reader.join();
         EXPECT_EQ(ret.load(), -EINTR) << kName[kind];
-        EXPECT_EQ(usr1_ip.load(),
-                  reinterpret_cast<uintptr_t>(code + kSyscallAt[k] + 2))
-            << kName[kind];
+        EXPECT_EQ(usr1_ip.load(), want_ip) << kName[kind];
       }
       EXPECT_TRUE(mov_ok.load()) << kName[kind];
       EXPECT_GE(usr1_count.load(), 1) << kName[kind];

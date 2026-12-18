@@ -21,7 +21,9 @@
 package usertrap
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"unsafe"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -36,7 +38,7 @@ import (
 //
 // mm.UserTrap.Lock has to be taken.
 func (s *State) addTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager, sysno uint32) (uint64, error) {
-	trapAddr, err := s.newTrapLocked(ctx, mm, false /* guarded */)
+	trapAddr, err := s.newTrapLocked(ctx, mm, guardNone)
 	if err != nil {
 		return 0, err
 	}
@@ -48,7 +50,7 @@ func (s *State) addTrapLocked(ctx context.Context, ac *arch.Context64, mm memory
 //
 // mm.UserTrap.Lock has to be taken.
 func (s *State) addStackMovTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager, mov []byte) (uint64, error) {
-	trapAddr, err := s.newTrapLocked(ctx, mm, false /* guarded */)
+	trapAddr, err := s.newTrapLocked(ctx, mm, guardNone)
 	if err != nil {
 		return 0, err
 	}
@@ -60,11 +62,27 @@ func (s *State) addStackMovTrapLocked(ctx context.Context, ac *arch.Context64, m
 //
 // mm.UserTrap.Lock has to be taken.
 func (s *State) addXorCmpTrapLocked(ctx context.Context, ac *arch.Context64, mm memoryManager) (uint64, error) {
-	trapAddr, err := s.newTrapLocked(ctx, mm, true /* guarded */)
+	trapAddr, err := s.newTrapLocked(ctx, mm, guardXorCmp)
 	if err != nil {
 		return 0, err
 	}
 	return writeTrap(ctx, mm, trapAddr, xorCmpTrapCode(uint64(trapAddr), uint64(ac.IP())))
+}
+
+// addGoSyscallTrapLocked constructs a trampoline for goSyscallCode at site,
+// which goSyscallReachable must reach.
+//
+// mm.UserTrap.Lock has to be taken.
+func (s *State) addGoSyscallTrapLocked(ctx context.Context, mm memoryManager, site hostarch.Addr) (uint64, error) {
+	trapAddr, err := s.newTrapLocked(ctx, mm, guardGoSyscall)
+	if err != nil {
+		return 0, err
+	}
+	trap, ok := goSyscallTrapCode(uint64(trapAddr), uint64(site))
+	if !ok {
+		return 0, fmt.Errorf("the usertrap at %#x does not reach %#x", trapAddr, site)
+	}
+	return writeTrap(ctx, mm, trapAddr, trap)
 }
 
 func writeTrap(ctx context.Context, mm memoryManager, trapAddr hostarch.Addr, trap []byte) (uint64, error) {
@@ -193,4 +211,98 @@ func xorCmpTrapCode(trapAddr, retAddr uint64) []byte {
 	var msg *sysmsg.Msg
 	binary.LittleEndian.PutUint32(trap[68:72], uint32(unsafe.Offsetof(msg.Syshandler)))
 	return trap
+}
+
+// Offsets in a trapGoSyscall trap (goSyscallTrapCode).
+const (
+	// goSyscallTrapResume is the offset past the trap's copy of the mov.
+	goSyscallTrapResume = 8 + goSyscallMovLen
+	// goSyscallTrapRestart is the offset of the jmp where a syscall that the
+	// Sentry restarts resumes, arch.SyscallWidth before goSyscallTrapRet.
+	goSyscallTrapRestart = 62
+	// goSyscallTrapRet is the offset of the trap's copy of the cmp, where its
+	// syscall returns.
+	goSyscallTrapRet = 64
+	// goSyscallTrapBack is the offset of the jmp back past the cmp of the
+	// code the trap replaced.
+	goSyscallTrapBack = 70
+	// goSyscallTrapToSyscall is the offset of the jmp to the syscall of the
+	// code the trap replaced.
+	goSyscallTrapToSyscall = 75
+)
+
+// goSyscallTrapCode returns the code of the trap at trapAddr that replaces
+// goSyscallCode at site, and whether its jmps back reach site, as they do
+// from every trap for a site that goSyscallReachable accepts.
+//
+// It runs its copy of the mov first, as stackMovTrapCode does, and enters
+// syshandler with %rax, the syscall number, as it is. The syscall returns to
+// the trap's copy of the cmp, which then jumps back past the code the patch
+// replaced. A syscall that the Sentry restarts resumes arch.SyscallWidth
+// bytes before the copy of the cmp, at a jmp to the jmp to the site's
+// syscall: there the patch's guard, the first byte of trapAddr
+// (guardsGoSyscall), faults, and HandleFault resumes the thread past the
+// trap's copy of the mov, as one that ran the original mov. None of the code
+// from the restart on uses GS, which is not the stub's on a platform without
+// usertraps, nor once Disable retired the patch, when the jmp finds the
+// syscall the patch replaced. A signal handler sees a syscall that it
+// interrupted there too, rather than in the code the patch replaced, which
+// changes nothing for Go: its signal handlers act on Go's code only.
+func goSyscallTrapCode(trapAddr, site uint64) ([]byte, bool) {
+	// mov    %rbx,%rdi                 (the copy)
+	// movl   $ThreadStatePrep, %gs:offset(msg.State)
+	// mov    %rsp,%gs:0x20             // msg.AppStack
+	// mov    %gs:0x18,%rsp             // msg.SyshandlerStack
+	// movq   $trapAddr+64,%gs:0x8      // msg.RetAddr
+	// jmpq   *%gs:0x10                 // msg.Syshandler
+	// jmp    1f                        // A restarted syscall.
+	// cmp    $-4095,%rax               // The syscall returns here.
+	// jmp    site+11
+	// 1: jmp site+3
+	trap := []byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		/*08*/ 0x48, 0x89, 0xdf, // mov %rbx,%rdi (the copy)
+		/*11*/ 0x65, 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movl $X, %gs:OFFSET
+		/*23*/ 0x65, 0x48, 0x89, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // mov    %rsp,%gs:OFFSET
+		/*32*/ 0x65, 0x48, 0x8b, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // mov    %gs:OFFSET,%rsp
+		/*41*/ 0x65, 0x48, 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // movq $X, %gs:OFFSET
+		/*54*/ 0x65, 0xff, 0x24, 0x25, 0x00, 0x00, 0x00, 0x00, // jmpq *%gs:OFFSET
+		/*62*/ 0xeb, goSyscallTrapToSyscall - goSyscallTrapRet, // jmp goSyscallTrapToSyscall
+		/*64*/ 0x48, 0x3d, 0x01, 0xf0, 0xff, 0xff, // cmp $-4095,%rax
+		/*70*/ 0xe9, 0x00, 0x00, 0x00, 0x00, // jmp site+11
+		/*75*/ 0xe9, 0x00, 0x00, 0x00, 0x00, // jmp site+3
+	}
+	back := int64(site) + int64(len(goSyscallCode)) - int64(trapAddr+goSyscallTrapToSyscall)
+	toSyscall := int64(site) + goSyscallMovLen - int64(trapAddr+trapSize)
+	if back != int64(int32(back)) || toSyscall != int64(int32(toSyscall)) {
+		return nil, false
+	}
+	binary.LittleEndian.PutUint64(trap[:8], trapAddr+8)
+	copy(trap[8:goSyscallTrapResume], goSyscallCode[:goSyscallMovLen])
+	var msg *sysmsg.Msg
+	binary.LittleEndian.PutUint32(trap[15:19], uint32(unsafe.Offsetof(msg.State)))
+	binary.LittleEndian.PutUint32(trap[19:23], uint32(sysmsg.ThreadStatePrep))
+	binary.LittleEndian.PutUint32(trap[28:32], uint32(unsafe.Offsetof(msg.AppStack)))
+	binary.LittleEndian.PutUint32(trap[37:41], uint32(unsafe.Offsetof(msg.SyshandlerStack)))
+	binary.LittleEndian.PutUint32(trap[46:50], uint32(unsafe.Offsetof(msg.RetAddr)))
+	binary.LittleEndian.PutUint32(trap[50:54], uint32(trapAddr+goSyscallTrapRet))
+	binary.LittleEndian.PutUint32(trap[58:62], uint32(unsafe.Offsetof(msg.Syshandler)))
+	binary.LittleEndian.PutUint32(trap[goSyscallTrapBack+1:goSyscallTrapToSyscall], uint32(int32(back)))
+	binary.LittleEndian.PutUint32(trap[goSyscallTrapToSyscall+1:], uint32(int32(toSyscall)))
+	return trap, true
+}
+
+// goSyscallTrapSite returns the address of the code that the trap at trapAddr,
+// whose code is trapCode, replaced, and whether it is a trapGoSyscall trap,
+// which it checks whole.
+func goSyscallTrapSite(trapAddr hostarch.Addr, trapCode []byte) (uint64, bool) {
+	if len(trapCode) != trapSize {
+		return 0, false
+	}
+	back := int32(binary.LittleEndian.Uint32(trapCode[goSyscallTrapBack+1 : goSyscallTrapToSyscall]))
+	site := int64(trapAddr) + goSyscallTrapToSyscall + int64(back) - int64(len(goSyscallCode))
+	if site < 0 {
+		return 0, false
+	}
+	code, ok := goSyscallTrapCode(uint64(trapAddr), uint64(site))
+	return uint64(site), ok && bytes.Equal(trapCode, code)
 }
