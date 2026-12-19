@@ -5083,9 +5083,12 @@ func runPauseResume(args []string, stdout, stderr io.Writer, backend backend, pa
 			}
 			for _, target := range targets {
 				switch {
-				case pause && target.state == "running":
+				// An unavailable branch, of an offline node, is tried as
+				// it was while it was listed running or paused, and its
+				// node's absence refuses it.
+				case pause && (target.state == "running" || target.state == "unavailable"):
 					err = backend.pause(target.selector)
-				case !pause && target.state == "paused":
+				case !pause && (target.state == "paused" || target.state == "unavailable"):
 					err = backend.resume(target.selector)
 				default:
 					continue
@@ -5173,7 +5176,7 @@ func runDehydrateRehydrate(args []string, stdout io.Writer, backend backend, deh
 		for _, target := range targets {
 			if dehydrate {
 				switch target.state {
-				case "running", "paused":
+				case "running", "paused", "unavailable":
 					err = db.dehydrate(target.selector)
 				case "created", "dehydrated", "exited", "failed", "dead":
 					continue
@@ -5314,7 +5317,7 @@ type stopGroup struct {
 // does not handle it, held the stop for a period of its own.
 func stopGroupsLifecycle(groups []stopGroup, backend backend) error {
 	running := func(target branchOperationTarget) bool {
-		return target.state == "running" || target.state == "restarting"
+		return target.state == "running" || target.state == "restarting" || target.state == "unavailable"
 	}
 	// stops holds the running branches signaled, nil for one that needed
 	// nothing more.
@@ -5482,7 +5485,9 @@ func stopBranchLifecycle(target branchOperationTarget, stopSignal, timeoutSecond
 		return queueStopPublication(target, backend, publish)
 	}
 	switch target.state {
-	case "running", "restarting":
+	case "running", "restarting", "unavailable":
+		// An unavailable branch, of an offline node, is stopped as it was
+		// while it was listed running, and its node's absence refuses it.
 		stop, err := beginRunningStop(target, stopSignal, backend, publish)
 		if err != nil || stop == nil {
 			return err
@@ -5689,7 +5694,7 @@ func waitForDurableBranchUntil(target selector, backend backend, deadline time.T
 			// A live branch has no captured state for durability to describe,
 			// so waiting for it would wait for ever.
 			switch state := normalizeLifecycleState(branch.State); state {
-			case "running", "paused":
+			case "running", "paused", "unavailable":
 				return waitResult{err: fmt.Errorf("%s is %s: only a stopped or dehydrated branch has durable state to wait for", target, state)}
 			}
 			switch branch.StorageState {
@@ -5768,7 +5773,7 @@ func runRestart(args []string, stdout, stderr io.Writer, backend backend) error 
 			stopTimeout = timeout
 		}
 		switch target.state {
-		case "running", "restarting", "paused", "dehydrated":
+		case "running", "restarting", "paused", "dehydrated", "unavailable":
 			// Restart consumes the stopped state immediately on the same node.
 			// Publishing that transient state introduces an unnecessary race in
 			// which the asynchronous publication can unplace the branch between
@@ -11614,7 +11619,7 @@ func (b *runtimeBackend) inspectFamily(name string, all bool) (InspectInfo, erro
 		} else {
 			branch.ExecOutputRetention = execStats
 		}
-		if branch.Metadata.State != "running" && branch.Metadata.State != "paused" {
+		if branch.Metadata.State != "running" && branch.Metadata.State != "paused" && branch.Metadata.State != "unavailable" {
 			continue
 		}
 		if resolveErr != nil {
@@ -14126,7 +14131,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 				continue
 			}
 			placement, placed := placementByBranch[authority.FamilyID+"\x00"+authority.BranchID]
-			family = mergeAuthoritativeBranch(family, authority, placement, placed, b.dataRoot)
+			family = mergeAuthoritativeBranch(family, authority, placement, placed, offlineOwners, b.dataRoot)
 			family.State = familyStateFromBranches(family.Branches)
 			byID[authority.FamilyID] = family
 		}
@@ -14221,7 +14226,7 @@ func branchesInPlacementSnapshot(branches []Branch, placements []cluster.Placeme
 // live in a hidden transaction-scoped container. Requiring a matching entry in
 // the logical family's container.json made cold migrated branches disappear
 // from ls/inspect and consequently made rehydrate impossible.
-func mergeAuthoritativeBranch(family Family, authority cluster.BranchAuthority, placement cluster.PlacementRecord, placed bool, dataRoot string) Family {
+func mergeAuthoritativeBranch(family Family, authority cluster.BranchAuthority, placement cluster.PlacementRecord, placed bool, offlineOwners map[string]bool, dataRoot string) Family {
 	index := -1
 	for i := range family.Branches {
 		if family.Branches[i].ID == authority.BranchID {
@@ -14235,6 +14240,13 @@ func mergeAuthoritativeBranch(family Family, authority cluster.BranchAuthority, 
 	}
 	branch := &family.Branches[index]
 	branch.State = authority.Lifecycle
+	if placed && placementDisplayState(placement, offlineOwners) == "unavailable" {
+		// The authority keeps the lifecycle that a branch of an offline
+		// node had, running or paused, until the node returns or its
+		// removal gives the branch up; meanwhile no command reaches the
+		// branch, which is listed unavailable.
+		branch.State = "unavailable"
+	}
 	branch.PublicationID = authority.PublicationID
 	if authority.Roots.FilesystemRoot != "" {
 		branch.StorageManifest = filepath.Join(dataRoot, authority.Roots.FilesystemRoot)
@@ -14951,10 +14963,13 @@ func mergeBranchHistory(history, live []Branch) []Branch {
 }
 
 func familyStateFromBranches(branches []Branch) string {
+	// A branch of an offline node, running or paused there, is
+	// unavailable: a family has that state unless another of its branches
+	// runs or is paused, or changes.
 	priority := map[string]int{
 		"exited": 1, "failed": 2, "dead": 2, "dehydrated": 3, "created": 4,
-		"paused": 5, "dehydrating": 6, "rehydrating": 7, "creating": 8,
-		"restarting": 9, "running": 10, "removing": 11,
+		"unavailable": 5, "paused": 6, "dehydrating": 7, "rehydrating": 8,
+		"creating": 9, "restarting": 10, "running": 11, "removing": 12,
 	}
 	state, best := "exited", 0
 	for _, branch := range branches {

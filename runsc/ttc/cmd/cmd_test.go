@@ -6892,7 +6892,7 @@ func TestMergeAuthoritativeBranchSynthesizesColdMigratedBranch(t *testing.T) {
 		FamilyID: "family", BranchID: "worker", ParentBranch: "main",
 		BranchCreatedAt: created, State: cluster.PlacementUnplaced, Quarantined: true,
 	}
-	got := mergeAuthoritativeBranch(family, authority, placement, true, "/shared")
+	got := mergeAuthoritativeBranch(family, authority, placement, true, nil, "/shared")
 	if len(got.Branches) != 2 || got.Branches[0].ID != "main" || got.Branches[1].ID != "worker" {
 		t.Fatalf("merged family branches=%+v", got.Branches)
 	}
@@ -6907,9 +6907,69 @@ func TestMergeAuthoritativeBranchSynthesizesColdMigratedBranch(t *testing.T) {
 	// must not manufacture a duplicate branch.
 	authority.Lifecycle = "running"
 	placement.State, placement.OwnerNode = cluster.PlacementRunning, "node-b"
-	got = mergeAuthoritativeBranch(got, authority, placement, true, "/shared")
+	got = mergeAuthoritativeBranch(got, authority, placement, true, nil, "/shared")
 	if len(got.Branches) != 2 || got.Branches[1].NodeID != "node-b" || got.Branches[1].State != "running" {
 		t.Fatalf("updated family branches=%+v", got.Branches)
+	}
+}
+
+// A running or paused branch of an offline node is listed unavailable until
+// the node returns: the authority keeps its lifecycle, which listings showed,
+// running, though no command could reach the branch.
+func TestMergeAuthoritativeBranchShowsOfflineOwnersUnavailable(t *testing.T) {
+	offline := map[string]bool{"node-b": true}
+	for _, lifecycle := range []string{"running", "paused"} {
+		authority := cluster.BranchAuthority{FamilyID: "family", BranchID: "main", Lifecycle: lifecycle}
+		placement := cluster.PlacementRecord{FamilyID: "family", BranchID: "main", OwnerNode: "node-b", State: cluster.PlacementState(lifecycle)}
+		got := mergeAuthoritativeBranch(Family{ID: "family"}, authority, placement, true, offline, "/shared")
+		if state := got.Branches[0].State; state != "unavailable" {
+			t.Errorf("%s branch of an offline node is listed %q, want unavailable", lifecycle, state)
+		}
+		if state := familyStateFromBranches(got.Branches); state != "unavailable" {
+			t.Errorf("family of a %s branch of an offline node is %q, want unavailable", lifecycle, state)
+		}
+		got = mergeAuthoritativeBranch(Family{ID: "family"}, authority, placement, true, map[string]bool{"node-c": true}, "/shared")
+		if state := got.Branches[0].State; state != lifecycle {
+			t.Errorf("%s branch of an online node is listed %q", lifecycle, state)
+		}
+	}
+	// A branch that no node holds keeps its lifecycle.
+	authority := cluster.BranchAuthority{FamilyID: "family", BranchID: "main", Lifecycle: "dehydrated"}
+	placement := cluster.PlacementRecord{FamilyID: "family", BranchID: "main", State: cluster.PlacementUnplaced}
+	if got := mergeAuthoritativeBranch(Family{ID: "family"}, authority, placement, true, offline, "/shared"); got.Branches[0].State != "dehydrated" {
+		t.Errorf("unplaced branch is listed %q, want dehydrated", got.Branches[0].State)
+	}
+	// A family with a branch that runs is running.
+	if state := familyStateFromBranches([]Branch{{ID: "main", State: "unavailable"}, {ID: "b", State: "running"}}); state != "running" {
+		t.Errorf("family with a running branch is %q, want running", state)
+	}
+}
+
+// offlineNodeBackend lists a branch of an offline node, and refuses each
+// command of it, as a cluster's daemon does.
+type offlineNodeBackend struct {
+	*fakeBackend
+}
+
+var errNodeOffline = errors.New(`cluster target node "n3" is offline or its lease has expired`)
+
+func (b *offlineNodeBackend) prepareStop(selector) error { return errNodeOffline }
+func (b *offlineNodeBackend) pause(selector) error       { return errNodeOffline }
+func (b *offlineNodeBackend) resume(selector) error      { return errNodeOffline }
+func (b *offlineNodeBackend) dehydrate(selector) error   { return errNodeOffline }
+
+// A command of an unavailable branch is tried, as it was while the branch was
+// listed running or paused: its node's absence refuses it, and says why,
+// rather than its state.
+func TestCommandsTryAnUnavailableBranch(t *testing.T) {
+	for _, args := range [][]string{{"stop", "web@main"}, {"stop", "web"}, {"pause", "web"}, {"resume", "web"}, {"dehydrate", "web@main"}, {"restart", "web"}} {
+		b := &offlineNodeBackend{&fakeBackend{inspectInfo: InspectInfo{TTC: TTCInspectInfo{Branches: []InspectBranch{
+			{Metadata: Branch{ID: "main", State: "unavailable"}},
+		}}}}}
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(args, &stdout, &stderr, b); status == 0 || !strings.Contains(stderr.String(), "is offline") {
+			t.Errorf("%v: status=%d stderr=%q, want its node's refusal", args, status, stderr.String())
+		}
 	}
 }
 
