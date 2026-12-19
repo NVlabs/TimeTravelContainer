@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -851,6 +853,120 @@ func TestMemoryLimiterWaitsForPausedBranches(t *testing.T) {
 			}
 			if gaveUp() {
 				t.Error("the family left its limit to the host")
+			}
+		})
+	}
+}
+
+// A family over its limit returns the Sentry's free heap memory to the host,
+// with what a collection finds dead, before it kills a process, and again
+// once the process it killed has exited, before it kills another: Linux frees
+// a process's sockets as it exits, and the Sentry's are dead then. Two
+// families, or two reclaims of one, return it memoryKillGrace apart at least.
+func TestMemoryLimiterFreesTheSentryHeapBeforeKilling(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name string
+		// deadAt is the call of freeSentryHeap that finds the memory over
+		// the family's limit dead: the first, before a process is
+		// killed, or the second, once the process killed has exited.
+		deadAt int32
+	}{
+		{"dead before a kill", 1},
+		{"dead once the killed process exits", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newMemfdMemoryFile(t)
+			current, stat := cgroupFile(t), cgroupFile(t)
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+			k, tg := newKillTestKernel(0)
+			l.mu.Lock()
+			l.kernels[k] = struct{}{}
+			l.mu.Unlock()
+			var (
+				frees  atomic.Int32
+				mu     sync.Mutex
+				calls  []time.Time
+				killed []bool
+			)
+			old := freeSentryHeap
+			freeSentryHeap = func() {
+				mu.Lock()
+				calls = append(calls, time.Now())
+				killed = append(killed, tg.oomKilled.Load())
+				mu.Unlock()
+				if frees.Add(1) == tc.deadAt {
+					setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+				}
+			}
+			sentryHeapFrees.mu.Lock()
+			sentryHeapFrees.last = time.Time{}
+			sentryHeapFrees.mu.Unlock()
+			t.Cleanup(func() { freeSentryHeap = old })
+			gaveUp := func() bool {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return l.gaveUp
+			}
+			done := l.outOfMemory()
+			if tc.deadAt == 2 {
+				for deadline := time.Now().Add(10 * time.Second); !tg.oomKilled.Load(); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("the family killed no process in 10 s, over its limit; returned the heap %d times", frees.Load())
+					}
+				}
+				// The process exits. Without the heap's dead memory
+				// returned, the family is over its limit with no process
+				// left to kill.
+				k.tasks.mu.Lock()
+				tg.liveTasks = 0
+				k.tasks.mu.Unlock()
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the family is still over its limit after 10 s; returned the heap %d times", frees.Load())
+			}
+			if gaveUp() {
+				t.Error("the family left its limit to the host, finding no process to kill, rather than return the heap")
+			}
+			mu.Lock()
+			if len(calls) != int(tc.deadAt) {
+				t.Fatalf("the family returned the heap %d times; want %d", len(calls), tc.deadAt)
+			}
+			if killed[0] {
+				t.Error("the family killed a process before it returned the heap")
+			}
+			if tc.deadAt == 1 && tg.oomKilled.Load() {
+				t.Error("the family killed a process, though returning the heap brought it within its limit")
+			}
+			if tc.deadAt == 2 && !killed[1] {
+				t.Error("the family returned the heap twice before it killed a process")
+			}
+			mu.Unlock()
+			// Over its limit again at once, the family returns the heap
+			// again rather than kill, but memoryKillGrace after it last
+			// did.
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+			wasKilled := tg.oomKilled.Load()
+			tc.deadAt = frees.Load() + 1
+			select {
+			case <-l.outOfMemory():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the family is still over its limit after 10 s")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if n := len(calls); n != int(tc.deadAt) {
+				t.Fatalf("the family returned the heap %d times; want %d", n, tc.deadAt)
+			}
+			if gap := calls[len(calls)-1].Sub(calls[len(calls)-2]); gap < memoryKillGrace {
+				t.Errorf("the family returned the heap %v after it last did; want %v at least", gap, memoryKillGrace)
+			}
+			if tg.oomKilled.Load() != wasKilled || gaveUp() {
+				t.Error("the family killed, or left its limit to the host, rather than return the heap")
 			}
 		})
 	}

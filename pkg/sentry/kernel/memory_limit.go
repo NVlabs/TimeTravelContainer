@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -91,6 +92,21 @@ const (
 	// killer never kills, OOM_SCORE_ADJ_MIN.
 	oomScoreAdjMin = -1000
 )
+
+// freeSentryHeap returns the Sentry's free heap memory to the host, with what
+// a collection finds dead: debug.FreeOSMemory, replaced in tests.
+var freeSentryHeap = debug.FreeOSMemory
+
+// sentryHeapFrees spaces the limiters' calls of freeSentryHeap; see
+// memoryReclaim.freeHeap.
+var sentryHeapFrees struct {
+	mu sync.Mutex
+
+	// last is when the last call returned.
+	//
+	// +checklocks:mu
+	last time.Time
+}
 
 var memoryLimits struct {
 	mu sync.Mutex
@@ -735,10 +751,12 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 // done. It kills one only once nothing frees memory any more, as Linux's
 // out-of-memory killer waits for its victim's memory to be freed; once the
 // family's MemoryFile keeps no restored memory that no branch uses, which it
-// frees first, as Linux frees its page cache before it kills; and, over a
-// limit of the family's own, once its processes keep no pages that they
-// discarded and that nothing holds, which such a limit counts and Linux does
-// not (see mm.MemoryManager.ReleaseDiscarded).
+// frees first, as Linux frees its page cache before it kills; over a limit of
+// the family's own, once its processes keep no pages that they discarded and
+// that nothing holds, which such a limit counts and Linux does not (see
+// mm.MemoryManager.ReleaseDiscarded); and once the Sentry has returned its
+// free heap memory to the host since reclaim last killed (see
+// memoryReclaim.freeHeap).
 //
 // A rehydration restores a branch's memory in units that the family keeps
 // for its later restores of the same image, and a write copies its page out
@@ -767,7 +785,7 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		now := time.Now()
 		// What the units free is released as waste, which stalled waits
 		// for.
-		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) {
+		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.freeHeap(now) {
 			killed, paused := l.kill(c)
 			if len(killed) == 0 && paused {
 				// The processes to kill are in paused branches, as a branch
@@ -834,7 +852,9 @@ func (l *memoryLimiter) releaseDiscarded() uint64 {
 // been within its limit for a moment since it killed them, as what its cgroup
 // holds goes down and up while the host swaps the Sentry's own memory out and
 // in, but their memory is still to be freed, and Linux's out-of-memory killer
-// kills no other process while its victim exits.
+// kills no other process while its victim exits. The reclaim may return the
+// Sentry's free heap memory to the host again, as what is dead in it may have
+// grown since.
 func (l *memoryLimiter) startReclaim(now time.Time) ([]*ThreadGroup, memoryReclaim) {
 	l.mu.Lock()
 	victims, r := l.victims, l.reclaimed
@@ -842,6 +862,7 @@ func (l *memoryLimiter) startReclaim(now time.Time) ([]*ThreadGroup, memoryRecla
 	if len(victims) == 0 || (allExited(victims) && now.Sub(r.killedAt) >= memoryKillPatience) {
 		return nil, memoryReclaim{least: math.MaxUint64}
 	}
+	r.heapFreed = false
 	return victims, r
 }
 
@@ -860,6 +881,43 @@ type memoryReclaim struct {
 
 	// settledAt, unless zero, is when nothing freed memory any more.
 	settledAt time.Time
+
+	// heapFreed is true once reclaim has returned the Sentry's free heap
+	// memory to the host since it last killed; see freeHeap.
+	heapFreed bool
+}
+
+// freeHeap returns the Sentry's free heap memory to the host, with what a
+// collection finds dead, unless reclaim has since it last killed, and returns
+// true if reclaim should check the family again before it kills: it did, or
+// it is to once a call made for another family, or before this one last
+// killed, is memoryKillGrace old.
+//
+// Linux frees the memory of a kernel object as the object is freed: a
+// process's sockets count against its cgroup no more once it exits. The
+// Sentry's objects count until the Go runtime collects them, and their memory
+// returns to the host only once the runtime holds more than twice what is
+// live: a process that made 90,000 UDP sockets in a family limited to 256 MiB
+// was killed, and the limiter, which found the family still over its limit
+// 250 ms after the process exited, killed init, as it did after processes
+// that made 60,000 TCP sockets, 10,000 TCP connections or 150,000 memfds.
+//
+// A collection takes longer the more the Sentry holds live, and the runtime
+// collects on its own as it allocates: the calls, which the Sentry's families
+// share as they share its heap, are memoryKillGrace apart at least.
+func (r *memoryReclaim) freeHeap(now time.Time) bool {
+	if r.heapFreed {
+		return false
+	}
+	sentryHeapFrees.mu.Lock()
+	defer sentryHeapFrees.mu.Unlock()
+	if now.Sub(sentryHeapFrees.last) < memoryKillGrace {
+		return true
+	}
+	r.heapFreed = true
+	freeSentryHeap()
+	sentryHeapFrees.last = time.Now()
+	return true
 }
 
 // stalled returns true if reclaim should kill, with the family holding used at
