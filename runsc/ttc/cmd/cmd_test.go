@@ -4609,6 +4609,112 @@ exit 2
 	}
 }
 
+// TestFinalizeObservedInitExitOfAnotherRuntime checks that the wait status a
+// family's record keeps of the init its own runtime ran last is not taken for
+// the exit of the init that another runtime of the family runs the branch in
+// since, as a start runs it in a hidden runtime: finalized, it marked the
+// running branch exited, and its discard ended that runtime.
+func TestFinalizeObservedInitExitOfAnotherRuntime(t *testing.T) {
+	root := t.TempDir()
+	local := t.TempDir()
+	write := func(info ttcbundle.ContainerInfo) {
+		t.Helper()
+		bundleDir := filepath.Join(root, "containers", info.ID, "bundle")
+		if err := os.MkdirAll(bundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		info.BundleDir = bundleDir
+		if err := writeCurrentBundleFixture(filepath.Join(root, "containers", info.ID, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	family := selector{container: "family", branch: defaultBranchID}
+	run := selector{container: "fork-run", branch: "fork-run"}
+	write(ttcbundle.ContainerInfo{
+		ID: family.container, Name: "web", State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: family.branch, NodeID: "node-a", State: "running", StorageState: "local"}},
+	})
+	write(ttcbundle.ContainerInfo{
+		ID: run.container, Name: run.container, State: "running",
+		DistributedFamilyID: family.container, DistributedPhysicalRuntime: true,
+		Branches: []ttcbundle.BranchInfo{{ID: run.branch, NodeID: "node-a", State: "running", StorageState: "local"}},
+	})
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: family.container, FamilyName: "web", BranchID: family.branch,
+		PhysicalContainer: run.container, PhysicalBranch: run.branch,
+		OwnerNode: "node-a", OwnerIncarnation: "inc-a", State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// runsc has only the runtime that runs the branch.
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+[ "$3" = list ] && { printf '[{"id":"fork-run","pid":%s,"status":"running"}]\n' "$PPID"; exit 0; }
+[ "$3" = timetravel ] && [ "$4" = fork-run ] && [ "$5" = branches ] && { echo '[{"ID":"fork-run","State":"running"}]'; exit 0; }
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{
+		root: filepath.Join(local, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{placements: placements},
+	}
+	store := b.containerStore()
+	// The family's own runtime was killed under the init it ran last.
+	paths, err := store.BranchConsolePaths(family.container, family.branch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.WaitStatus), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.WaitStatus, []byte(strconv.FormatUint(uint64(syscall.SIGKILL), 10)+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The runtime that runs the branch is its own: the exits of its inits
+	// are the branch's.
+	if resolved, _, err := b.resolveSelector(run); err != nil || resolved != run {
+		t.Fatalf("resolveSelector(%s) = %s, %v, want itself", run, resolved, err)
+	}
+	changed, err := b.finalizeObservedInitExit(family)
+	if err != nil {
+		t.Errorf("finalizeObservedInitExit: %v", err)
+	}
+	if changed {
+		t.Error("the exit of an init of another runtime was finalized")
+	}
+	for _, target := range []selector{family, run} {
+		info, err := store.LoadRuntimeContainer(target.container)
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, target.branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.State != "running" || branch.ExitStatus != nil {
+			status := "none"
+			if branch.ExitStatus != nil {
+				status = strconv.Itoa(*branch.ExitStatus)
+			}
+			t.Errorf("running branch %s became %q with status %s", target, branch.State, status)
+		}
+	}
+	if _, err := os.Stat(paths.WaitStatus); !os.IsNotExist(err) {
+		t.Errorf("the status of the other runtime's init remains: %v", err)
+	}
+}
+
 // An exit in a family a long operation works on is left to the operation;
 // reconciliation finalizes it once the operation is over.
 func TestReconcileLeavesTheExitsOfABusyFamily(t *testing.T) {

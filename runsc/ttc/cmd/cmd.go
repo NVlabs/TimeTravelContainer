@@ -21229,6 +21229,25 @@ func (b *runtimeBackend) finalizeObservedInitExit(target selector) (bool, error)
 	if state, err := b.runtimeBranchState(target); err == nil && (state == "running" || state == "paused") {
 		return false, nil
 	}
+	// The status is of an init that ran in target's runtime, which need not
+	// be the runtime that runs the branch now: a start or a migration may
+	// run a family's branch in another runtime of the family, while the
+	// family's record keeps the status of the init its own runtime ran last,
+	// whose end a stop or a loss of the branch recorded. Taken for the exit
+	// of the init that runs the branch, it marked the running branch exited,
+	// and discard, which resolves the branch to the runtime that runs it,
+	// ended that runtime: the branch, started on the node where it had run
+	// before, was "exited" seconds later.
+	resolved, _, err := b.resolveSelector(target)
+	if err != nil {
+		return false, err
+	}
+	if resolved != (selector{container: info.ID, branch: target.branch}) {
+		// It is no exit of the branch to record. Removed, it is not resolved
+		// again.
+		_ = os.Remove(paths.WaitStatus)
+		return false, nil
+	}
 	b.recordWaitState(target, status)
 	if err := b.discard(target); err != nil {
 		return false, fmt.Errorf("releasing naturally exited branch %s: %w", target, err)
