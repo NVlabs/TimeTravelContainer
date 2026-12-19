@@ -6328,6 +6328,13 @@ func (b *runtimeBackend) localPlannerSnapshot() (cluster.PlannerSnapshot, error)
 		}
 		output, err := b.command("timetravel", "--versions", physical, "stats", firstPhysicalBranch)
 		if err != nil {
+			// A runtime that is gone, as one whose Sentry died, holds no
+			// memory, and nothing of it can move: its branches stay where
+			// they are, rather than failing every plan that counts this
+			// node.
+			if b.runtimeGone(physical) {
+				continue
+			}
 			return snapshot, fmt.Errorf("accounting resident memory for physical runtime %q: %w", physical, err)
 		}
 		var resident boot.FamilyResidentMemory
@@ -6824,6 +6831,11 @@ func (b *runtimeBackend) stopNode(sourceNode, mode string, local bool) ([]select
 			return nil, err
 		}
 	case "dehydrate":
+		// A branch whose runtime is gone has no memory to dehydrate: it is
+		// stopped instead, as drainNode stops it.
+		if _, err := b.stopLostRuntimeBranches(); err != nil {
+			return nil, err
+		}
 		if err := dehydrateDaemonContainers(b); err != nil {
 			return nil, err
 		}
@@ -6967,6 +6979,52 @@ func lastOnlineClusterNode(directory cluster.NodeCatalog, nodeID string) (bool, 
 	return true, nil
 }
 
+// stopLostRuntimeBranches stops the active branches this node owns whose
+// runtime is gone, and reports whether there were any.
+func (b *runtimeBackend) stopLostRuntimeBranches() (bool, error) {
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return false, err
+	}
+	records, err := placements.List()
+	if err != nil {
+		return false, err
+	}
+	gone := make(map[string]bool)
+	var targets []string
+	for _, record := range records {
+		if record.OwnerNode != b.nodeID || (record.State != cluster.PlacementRunning && record.State != cluster.PlacementPaused) {
+			continue
+		}
+		physical := record.PhysicalContainer
+		if physical == "" {
+			physical = record.FamilyID
+		}
+		lost, ok := gone[physical]
+		if !ok {
+			lost = b.runtimeGone(physical)
+			gone[physical] = lost
+		}
+		if !lost {
+			continue
+		}
+		name := record.FamilyName
+		if name == "" {
+			name = record.FamilyID
+		}
+		targets = append(targets, selector{container: name, branch: record.BranchID}.String())
+	}
+	if len(targets) == 0 {
+		return false, nil
+	}
+	sort.Strings(targets)
+	log.Infof("Stopping %d branches whose runtime is gone: %s", len(targets), strings.Join(targets, " "))
+	if err := runStop(targets, io.Discard, io.Discard, b); err != nil {
+		return true, fmt.Errorf("stopping branches whose runtime is gone: %w", err)
+	}
+	return true, nil
+}
+
 // drainNode implements the owner-local, restart-safe evacuation used by node
 // stop and crash recovery. It rejects new
 // placements first, then migrates active branches. Process-free durable
@@ -7008,6 +7066,20 @@ func (b *runtimeBackend) drainNode(sourceNode, targetNode string) (moved []selec
 	if source.State != cluster.NodeDraining {
 		if _, err := b.distributedSource.directory.Transition(source.NodeID, source.Incarnation, cluster.NodeDraining, time.Now(), lease); err != nil {
 			return nil, fmt.Errorf("cordoning node %q: %w", b.nodeID, err)
+		}
+	}
+	// A branch whose runtime is gone, as one whose Sentry died, has nothing
+	// to move. Stopped, as stop-all stops a branch, it can start again on any
+	// node, rather than keep this one from draining.
+	if stopped, err := b.stopLostRuntimeBranches(); err != nil {
+		return nil, err
+	} else if stopped && b.publicationQueue != nil {
+		// Their placements are released once their state is published.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := b.publicationQueue.Drain(ctx)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("waiting for durable branch publication: %w", err)
 		}
 	}
 	// stop-all and dehydrate-all publish their process-free state and release
