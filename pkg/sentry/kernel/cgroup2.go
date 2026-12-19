@@ -143,6 +143,13 @@ type Cgroup2 interface {
 	//
 	// WriteBPF returns the error returned by f.
 	WriteBPF(f func(*Cgroup2BPF, []*Cgroup2BPF) error) error
+
+	// CountOOMKill counts in memory.events, as Linux does, that an
+	// out-of-memory killer killed a process of the cgroup: oom_kill, and, if
+	// limitHit, because the process's container reached its memory limit,
+	// the limit reached (max) and the out-of-memory killer invoked (oom)
+	// where that limit is.
+	CountOOMKill(ctx context.Context, limitHit bool)
 }
 
 // Cgroup2FS is the public interface to cgroup2fs.

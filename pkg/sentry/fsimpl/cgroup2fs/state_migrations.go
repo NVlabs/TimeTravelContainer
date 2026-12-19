@@ -20,10 +20,20 @@ func init() {
 	})
 	// Older builds, those since the merge too, counted the sandbox's memory
 	// in no cgroup's memory.current, but each cgroup's own: TTC's containers
-	// had cgroup v1 hierarchies, which nothing mounted, and no cgroup v2.
+	// had cgroup v1 hierarchies, which nothing mounted, and no cgroup v2. They
+	// counted no memory events either (see below).
 	state.RegisterMigration(state.Migration{
 		Type:   "pkg/sentry/fsimpl/cgroup2fs.memory",
 		Fields: []string{"c", "parent", "id", "detached", "maxBytes", "highBytes"},
-		Zero:   []string{"countsSandbox"},
+		Zero:   []string{"countsSandbox", "events", "localEvents", "eventsFile", "eventsLocalFile"},
+	})
+	// Older builds, those that counted the sandbox's memory in its
+	// container's cgroup too, counted no memory events, so a cgroup restored
+	// from one counts from 0, as a new one does. Their memory.events, a plain
+	// file, raises no events, and they had no memory.events.local.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/fsimpl/cgroup2fs.memory",
+		Fields: []string{"c", "parent", "id", "detached", "maxBytes", "highBytes", "countsSandbox"},
+		Zero:   []string{"events", "localEvents", "eventsFile", "eventsLocalFile"},
 	})
 }

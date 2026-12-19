@@ -1919,6 +1919,30 @@ func (mm *MemoryManager) ResidentSetSize() uint64 {
 	return rss
 }
 
+// ResidentSetSizes returns mm's RSS in bytes, as ResidentSetSize does, in two
+// parts: anon, the pages that mm maps privately, its anonymous memory and its
+// copies of others' pages, as /proc/[pid]/smaps counts them as Anonymous; and
+// file, the rest, the pages of files and shared memory that it maps.
+//
+// +checklocksexclude:mm.activeMu
+// +checklocksexclude:mm.discardedMu
+func (mm *MemoryManager) ResidentSetSizes() (anon, file uint64) {
+	rss := mm.ResidentSetSize()
+	mm.activeMu.RLock()
+	var private uint64
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		if pseg.ValuePtr().private {
+			private += uint64(pseg.Range().Length())
+		}
+	}
+	// What ResidentSetSize leaves out are discarded pages, which are
+	// private.
+	nonResident := mm.curRSS - min(mm.curRSS, rss)
+	mm.activeMu.RUnlock()
+	anon = min(private-min(private, nonResident), rss)
+	return anon, rss - anon
+}
+
 // AppendResidentFileRanges appends to ranges the MemoryFile ranges whose pages
 // back mm's mappings, one for each of its pmas that maps a MemoryFile, and
 // returns the result. It holds mm's activeMu for a copy of its pmas' ranges:

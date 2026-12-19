@@ -295,6 +295,7 @@ go_library(
         "kernel_state.go",
         "memory_limit.go",
         "metadata_writeback.go",
+        "oom_kill.go",
         "pending_signals.go",
         "pending_signals_list.go",
         "pending_signals_state.go",

@@ -51,6 +51,78 @@ type memory struct {
 	// countsSandbox makes memory.current count all of the sandbox's memory:
 	// see CountSandboxMemory.
 	countsSandbox atomicbitops.Bool
+
+	// events and localEvents count, by memoryEvent, what memory.events and
+	// memory.events.local report: events those of the cgroup and its
+	// descendants, localEvents the cgroup's own. See countEvent.
+	events      [numMemoryEvents]atomicbitops.Uint64
+	localEvents [numMemoryEvents]atomicbitops.Uint64
+
+	// eventsFile and eventsLocalFile are memory.events and
+	// memory.events.local, which a change of their counts notifies. They are
+	// nil in an image of an older build, whose memory.events raises no
+	// events, and which has no memory.events.local.
+	eventsFile      *eventFile
+	eventsLocalFile *eventFile
+}
+
+// memoryEvent is an event that memory.events counts.
+type memoryEvent int
+
+const (
+	// memoryEventMax counts the times the cgroup's memory reached its
+	// memory.max.
+	memoryEventMax memoryEvent = iota
+	// memoryEventOOM counts the times the cgroup ran out of memory at its
+	// memory.max, and an out-of-memory killer was to kill a process for it.
+	memoryEventOOM
+	// memoryEventOOMKill counts the processes of the cgroup that an
+	// out-of-memory killer killed.
+	memoryEventOOMKill
+	numMemoryEvents
+)
+
+// countEvent counts ev in m's memory.events.local, and in the memory.events
+// of m and each of its ancestors, as Linux's memcg_memory_event does, and
+// notifies those files' watchers.
+func (m *memory) countEvent(ctx context.Context, ev memoryEvent) {
+	m.localEvents[ev].Add(1)
+	if f := m.eventsLocalFile; f != nil {
+		f.Notify(ctx)
+	}
+	for cur := m; cur != nil; cur = cur.parent {
+		cur.events[ev].Add(1)
+		if f := cur.eventsFile; f != nil {
+			f.Notify(ctx)
+		}
+	}
+}
+
+// CountOOMKill implements kernel.Cgroup2.CountOOMKill. As Linux does, it
+// counts oom_kill where the killed process's memory is charged, in the cgroup
+// of c's memory controller, and, if limitHit, max and oom where the limit
+// was: in the cgroup that counts the sandbox's memory, the container's, whose
+// memory.max the sandbox's limit is, if it holds c.
+func (c *cgroup) CountOOMKill(ctx context.Context, limitHit bool) {
+	ctrls := c.closestCtrls.Load()
+	if ctrls == nil {
+		return
+	}
+	mem, ok := ctrls[kernel.Cgroup2Memory].(*memory)
+	if !ok {
+		return
+	}
+	mem.countEvent(ctx, memoryEventOOMKill)
+	if !limitHit {
+		return
+	}
+	for cur := mem; cur != nil; cur = cur.parent {
+		if cur.countsSandbox.Load() {
+			cur.countEvent(ctx, memoryEventMax)
+			cur.countEvent(ctx, memoryEventOOM)
+			return
+		}
+	}
 }
 
 // CountSandboxMemory makes the memory.current of cg, a cgroup with the memory
@@ -106,7 +178,24 @@ func (m *memory) attach(ctx context.Context, actx *attachCtx) {
 // interfaceFiles implements controller.interfaceFiles.
 func (m *memory) interfaceFiles() []interfaceFile {
 	return []interfaceFile{
-		{name: "memory.events", source: &memoryEvents{m: m}, perm: 0444},
+		{
+			name:    "memory.events",
+			source:  &memoryEvents{m: m},
+			perm:    0444,
+			isEvent: true,
+			onEventCreated: func(inode *eventFile) {
+				m.eventsFile = inode
+			},
+		},
+		{
+			name:    "memory.events.local",
+			source:  &memoryEventsLocal{m: m},
+			perm:    0444,
+			isEvent: true,
+			onEventCreated: func(inode *eventFile) {
+				m.eventsLocalFile = inode
+			},
+		},
 		{name: "memory.current", source: &memoryCurrent{m: m}, perm: 0444},
 		{name: "memory.max", source: &memoryMax{m: m}, perm: 0644},
 		{name: "memory.high", source: &memoryHigh{m: m}, perm: 0644},
@@ -116,9 +205,12 @@ func (m *memory) interfaceFiles() []interfaceFile {
 
 // interfaceFileNames implements controller.interfaceFileNames.
 func (m *memory) interfaceFileNames() []string {
-	return []string{"memory.events", "memory.current", "memory.max", "memory.high", "memory.stat"}
+	return []string{"memory.events", "memory.events.local", "memory.current", "memory.max", "memory.high", "memory.stat"}
 }
 
+// memoryEvents backs memory.events: the events of the cgroup and its
+// descendants.
+//
 // +stateify savable
 type memoryEvents struct {
 	m *memory
@@ -126,8 +218,31 @@ type memoryEvents struct {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (me *memoryEvents) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	buf.WriteString("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\nsock_throttled 0\n")
+	writeMemoryEvents(buf, &me.m.events)
 	return nil
+}
+
+// memoryEventsLocal backs memory.events.local: the cgroup's own events.
+//
+// +stateify savable
+type memoryEventsLocal struct {
+	m *memory
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (me *memoryEventsLocal) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	writeMemoryEvents(buf, &me.m.localEvents)
+	return nil
+}
+
+// writeMemoryEvents writes the keys of memory.events, in Linux's order, with
+// the counts of those that a family's memory limiter counts as it kills a
+// process (see CountOOMKill). The others stay 0: the Sentry does not keep a
+// cgroup within memory.low or memory.high, kills no cgroup whole, as
+// memory.oom.group would have it, and throttles no socket for its cgroup.
+func writeMemoryEvents(buf *bytes.Buffer, counts *[numMemoryEvents]atomicbitops.Uint64) {
+	fmt.Fprintf(buf, "low 0\nhigh 0\nmax %d\noom %d\noom_kill %d\noom_group_kill 0\nsock_throttled 0\n",
+		counts[memoryEventMax].Load(), counts[memoryEventOOM].Load(), counts[memoryEventOOMKill].Load())
 }
 
 // +stateify savable

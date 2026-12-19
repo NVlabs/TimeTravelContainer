@@ -1037,14 +1037,18 @@ func allExited(tgs []*ThreadGroup) bool {
 // within the limit c found the family over: the one with the most memory
 // resident, as its oom_score_adj weighs it, of those it may kill, in Kernels
 // that are not paused, and every other process sharing its memory. It
-// returns them, and whether a paused Kernel holds a process it may kill.
+// reports the kill as Linux does, in the kernel log and memory.events (see
+// Kernel.reportOOMKill). It returns the processes killed, and whether a
+// paused Kernel holds a process it may kill.
 func (l *memoryLimiter) kill(c memoryCheck) (killed []*ThreadGroup, paused bool) {
 	total := c.total
 	kernels := l.kernelList()
 	type candidate struct {
-		tg  *ThreadGroup
-		mm  *mm.MemoryManager
-		adj int32
+		k      *Kernel
+		tg     *ThreadGroup
+		leader *Task
+		mm     *mm.MemoryManager
+		adj    int32
 	}
 	var candidates []candidate
 	for _, k := range kernels {
@@ -1073,7 +1077,7 @@ func (l *memoryLimiter) kill(c memoryCheck) (killed []*ThreadGroup, paused bool)
 				paused = paused || adj != oomScoreAdjMin
 				continue
 			}
-			candidates = append(candidates, candidate{tg: tg, mm: m, adj: adj})
+			candidates = append(candidates, candidate{k: k, tg: tg, leader: leader, mm: m, adj: adj})
 		}
 		k.tasks.mu.RUnlock()
 	}
@@ -1093,6 +1097,7 @@ func (l *memoryLimiter) kill(c memoryCheck) (killed []*ThreadGroup, paused bool)
 	if victim == nil {
 		return nil, paused
 	}
+	victim.k.reportOOMKill(victim.tg, victim.leader, victim.mm, !c.shared)
 	for i := range candidates {
 		if c := &candidates[i]; c.mm == victim.mm {
 			c.tg.oomKilled.Store(true)

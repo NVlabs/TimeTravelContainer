@@ -14,6 +14,8 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -21,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -770,12 +773,43 @@ func TestReadMeminfoFields(t *testing.T) {
 	}
 }
 
+// stoppedClocks are clocks that stand at 0.
+type stoppedClocks struct{}
+
+// Update implements sentrytime.Clocks.Update.
+func (stoppedClocks) Update(parked bool) sentrytime.UpdateResult {
+	return sentrytime.UpdateResult{}
+}
+
+// GetTime implements sentrytime.Clocks.GetTime.
+func (stoppedClocks) GetTime(c sentrytime.ClockID) (int64, error) {
+	return 0, nil
+}
+
+// MonotonicRawEnabled implements sentrytime.Clocks.MonotonicRawEnabled.
+func (stoppedClocks) MonotonicRawEnabled() bool {
+	return false
+}
+
+// TSCSnapshot implements sentrytime.Clocks.TSCSnapshot.
+func (stoppedClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
+	return sentrytime.TSCSnapshot{}, false
+}
+
 // newKillTestKernel returns a started Kernel with only the state that the
-// limiter's kill uses, and the one process it holds, whose oom_score_adj is
-// adj.
-func newKillTestKernel(adj int32) (*Kernel, *ThreadGroup) {
+// limiter's kill uses, its clocks included, stopped at 0, and the one process
+// it holds, whose oom_score_adj is adj.
+func newKillTestKernel(t *testing.T, adj int32) (*Kernel, *ThreadGroup) {
+	mf := newMemfdMemoryFile(t)
+	fr, err := mf.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk := NewTimekeeper()
+	tk.SetClocks(stoppedClocks{}, NewVDSOParamPage(mf, fr))
+	t.Cleanup(tk.Destroy)
 	ts := newTaskSet(NewRootPIDNamespace(nil))
-	k := &Kernel{tasks: ts, cgroupRegistry: sharedFakeRegistry}
+	k := &Kernel{tasks: ts, cgroupRegistry: sharedFakeRegistry, timekeeper: tk}
 	tg := &ThreadGroup{
 		threadGroupNode: threadGroupNode{pidns: ts.Root},
 		signalHandlers:  NewSignalHandlers(),
@@ -789,6 +823,63 @@ func newKillTestKernel(adj int32) (*Kernel, *ThreadGroup) {
 	ts.Root.tgids[tg] = 1
 	ts.mu.Unlock()
 	return k, tg
+}
+
+// oomKillCountingCgroup is a cgroup that records the kills that an
+// out-of-memory killer counts in it, whether each was for its container's
+// limit.
+type oomKillCountingCgroup struct {
+	Cgroup2
+	limitHits []bool
+}
+
+// CountOOMKill implements Cgroup2.CountOOMKill.
+func (c *oomKillCountingCgroup) CountOOMKill(ctx context.Context, limitHit bool) {
+	c.limitHits = append(c.limitHits, limitHit)
+}
+
+// A family's limiter reports a kill as Linux's out-of-memory killer does: in
+// the kernel log, naming the process and its memory, as a memory cgroup's
+// kill for a limit of the family's own, and as the machine's for a limit it
+// shares, and in the memory.events of the process's cgroup.
+func TestMemoryLimiterReportsKills(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+		want   string
+	}{
+		{"own limit", false, "Memory cgroup out of memory: Killed process 1 (hog) total-vm:0kB, anon-rss:0kB, file-rss:0kB"},
+		{"shared limit", true, "Out of memory: Killed process 1 (hog) total-vm:0kB, anon-rss:0kB, file-rss:0kB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := newTestLimiter(newMemfdMemoryFile(t), 32<<20)
+			k, tg := newKillTestKernel(t, 0)
+			l.mu.Lock()
+			l.kernels[k] = struct{}{}
+			l.mu.Unlock()
+			cg := &oomKillCountingCgroup{}
+			tg.leader.SetCgroup2(cg)
+			tg.leader.image.Name = "hog"
+			next := k.Syslog().NextSeq()
+			killed, _ := l.kill(memoryCheck{used: 250 << 20, total: 256 << 20, name: "its cgroup's memory limit", shared: tc.shared})
+			if len(killed) != 1 || killed[0] != tg || !tg.oomKilled.Load() {
+				t.Fatalf("the family killed %v; want its process", killed)
+			}
+			r, _, ok := k.Syslog().Record(next)
+			if !ok {
+				t.Fatal("the kill left no record in the kernel log")
+			}
+			if r.Msg != tc.want || r.Prio != syslogKernErr {
+				t.Errorf("the kernel log has %q at level %d; want %q at %d", r.Msg, r.Prio, tc.want, syslogKernErr)
+			}
+			if _, _, ok := k.Syslog().Record(next + 1); ok {
+				t.Error("the kill left more than one record in the kernel log")
+			}
+			if len(cg.limitHits) != 1 || cg.limitHits[0] != !tc.shared {
+				t.Errorf("the process's cgroup counted kills %v; want one, for its container's limit %v", cg.limitHits, !tc.shared)
+			}
+		})
+	}
 }
 
 // A family over its limit whose only processes it may kill are in a paused
@@ -811,7 +902,7 @@ func TestMemoryLimiterWaitsForPausedBranches(t *testing.T) {
 			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
 			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
-			k, tg := newKillTestKernel(tc.adj)
+			k, tg := newKillTestKernel(t, tc.adj)
 			k.setPaused(true)
 			l.mu.Lock()
 			l.kernels[k] = struct{}{}
@@ -887,7 +978,7 @@ func TestMemoryLimiterFreesTheSentryHeapBeforeKilling(t *testing.T) {
 			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
 			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
-			k, tg := newKillTestKernel(0)
+			k, tg := newKillTestKernel(t, 0)
 			l.mu.Lock()
 			l.kernels[k] = struct{}{}
 			l.mu.Unlock()
@@ -1020,7 +1111,7 @@ func TestMemoryLimiterEndsTimeWaitsBeforeKilling(t *testing.T) {
 	setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
 	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
 	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
-	k, tg := newKillTestKernel(0)
+	k, tg := newKillTestKernel(t, 0)
 
 	// Two of the family's three connections are in TIME-WAIT.
 	var ended atomic.Int32

@@ -54,6 +54,7 @@ go_test(
     size = "small",
     srcs = [
         "cgroup_freeze_credit_test.go",
+        "memory_events_test.go",
         "stat_files_test.go",
     ],
     embed = [":cgroup2fs"],
@@ -62,6 +63,7 @@ go_test(
         "//pkg/context",
         "//pkg/sentry/kernel",
         "//pkg/sentry/usage",
+        "//pkg/state",
     ],
 )
 

@@ -694,3 +694,41 @@ func TestDiscardedRangesAreSaved(t *testing.T) {
 		t.Errorf("saved resident set: %d bytes, want %d", got, want)
 	}
 }
+
+// ResidentSetSizes leaves out of anon the discarded pages that the host holds
+// none of, as ResidentSetSize leaves them out of the RSS, although their pmas
+// stay: the pages that mm maps shared stay file.
+func TestResidentSetSizesLeavesDiscardedPagesOut(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const pages, freed, shared = 64, 16, 32
+	const page = hostarch.PageSize
+	anon0, file0 := memMgr.ResidentSetSizes()
+	addr := populatedPrivateMapping(ctx, t, memMgr, pages*page)
+	fr, err := memMgr.mf.Allocate(shared*page, pgalloc.AllocOpts{Mode: pgalloc.AllocateAndCommit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := NewSpecialMappable("[rss-test]", memMgr.mf, fr)
+	defer file.DecRef(ctx)
+	sharedAddr, err := memMgr.MMap(ctx, memmap.MMapOpts{
+		Length: shared * page, MappingIdentity: file, Mappable: file, Perms: hostarch.Read, MaxPerms: hostarch.Read,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memMgr.CopyIn(ctx, sharedAddr, make([]byte, shared*page), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := memMgr.Decommit(addr+8*page, freed*page); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	memMgr.discardedCount.Store(nil)
+	anon, file1 := memMgr.ResidentSetSizes()
+	if got, want := anon-anon0, uint64((pages-freed)*page); got != want {
+		t.Errorf("anon grew by %d bytes, want %d: the private pages less those discarded", got, want)
+	}
+	if got, want := file1-file0, uint64(shared*page); got != want {
+		t.Errorf("file grew by %d bytes, want %d: the shared pages", got, want)
+	}
+}

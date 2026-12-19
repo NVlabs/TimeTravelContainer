@@ -3304,3 +3304,57 @@ func TestCopyOnWriteDuringAsyncPageLoad(t *testing.T) {
 		t.Errorf("CopyIn got %v want %v", b, want)
 	}
 }
+
+// ResidentSetSizes splits mm's RSS as /proc/[pid]/smaps does: the pages that
+// mm maps privately, its anonymous memory and the copies that its writes make
+// of a file's pages, are anon, and the pages of what it maps shared are file.
+func TestResidentSetSizesSplitsPrivatePages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	memMgr := testMemoryManager(ctx, t)
+	defer memMgr.DecUsers(ctx)
+
+	// 3 pages of anonymous memory, written.
+	anon, err := memMgr.MMap(ctx, memmap.MMapOpts{
+		Length: 3 * pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memMgr.CopyOut(ctx, anon, make([]byte, 3*pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// A file of 2 pages, mapped shared and read, and its first page mapped
+	// privately and written.
+	fr, err := memMgr.mf.Allocate(2*pageSize, pgalloc.AllocOpts{Mode: pgalloc.AllocateAndCommit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := NewSpecialMappable("[rss-test]", memMgr.mf, fr)
+	defer file.DecRef(ctx)
+	shared, err := memMgr.MMap(ctx, memmap.MMapOpts{
+		Length: 2 * pageSize, MappingIdentity: file, Mappable: file, Perms: hostarch.Read, MaxPerms: hostarch.Read,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memMgr.CopyIn(ctx, shared, make([]byte, 2*pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	private, err := memMgr.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, MappingIdentity: file, Mappable: file, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memMgr.CopyOut(ctx, private, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	gotAnon, gotFile := memMgr.ResidentSetSizes()
+	if gotAnon != 4*pageSize || gotFile != 2*pageSize {
+		t.Errorf("ResidentSetSizes() = %d, %d; want %d, %d", gotAnon, gotFile, 4*pageSize, 2*pageSize)
+	}
+	if rss := memMgr.ResidentSetSize(); gotAnon+gotFile != rss {
+		t.Errorf("ResidentSetSizes() = %d, %d; want them to sum to ResidentSetSize() = %d", gotAnon, gotFile, rss)
+	}
+}
