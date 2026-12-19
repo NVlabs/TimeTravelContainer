@@ -475,6 +475,19 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							}
 						}
 					}
+					// Base pages in memory that can hold huge pages are
+					// allocated around the pages needed only as far as the
+					// vma's run of allocations reaches; see anonAllocRange.
+					var runPages uintptr
+					if mayHuge {
+						if huge {
+							runPages = hostarch.HugePageSize / hostarch.PageSize
+						} else {
+							var window hostarch.AddrRange
+							window, runPages = anonAllocRange(vma, ar)
+							allocAR = allocAR.Intersect(window)
+						}
+					}
 					allocOpts := pgalloc.AllocOpts{
 						Kind:             usage.Anonymous,
 						MemCgID:          memCgID,
@@ -505,6 +518,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						if !fr.WellFormed() || fr.Length() != uint64(allocAR.Length()) {
 							panic(fmt.Sprintf("Allocate(%v) returned invalid FileRange %v", allocAR.Length(), fr))
 						}
+					}
+					if runPages != 0 {
+						atomic.StoreUintptr(&vma.allocRunStart, uintptr(allocAR.Start))
+						atomic.StoreUintptr(&vma.allocRunEnd, uintptr(allocAR.End))
+						atomic.StoreUintptr(&vma.allocRunPages, runPages)
 					}
 					mm.addRSSLocked(allocAR)
 					remap.noteInserted(allocAR)
@@ -1315,7 +1333,8 @@ func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
 // stackAllocUnit is the most of a stack, a MAP_GROWSDOWN or MAP_STACK
 // mapping, that one fault allocates beyond the pages it needs: the aligned
 // unit holding them, where other private anonymous memory takes the 2 MiB
-// around them. A process or thread uses little of its stack, and each page
+// around them, or, where it can hold huge pages, as much as anonAllocRange
+// allows. A process or thread uses little of its stack, and each page
 // allocated counts against its family's memory limit (-m) until it is freed,
 // touched or not (see kernel.SetMemoryLimits). A new process's first fault on
 // its stack, as execve wrote its arguments there, allocated the rest of the 2
@@ -1329,11 +1348,67 @@ const stackAllocUnit = 64 << 10
 
 // stackAligned returns ar expanded to stackAllocUnit alignment.
 func stackAligned(ar hostarch.AddrRange) hostarch.AddrRange {
-	aligned := hostarch.AddrRange{Start: ar.Start &^ (stackAllocUnit - 1), End: ar.End}
-	if end := (ar.End + stackAllocUnit - 1) &^ (stackAllocUnit - 1); end > ar.End {
+	return unitAligned(ar, stackAllocUnit)
+}
+
+// unitAligned returns ar expanded to alignment to unit, a power of two, and
+// leaves an end that would overflow as it is.
+func unitAligned(ar hostarch.AddrRange, unit hostarch.Addr) hostarch.AddrRange {
+	aligned := hostarch.AddrRange{Start: ar.Start &^ (unit - 1), End: ar.End}
+	if end := (ar.End + unit - 1) &^ (unit - 1); end > ar.End {
 		aligned.End = end
 	}
 	return aligned
+}
+
+// anonAllocUnit is what a vma's first allocation of base pages of private
+// anonymous memory that can hold huge pages takes: the aligned unit holding
+// the pages needed. See anonAllocRange.
+const anonAllocUnit = 16 << 10
+
+// anonAllocRange returns the most of vma, private anonymous memory that can
+// hold huge pages (no stack), that an allocation of base pages for ar takes,
+// a superset of ar, and the pages it allows. It allows the anonAllocUnit
+// around ar, or, if ar continues the vma's last allocation, beginning at its
+// end or ending at its start, twice the pages that one allowed, up to a huge
+// page; the caller keeps it within the huge pages around ar.
+//
+// gVisor allocated the whole 2 MiB around every fault, clipped to the vma,
+// so that one fault would map pages the application might use next. Each of
+// those pages counts against the family's memory limit (-m) until it is
+// freed, touched or not (see kernel.SetMemoryLimits), as Linux, which
+// allocates anonymous memory page by page, counts only those touched. musl
+// maps a thread's stack without MAP_STACK, as other memory, and python's
+// threads, whose stacks of about 1 MiB lie between guard pages in mappings
+// of their own, each touched a few KiB of it and allocated most of it: a
+// family limited to 256 MiB killed a python process before its 300th thread,
+// with 52 MiB in its cgroup, where Linux holds 5,300. A run of faults
+// touching memory in order, up or down, still allocates whole huge pages'
+// worth of base pages by its eighth fault.
+//
+// Preconditions:
+//   - mm.mappingMu must be locked.
+//   - mm.activeMu must be locked for writing.
+func anonAllocRange(vma *vma, ar hostarch.AddrRange) (hostarch.AddrRange, uintptr) {
+	if prev := atomic.LoadUintptr(&vma.allocRunPages); prev != 0 {
+		pages := min(2*prev, uintptr(hostarch.HugePageSize/hostarch.PageSize))
+		length := hostarch.Addr(pages * hostarch.PageSize)
+		switch {
+		case uintptr(ar.Start) == atomic.LoadUintptr(&vma.allocRunEnd):
+			window := ar
+			if end := ar.Start + length; end > window.End {
+				window.End = end
+			}
+			return window, pages
+		case uintptr(ar.End) == atomic.LoadUintptr(&vma.allocRunStart):
+			window := ar
+			if start := ar.End - length; start < window.Start {
+				window.Start = start
+			}
+			return window, pages
+		}
+	}
+	return unitAligned(ar, anonAllocUnit), anonAllocUnit / hostarch.PageSize
 }
 
 // isPMACopyOnWriteLocked returns true if the contents of the pma represented

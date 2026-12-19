@@ -232,6 +232,7 @@ go_test(
     name = "mm_test",
     size = "small",
     srcs = [
+        "anon_alloc_test.go",
         "decommit_test.go",
         "densify_test.go",
         "discarded_linux_test.go",

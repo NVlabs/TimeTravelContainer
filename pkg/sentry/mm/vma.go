@@ -580,6 +580,9 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 	atomic.StoreUintptr(&vma.writeRunEnd, 0)
 	atomic.StoreUintptr(&vma.writeRunPages, 0)
+	atomic.StoreUintptr(&vma.allocRunStart, 0)
+	atomic.StoreUintptr(&vma.allocRunEnd, 0)
+	atomic.StoreUintptr(&vma.allocRunPages, 0)
 }
 
 func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
