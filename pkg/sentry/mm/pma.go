@@ -433,6 +433,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// application page faults (that trap into the sentry) by
 					// creating AddressSpace mappings in advance.
 					allocAR := optAR.Intersect(hugeMaskAR)
+					if vma.growsDown || vma.isStack {
+						// A stack, which gets no huge pages either (below),
+						// takes only stackAllocUnit around ar.
+						allocAR = allocAR.Intersect(stackAligned(ar))
+					}
 					if mm.homeOwner != 0 {
 						// A home holds one block of addresses; a later
 						// iteration of this loop allocates the rest.
@@ -1303,6 +1308,30 @@ func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
 		if !aligned.IsSupersetOf(ar) {
 			panic(fmt.Sprintf("aligned AddrRange %#v is not a superset of ar %#v", aligned, ar))
 		}
+	}
+	return aligned
+}
+
+// stackAllocUnit is the most of a stack, a MAP_GROWSDOWN or MAP_STACK
+// mapping, that one fault allocates beyond the pages it needs: the aligned
+// unit holding them, where other private anonymous memory takes the 2 MiB
+// around them. A process or thread uses little of its stack, and each page
+// allocated counts against its family's memory limit (-m) until it is freed,
+// touched or not (see kernel.SetMemoryLimits). A new process's first fault on
+// its stack, as execve wrote its arguments there, allocated the rest of the 2
+// MiB that the stack's top is in, which ASLR places anywhere: 280 KiB for one
+// sleep(1) and 1,956 KiB for another, 1 MiB on average, of which each touched
+// a few KiB, and a family limited to 256 MiB killed the process starting its
+// 121st, where Linux, which allocates a stack page by page, holds over
+// 1,000. glibc maps threads' stacks MAP_STACK. A stack that grows by more
+// faults once for each unit.
+const stackAllocUnit = 64 << 10
+
+// stackAligned returns ar expanded to stackAllocUnit alignment.
+func stackAligned(ar hostarch.AddrRange) hostarch.AddrRange {
+	aligned := hostarch.AddrRange{Start: ar.Start &^ (stackAllocUnit - 1), End: ar.End}
+	if end := (ar.End + stackAllocUnit - 1) &^ (stackAllocUnit - 1); end > ar.End {
+		aligned.End = end
 	}
 	return aligned
 }

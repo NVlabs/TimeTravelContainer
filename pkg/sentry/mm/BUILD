@@ -241,6 +241,7 @@ go_test(
         "home_test.go",
         "io_limit_test.go",
         "mm_test.go",
+        "stack_alloc_test.go",
     ],
     embed = [":mm"],
     deps = [
