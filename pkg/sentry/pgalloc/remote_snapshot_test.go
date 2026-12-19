@@ -1330,6 +1330,67 @@ func TestAwaitLoadAllDropsWhatAFailedLoadLeaves(t *testing.T) {
 	}
 }
 
+// A read that fails ends the loader, which wakes the waiters on the pages it
+// leaves unloaded; a waiter whose last pages a read loaded before, in the same
+// batch of completions, is woken too, rather than never.
+func TestFailedReadWakesTheWaitersItsBatchLoaded(t *testing.T) {
+	const quarter = SparseChunkBytes / 4
+	// A, the first half of a unit, loads from stream offset 2*SparseChunkBytes
+	// in the batch where B, the next quarter, fails to load from offset 0; C,
+	// the last quarter, loads first, from offset SparseChunkBytes, once A and
+	// B are awaited.
+	gate := &offsetGatedReaderAt{r: bytes.NewReader(make([]byte, 3*SparseChunkBytes)), off: SparseChunkBytes, started: make(chan struct{}), open: make(chan struct{})}
+	reader := &batchFailingReader{AsyncReader: stateio.NewIOReader(gate, SparseChunkBytes, 1, 3), failOff: 0, offs: make(map[int]int64)}
+	pages, err := StartAsyncPagesFileLoadWithOpts(reader, nil, nil, AsyncPagesFileLoadOpts{DemandOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, unit := newSparseTestUnit(t)
+	a := memmap.FileRange{Start: unit.Start, End: unit.Start + 2*quarter}
+	b := memmap.FileRange{Start: a.End, End: a.End + quarter}
+	c := memmap.FileRange{Start: b.End, End: unit.End}
+	loads := []RemoteLoadRange{
+		{Target: a, StreamOffset: 2 * SparseChunkBytes},
+		{Target: b, StreamOffset: 0},
+		{Target: c, StreamOffset: SparseChunkBytes},
+	}
+	if err := mf.AttachSparseChunkPageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	await := func(fr memmap.FileRange) chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := mf.MapInternal(fr, hostarch.Read)
+			done <- err
+		}()
+		return done
+	}
+	cDone := await(c)
+	<-gate.started
+	aDone, bDone := await(a), await(b)
+	for deadline := time.Now().Add(10 * time.Second); pages.Stats().Waiters != 3; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d waiters, want 3", pages.Stats().Waiters)
+		}
+	}
+	close(gate.open)
+	if err := <-cDone; err != nil {
+		t.Fatalf("awaiting the range loaded first: %v", err)
+	}
+	select {
+	case <-aDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiter whose pages loaded in the batch of the failed read was never woken")
+	}
+	if err := <-bDone; err == nil {
+		t.Error("awaiting the range whose read failed succeeded")
+	}
+	if err := pages.Wait(); err == nil {
+		t.Error("the loader whose read failed succeeded")
+	}
+}
+
 func TestLogicalChunkPushInstallsWholeChunkAtomically(t *testing.T) {
 	const pageCount = 2 * SparseChunkBytes / hostarch.PageSize
 	target, targetFR := newRemoteTestMemoryFile(t, pageCount)

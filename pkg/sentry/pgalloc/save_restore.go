@@ -3178,6 +3178,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 				// What waiters held on the pages that completions before
 				// this one loaded.
 				dropHeld(heldDrops)
+				// Those completions may have loaded all the pages that some
+				// waiters await: the loader's exit wakes only the waiters of
+				// pages left unloaded, so these are woken here.
+				for _, w := range wakeups {
+					w.wakeup.Notify(1)
+				}
 				return
 			}
 			apfl.bytesLoaded += op.total
