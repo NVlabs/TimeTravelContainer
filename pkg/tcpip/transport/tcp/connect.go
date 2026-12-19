@@ -1583,15 +1583,31 @@ func (e *Endpoint) getTimeWaitDuration() time.Duration {
 // (typically 2 * MSL unless configured to something else at a stack level) in
 // TIME-WAIT state.
 func (e *Endpoint) timeWaitTimerExpired() {
+	e.EndTimeWait()
+}
+
+// EndTimeWait ends the endpoint's TIME-WAIT state now, as its timer does once
+// it expires, and returns false if the endpoint was not in that state. The
+// endpoint then holds no port and its stack no longer holds it, and it is
+// freed once its socket is.
+//
+// The caller must hold none of the endpoint's locks.
+func (e *Endpoint) EndTimeWait() bool {
+	// A caller ending the TIME-WAIT of every endpoint of a stack locks only
+	// those in it.
+	if e.EndpointState() != StateTimeWait {
+		return false
+	}
 	e.mu.Lock()
 	if e.EndpointState() != StateTimeWait {
 		e.mu.Unlock()
-		return
+		return false
 	}
 	e.transitionToStateCloseLocked()
 	e.mu.Unlock()
 	e.drainClosingSegmentQueue()
 	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+	return true
 }
 
 // notifyProcessor queues this endpoint for processing to its TCP processor.

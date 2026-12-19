@@ -216,3 +216,18 @@ go_test(
         "//pkg/waiter",
     ],
 )
+
+go_test(
+    name = "time_wait_end_test",
+    size = "small",
+    srcs = ["time_wait_end_test.go"],
+    deps = [
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/loopback",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport/tcp",
+        "//pkg/waiter",
+    ],
+)

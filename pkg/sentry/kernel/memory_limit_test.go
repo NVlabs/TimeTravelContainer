@@ -14,10 +14,16 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // cgroupFile stands in for a cgroup's file.
@@ -969,5 +975,120 @@ func TestMemoryLimiterFreesTheSentryHeapBeforeKilling(t *testing.T) {
 				t.Error("the family killed, or left its limit to the host, rather than return the heap")
 			}
 		})
+	}
+}
+
+// timeWaitTestStack is a network stack holding endpoints, some of them in
+// TIME-WAIT.
+type timeWaitTestStack struct {
+	*inet.TestStack
+	endpoints []stack.TransportEndpoint
+}
+
+// RegisteredEndpoints implements inet.Stack.RegisteredEndpoints.
+func (s *timeWaitTestStack) RegisteredEndpoints() []stack.TransportEndpoint {
+	return s.endpoints
+}
+
+// timeWaitTestEndpoint is a TCP endpoint, in TIME-WAIT while timeWait is
+// true, which counts in ended the TIME-WAIT states that it ends.
+type timeWaitTestEndpoint struct {
+	stack.TransportEndpoint
+	timeWait atomic.Bool
+	ended    *atomic.Int32
+}
+
+// EndTimeWait implements timeWaitEnder.EndTimeWait.
+func (e *timeWaitTestEndpoint) EndTimeWait() bool {
+	if !e.timeWait.Swap(false) {
+		return false
+	}
+	e.ended.Add(1)
+	return true
+}
+
+// A family over its limit ends the TIME-WAIT state of its TCP connections,
+// whose endpoints the Sentry's heap holds where Linux keeps far less, before
+// it returns the heap to the host, and kills no process if what they held
+// brings it within its limit. It leaves its network namespaces with the
+// references it found them with.
+func TestMemoryLimiterEndsTimeWaitsBeforeKilling(t *testing.T) {
+	const mib = 1 << 20
+	ctx := contexttest.Context(t)
+	mf := newMemfdMemoryFile(t)
+	current, stat := cgroupFile(t), cgroupFile(t)
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+	k, tg := newKillTestKernel(0)
+
+	// Two of the family's three connections are in TIME-WAIT.
+	var ended atomic.Int32
+	s := &timeWaitTestStack{TestStack: inet.NewTestStack()}
+	for i := 0; i < 3; i++ {
+		ep := &timeWaitTestEndpoint{ended: &ended}
+		ep.timeWait.Store(i != 1)
+		s.endpoints = append(s.endpoints, ep)
+	}
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	fs, err := nsfs.NewFilesystem(vfsObj)
+	if err != nil {
+		t.Fatalf("nsfs.NewFilesystem: %v", err)
+	}
+	mnt := vfsObj.NewDisconnectedMount(fs, nil, &vfs.MountOptions{})
+	fs.DecRef(ctx)
+	k.rootNetworkNamespace = inet.NewRootNamespace(s, nil, auth.NewRootUserNamespace())
+	inode := nsfs.NewInode(ctx, mnt, k.rootNetworkNamespace)
+	k.rootNetworkNamespace.SetInode(inode)
+	refs := inode.ReadRefs()
+	l.mu.Lock()
+	l.kernels[k] = struct{}{}
+	l.mu.Unlock()
+
+	// The connections' endpoints are what the family holds over its limit,
+	// dead once their TIME-WAIT state ends, and freed as the heap returns to
+	// the host.
+	var (
+		mu          sync.Mutex
+		endedAtFree []int32
+	)
+	old := freeSentryHeap
+	freeSentryHeap = func() {
+		mu.Lock()
+		endedAtFree = append(endedAtFree, ended.Load())
+		mu.Unlock()
+		if ended.Load() == 2 {
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+		}
+	}
+	sentryHeapFrees.mu.Lock()
+	sentryHeapFrees.last = time.Time{}
+	sentryHeapFrees.mu.Unlock()
+	t.Cleanup(func() { freeSentryHeap = old })
+
+	select {
+	case <-l.outOfMemory():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the family is still over its limit after 10 s; ended %d TIME-WAIT states", ended.Load())
+	}
+	l.mu.Lock()
+	gaveUp := l.gaveUp
+	l.mu.Unlock()
+	if tg.oomKilled.Load() || gaveUp {
+		t.Errorf("the family killed a process (%t), or left its limit to the host (%t), rather than end its connections' TIME-WAIT", tg.oomKilled.Load(), gaveUp)
+	}
+	if n := ended.Load(); n != 2 {
+		t.Errorf("the family ended %d TIME-WAIT states; want 2", n)
+	}
+	mu.Lock()
+	if len(endedAtFree) != 1 || endedAtFree[0] != 2 {
+		t.Errorf("the family returned the heap with %v TIME-WAIT states ended; want once, with 2", endedAtFree)
+	}
+	mu.Unlock()
+	if got := inode.ReadRefs(); got != refs {
+		t.Errorf("the network namespace holds %d references; want %d, as before", got, refs)
 	}
 }

@@ -220,6 +220,39 @@ func (k *Kernel) accountNetworkNamespaceBuffers(ns *inet.Namespace) {
 	}
 }
 
+// timeWaitEnder is a transport endpoint that can end its TIME-WAIT state
+// early; see tcp.Endpoint.EndTimeWait.
+type timeWaitEnder interface {
+	EndTimeWait() bool
+}
+
+// endTimeWaits ends the TIME-WAIT state of the TCP connections in the stacks
+// of k's network namespaces, as their timers do once they expire, and returns
+// how many it ended.
+func (k *Kernel) endTimeWaits() int {
+	if k.rootNetworkNamespace == nil {
+		return 0
+	}
+	ended := 0
+	for _, ns := range k.rootNetworkNamespace.RelatedNamespaces() {
+		// A namespace that the last of its users left destroys its stack,
+		// which ends its connections.
+		inode := ns.GetInode()
+		if inode == nil || !inode.TryIncRef() {
+			continue
+		}
+		if s := ns.Stack(); s != nil {
+			for _, ep := range s.RegisteredEndpoints() {
+				if tw, ok := ep.(timeWaitEnder); ok && tw.EndTimeWait() {
+					ended++
+				}
+			}
+		}
+		inode.DecRef(k.SupervisorContext())
+	}
+	return ended
+}
+
 // unlimitMemory undoes limitMemory.
 func (k *Kernel) unlimitMemory() {
 	l := k.memoryLimiter
@@ -762,8 +795,9 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 // the family's own, once its processes keep no pages that they discarded and
 // that nothing holds, which such a limit counts and Linux does not (see
 // mm.MemoryManager.ReleaseDiscarded); and once the Sentry has returned its
-// free heap memory to the host since reclaim last killed (see
-// memoryReclaim.freeHeap).
+// free heap memory to the host since reclaim last killed, having first ended
+// the TIME-WAIT state of the family's TCP connections, which Linux keeps in
+// far less memory (see memoryReclaim.freeHeap).
 //
 // A rehydration restores a branch's memory in units that the family keeps
 // for its later restores of the same image, and a write copies its page out
@@ -792,7 +826,7 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		now := time.Now()
 		// What the units free is released as waste, which stalled waits
 		// for.
-		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.freeHeap(now) {
+		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.freeHeap(now, l.endTimeWaits) {
 			killed, paused := l.kill(c)
 			if len(killed) == 0 && paused {
 				// The processes to kill are in paused branches, as a branch
@@ -833,24 +867,53 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 	}
 }
 
-// releaseDiscarded frees the pages that the family's processes discarded and
-// that nothing holds, in each of its Kernels (see Kernel.releaseDiscarded),
-// and returns how many bytes it freed.
-func (l *memoryLimiter) releaseDiscarded() uint64 {
+// kernelList returns the family's Kernels.
+func (l *memoryLimiter) kernelList() []*Kernel {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	kernels := make([]*Kernel, 0, len(l.kernels))
 	for k := range l.kernels {
 		kernels = append(kernels, k)
 	}
-	l.mu.Unlock()
+	return kernels
+}
+
+// releaseDiscarded frees the pages that the family's processes discarded and
+// that nothing holds, in each of its Kernels (see Kernel.releaseDiscarded),
+// and returns how many bytes it freed.
+func (l *memoryLimiter) releaseDiscarded() uint64 {
 	var freed uint64
-	for _, k := range kernels {
+	for _, k := range l.kernelList() {
 		freed += k.releaseDiscarded()
 	}
 	if freed != 0 {
 		log.Infof("Out of memory: freed %d MiB of pages that the family's processes discarded", freed>>20)
 	}
 	return freed
+}
+
+// endTimeWaits ends the TIME-WAIT state of the TCP connections in the network
+// stacks of the family's Kernels (see Kernel.endTimeWaits), and returns how
+// many it ended. Their endpoints are then dead in the Sentry's heap, which
+// reclaim returns to the host next (see memoryReclaim.freeHeap).
+//
+// Linux keeps a connection in TIME-WAIT, for 60 s, as a socket of 280 bytes,
+// freeing the rest of a closed socket's 2.4 KiB, and keeps at most
+// tcp_max_tw_buckets of them, 262,144, in a network namespace, beyond which a
+// connection closes without one. Netstack keeps the connection's whole
+// endpoint, about 4.5 KiB, which the family's cgroup holds: a process that
+// opened and closed TCP connections over loopback, of which Linux had it make
+// 400,000 in 19 s within a cgroup of 256 MiB, was killed before it had made
+// 40,000 in a family limited to 256 MiB.
+func (l *memoryLimiter) endTimeWaits() int {
+	ended := 0
+	for _, k := range l.kernelList() {
+		ended += k.endTimeWaits()
+	}
+	if ended != 0 {
+		log.Infof("Out of memory: ended the TIME-WAIT state of %d TCP connections", ended)
+	}
+	return ended
 }
 
 // startReclaim returns the processes that a reclaim starting at now waits
@@ -898,7 +961,9 @@ type memoryReclaim struct {
 // collection finds dead, unless reclaim has since it last killed, and returns
 // true if reclaim should check the family again before it kills: it did, or
 // it is to once a call made for another family, or before this one last
-// killed, is memoryKillGrace old.
+// killed, is memoryKillGrace old. It first calls endTimeWaits, which ends the
+// TIME-WAIT state of the family's TCP connections, whose endpoints are then
+// dead too.
 //
 // Linux frees the memory of a kernel object as the object is freed: a
 // process's sockets count against its cgroup no more once it exits. The
@@ -912,7 +977,7 @@ type memoryReclaim struct {
 // A collection takes longer the more the Sentry holds live, and the runtime
 // collects on its own as it allocates: the calls, which the Sentry's families
 // share as they share its heap, are memoryKillGrace apart at least.
-func (r *memoryReclaim) freeHeap(now time.Time) bool {
+func (r *memoryReclaim) freeHeap(now time.Time, endTimeWaits func() int) bool {
 	if r.heapFreed {
 		return false
 	}
@@ -922,6 +987,7 @@ func (r *memoryReclaim) freeHeap(now time.Time) bool {
 		return true
 	}
 	r.heapFreed = true
+	endTimeWaits()
 	freeSentryHeap()
 	sentryHeapFrees.last = time.Now()
 	return true
@@ -974,12 +1040,7 @@ func allExited(tgs []*ThreadGroup) bool {
 // returns them, and whether a paused Kernel holds a process it may kill.
 func (l *memoryLimiter) kill(c memoryCheck) (killed []*ThreadGroup, paused bool) {
 	total := c.total
-	l.mu.Lock()
-	kernels := make([]*Kernel, 0, len(l.kernels))
-	for k := range l.kernels {
-		kernels = append(kernels, k)
-	}
-	l.mu.Unlock()
+	kernels := l.kernelList()
 	type candidate struct {
 		tg  *ThreadGroup
 		mm  *mm.MemoryManager
