@@ -1579,6 +1579,32 @@ type aplWaiter struct {
 	// pending is the number of unloaded bytes that this waiter is waiting for.
 	// pending is protected by aplShared.mu.
 	pending uint64
+
+	// held is true if this waiter holds a reference on each page it waits
+	// for (see asyncMemoryFileLoad.awaitUnheldLoad), which the page's load
+	// drops (see appendHeld). held is immutable after initialization.
+	held bool
+}
+
+// appendHeld appends fr to drops once for each of waiters that holds a
+// reference on its pages (see aplWaiter.held), whose wait for them ends. The
+// caller drops them (dropHeld) once it holds no lock, and, if fr was loaded,
+// before it wakes fr's waiters: a fault woken by the load then owns a page it
+// writes, rather than copies it (see MemoryFile.OwnForWrite).
+func appendHeld(drops []aplFileRange, amfl *asyncMemoryFileLoad, fr memmap.FileRange, waiters []*aplWaiter) []aplFileRange {
+	for _, w := range waiters {
+		if w.held {
+			drops = append(drops, aplFileRange{amfl, fr})
+		}
+	}
+	return drops
+}
+
+// dropHeld drops the references of drops (see appendHeld).
+func dropHeld(drops []aplFileRange) {
+	for _, fr := range drops {
+		fr.amfl.f.DecRef(fr.FileRange)
+	}
 }
 
 var aplWaiterPool = sync.Pool{
@@ -1907,7 +1933,8 @@ func (apfl *AsyncPagesFileLoad) Drain() {
 					// chunks and queues all discontiguous members of each chunk.
 					// Use the current unresolved span instead of a chunk's first
 					// historical range: imports can reuse that leading range from
-					// an already-resident CoW version.
+					// an already-resident CoW version. The drain holds none of
+					// these pages, which their users may drop meanwhile.
 					apfl.mu.Lock()
 					first, last := amfl.unloaded.FirstSegment(), amfl.unloaded.LastSegment()
 					if !first.Ok() {
@@ -1916,7 +1943,7 @@ func (apfl *AsyncPagesFileLoad) Drain() {
 					}
 					unresolved := memmap.FileRange{Start: first.Start(), End: last.End()}
 					apfl.mu.Unlock()
-					if err := amfl.awaitLoad(unresolved); err != nil {
+					if err := amfl.awaitUnheldLoad(unresolved); err != nil {
 						break
 					}
 				}
@@ -2003,10 +2030,12 @@ func (apfl *AsyncPagesFileLoad) TryInstallRemotePagesState(streamOffset uint64, 
 		}
 	}()
 	var wakeups []*aplWaiter
+	var held []aplFileRange
 	anyPending := false
 	apfl.amflsMu.Lock()
 	defer func() {
 		apfl.amflsMu.Unlock()
+		dropHeld(held)
 		for _, waiter := range wakeups {
 			waiter.wakeup.Notify(1)
 		}
@@ -2075,6 +2104,7 @@ func (apfl *AsyncPagesFileLoad) TryInstallRemotePagesState(streamOffset uint64, 
 						amfl.f.mu.Unlock()
 						return RemotePageInstallBusy, fmt.Errorf("pushed logical chunk copied %d bytes, want %d", copied, load.Target.Length())
 					}
+					held = appendHeld(held, amfl, seg.Range(), ul.waiters)
 					for _, waiter := range ul.waiters {
 						waiter.pending -= load.Target.Length()
 						if waiter.pending == 0 {
@@ -2166,6 +2196,7 @@ func (apfl *AsyncPagesFileLoad) TryInstallRemotePagesState(streamOffset uint64, 
 				amfl.f.mu.Unlock()
 				return RemotePageInstallBusy, fmt.Errorf("pushed remote range copied %d bytes, want %d", copied, length)
 			}
+			held = appendHeld(held, amfl, ulseg.Range(), ul.waiters)
 			for _, waiter := range ul.waiters {
 				waiter.pending -= length
 				if waiter.pending == 0 {
@@ -2285,14 +2316,15 @@ func (f *MemoryFile) AsyncLoadingMapUnit(off uint64) uint64 {
 }
 
 // AwaitLoadAll blocks until async page loading has completed. If async page
-// loading is not in progress, AwaitLoadAll returns immediately.
+// loading is not in progress, AwaitLoadAll returns immediately. The caller
+// need hold no pages: other users of f may drop theirs meanwhile.
 func (f *MemoryFile) AwaitLoadAll() error {
 	if amfl := f.asyncPageLoad.Load(); amfl != nil {
-		return amfl.awaitLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))})
+		return amfl.awaitUnheldLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))})
 	}
 	if loads := f.sparseAsyncLoads.Load(); loads != nil {
 		for _, amfl := range *loads {
-			if err := amfl.awaitLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))}); err != nil {
+			if err := amfl.awaitUnheldLoad(memmap.FileRange{0, hostarch.PageRoundDown(uint64(math.MaxUint64))}); err != nil {
 				return err
 			}
 		}
@@ -2318,6 +2350,24 @@ func (amfl *asyncMemoryFileLoad) loaded(fr memmap.FileRange) bool {
 // Preconditions: At least one reference must be held on all unloaded pages in
 // fr.
 func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
+	return amfl.await(fr, false /* hold */)
+}
+
+// awaitUnheldLoad is awaitLoad for a caller that holds no reference on the
+// pages of fr, as a drain or a save: it holds one on each unloaded page it
+// waits on until the page is loaded. Without it, the last user of a page
+// could drop the page while it is read, which may not be (see
+// cancelWasteLoad): the read would fill a page that was freed, and may be
+// reused. Each page's load drops its reference, not the end of the wait, which
+// may take as long as all of a branch's memory takes to load: until then, a
+// page that its user wrote would be copied (see MemoryFile.OwnForWrite), and
+// one that its user dropped would stay.
+func (amfl *asyncMemoryFileLoad) awaitUnheldLoad(fr memmap.FileRange) error {
+	return amfl.await(fr, true /* hold */)
+}
+
+// await implements awaitLoad and, if hold is true, awaitUnheldLoad.
+func (amfl *asyncMemoryFileLoad) await(fr memmap.FileRange, hold bool) error {
 	// Lockless fast path:
 	if fr.End <= amfl.minUnloaded.Load() {
 		return nil
@@ -2330,15 +2380,20 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	requested := fr
 
 	apfl := amfl.pf
+	if hold {
+		// The references are taken with the waiter, under the MemoryFile's
+		// lock, which comes before apfl.mu: no page can become waste between.
+		amfl.f.mu.Lock()
+	}
 	apfl.mu.Lock()
 	if err := apfl.err(); err != nil {
 		if amfl.unloaded.IsEmptyRange(fr) {
 			// fr is already loaded.
-			apfl.mu.Unlock()
+			amfl.unlockAwait(hold)
 			return nil
 		}
 		// A previous error means that fr will never be loaded.
-		apfl.mu.Unlock()
+		amfl.unlockAwait(hold)
 		return err
 	}
 	var logicalChunks []*logicalChunkLoad
@@ -2390,7 +2445,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 			first = false
 		}
 		if first {
-			apfl.mu.Unlock()
+			amfl.unlockAwait(hold)
 			return nil
 		}
 		waitRanges = append(waitRanges, fr)
@@ -2401,6 +2456,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	defer aplWaiterPool.Put(w)
 	w.fr = requested
 	w.pending = 0
+	w.held = hold
 	for _, waitRange := range waitRanges {
 		amfl.unloaded.MutateRange(waitRange, func(ulseg aplUnloadedIterator) bool {
 			ul := ulseg.ValuePtr()
@@ -2425,6 +2481,12 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 			}
 			ul.waiters = append(ul.waiters, w)
 			w.pending += ullen
+			if hold {
+				// Each unloaded page has a reference until it is loaded:
+				// one that becomes waste is forgotten (see
+				// cancelWasteLoad).
+				amfl.f.incRefLocked(ulFR)
+			}
 			return true
 		})
 	}
@@ -2443,7 +2505,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		apfl.numWaiters++
 		apfl.totalWaiters++
 	}
-	apfl.mu.Unlock()
+	amfl.unlockAwait(hold)
 	if pending {
 		apfl.lfStatus.Notify(aplLFPending)
 		if logAwaitedLoads {
@@ -2456,6 +2518,14 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		}
 	}
 	return apfl.err()
+}
+
+// unlockAwait unlocks what await locked.
+func (amfl *asyncMemoryFileLoad) unlockAwait(hold bool) {
+	amfl.pf.mu.Unlock()
+	if hold {
+		amfl.f.mu.Unlock()
+	}
 }
 
 func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
@@ -2666,12 +2736,15 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
 		// callers of awaitLoad() will still observe the correct (permanently
 		// unloaded) segments.
+		// Their waiters' references (see aplWaiter.held) go with them.
+		var held []aplFileRange
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
 		for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
 				ul := ulseg.ValuePtr()
 				ullen := ulseg.Range().Length()
+				held = appendHeld(held, amfl, ulseg.Range(), ul.waiters)
 				for _, w := range ul.waiters {
 					w.pending -= ullen
 					if w.pending == 0 {
@@ -2688,6 +2761,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
+		dropHeld(held)
 		if apfl.doneCallback != nil {
 			apfl.doneCallback(apfl.err())
 		}
@@ -2706,6 +2780,8 @@ func (apfl *AsyncPagesFileLoad) main() {
 	var completions []stateio.Completion
 	var wakeups []*aplWaiter
 	var decRefs []aplFileRange
+	// The references that waiters held on pages loaded (see appendHeld).
+	var heldDrops []aplFileRange
 	type completedRange struct {
 		offset uint64
 		length uint64
@@ -2867,9 +2943,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 					continue
 				}
 				// Awaited pages are guaranteed to have a reference held (by
-				// fr.amfl.awaitLoad() precondition), so they can't become
-				// waste (which would allow them to be racily released or
-				// recycled).
+				// fr.amfl.awaitLoad() precondition, or by awaitUnheldLoad),
+				// so they can't become waste (which would allow them to be
+				// racily released or recycled).
 				n, err := apfl.enqueueRange(fr.amfl, ulFR, ul.off, false /* tempRef */, ul.logicalChunk)
 				if err != nil {
 					apfl.errVal.Store(fmt.Errorf("mapping pages for asynchronous load: %w", err))
@@ -3099,6 +3175,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 				apfl.errVal.Store(linuxerr.EIO)
 				apfl.mu.Unlock()
 				apfl.amflsMu.Unlock()
+				// What waiters held on the pages that completions before
+				// this one loaded.
+				dropHeld(heldDrops)
 				return
 			}
 			apfl.bytesLoaded += op.total
@@ -3119,6 +3198,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 					if !ul.started {
 						panic(fmt.Sprintf("MemoryFile(%p): completion of %v includes pages %v that were never started", amfl.f, fr, ulseg.Range()))
 					}
+					heldDrops = appendHeld(heldDrops, amfl, ulseg.Range(), ul.waiters)
 					for _, w := range ul.waiters {
 						haveWaiters = true
 						w.pending -= ullen
@@ -3173,6 +3253,8 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.rangeLoaded(loaded.offset, loaded.length)
 		}
 		loadedCallbacks = loadedCallbacks[:0]
+		dropHeld(heldDrops)
+		heldDrops = heldDrops[:0]
 		for _, w := range wakeups {
 			w.wakeup.Notify(1)
 		}

@@ -875,6 +875,461 @@ func TestLogicalChunkDrainSkipsAlreadyResidentLeadingRange(t *testing.T) {
 	}
 }
 
+// gatedReaderAt reads from r once open is closed. Its first read closes
+// started.
+type gatedReaderAt struct {
+	r       *bytes.Reader
+	once    sync.Once
+	started chan struct{}
+	open    chan struct{}
+}
+
+func newGatedReaderAt(data []byte) *gatedReaderAt {
+	return &gatedReaderAt{r: bytes.NewReader(data), started: make(chan struct{}), open: make(chan struct{})}
+}
+
+func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	g.once.Do(func() { close(g.started) })
+	<-g.open
+	return g.r.ReadAt(p, off)
+}
+
+// A drain awaits pages it holds no reference on, unlike a fault, whose
+// mapping holds the page it awaits: their last user can drop them while the
+// drain reads them. The drain holds them itself until they are read, so that
+// they become waste then, rather than under the read.
+func TestLogicalChunkDrainHoldsThePagesItAwaits(t *testing.T) {
+	const pageCount = 2
+	target := newEmptyRemoteTestMemoryFile(t)
+	defer target.Destroy()
+	targetFR, err := target.Allocate(pageCount*hostarch.PageSize, AllocOpts{
+		Kind: usage.Anonymous,
+		Mode: AllocateAndWritePopulate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := newGatedReaderAt(bytes.Repeat([]byte{0x6b}, pageCount*hostarch.PageSize))
+	reader := stateio.NewIOReader(gate, SparseChunkBytes, logicalPagesPerChunk, 1)
+	pages, err := StartAsyncPagesFileLoadWithOpts(reader, nil, nil, AsyncPagesFileLoadOpts{
+		DemandOnly: true, LogicalChunkDemand: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.AttachRemotePageLoad(pages, []RemoteLoadRange{{Target: targetFR, StreamOffset: 0}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	pages.Drain()
+	<-gate.started
+	// The pages' last user drops them while the drain reads them.
+	target.DecRef(targetFR)
+	close(gate.open)
+	if err := pages.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if stats := pages.Stats(); !stats.Done || stats.BytesOutstanding != 0 {
+		t.Fatalf("drain after the pages' last user went: %+v", stats)
+	}
+	// The pages' load dropped the drain's references, and the pages went.
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		refs := refsHeld(target, targetFR)
+		if refs == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("drained pages still hold %d references", refs)
+		}
+	}
+}
+
+// refsHeld returns the references held on the pages of fr, which may have
+// been freed.
+func refsHeld(f *MemoryFile, fr memmap.FileRange) uint64 {
+	var refs uint64
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		if chunk.isHome() {
+			f.homeRefsLocked(chunkFR, func(_ memmap.FileRange, n uint64) bool {
+				refs += n
+				return true
+			})
+			return true
+		}
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		unfree.VisitRange(chunkFR, func(seg unfreeIterator) bool {
+			refs += seg.ValuePtr().refs
+			return true
+		})
+		return true
+	})
+	return refs
+}
+
+// AwaitLoadAll, which a save calls while other branches of its family run,
+// awaits pages it holds no reference on too: here a unit that only the cache
+// holds, which a reclaim would release under the read.
+func TestAwaitLoadAllHoldsThePagesItAwaits(t *testing.T) {
+	gate := newGatedReaderAt(make([]byte, SparseChunkBytes))
+	pages, err := StartAsyncPagesFileLoadWithOpts(stateio.NewIOReader(gate, SparseChunkBytes, 1, 1), nil, nil, AsyncPagesFileLoadOpts{DemandOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := newEmptyRemoteTestMemoryFile(t)
+	defer mf.Destroy()
+	install := sparseTestInstall(1)
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	unit, ok := mf.SparseChunkRange(install.Object)
+	if !ok {
+		t.Fatal("installed chunk is not resident")
+	}
+	// Two halves, which the loader keeps apart, so that AwaitLoadAll awaits
+	// two ranges.
+	half := unit.Length() / 2
+	loads := []RemoteLoadRange{
+		{Target: memmap.FileRange{Start: unit.Start, End: unit.Start + half}, StreamOffset: half},
+		{Target: memmap.FileRange{Start: unit.Start + half, End: unit.End}, StreamOffset: 0},
+	}
+	if err := mf.AttachSparseChunkPageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	awaited := make(chan error, 1)
+	go func() { awaited <- mf.AwaitLoadAll() }()
+	<-gate.started
+	if got := mf.ReclaimUnusedSparseChunks(); got != 0 {
+		t.Fatalf("reclaimed %d units while AwaitLoadAll read them, want 0", got)
+	}
+	close(gate.open)
+	if err := <-awaited; err != nil {
+		t.Fatal(err)
+	}
+	// Read, the unit that only the cache holds goes.
+	mf.ReclaimUnusedSparseChunks()
+	if _, ok := mf.SparseChunkRange(install.Object); ok {
+		t.Fatal("the unit stayed after AwaitLoadAll read it")
+	}
+	if err := pages.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// offsetGatedReaderAt reads from r, but its read at off waits until open is
+// closed, and closes started.
+type offsetGatedReaderAt struct {
+	r       *bytes.Reader
+	off     int64
+	started chan struct{}
+	open    chan struct{}
+}
+
+func (g *offsetGatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off == g.off {
+		close(g.started)
+		<-g.open
+	}
+	return g.r.ReadAt(p, off)
+}
+
+// refsRange returns the fewest and the most references that a page of fr
+// holds, of the pages that some reference holds.
+func refsRange(f *MemoryFile, fr memmap.FileRange) (lo, hi uint64) {
+	lo = ^uint64(0)
+	note := func(n uint64) {
+		lo, hi = min(lo, n), max(hi, n)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forEachChunk(fr, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+		if chunk.isHome() {
+			f.homeRefsLocked(chunkFR, func(_ memmap.FileRange, n uint64) bool {
+				note(n)
+				return true
+			})
+			return true
+		}
+		unfree := &f.unfreeSmall
+		if chunk.huge {
+			unfree = &f.unfreeHuge
+		}
+		unfree.VisitRange(chunkFR, func(seg unfreeIterator) bool {
+			note(seg.ValuePtr().refs)
+			return true
+		})
+		return true
+	})
+	return lo, hi
+}
+
+// newSparseTestUnit returns a MemoryFile holding a sparse unit, and the unit.
+func newSparseTestUnit(t *testing.T) (*MemoryFile, memmap.FileRange) {
+	t.Helper()
+	mf := newEmptyRemoteTestMemoryFile(t)
+	t.Cleanup(mf.Destroy)
+	install := sparseTestInstall(1)
+	installation, err := mf.InstallSparseChunks([]SparseChunkInstall{install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installation.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	unit, ok := mf.SparseChunkRange(install.Object)
+	if !ok {
+		t.Fatal("installed chunk is not resident")
+	}
+	return mf, unit
+}
+
+// AwaitLoadAll holds each page it awaits until the page is loaded, not until
+// all are: held, a page that a branch wrote meanwhile could not be its own
+// (see OwnForWrite), and one that its users dropped would stay.
+func TestAwaitLoadAllDropsEachPageAsItLoads(t *testing.T) {
+	const half = SparseChunkBytes / 2
+	// Of the two halves below, the second, at stream offset 0, is read last,
+	// and waits.
+	gate := &offsetGatedReaderAt{r: bytes.NewReader(make([]byte, SparseChunkBytes)), started: make(chan struct{}), open: make(chan struct{})}
+	pages, err := StartAsyncPagesFileLoadWithOpts(stateio.NewIOReader(gate, SparseChunkBytes, 1, 1), nil, nil, AsyncPagesFileLoadOpts{DemandOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, unit := newSparseTestUnit(t)
+	// A branch maps the unit, which stays once AwaitLoadAll is done.
+	mf.IncRef(unit, 0)
+	defer mf.DecRef(unit)
+	first := memmap.FileRange{Start: unit.Start, End: unit.Start + half}
+	second := memmap.FileRange{Start: unit.Start + half, End: unit.End}
+	loads := []RemoteLoadRange{{Target: first, StreamOffset: half}, {Target: second, StreamOffset: 0}}
+	if err := mf.AttachSparseChunkPageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	base, hi := refsRange(mf, unit)
+	if base != hi || base == 0 {
+		t.Fatalf("the unit's pages hold %d to %d references", base, hi)
+	}
+	awaited := make(chan error, 1)
+	go func() { awaited <- mf.AwaitLoadAll() }()
+	<-gate.started
+	if lo, hi := refsRange(mf, first); lo != base || hi != base {
+		t.Errorf("pages loaded while AwaitLoadAll waits for others hold %d to %d references, want %d", lo, hi, base)
+	}
+	if lo, hi := refsRange(mf, second); lo != base+1 || hi != base+1 {
+		t.Errorf("pages AwaitLoadAll waits for hold %d to %d references, want %d", lo, hi, base+1)
+	}
+	close(gate.open)
+	if err := <-awaited; err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi := refsRange(mf, unit); lo != base || hi != base {
+		t.Errorf("pages loaded hold %d to %d references after AwaitLoadAll, want %d", lo, hi, base)
+	}
+	if err := pages.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// So does a drain, of a logical chunk that a push installs.
+func TestLogicalChunkDrainDropsEachChunkPushed(t *testing.T) {
+	const pageCount = 2 * SparseChunkBytes / hostarch.PageSize
+	target, targetFR := newRemoteTestMemoryFile(t, pageCount)
+	want := make([]byte, targetFR.Length())
+	for i := range want {
+		want[i] = byte(i*29 + 3)
+	}
+	// The drain reads the first chunk, which waits.
+	gate := newGatedReaderAt(want)
+	pages, err := StartAsyncPagesFileLoadWithOpts(stateio.NewIOReader(gate, SparseChunkBytes, int(pageCount), 1), nil, nil, AsyncPagesFileLoadOpts{
+		DemandOnly: true, LogicalChunkDemand: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loads := make([]RemoteLoadRange, pageCount)
+	for i := uint64(0); i < pageCount; i++ {
+		loads[i] = RemoteLoadRange{
+			Target:       memmap.FileRange{Start: targetFR.Start + i*hostarch.PageSize, End: targetFR.Start + (i+1)*hostarch.PageSize},
+			StreamOffset: i * hostarch.PageSize,
+		}
+	}
+	if err := target.AttachRemotePageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	first := memmap.FileRange{Start: targetFR.Start, End: targetFR.Start + SparseChunkBytes}
+	second := memmap.FileRange{Start: targetFR.Start + SparseChunkBytes, End: targetFR.End}
+	base, hi := refsRange(target, targetFR)
+	if base != hi || base == 0 {
+		t.Fatalf("the target's pages hold %d to %d references", base, hi)
+	}
+	pages.Drain()
+	<-gate.started
+	if result, err := pages.TryInstallRemotePagesState(SparseChunkBytes, want[SparseChunkBytes:]); err != nil || result != RemotePageInstallInstalled {
+		t.Fatalf("push of the chunk the drain has yet to read: result=%v err=%v, want installed", result, err)
+	}
+	if lo, hi := refsRange(target, second); lo != base || hi != base {
+		t.Errorf("pages pushed while the drain waits for others hold %d to %d references, want %d", lo, hi, base)
+	}
+	if lo, hi := refsRange(target, first); lo != base+1 || hi != base+1 {
+		t.Errorf("pages the drain waits for hold %d to %d references, want %d", lo, hi, base+1)
+	}
+	close(gate.open)
+	if err := pages.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi := refsRange(target, targetFR); lo != base || hi != base {
+		t.Errorf("pages loaded hold %d to %d references after the drain, want %d", lo, hi, base)
+	}
+}
+
+// So does AwaitLoadAll, of a range that a push installs.
+func TestAwaitLoadAllDropsEachRangePushed(t *testing.T) {
+	const half = SparseChunkBytes / 2
+	data := make([]byte, SparseChunkBytes)
+	for i := range data {
+		data[i] = byte(i*31 + 5)
+	}
+	// The first half, at stream offset half, is read first, and waits.
+	gate := &offsetGatedReaderAt{r: bytes.NewReader(data), off: half, started: make(chan struct{}), open: make(chan struct{})}
+	pages, err := StartAsyncPagesFileLoadWithOpts(stateio.NewIOReader(gate, SparseChunkBytes, 1, 1), nil, nil, AsyncPagesFileLoadOpts{DemandOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, unit := newSparseTestUnit(t)
+	// A branch maps the unit, which stays once AwaitLoadAll is done.
+	mf.IncRef(unit, 0)
+	defer mf.DecRef(unit)
+	first := memmap.FileRange{Start: unit.Start, End: unit.Start + half}
+	second := memmap.FileRange{Start: unit.Start + half, End: unit.End}
+	loads := []RemoteLoadRange{{Target: first, StreamOffset: half}, {Target: second, StreamOffset: 0}}
+	if err := mf.AttachSparseChunkPageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	base, hi := refsRange(mf, unit)
+	if base != hi || base == 0 {
+		t.Fatalf("the unit's pages hold %d to %d references", base, hi)
+	}
+	awaited := make(chan error, 1)
+	go func() { awaited <- mf.AwaitLoadAll() }()
+	<-gate.started
+	if result, err := pages.TryInstallRemotePagesState(0, data[:half]); err != nil || result != RemotePageInstallInstalled {
+		t.Fatalf("push of the range AwaitLoadAll has yet to read: result=%v err=%v, want installed", result, err)
+	}
+	if lo, hi := refsRange(mf, second); lo != base || hi != base {
+		t.Errorf("pages pushed while AwaitLoadAll waits for others hold %d to %d references, want %d", lo, hi, base)
+	}
+	if lo, hi := refsRange(mf, first); lo != base+1 || hi != base+1 {
+		t.Errorf("pages AwaitLoadAll waits for hold %d to %d references, want %d", lo, hi, base+1)
+	}
+	close(gate.open)
+	if err := <-awaited; err != nil {
+		t.Fatal(err)
+	}
+	if lo, hi := refsRange(mf, unit); lo != base || hi != base {
+		t.Errorf("pages loaded hold %d to %d references after AwaitLoadAll, want %d", lo, hi, base)
+	}
+	if err := pages.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// batchFailingReader is an AsyncReader whose first wait with two reads under
+// way returns both, the read at failOff last and failed.
+type batchFailingReader struct {
+	stateio.AsyncReader
+	failOff  int64
+	offs     map[int]int64
+	inflight int
+	failed   bool
+}
+
+func (r *batchFailingReader) AddRead(id int, off int64, dstFile stateio.DestinationFile, dstFR memmap.FileRange, dstMap []byte) {
+	r.offs[id] = off
+	r.inflight++
+	r.AsyncReader.AddRead(id, off, dstFile, dstFR, dstMap)
+}
+
+func (r *batchFailingReader) AddReadv(id int, off int64, total uint64, dstFile stateio.DestinationFile, dstFRs []memmap.FileRange, dstMaps []unix.Iovec) {
+	r.offs[id] = off
+	r.inflight++
+	r.AsyncReader.AddReadv(id, off, total, dstFile, dstFRs, dstMaps)
+}
+
+func (r *batchFailingReader) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	batch := !r.failed && r.inflight >= 2
+	if batch {
+		minCompletions = 2
+	}
+	cs, err := r.AsyncReader.Wait(cs, minCompletions)
+	r.inflight -= len(cs)
+	if !batch {
+		return cs, err
+	}
+	r.failed = true
+	last := len(cs) - 1
+	for i := range cs {
+		if r.offs[cs[i].ID] == r.failOff {
+			cs[i].N, cs[i].Err = 0, unix.EIO
+			cs[i], cs[last] = cs[last], cs[i]
+			break
+		}
+	}
+	return cs, err
+}
+
+// A load that fails drops what AwaitLoadAll held: of the pages a completion
+// loaded before, in the same batch, and of those left unloaded.
+func TestAwaitLoadAllDropsWhatAFailedLoadLeaves(t *testing.T) {
+	const half = SparseChunkBytes / 2
+	// The first half loads, from stream offset SparseChunkBytes, in the batch
+	// where the second fails to, from offset 0.
+	reader := &batchFailingReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(make([]byte, 2*SparseChunkBytes)), SparseChunkBytes, 1, 2), failOff: 0, offs: make(map[int]int64)}
+	pages, err := StartAsyncPagesFileLoadWithOpts(reader, nil, nil, AsyncPagesFileLoadOpts{DemandOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, unit := newSparseTestUnit(t)
+	// A branch maps the unit, which stays once AwaitLoadAll is done.
+	mf.IncRef(unit, 0)
+	defer mf.DecRef(unit)
+	loads := []RemoteLoadRange{
+		{Target: memmap.FileRange{Start: unit.Start, End: unit.Start + half}, StreamOffset: SparseChunkBytes},
+		{Target: memmap.FileRange{Start: unit.Start + half, End: unit.End}, StreamOffset: 0},
+	}
+	if err := mf.AttachSparseChunkPageLoad(pages, loads, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pages.MemoryFilesDone()
+	base, hi := refsRange(mf, unit)
+	if base != hi || base == 0 {
+		t.Fatalf("the unit's pages hold %d to %d references", base, hi)
+	}
+	if err := mf.AwaitLoadAll(); err == nil {
+		t.Error("AwaitLoadAll succeeded where a read failed")
+	}
+	if err := pages.Wait(); err == nil {
+		t.Error("the loader whose read failed succeeded")
+	}
+	if !reader.failed {
+		t.Fatal("the two reads completed apart")
+	}
+	if lo, hi := refsRange(mf, unit); lo != base || hi != base {
+		t.Errorf("after the failed load, pages hold %d to %d references, want %d", lo, hi, base)
+	}
+}
+
 func TestLogicalChunkPushInstallsWholeChunkAtomically(t *testing.T) {
 	const pageCount = 2 * SparseChunkBytes / hostarch.PageSize
 	target, targetFR := newRemoteTestMemoryFile(t, pageCount)
