@@ -797,6 +797,18 @@ func (s *AuthorityState) applySharedGC(command AuthorityCommand) (json.RawMessag
 	if err != nil {
 		return nil, err
 	}
+	if command.Kind == AuthoritySharedGCRelease {
+		if p.Lease != 0 || p.SnapshotID != 0 || p.Generation == 0 {
+			return nil, errors.New("invalid shared GC lease release")
+		}
+		if s.SharedGC.NodeID == "" {
+			// Nothing holds the lease, so the release changes nothing and
+			// needs no authority: a node's clean retirement revokes the
+			// lease it held (see the NodeOffline transition) before its
+			// daemon, stopping, releases it.
+			return authorityValue(SharedGCLease{})
+		}
+	}
 	if err := s.requireNodeIncarnation(p.NodeID, p.Incarnation, command.IssuedAt, command.Epoch, false); err != nil {
 		return nil, err
 	}
@@ -828,12 +840,6 @@ func (s *AuthorityState) applySharedGC(command AuthorityCommand) (json.RawMessag
 		s.SharedGC.ExpiresAt = command.IssuedAt.Add(p.Lease)
 		return authorityValue(s.SharedGC)
 	case AuthoritySharedGCRelease:
-		if p.Lease != 0 || p.SnapshotID != 0 || p.Generation == 0 {
-			return nil, errors.New("invalid shared GC lease release")
-		}
-		if s.SharedGC.NodeID == "" {
-			return authorityValue(SharedGCLease{})
-		}
 		if s.SharedGC.NodeID != p.NodeID || s.SharedGC.Incarnation != p.Incarnation || s.SharedGC.Generation != p.Generation {
 			return nil, errors.New("shared GC lease release is stale")
 		}

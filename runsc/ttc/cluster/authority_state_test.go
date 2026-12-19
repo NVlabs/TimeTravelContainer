@@ -376,6 +376,24 @@ func TestAuthorityCleanNodeRetirementRevokesSharedGCLease(t *testing.T) {
 	if state.NextSharedGCGeneration != lease.Generation+1 {
 		t.Fatalf("clean retirement changed generation sequence: next=%d, lease=%d", state.NextSharedGCGeneration, lease.Generation)
 	}
+	// The daemon releases its lease as it stops, after the retirement: there
+	// is nothing left to release, which is no error.
+	applyAuthorityForTest(t, state, "gc-release", at.Add(4*time.Second), AuthoritySharedGCRelease, AuthoritySharedGCPayload{
+		NodeID: "node-a", Incarnation: "incarnation-a", Generation: lease.Generation,
+	})
+	if state.SharedGC != (SharedGCLease{}) || state.NextSharedGCGeneration != lease.Generation+1 {
+		t.Fatalf("release after retirement left lease %+v, next=%d", state.SharedGC, state.NextSharedGCGeneration)
+	}
+	// A release that is not of a lease is refused still.
+	invalid, err := NewAuthorityCommand("gc-release-invalid", at.Add(5*time.Second), AuthoritySharedGCRelease, AuthoritySharedGCPayload{
+		NodeID: "node-a", Incarnation: "incarnation-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Apply(invalid).Err(); err == nil {
+		t.Fatal("release of generation 0 succeeded")
+	}
 }
 
 func TestAuthorityCleanNodeRetirementRemovesDiscoveryRecord(t *testing.T) {
