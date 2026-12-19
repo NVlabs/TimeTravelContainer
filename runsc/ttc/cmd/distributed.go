@@ -2426,6 +2426,14 @@ func resumeFrozenOriginPublications(b *runtimeBackend) {
 	}()
 }
 
+// absentFilesystemOrigin is the error of publishing a filesystem origin that
+// none of the node's repositories holds.
+type absentFilesystemOrigin ttcsnapshot.SnapshotID
+
+func (e absentFilesystemOrigin) Error() string {
+	return fmt.Sprintf("filesystem origin %d is absent from node-local repositories", uint64(e))
+}
+
 // publishVolatileFilesystemOrigin transfers one immutable filesystem origin
 // from this node's repository graph to shared authority. This is the
 // filesystem counterpart of publishVolatileGraphOrigin and is intentionally
@@ -2471,7 +2479,7 @@ func (b *runtimeBackend) publishVolatileFilesystemOriginContext(ctx context.Cont
 		return fmt.Errorf("inventorying filesystem origin %d dependencies: %w", origin, err)
 	}
 	if !found {
-		return fmt.Errorf("filesystem origin %d is absent from node-local repositories", origin)
+		return absentFilesystemOrigin(origin)
 	}
 	visiting[origin] = struct{}{}
 	defer delete(visiting, origin)
@@ -2586,7 +2594,7 @@ func (b *runtimeBackend) publishVolatileFilesystemOriginContext(ctx context.Cont
 		return err
 	}
 	if !found {
-		return fmt.Errorf("filesystem origin %d is absent from node-local repositories", origin)
+		return absentFilesystemOrigin(origin)
 	}
 	return nil
 }
@@ -2854,32 +2862,27 @@ func (b *runtimeBackend) publishRemainingVolatileOrigins() error {
 	}
 	sort.Slice(origins, func(i, j int) bool { return origins[i] < origins[j] })
 	settled := false
-	for _, origin := range origins {
-		if b.snapshotGraph != nil {
-			if _, ok := b.snapshotGraph.Snapshot(origin); ok {
-				if err := b.publishVolatileGraphOrigin(origin); err != nil {
-					return fmt.Errorf("publishing remaining memory origin %d: %w", origin, err)
-				}
-				continue
+	if err := publishRetiringOrigins(origins, filesystem,
+		func(origin ttcsnapshot.SnapshotID) bool {
+			if b.snapshotGraph == nil {
+				return false
 			}
-		}
-		if _, ok := filesystem[origin]; ok {
-			if err := b.publishVolatileFilesystemOrigin(origin); err != nil {
-				return fmt.Errorf("publishing remaining filesystem origin %d: %w", origin, err)
+			_, ok := b.snapshotGraph.Snapshot(origin)
+			return ok
+		},
+		b.publishVolatileGraphOrigin, b.publishVolatileFilesystemOrigin,
+		func(origin ttcsnapshot.SnapshotID) error {
+			// Reconciliation inventories the same local stores while the
+			// daemon mutation lock is held, but leaves an origin whose lock,
+			// or lock stripe, another holds to a later pass: settle it now,
+			// waiting for the lock. The last check below is what decides.
+			if !settled {
+				b.distributedSource.awaitOriginAllocations()
+				settled = true
 			}
-			continue
-		}
-		// Reconciliation inventories the same local stores while the daemon
-		// mutation lock is held, but leaves an origin whose lock, or lock
-		// stripe, another holds to a later pass: settle it now, waiting for
-		// the lock. The last check below is what decides.
-		if !settled {
-			b.distributedSource.awaitOriginAllocations()
-			settled = true
-		}
-		if err := b.settleStaleOrigin(b.nodeID, uint64(origin), true); err != nil {
-			return fmt.Errorf("settling remaining origin %d: %w", origin, err)
-		}
+			return b.settleStaleOrigin(b.nodeID, uint64(origin), true)
+		}); err != nil {
+		return err
 	}
 	state, err = b.distributedSource.authority.AuthorityState()
 	if err != nil {
@@ -2888,6 +2891,46 @@ func (b *runtimeBackend) publishRemainingVolatileOrigins() error {
 	for encoded, provider := range state.VolatileOrigins {
 		if provider.NodeID == b.nodeID {
 			return fmt.Errorf("snapshot origin %d still names retiring node %q", encoded, b.nodeID)
+		}
+	}
+	return nil
+}
+
+// publishRetiringOrigins publishes or settles each of origins, in order: the
+// volatile origins whose provider the authority names a retiring node. One
+// of the node's memory graph (inGraph) it publishes with publishGraph, one of
+// its repositories (filesystem, their inventory) with publishFilesystem, and
+// any other it settles with settle, which abandons it unless it turns out
+// held.
+//
+// The inventory also lists the repositories of a container whose record is
+// gone while its node-local state is not reclaimed yet, as
+// FilesystemSnapshotOrigins reads each container's record once, and
+// publication, which looks for an origin among the repositories of the
+// node's containers, does not find them: such an origin is settled, as any
+// other that nothing on the node holds, rather than failing the retirement.
+// Reconciliation abandons it too, once the state is reclaimed.
+func publishRetiringOrigins(origins []ttcsnapshot.SnapshotID, filesystem map[ttcsnapshot.SnapshotID]struct{}, inGraph func(ttcsnapshot.SnapshotID) bool, publishGraph, publishFilesystem, settle func(ttcsnapshot.SnapshotID) error) error {
+	for _, origin := range origins {
+		if inGraph(origin) {
+			if err := publishGraph(origin); err != nil {
+				return fmt.Errorf("publishing remaining memory origin %d: %w", origin, err)
+			}
+			continue
+		}
+		if _, ok := filesystem[origin]; ok {
+			err := publishFilesystem(origin)
+			if err == nil {
+				continue
+			}
+			// Absent itself, not an origin it depends on.
+			var absent absentFilesystemOrigin
+			if !errors.As(err, &absent) || absent != absentFilesystemOrigin(origin) {
+				return fmt.Errorf("publishing remaining filesystem origin %d: %w", origin, err)
+			}
+		}
+		if err := settle(origin); err != nil {
+			return fmt.Errorf("settling remaining origin %d: %w", origin, err)
 		}
 	}
 	return nil

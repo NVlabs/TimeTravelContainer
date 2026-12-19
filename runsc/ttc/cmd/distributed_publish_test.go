@@ -8,12 +8,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -113,6 +115,43 @@ func TestRemoteRepositoryImportWaitsOutAHandoff(t *testing.T) {
 	}
 	if _, err := repository.Branch("returning"); err != nil {
 		t.Fatalf("imported branch: %v", err)
+	}
+}
+
+// A retiring node publishes the volatile origins its stores hold and
+// settles the others. Its inventory of repositories also lists those of a
+// container whose record is gone while its node-local state is not reclaimed
+// yet, where publication does not find them: such an origin failed the
+// retirement, "filesystem origin 16 is absent from node-local repositories",
+// and is settled now, while one whose dependency is absent still fails it.
+func TestRetiringNodeSettlesAnOriginPublicationDoesNotFind(t *testing.T) {
+	var published, settled []ttcsnapshot.SnapshotID
+	filesystem := map[ttcsnapshot.SnapshotID]struct{}{5: {}, 7: {}, 11: {}}
+	inGraph := func(origin ttcsnapshot.SnapshotID) bool { return origin == 3 }
+	publish := func(origin ttcsnapshot.SnapshotID) error {
+		published = append(published, origin)
+		switch origin {
+		case 7:
+			return absentFilesystemOrigin(origin)
+		case 11:
+			return fmt.Errorf("publishing backing filesystem origin 10 for origin 11: %w", absentFilesystemOrigin(10))
+		}
+		return nil
+	}
+	settle := func(origin ttcsnapshot.SnapshotID) error {
+		settled = append(settled, origin)
+		return nil
+	}
+	if err := publishRetiringOrigins([]ttcsnapshot.SnapshotID{3, 5, 7, 9}, filesystem, inGraph, publish, publish, settle); err != nil {
+		t.Fatalf("retiring origins: %v", err)
+	}
+	if !slices.Equal(published, []ttcsnapshot.SnapshotID{3, 5, 7}) || !slices.Equal(settled, []ttcsnapshot.SnapshotID{7, 9}) {
+		t.Fatalf("published %v and settled %v, want [3 5 7] and [7 9]", published, settled)
+	}
+	settled = nil
+	err := publishRetiringOrigins([]ttcsnapshot.SnapshotID{11}, filesystem, inGraph, publish, publish, settle)
+	if err == nil || !strings.Contains(err.Error(), "publishing remaining filesystem origin 11") || len(settled) != 0 {
+		t.Fatalf("retiring an origin whose dependency is absent: %v, settled %v", err, settled)
 	}
 }
 
