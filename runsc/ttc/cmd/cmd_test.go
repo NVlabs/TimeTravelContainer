@@ -6806,6 +6806,39 @@ func TestProjectContainerAuthorityReplacesStaleSummary(t *testing.T) {
 	}
 }
 
+// A branch that no node holds is unplaced, whether it was dehydrated or
+// exited, and one whose node is offline is unavailable: inspect's record of
+// each says which, as ps does.
+func TestProjectContainerAuthorityShowsBranchLifecycles(t *testing.T) {
+	infos := []ttcbundle.BranchInfo{
+		{ID: "main", State: "dehydrated"},
+		{ID: "gone", ParentID: "main", State: "exited"},
+		{ID: "away", ParentID: "main", State: "running"},
+	}
+	placements := []cluster.PlacementRecord{
+		{FamilyID: "family", BranchID: "main", State: cluster.PlacementUnplaced},
+		{FamilyID: "family", BranchID: "gone", ParentBranch: "main", State: cluster.PlacementUnplaced},
+		{FamilyID: "family", BranchID: "away", ParentBranch: "main", OwnerNode: "node-b", State: cluster.PlacementRunning},
+	}
+	offline := map[string]bool{"node-b": true}
+	container := ttcbundle.ContainerInfo{ID: "family", Branches: logicalPersistentBranchInfos(infos, placements, offline, "family")}
+	family := Family{ID: "family"}
+	for i, lifecycle := range []string{"dehydrated", "exited", "running"} {
+		authority := cluster.BranchAuthority{FamilyID: "family", BranchID: placements[i].BranchID, Lifecycle: lifecycle}
+		family = mergeAuthoritativeBranch(family, authority, placements[i], true, offline, t.TempDir())
+	}
+	projectContainerAuthority(&container, &family)
+	want := map[string]string{"main": "dehydrated", "gone": "exited", "away": "unavailable"}
+	if len(container.Branches) != len(want) {
+		t.Fatalf("inspected branches = %+v, want main, gone and away", container.Branches)
+	}
+	for _, branch := range container.Branches {
+		if branch.State != want[branch.ID] {
+			t.Errorf("inspect shows branch %s %q, want %q", branch.ID, branch.State, want[branch.ID])
+		}
+	}
+}
+
 func TestLogicalPersistentBranchInfosHidesMigrationNames(t *testing.T) {
 	created := time.Unix(123, 456).UTC()
 	infos := []ttcbundle.BranchInfo{

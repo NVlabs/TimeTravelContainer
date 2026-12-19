@@ -11777,13 +11777,24 @@ func (b *runtimeBackend) processesOfBranches(container string, branches []string
 // clustered container.json is deliberately not rewritten on every migration;
 // listFamilies has already merged authority placement and branch authority into
 // family, so it is the single public source for these duplicated summary
-// fields. Branch details were projected above by logicalPersistentBranchInfos.
+// fields. Branch details were projected above by logicalPersistentBranchInfos,
+// from their placements, but each branch's lifecycle is the family's too: a
+// placement calls a branch that no node holds unplaced, dehydrated or exited
+// alike, where the authority, and ps, say which.
 func projectContainerAuthority(container *ttcbundle.ContainerInfo, family *Family) {
 	if container == nil || family == nil {
 		return
 	}
 	container.NodeID = family.NodeID
 	container.State = family.State
+	for i := range container.Branches {
+		for _, branch := range family.Branches {
+			if branch.ID == container.Branches[i].ID {
+				container.Branches[i].State = branch.State
+				break
+			}
+		}
+	}
 }
 
 func (b *runtimeBackend) remove(name string, force, volumes bool) error {
