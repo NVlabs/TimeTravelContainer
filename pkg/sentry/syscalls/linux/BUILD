@@ -156,3 +156,22 @@ go_test(
     embed = [":linux"],
     deps = ["//pkg/sentry/seccheck"],
 )
+
+go_test(
+    name = "splice_limit_test",
+    size = "small",
+    srcs = ["splice_limit_test.go"],
+    deps = [
+        ":linux",
+        "//pkg/abi/linux",
+        "//pkg/fspath",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/vfs",
+        "//pkg/usermem",
+    ],
+)

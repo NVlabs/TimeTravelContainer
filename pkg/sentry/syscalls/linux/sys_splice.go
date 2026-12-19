@@ -537,6 +537,11 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 			if err != nil {
 				break
 			}
+			// A copy into memory stops at the family's memory limit, with
+			// what it has sent; see Task.OverMemoryLimit.
+			if total != 0 && t.OverMemoryLimit() {
+				break
+			}
 		}
 	}
 
@@ -765,6 +770,11 @@ func CopyFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 			break
 		}
 		if cprErr != nil {
+			break
+		}
+		// A copy into memory stops at the family's memory limit, with
+		// what it has copied; see Task.OverMemoryLimit.
+		if t.OverMemoryLimit() {
 			break
 		}
 	}

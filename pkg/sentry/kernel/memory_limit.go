@@ -350,6 +350,16 @@ func (k *Kernel) waitForMemory(t *Task) {
 	_ = t.Block(oom)
 }
 
+// OverMemoryLimit returns true if t's family may be over its memory limit,
+// which runApp keeps it within before t runs application code again. A
+// system call that allocates memory piece by piece, as copy_file_range(2)
+// and sendfile(2) do when they copy into a file in memory, stops after the
+// piece that takes the family past the limit, and returns what it has done,
+// so that one call allocates at most a piece past it.
+func (t *Task) OverMemoryLimit() bool {
+	return t.k.mf.OverCommitLimit()
+}
+
 // used returns what the cgroup of d's limit holds that counts against it: its
 // memory and swap, but the file cache and slab its memory reclaim may take. It
 // also returns the swap.
