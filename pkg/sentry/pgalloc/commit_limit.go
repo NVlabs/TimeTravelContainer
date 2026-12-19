@@ -132,6 +132,39 @@ func (r *CommitReservation) Release() {
 	f.accountLocked(0)
 }
 
+// SyscallAllocQuantum is the most bytes of pages that a system call allocates
+// beyond the room that f's commit limit leaves, as a fault allocates 2 MiB at
+// most; see ReserveForSyscall.
+const SyscallAllocQuantum = 2 << 20
+
+// ReserveForSyscall reserves room under f's commit limit for a system call
+// that may restart (see SyscallMayRestart) and is about to allocate need
+// bytes of pages, as ReserveCommit does. It returns the reservation, which
+// the caller releases once it has allocated the pages, and how many bytes of
+// them the call may allocate: all of them, unless they are more than both
+// the room and SyscallAllocQuantum, when it may allocate the room, or
+// SyscallAllocQuantum if that is more.
+//
+// A call allowed less than it needs allocates the first pages it needs that
+// it is allowed, does nothing else, and returns ERESTARTNOINTR. Its task then
+// waits before it runs application code while the family is over its limit,
+// once the family's out-of-memory killer has killed a process, as Linux's
+// kills one while the call allocates; and unless the task's process is the
+// one killed, the call restarts and allocates the rest. A read of 1 GiB into
+// a buffer that its reader had not touched allocated all of it at once,
+// before the task got back to the check that waits, and the host killed the
+// Sentry, taking every branch of the family with it.
+func (f *MemoryFile) ReserveForSyscall(need uint64) (CommitReservation, uint64) {
+	if need <= SyscallAllocQuantum {
+		return CommitReservation{}, need
+	}
+	r, limited := f.ReserveCommit(need)
+	if !limited || r.Bytes() >= need {
+		return r, need
+	}
+	return r, max(r.Bytes(), SyscallAllocQuantum)
+}
+
 // populatedTTL is how long the pages that a population allocated count as
 // about to be committed, unless the host holds them before: the application
 // touches what it populated soon after, as Linux commits it at once, or may

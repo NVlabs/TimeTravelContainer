@@ -192,14 +192,16 @@ func MqTimedreceive(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 	if err != nil {
 		return 0, nil, err
 	}
-	// Like Linux, the message is gone even if it cannot be copied out.
+	// Like Linux, the message is gone even if it cannot be copied out, and
+	// a restart would not find it again.
+	cc := t.ConsumedCopyContext()
 	if priorityAddr != 0 {
 		priority := primitive.Uint32(msg.Priority)
-		if _, err := priority.CopyOut(t, priorityAddr); err != nil {
+		if _, err := priority.CopyOut(cc, priorityAddr); err != nil {
 			return 0, nil, err
 		}
 	}
-	if _, err := t.CopyOutBytes(msgAddr, []byte(msg.Text)); err != nil {
+	if _, err := cc.CopyOutBytes(msgAddr, []byte(msg.Text)); err != nil {
 		return 0, nil, err
 	}
 	return uintptr(msg.Size), nil, nil

@@ -127,6 +127,9 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		return t.k.mf
 	case pgalloc.CtxMemoryPolicy:
 		return t.memoryPolicy()
+	case pgalloc.CtxSyscallMayRestart:
+		// Another goroutine's I/O, as AIO's, returns no system call.
+		return isTaskGoroutine
 	case platform.CtxPlatform:
 		return t.k
 	case platform.CtxFileCoherence:

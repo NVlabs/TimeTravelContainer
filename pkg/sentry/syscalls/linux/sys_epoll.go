@@ -239,7 +239,9 @@ func epollWaitUntil(t *kernel.Task, epfd int32, eventsAddr hostarch.Addr, maxEve
 	for {
 		events := ep.ReadEvents(eventsArr[:0], maxEvents)
 		if len(events) != 0 {
-			copiedBytes, err := linux.CopyEpollEventSliceOut(t, eventsAddr, events)
+			// ReadEvents took the edge-triggered and one-shot events, which
+			// a restart would not find again.
+			copiedBytes, err := linux.CopyEpollEventSliceOut(t.ConsumedCopyContext(), eventsAddr, events)
 			copiedEvents := copiedBytes / sizeofEpollEvent // rounded down
 			if copiedEvents != 0 {
 				return uintptr(copiedEvents), nil

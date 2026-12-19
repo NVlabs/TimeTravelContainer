@@ -538,7 +538,11 @@ func (fd *FileDescription) handleReadv(t *kernel.Task, sqe *linux.IOUringSqe, fl
 		return 0, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
-	n, err := file.PRead(t, dst, 0, vfs.ReadOptions{})
+	// A completion takes the read's result, which no restart follows: the
+	// read allocates all the memory it needs (see
+	// pgalloc.MemoryFile.ReserveForSyscall).
+	ctx := context.WithValue(t, pgalloc.CtxSyscallMayRestart, false)
+	n, err := file.PRead(ctx, dst, 0, vfs.ReadOptions{})
 	if err != nil {
 		return 0, err
 	}

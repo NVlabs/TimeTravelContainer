@@ -650,12 +650,19 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	// Ensure that we have usable pmas. Pages that a write replaces are mapped
 	// again at once where mm.as maps them (see mapInsertedLocked).
 	mm.activeMu.Lock()
+	r, ok := mm.reserveIOLocked(ctx, hostarch.AddrRangeSeqOf(ar), at)
+	if !ok {
+		mm.activeMu.Unlock()
+		mm.mappingMu.RUnlock()
+		return 0, linuxerr.ERESTARTNOINTR
+	}
 	var remapBuf faultRemap
 	remap := mm.writeRemapLocked(&remapBuf, ar, at)
 	if remap != nil {
 		defer remap.release()
 	}
 	pseg, pend, perr := mm.getPMAsRemappingLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */, remap)
+	r.Release()
 	mm.mappingMu.RUnlock()
 	mm.mapInsertedLocked(ctx, remap)
 	if pendaddr := pend.Start(); pendaddr < ar.End {
@@ -735,7 +742,14 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 
 	// Ensure that we have usable pmas.
 	mm.activeMu.Lock()
+	r, ok := mm.reserveIOLocked(ctx, vars, at)
+	if !ok {
+		mm.activeMu.Unlock()
+		mm.mappingMu.RUnlock()
+		return 0, linuxerr.ERESTARTNOINTR
+	}
 	pars, perr := mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
+	r.Release()
 	mm.mappingMu.RUnlock()
 	if pars.NumBytes() == 0 {
 		mm.activeMu.Unlock()

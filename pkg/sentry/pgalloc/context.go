@@ -76,7 +76,20 @@ const (
 	// CtxPopulating is a Context.Value key, true if the pages allocated in
 	// ctx are a population's; see IsPopulating.
 	CtxPopulating
+
+	// CtxSyscallMayRestart is a Context.Value key, true if ctx is that of a
+	// task's goroutine, which runs system calls that return as their own
+	// what their I/O returns, so that I/O may stop short of the memory it
+	// needs and have its call restart; see MemoryFile.ReserveForSyscall.
+	CtxSyscallMayRestart
 )
+
+// SyscallMayRestart returns true if I/O in ctx may stop short of the memory
+// it needs and have its system call restart; see CtxSyscallMayRestart.
+func SyscallMayRestart(ctx context.Context) bool {
+	v, _ := ctx.Value(CtxSyscallMayRestart).(bool)
+	return v
+}
 
 // IsPopulating returns true if the pages allocated in ctx are a population's,
 // as mmap(MAP_POPULATE) and mlock make, which the application may commit with
