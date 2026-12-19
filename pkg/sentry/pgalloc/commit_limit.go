@@ -268,6 +268,26 @@ func (f *MemoryFile) hostHeld(fr memmap.FileRange) (uint64, bool) {
 	return held, true
 }
 
+// HostHoldsNone returns true if the host holds none of fr's pages, in memory
+// or in swap, as of pages that madvise discarded and that nothing wrote since;
+// and false if it holds some, or cannot tell. A page is freed on its word, so
+// that it asks lseek(2) where cachestat(2) fails, rather than mincore(2), which
+// finds a page swapped out as one the host holds none of.
+func (f *MemoryFile) HostHoldsNone(fr memmap.FileRange) bool {
+	if f.backing != nil {
+		n, ok := f.hostHeld(fr)
+		return ok && n == 0
+	}
+	if noPopulatedCachestat.Load() == 0 {
+		if cached, evicted, err := hostCachestat(int(f.file.Fd()), fr); err == nil {
+			return cached+evicted == 0
+		}
+		noPopulatedCachestat.Store(1)
+	}
+	data, err := hostDataRanges(int(f.file.Fd()), fr)
+	return err == nil && len(data) == 0
+}
+
 // notePopulatedLocked notes fr, pages that a population allocated, if f has a
 // commit limit, as they are accounted; see PopulatedUncommitted.
 //

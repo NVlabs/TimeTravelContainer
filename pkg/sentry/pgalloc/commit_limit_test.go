@@ -298,6 +298,44 @@ func TestPopulatedSet(t *testing.T) {
 	check("forgotten whole")
 }
 
+// The host holds none of the pages of an allocation not yet written, or
+// decommitted since, as cachestat(2) and lseek(2) find.
+func TestHostHoldsNone(t *testing.T) {
+	for _, lookup := range []string{"cachestat", "lseek"} {
+		t.Run(lookup, func(t *testing.T) {
+			if lookup == "lseek" {
+				noPopulatedCachestat.Store(1)
+				defer noPopulatedCachestat.Store(0)
+			}
+			mf := newHomeTestMemFDMemoryFile(t, 1)
+			page := uint64(hostarch.PageSize)
+			fr, err := mf.Allocate(16*page, AllocOpts{Kind: usage.Anonymous})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !mf.HostHoldsNone(fr) {
+				t.Error("HostHoldsNone() = false for pages not yet written")
+			}
+			written := memmap.FileRange{Start: fr.Start + 4*page, End: fr.Start + 5*page}
+			fillPages(t, mf, written, 1)
+			if mf.HostHoldsNone(fr) {
+				t.Errorf("HostHoldsNone() = true for pages of which %v was written", written)
+			}
+			for _, part := range []memmap.FileRange{{Start: fr.Start, End: written.Start}, {Start: written.End, End: fr.End}} {
+				if !mf.HostHoldsNone(part) {
+					t.Errorf("HostHoldsNone(%v) = false, beside the page written", part)
+				}
+			}
+			mf.Decommit(written)
+			if !mf.HostHoldsNone(fr) {
+				t.Error("HostHoldsNone() = false once the page written was decommitted")
+			}
+			mf.DecRef(fr)
+			waitForRelease(t, mf)
+		})
+	}
+}
+
 // What populations allocate counts as populated and not committed until the
 // host holds it, or it is discarded or freed; other allocations do not count.
 func TestPopulatedUncommitted(t *testing.T) {

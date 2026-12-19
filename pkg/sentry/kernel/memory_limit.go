@@ -597,11 +597,13 @@ func (l *memoryLimiter) check() bool {
 
 // memoryCheck is what a check found of the limit the family is over, or, if
 // it is within all of them, of the one it is nearest: what counts against the
-// limit, the most it can hold, and whose it is. within is false in the first
-// case; the limit is unknown if the family is within no limit.
+// limit, the most it can hold, whose it is, and whether other processes share
+// it. within is false in the first case; the limit is unknown if the family is
+// within no limit.
 type memoryCheck struct {
 	used, total uint64
 	name        string
+	shared      bool
 	within      bool
 }
 
@@ -647,7 +649,7 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 		if u.used >= threshold {
 			if !d.limit.Shared || family >= u.used-min(family, u.used) {
 				d.leftToHost = false
-				return memoryCheck{used: u.used, total: u.total, name: d.limit.Name}
+				return memoryCheck{used: u.used, total: u.total, name: d.limit.Name, shared: d.limit.Shared}
 			}
 			if !d.leftToHost {
 				log.Warningf("Out of memory, %d MiB counting against %s of %d MiB, %d MiB of them the family's: leaving it to the host", u.used>>20, d.limit.Name, u.total>>20, family>>20)
@@ -688,9 +690,12 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 
 // reclaim kills processes until the family is within its limit, then closes
 // done. It kills one only once nothing frees memory any more, as Linux's
-// out-of-memory killer waits for its victim's memory to be freed, and once
-// the family's MemoryFile keeps no restored memory that no branch uses, which
-// it frees first, as Linux frees its page cache before it kills.
+// out-of-memory killer waits for its victim's memory to be freed; once the
+// family's MemoryFile keeps no restored memory that no branch uses, which it
+// frees first, as Linux frees its page cache before it kills; and, over a
+// limit of the family's own, once its processes keep no pages that they
+// discarded and that nothing holds, which such a limit counts and Linux does
+// not (see mm.MemoryManager.ReleaseDiscarded).
 //
 // A rehydration restores a branch's memory in units that the family keeps
 // for its later restores of the same image, and a write copies its page out
@@ -719,7 +724,7 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		now := time.Now()
 		// What the units free is released as waste, which stalled waits
 		// for.
-		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 {
+		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) {
 			killed, paused := l.kill(c)
 			if len(killed) == 0 && paused {
 				// The processes to kill are in paused branches, as a branch
@@ -758,6 +763,26 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		}
 		time.Sleep(memoryKillPollInterval)
 	}
+}
+
+// releaseDiscarded frees the pages that the family's processes discarded and
+// that nothing holds, in each of its Kernels (see Kernel.releaseDiscarded),
+// and returns how many bytes it freed.
+func (l *memoryLimiter) releaseDiscarded() uint64 {
+	l.mu.Lock()
+	kernels := make([]*Kernel, 0, len(l.kernels))
+	for k := range l.kernels {
+		kernels = append(kernels, k)
+	}
+	l.mu.Unlock()
+	var freed uint64
+	for _, k := range kernels {
+		freed += k.releaseDiscarded()
+	}
+	if freed != 0 {
+		log.Infof("Out of memory: freed %d MiB of pages that the family's processes discarded", freed>>20)
+	}
+	return freed
 }
 
 // startReclaim returns the processes that a reclaim starting at now waits

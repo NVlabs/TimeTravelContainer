@@ -200,6 +200,36 @@ func (k *Kernel) holdFolds() func() {
 	}
 }
 
+// releaseDiscarded frees the pages that k's address spaces discarded and that
+// nothing holds (see mm.MemoryManager.ReleaseDiscarded), as a fold step moves
+// pages: once any fold step under way has ended, and unless a holdFolds is in
+// effect, as while k is saved, when it frees none. It returns how many bytes it
+// freed.
+func (k *Kernel) releaseDiscarded() uint64 {
+	k.folds.mu.Lock()
+	if k.folds.cond == nil {
+		k.folds.cond = sync.NewCond(&k.folds.mu)
+	}
+	for k.folds.stepping && k.folds.holds == 0 && !k.folds.stopped {
+		k.folds.cond.Wait()
+	}
+	if k.folds.holds != 0 || k.folds.stopped {
+		k.folds.mu.Unlock()
+		return 0
+	}
+	k.folds.stepping = true
+	k.folds.mu.Unlock()
+	var freed uint64
+	for _, m := range k.memoryManagers() {
+		freed += m.ReleaseDiscarded()
+	}
+	k.folds.mu.Lock()
+	k.folds.stepping = false
+	k.folds.cond.Broadcast()
+	k.folds.mu.Unlock()
+	return freed
+}
+
 // requestFolds asks k to fold its address spaces of fork group group, or all
 // if group is 0.
 func (k *Kernel) requestFolds(group uint64) {

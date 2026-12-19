@@ -92,6 +92,11 @@ const (
 	// with mm.activeMu locked, before it unlocks it for others.
 	pruneDiscardedChunk = 128
 
+	// releaseDiscardedUnit is the size, and alignment, of the pieces in which
+	// ReleaseDiscarded frees a run of discarded pages that it does not free
+	// whole.
+	releaseDiscardedUnit = hostarch.Addr(64 << 10)
+
 	// discardedCountReuse is how many times as long as a count took, up to
 	// discardedCountReuseMax, counting the resident set reuses the count; a
 	// count that took less than discardedCountReuseMin is not reused.
@@ -453,6 +458,136 @@ func (mm *MemoryManager) pruneDiscardedRangeLocked(ar hostarch.AddrRange, budget
 		dseg = dseg.NextSegment()
 	}
 	return kept, keptResident, ar.End, cost
+}
+
+// ReleaseDiscarded frees the pages of mm's discarded ranges that the host
+// holds none of and that nothing else holds, removing their pmas, as decommit
+// does where the host cannot discard pages in place, and forgets them as
+// discarded; it returns how many bytes it freed. While a discarded page keeps
+// its pma, the application may write it again with no fault the Sentry sees,
+// so a limit of the family's own counts it (see kernel.memoryLimiter.held),
+// where Linux counts none of them: a process that discarded the 320 MiB it
+// had written, in a family that may hold 512 MiB, and then wrote 320 MiB
+// elsewhere, was killed. Once the pma is gone, the application's next touch of
+// the page faults, and the page it then gets counts from then. The memory
+// limiter has discarded pages freed before it kills a process (see
+// kernel.memoryLimiter.reclaim).
+//
+// The pages are unmapped from mm's AddressSpace before the host is asked
+// again whether it holds them, so that what the application writes to them
+// until then stays. Pages that anything else holds, as I/O that pinned them
+// or a copy of them under way, stay too (see pgalloc.MemoryFile.Movable). A
+// run of pages that cannot all be freed is freed in pieces of
+// releaseDiscardedUnit, those of its pieces that can be.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.decommitMu
+// +checklocksexclude:mm.activeMu
+// +checklocksexclude:mm.discardedMu
+func (mm *MemoryManager) ReleaseDiscarded() uint64 {
+	if mm.discardedBytes.Load() == 0 {
+		return 0
+	}
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	// As for decommit, a fork must not share the pages, nor a fold move
+	// them, as they go.
+	mm.decommitMu.RLock()
+	defer mm.decommitMu.RUnlock()
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	mm.discardedMu.RLock()
+	var ars []hostarch.AddrRange
+	for dseg := mm.discarded.FirstSegment(); dseg.Ok(); dseg = dseg.NextSegment() {
+		ars = append(ars, dseg.Range())
+	}
+	mm.discardedMu.RUnlock()
+	var freed uint64
+	for _, ar := range ars {
+		free := mm.releasableLocked(ar)
+		for _, far := range free {
+			mm.unmapASLocked(far)
+		}
+		for _, far := range free {
+			for _, rar := range mm.releasableLocked(far) {
+				freed += mm.releaseLocked(rar)
+			}
+		}
+	}
+	return freed
+}
+
+// releasableLocked returns the ranges in ar whose pages ReleaseDiscarded may
+// free: those that mm's pmas map of mm.mf, in a private anonymous mapping that
+// is not locked, that no other address space shares, that the host holds none
+// of and that nothing else holds; whole, or in pieces of releaseDiscardedUnit.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) releasableLocked(ar hostarch.AddrRange) []hostarch.AddrRange {
+	var free []hostarch.AddrRange
+	add := func(far hostarch.AddrRange) {
+		if n := len(free); n != 0 && free[n-1].End == far.Start {
+			free[n-1].End = far.End
+		} else {
+			free = append(free, far)
+		}
+	}
+	for vseg := mm.vmas.LowerBoundSegment(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
+		vma := vseg.ValuePtr()
+		if vma.mappable != nil || !vma.private || vma.mlockMode != memmap.MLockNone {
+			continue
+		}
+		vsegAR := vseg.Range().Intersect(ar)
+		for pseg := mm.pmas.LowerBoundSegment(vsegAR.Start); pseg.Ok() && pseg.Start() < vsegAR.End; pseg = pseg.NextSegment() {
+			pma := pseg.ValuePtr()
+			if pma.file != memmap.File(mm.mf) || !pma.private || pma.needCOW {
+				continue
+			}
+			par := pseg.Range().Intersect(vsegAR)
+			if mm.releasableRangeLocked(pseg, par) {
+				add(par)
+				continue
+			}
+			for start := par.Start; start < par.End; {
+				end := min(start&^(releaseDiscardedUnit-1)+releaseDiscardedUnit, par.End)
+				if piece := (hostarch.AddrRange{Start: start, End: end}); mm.releasableRangeLocked(pseg, piece) {
+					add(piece)
+				}
+				start = end
+			}
+		}
+	}
+	return free
+}
+
+// releasableRangeLocked returns true if the pages that pseg maps at ar may be
+// freed: the host holds none of them, and nothing but pseg holds them.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) releasableRangeLocked(pseg pmaIterator, ar hostarch.AddrRange) bool {
+	fr := pseg.fileRangeOf(ar)
+	return mm.mf.HostHoldsNone(fr) && mm.mf.Movable(fr)
+}
+
+// releaseLocked frees the pages that mm's pmas map at ar, which
+// releasableLocked found free and which mm's AddressSpace no longer maps, and
+// returns how many bytes it freed. As curRSS no longer counts them, they are
+// forgotten as discarded too (see removeRSSLocked), and with them any count of
+// the resident set that ResidentSetSize reuses.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) releaseLocked(ar hostarch.AddrRange) uint64 {
+	var freed uint64
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; {
+		pseg = mm.pmas.Isolate(pseg, ar)
+		pma := pseg.ValuePtr()
+		mm.removeRSSLocked(pseg.Range())
+		pma.file.DecRef(pseg.fileRange())
+		freed += uint64(pseg.Range().Length())
+		pseg = mm.pmas.Remove(pseg).NextSegment()
+	}
+	return freed
 }
 
 // saveDiscarded is invoked by stateify. A save leaves out the pages that the

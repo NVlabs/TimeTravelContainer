@@ -16,6 +16,8 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -163,6 +165,145 @@ func TestDiscardedPagesLeaveResidentSet(t *testing.T) {
 	}
 	if discardedBytes, _, _ := discardedState(memMgr); discardedBytes != 0 {
 		t.Errorf("%d discarded bytes left after unmapping all of them", discardedBytes)
+	}
+}
+
+// pmaBytes returns how many bytes of ar memMgr's pmas map.
+func pmaBytes(memMgr *MemoryManager, ar hostarch.AddrRange) uint64 {
+	memMgr.activeMu.RLock()
+	defer memMgr.activeMu.RUnlock()
+	var n uint64
+	for pseg := memMgr.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		n += uint64(pseg.Range().Intersect(ar).Length())
+	}
+	return n
+}
+
+// fileRangeAt returns the pages of memMgr's MemoryFile that its pma maps at ar.
+func fileRangeAt(t *testing.T, memMgr *MemoryManager, ar hostarch.AddrRange) memmap.FileRange {
+	t.Helper()
+	memMgr.activeMu.RLock()
+	defer memMgr.activeMu.RUnlock()
+	pseg := memMgr.pmas.FindSegment(ar.Start)
+	if !pseg.Ok() || pseg.End() < ar.End {
+		t.Fatalf("no pma maps all of %v", ar)
+	}
+	return pseg.fileRangeOf(ar)
+}
+
+// reuseRSSCount has memMgr's ResidentSetSize reuse rss, as a count that took
+// long, while its discarded ranges stay unchanged.
+func reuseRSSCount(memMgr *MemoryManager, rss uint64) {
+	memMgr.activeMu.RLock()
+	defer memMgr.activeMu.RUnlock()
+	memMgr.discardedMu.RLock()
+	defer memMgr.discardedMu.RUnlock()
+	memMgr.discardedCount.Store(&discardedCount{
+		gen:         memMgr.discardedGen,
+		nonResident: memMgr.curRSS - rss,
+		until:       time.Now().Add(time.Hour),
+	})
+}
+
+// readByte returns the byte of memMgr at addr.
+func readByte(ctx context.Context, t *testing.T, memMgr *MemoryManager, addr hostarch.Addr) byte {
+	t.Helper()
+	var b [1]byte
+	if _, err := memMgr.CopyIn(ctx, addr, b[:], usermem.IOOpts{}); err != nil {
+		t.Fatalf("reading %#x: %v", addr, err)
+	}
+	return b[0]
+}
+
+// Discarded pages that nothing holds are freed: their pmas go, and the next
+// touch of their addresses faults in new pages, which read as zeroes. Pages
+// written again since they were discarded keep what was written, and pages
+// that something else holds, as I/O that pinned them, stay until it lets them
+// go.
+func TestReleaseDiscardedFreesWhatNothingHolds(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	const unit = releaseDiscardedUnit
+	addr := populatedPrivateMapping(ctx, t, memMgr, 8*uint64(unit))
+	start := (addr + unit - 1) &^ (unit - 1)
+	discarded := hostarch.AddrRange{Start: start + unit, End: start + 5*unit}
+	if err := memMgr.Decommit(discarded.Start, uint64(discarded.Length())); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	// Of the four units discarded, the first has a page written again, and
+	// something else holds the second.
+	if _, err := memMgr.CopyOut(ctx, discarded.Start, []byte{3}, usermem.IOOpts{}); err != nil {
+		t.Fatalf("writing %#x: %v", discarded.Start, err)
+	}
+	pinned := fileRangeAt(t, memMgr, hostarch.AddrRange{Start: discarded.Start + unit, End: discarded.Start + 2*unit})
+	memMgr.mf.IncRef(pinned, 0)
+	// The resident set left out the pages freed, as discarded, and leaves
+	// them out still, though ResidentSetSize reuses a count made before.
+	rss := countedRSS(memMgr)
+	reuseRSSCount(memMgr, rss)
+	if freed := memMgr.ReleaseDiscarded(); freed != 2*uint64(unit) {
+		t.Errorf("ReleaseDiscarded() = %d bytes, want %d: the two units that nothing holds", freed, 2*unit)
+	}
+	if got := memMgr.ResidentSetSize(); got != rss {
+		t.Errorf("ResidentSetSize() = %d bytes after the release, want %d, as before it", got, rss)
+	}
+	if got := countedRSS(memMgr); got != rss {
+		t.Errorf("the resident set counted afresh is %d bytes after the release, want %d, as before it", got, rss)
+	}
+	if got := pmaBytes(memMgr, discarded); got != 2*uint64(unit) {
+		t.Errorf("pmas map %d bytes of the discarded range after the release, want %d", got, 2*unit)
+	}
+	if got := readByte(ctx, t, memMgr, discarded.Start); got != 3 {
+		t.Errorf("the page written again holds %d, want 3", got)
+	}
+	for _, a := range []hostarch.Addr{discarded.Start - hostarch.PageSize, discarded.End} {
+		if got := readByte(ctx, t, memMgr, a); got != 1 {
+			t.Errorf("the page at %#x, beside the discarded range, holds %d, want 1", a, got)
+		}
+	}
+	freedAt := discarded.Start + 2*unit
+	if got := readByte(ctx, t, memMgr, freedAt); got != 0 {
+		t.Errorf("a freed page holds %d once faulted in again, want 0", got)
+	}
+	writeEachPage(ctx, t, memMgr, freedAt, 1)
+	if got := readByte(ctx, t, memMgr, freedAt); got != 2 {
+		t.Errorf("a freed page written again holds %d, want 2", got)
+	}
+	memMgr.mf.DecRef(pinned)
+	if freed := memMgr.ReleaseDiscarded(); freed != uint64(unit) {
+		t.Errorf("ReleaseDiscarded() = %d bytes once nothing else holds the second unit, want %d", freed, unit)
+	}
+	if freed := memMgr.ReleaseDiscarded(); freed != 0 {
+		t.Errorf("ReleaseDiscarded() = %d bytes with nothing left to free", freed)
+	}
+}
+
+// The discarded pages of a locked mapping stay until it is unlocked. The
+// mapping is locked as mlock2(MLOCK_ONFAULT) locks it, which leaves its pages
+// discarded: mlock(2) would populate them, as Linux does, and the host would
+// hold them again.
+func TestReleaseDiscardedKeepsLockedPages(t *testing.T) {
+	ctx, memMgr := shmemTestMemoryManager(t)
+	defer memMgr.DecUsers(ctx)
+	ls := limits.NewLimitSet()
+	ls.SetUnchecked(limits.MemoryLocked, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
+	ctx = contexttest.WithLimitSet(ctx, ls)
+	length := 4 * uint64(releaseDiscardedUnit)
+	addr := populatedPrivateMapping(ctx, t, memMgr, length)
+	if err := memMgr.Decommit(addr, length); err != nil {
+		t.Fatalf("Decommit: %v", err)
+	}
+	if err := memMgr.MLock(ctx, addr, length, memmap.MLockLazy); err != nil {
+		t.Fatalf("MLock: %v", err)
+	}
+	if freed := memMgr.ReleaseDiscarded(); freed != 0 {
+		t.Errorf("ReleaseDiscarded() = %d bytes of a locked mapping, want 0", freed)
+	}
+	if err := memMgr.MLock(ctx, addr, length, memmap.MLockNone); err != nil {
+		t.Fatalf("MLock(MLockNone): %v", err)
+	}
+	if freed := memMgr.ReleaseDiscarded(); freed != length {
+		t.Errorf("ReleaseDiscarded() = %d bytes once the mapping is unlocked, want %d", freed, length)
 	}
 }
 
