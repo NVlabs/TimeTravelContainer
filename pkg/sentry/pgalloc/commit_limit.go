@@ -81,6 +81,21 @@ func (f *MemoryFile) ReleaseKernelBytes(n int64) {
 	f.kernelHeld.Add(-n)
 }
 
+// CountKernelObjects counts n bytes that kernel objects the Sentry made for
+// f's applications hold, such as sockets and files, against f's commit limit
+// until it is next set, from a check of the cgroup, which saw them there; n
+// need only be at least what they hold. Nothing releases them: a check counts
+// what is left of them.
+//
+// Linux charges a kernel object to the memory cgroup of the process that
+// makes it, as it makes it. The Sentry's counted against a family's limit
+// only as its checks of the cgroup saw them, every 100 ms, and processes
+// making tens of thousands of sockets, memfds or files a second filled a
+// family's 256 MiB cgroup between two checks.
+func (f *MemoryFile) CountKernelObjects(n int64) {
+	f.HoldKernelBytes(n)
+}
+
 // OverCommitLimit returns true if f may have more pages committed than its
 // commit limit; see SetCommitLimit.
 func (f *MemoryFile) OverCommitLimit() bool {

@@ -191,3 +191,16 @@ func fillPrefixEnd(data, shared *fsutil.FileRangeSet, mr memmap.MappableRange, n
 		return min(end, mr.End)
 	}
 }
+
+// madeFileBytes is what a file, such as a directory, a symbolic link or a
+// memfd, counts against the memory limit of the family whose process makes it,
+// as it makes it (see pgalloc.MemoryFile.CountKernelObjects): about three times
+// what the cgroup holding the Sentry grew by for each memfd, 1.4 KiB, as a
+// process made a hundred thousand, and more than it grew by for each file that
+// a process made in a directory, 1 to 1.5 KiB.
+const madeFileBytes = 4 << 10
+
+// countFile counts a file made in ctx; see madeFileBytes.
+func countFile(ctx context.Context) {
+	pgalloc.CountKernelObjectsFromContext(ctx, madeFileBytes)
+}

@@ -181,6 +181,18 @@ func writeAddress(t *kernel.Task, addr linux.SockAddr, addrLen uint32, addrPtr h
 	return err
 }
 
+// socketBytes is what a socket counts against its family's memory limit as
+// socket(2) or socketpair(2) makes it, and connectionBytes what one that
+// accept(2) takes does, with its connection's state (see
+// kernel.Task.CountKernelObjects): about twice what the cgroup holding the
+// Sentry grew by for each TCP socket, 3.5 KiB, and for each TCP connection
+// over loopback, 20 KiB with its client's socket, as a process made tens of
+// thousands. A UDP or unix socket holds less.
+const (
+	socketBytes     = 8 << 10
+	connectionBytes = 32 << 10
+)
+
 // Socket implements the linux syscall socket(2).
 func Socket(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	domain := int(args[0].Int())
@@ -209,6 +221,7 @@ func Socket(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	if err != nil {
 		return 0, nil, err
 	}
+	t.CountKernelObjects(socketBytes)
 
 	return uintptr(fd), nil, nil
 }
@@ -259,6 +272,7 @@ func SocketPair(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 		}
 		return 0, nil, err
 	}
+	t.CountKernelObjects(2 * socketBytes)
 
 	return 0, nil, nil
 }
@@ -322,6 +336,7 @@ func accept(t *kernel.Task, fd int32, addr hostarch.Addr, addrLen hostarch.Addr,
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
 	}
+	t.CountKernelObjects(connectionBytes)
 	if peerRequested {
 		// NOTE(magi): Linux does not give you an error if it can't
 		// write the data back out so neither do we.

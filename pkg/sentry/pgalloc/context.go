@@ -142,6 +142,15 @@ func MemoryFileFromContext(ctx context.Context) *MemoryFile {
 	return nil
 }
 
+// CountKernelObjectsFromContext counts n bytes that kernel objects made in ctx
+// hold against the commit limit of its MemoryFile, if it has one, as
+// MemoryFile.CountKernelObjects does.
+func CountKernelObjectsFromContext(ctx context.Context, n int64) {
+	if mf := MemoryFileFromContext(ctx); mf != nil {
+		mf.CountKernelObjects(n)
+	}
+}
+
 // BufferAccounterFromContext returns the Accounter with which the kernel
 // buffers that ctx fills count against its MemoryFile's commit limit, or nil
 // if ctx has no MemoryFile, or is nil, as some callers of the buffers pass;

@@ -409,6 +409,13 @@ func (t *Task) OverMemoryLimit() bool {
 	return t.k.mf.OverCommitLimit()
 }
 
+// CountKernelObjects counts n bytes that kernel objects t made hold, such as
+// sockets, against its family's memory limit; see
+// pgalloc.MemoryFile.CountKernelObjects.
+func (t *Task) CountKernelObjects(n int64) {
+	t.k.mf.CountKernelObjects(n)
+}
+
 // used returns what the cgroup of d's limit holds that counts against it: its
 // memory and swap, but the file cache and slab its memory reclaim may take. It
 // also returns the swap.

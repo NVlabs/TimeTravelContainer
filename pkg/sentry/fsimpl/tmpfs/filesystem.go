@@ -259,6 +259,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 	if err := create(parentDir, strings.Clone(name)); err != nil {
 		return err
 	}
+	countFile(ctx)
 
 	ev := linux.IN_CREATE
 	if dir {
@@ -563,6 +564,7 @@ afterTrailingSymlink:
 		}
 		child := fs.newDentry(childInode)
 		parentDir.insertChildLocked(child, name)
+		countFile(ctx)
 		child.IncRef()
 		defer child.DecRef(ctx)
 		unlock()

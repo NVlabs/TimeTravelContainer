@@ -983,6 +983,7 @@ func NewMemfd(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, al
 	if err != nil {
 		return nil, err
 	}
+	countFile(ctx)
 	rf := fd.inode().impl.(*regularFile)
 	rf.memfd = true
 	if allowSeals {

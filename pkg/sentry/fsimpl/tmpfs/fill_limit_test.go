@@ -5,6 +5,7 @@ package tmpfs
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -328,5 +329,79 @@ func TestLargeSharedWriteStopsAtTheCommitLimit(t *testing.T) {
 	rf.dataMu.RUnlock()
 	if stillShared {
 		t.Errorf("the write left pages shared")
+	}
+}
+
+// A file that a process makes counts madeFileBytes against its family's
+// memory limit as it is made, as the file that open(2) makes, a directory, a
+// named pipe, a symbolic link, a hard link or a memfd does, until the limit is
+// next set from a check of the cgroup; see countFile.
+func TestMadeFilesCountAgainstTheCommitLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj, root, cleanup, err := newTmpfsRoot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	pop := func(name string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(name)}
+	}
+	open := func(name string) error {
+		fd, err := vfsObj.OpenAt(ctx, creds, pop(name), &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL, Mode: linux.ModeRegular | 0644})
+		if err == nil {
+			fd.DecRef(ctx)
+		}
+		return err
+	}
+	if err := open("linked"); err != nil {
+		t.Fatal(err)
+	}
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.SetCommitLimit(0)
+	for _, maker := range []struct {
+		name string
+		make func(name string) error
+	}{
+		{"open", open},
+		{"mkdir", func(name string) error {
+			return vfsObj.MkdirAt(ctx, creds, pop(name), &vfs.MkdirOptions{Mode: linux.ModeDirectory | 0755})
+		}},
+		{"mknod", func(name string) error {
+			return vfsObj.MknodAt(ctx, creds, pop(name), &vfs.MknodOptions{Mode: linux.ModeNamedPipe | 0644})
+		}},
+		{"symlink", func(name string) error {
+			return vfsObj.SymlinkAt(ctx, creds, pop(name), "linked")
+		}},
+		{"link", func(name string) error {
+			return vfsObj.LinkAt(ctx, creds, pop("linked"), pop(name))
+		}},
+		{"memfd", func(name string) error {
+			fd, err := NewMemfd(ctx, creds, root.Mount(), false /* allowSeals */, name)
+			if err == nil {
+				fd.DecRef(ctx)
+			}
+			return err
+		}},
+	} {
+		t.Run(maker.name, func(t *testing.T) {
+			// Room for two files.
+			mf.SetCommitLimitFrom(mf.AccountedBytes(), 2*madeFileBytes)
+			for i := 0; i < 3; i++ {
+				if mf.OverCommitLimit() {
+					t.Fatalf("over the commit limit after making %d files with room for 2", i)
+				}
+				if err := maker.make(fmt.Sprintf("%s-%d", maker.name, i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !mf.OverCommitLimit() {
+				t.Error("making 3 files with room for 2 leaves the family within its commit limit")
+			}
+			mf.SetCommitLimitFrom(mf.AccountedBytes(), 2*madeFileBytes)
+			if mf.OverCommitLimit() {
+				t.Error("files made before the limit was set count against it")
+			}
+		})
 	}
 }

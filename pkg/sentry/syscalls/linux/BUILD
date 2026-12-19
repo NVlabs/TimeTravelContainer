@@ -175,3 +175,24 @@ go_test(
         "//pkg/usermem",
     ],
 )
+
+go_test(
+    name = "socket_limit_test",
+    size = "small",
+    srcs = ["socket_limit_test.go"],
+    deps = [
+        ":linux",
+        "//pkg/abi/linux",
+        "//pkg/hostarch",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/socket",
+        "//pkg/sentry/socket/unix",
+        "//pkg/sentry/vfs",
+    ],
+)
