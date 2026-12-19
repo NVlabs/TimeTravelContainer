@@ -14851,6 +14851,11 @@ func logicalPersistentBranchInfos(infos []ttcbundle.BranchInfo, placements []clu
 			logical.Quarantined = placement.Quarantined
 			logical.Unplaced = placement.State == cluster.PlacementUnplaced
 			logical.State = placementDisplayState(placement, offlineOwners)
+			// A branch placed to run has no exit: the record's is of an
+			// earlier init, as one that another runtime of the family ran.
+			if placement.State != cluster.PlacementUnplaced && placement.State != cluster.PlacementCorrupted {
+				logical.ExitStatus, logical.ExitedAt = nil, nil
+			}
 			logical.ParentID = placement.ParentBranch
 			if !placement.BranchCreatedAt.IsZero() {
 				logical.CreatedAt = placement.BranchCreatedAt
@@ -21169,6 +21174,57 @@ func (b *runtimeBackend) recordWaitState(target selector, status uint32) {
 	if err := store.RecordBranchExit(target.container, target.branch, exitStatus, oomKilled); err != nil && b.stderr != nil {
 		fmt.Fprintf(b.stderr, "ttc: warning: recording branch exit state for %s: %v\n", target, err)
 	}
+	// A branch that a start or a migration runs in another runtime of its
+	// family than the family's own ended with this init. The family's record
+	// of the branch, which no runtime of the family's own runs, ends with it:
+	// left running, the record was found without its runtime, and the
+	// branch recorded killed with it, status 137, whatever its init's exit.
+	if logical, ok := b.logicalBranchRunIn(target); ok {
+		if err := store.RecordBranchExit(logical.container, logical.branch, exitStatus, oomKilled); err != nil && b.stderr != nil {
+			fmt.Fprintf(b.stderr, "ttc: warning: recording branch exit state for %s: %v\n", logical, err)
+		}
+	}
+}
+
+// logicalBranchRunIn returns the branch of its family's record that target,
+// a branch of a physical runtime of a cluster node, runs, if that is not
+// target itself: as a branch that a start or a migration runs in a hidden
+// runtime of its family.
+func (b *runtimeBackend) logicalBranchRunIn(target selector) (selector, bool) {
+	if b.nodeID == "" {
+		return selector{}, false
+	}
+	info, err := b.containerStore().LoadRuntimeContainer(target.container)
+	if err != nil {
+		return selector{}, false
+	}
+	family := info.DistributedFamilyID
+	if family == "" {
+		family = info.ID
+	}
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return selector{}, false
+	}
+	records, err := placements.ListFamily(family)
+	if err != nil {
+		return selector{}, false
+	}
+	for _, record := range records {
+		physical := selector{container: record.PhysicalContainer, branch: record.PhysicalBranch}
+		if physical.container == "" {
+			physical.container = record.FamilyID
+		}
+		if physical.branch == "" {
+			physical.branch = record.BranchID
+		}
+		if physical != target {
+			continue
+		}
+		logical := selector{container: record.FamilyID, branch: record.BranchID}
+		return logical, logical != target
+	}
+	return selector{}, false
 }
 
 // finalizeObservedInitExit converts a detached init's completed wait status

@@ -4609,12 +4609,10 @@ exit 2
 	}
 }
 
-// TestFinalizeObservedInitExitOfAnotherRuntime checks that the wait status a
-// family's record keeps of the init its own runtime ran last is not taken for
-// the exit of the init that another runtime of the family runs the branch in
-// since, as a start runs it in a hidden runtime: finalized, it marked the
-// running branch exited, and its discard ended that runtime.
-func TestFinalizeObservedInitExitOfAnotherRuntime(t *testing.T) {
+// hiddenRuntimeFixture is a cluster node's backend with a family whose main
+// branch runs in a hidden runtime of the family, fork-run, which runsc runs.
+func hiddenRuntimeFixture(t *testing.T) (b *runtimeBackend, family, run selector) {
+	t.Helper()
 	root := t.TempDir()
 	local := t.TempDir()
 	write := func(info ttcbundle.ContainerInfo) {
@@ -4631,8 +4629,8 @@ func TestFinalizeObservedInitExitOfAnotherRuntime(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	family := selector{container: "family", branch: defaultBranchID}
-	run := selector{container: "fork-run", branch: "fork-run"}
+	family = selector{container: "family", branch: defaultBranchID}
+	run = selector{container: "fork-run", branch: "fork-run"}
 	write(ttcbundle.ContainerInfo{
 		ID: family.container, Name: "web", State: "running",
 		Branches: []ttcbundle.BranchInfo{{ID: family.branch, NodeID: "node-a", State: "running", StorageState: "local"}},
@@ -4664,11 +4662,21 @@ exit 2
 	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
-	b := &runtimeBackend{
+	b = &runtimeBackend{
 		root: filepath.Join(local, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
 		stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
 		distributedSource: &distributedSourceRuntime{placements: placements},
 	}
+	return b, family, run
+}
+
+// TestFinalizeObservedInitExitOfAnotherRuntime checks that the wait status a
+// family's record keeps of the init its own runtime ran last is not taken for
+// the exit of the init that another runtime of the family runs the branch in
+// since, as a start runs it in a hidden runtime: finalized, it marked the
+// running branch exited, and its discard ended that runtime.
+func TestFinalizeObservedInitExitOfAnotherRuntime(t *testing.T) {
+	b, family, run := hiddenRuntimeFixture(t)
 	store := b.containerStore()
 	// The family's own runtime was killed under the init it ran last.
 	paths, err := store.BranchConsolePaths(family.container, family.branch)
@@ -4712,6 +4720,55 @@ exit 2
 	}
 	if _, err := os.Stat(paths.WaitStatus); !os.IsNotExist(err) {
 		t.Errorf("the status of the other runtime's init remains: %v", err)
+	}
+}
+
+// TestRecordWaitStateEndsTheBranchAnotherRuntimeRuns checks that the exit of
+// the init of a branch that a hidden runtime of its family runs ends the
+// family's record of the branch, with the init's status: left running, the
+// record was found without its runtime, and the branch recorded killed with
+// it, status 137.
+func TestRecordWaitStateEndsTheBranchAnotherRuntimeRuns(t *testing.T) {
+	b, family, run := hiddenRuntimeFixture(t)
+	store := b.containerStore()
+	b.recordWaitState(run, 3<<8)
+	for _, target := range []selector{run, family} {
+		info, err := store.LoadRuntimeContainer(target.container)
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, target.branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.State != "exited" || branch.ExitStatus == nil || *branch.ExitStatus != 3 {
+			status := "none"
+			if branch.ExitStatus != nil {
+				status = strconv.Itoa(*branch.ExitStatus)
+			}
+			t.Errorf("branch %s is %q with status %s, want exited with 3", target, branch.State, status)
+		}
+	}
+}
+
+// TestLogicalBranchesHideTheExitOfABranchPlacedToRun checks that a branch
+// placed to run shows no exit: its record's is of an earlier init, as one
+// that another runtime of its family ran.
+func TestLogicalBranchesHideTheExitOfABranchPlacedToRun(t *testing.T) {
+	status, exited := 137, time.Now()
+	infos := []ttcbundle.BranchInfo{
+		{ID: "main", State: "exited", ExitStatus: &status, ExitedAt: &exited},
+		{ID: "cold", State: "exited", ExitStatus: &status, ExitedAt: &exited},
+	}
+	placements := []cluster.PlacementRecord{
+		{FamilyID: "family", BranchID: "main", PhysicalContainer: "fork-run", PhysicalBranch: "fork-run", OwnerNode: "node-a", State: cluster.PlacementRunning},
+		{FamilyID: "family", BranchID: "cold", State: cluster.PlacementUnplaced},
+	}
+	for _, branch := range logicalPersistentBranchInfos(infos, placements, nil, "family") {
+		hidden := branch.ExitStatus == nil && branch.ExitedAt == nil
+		if want := branch.ID == "main"; hidden != want {
+			t.Errorf("branch %s (%s): exit hidden %t, want %t", branch.ID, branch.State, hidden, want)
+		}
 	}
 }
 
