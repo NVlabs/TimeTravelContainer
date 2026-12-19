@@ -316,12 +316,24 @@ type MemoryFile struct {
 	// accountedBytes is the span of memAcct, with the pages of home chunks
 	// that are not free slots, the bytes of pages that may be committed:
 	// those in use, and those freed but not yet released.
-	// commitLimit, if not 0, is the most of them a family may have without
-	// overCommitLimit being true; see SetCommitLimit. accountedBytes and
-	// commitLimit are protected by mu.
+	// commitLimit, if not 0, is the most of them, with commitReserved and
+	// commitFreed, a family may have without overCommitLimit being true;
+	// see SetCommitLimit. commitReserved is the part of what the limit
+	// leaves room for that callers about to allocate have reserved; see
+	// ReserveCommit. commitFreed is what accountedBytes has shed since the
+	// limit was set; see SetCommitLimitFrom. accountedBytes, commitLimit,
+	// commitReserved and commitFreed are protected by mu.
 	accountedBytes  uint64
 	commitLimit     uint64
+	commitReserved  uint64
+	commitFreed     uint64
 	overCommitLimit atomic.Bool
+
+	// populated is the pages, in order and apart, that populations
+	// allocated while f had a commit limit, until the host is seen to hold
+	// them, they are freed or decommitted, or populatedTTL has passed; see
+	// PopulatedUncommitted. It is protected by mu.
+	populated []populatedRange
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
@@ -1298,6 +1310,12 @@ type AllocOpts struct {
 	// Placement asks for the allocation's pages on a host memory node.
 	Placement NUMAPlacement
 
+	// Populating is true if the allocation is a population's, as
+	// mmap(MAP_POPULATE) and mlock make (see IsPopulating): while f has a
+	// commit limit, f counts its pages until the host holds them (see
+	// PopulatedUncommitted).
+	Populating bool
+
 	// If Recycled is not nil, AllocateAt adds to it how many bytes of the
 	// waste that the allocation recycles, pages freed earlier, the host
 	// holds, roughly: pages that their user touched, and likely touches
@@ -1605,6 +1623,14 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// A population's pages are noted as they are accounted, before the
+	// allocation commits or fills them, so that PopulatedUncommitted counts
+	// each of them that the bytes accounted with it count.
+	defer func() {
+		if err == nil && alloc.opts.Populating {
+			f.notePopulatedLocked(fr)
+		}
+	}()
 
 	if alloc.willCommit || alloc.length <= maxRecycledUncommittedBytes {
 		// Try to recycle waste pages, since this avoids the overhead of
@@ -1884,6 +1910,7 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.forgetPopulatedLocked(fr)
 	// A 2 MiB page that is decommitted in part splits into base pages, as
 	// Linux splits a huge page that MADV_DONTNEED frees in part.
 	f.splitPartlyCoveredHugePagesLocked(fr)
@@ -2150,6 +2177,7 @@ func (f *MemoryFile) DecRef(fr memmap.FileRange) {
 					return true
 				})
 				f.cancelWasteLoadsLocked(wasteFR)
+				f.forgetPopulatedLocked(wasteFR)
 			}
 			return true
 		})

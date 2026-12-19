@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -1303,49 +1304,152 @@ func TestFaultMapsWhenTheHostRunsOutOfMappings(t *testing.T) {
 func TestPopulationStopsAtTheCommitLimit(t *testing.T) {
 	const length = 64 << 20
 	for _, test := range []struct {
-		name     string
-		populate func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error)
+		name string
+		// prepare, if not nil, maps what populate populates, before the
+		// commit limit is set, and returns its address.
+		prepare  func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error)
+		populate func(ctx context.Context, memMgr *MemoryManager, prepared hostarch.Addr) (hostarch.Addr, error)
 	}{
-		{name: "MAP_POPULATE", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+		{name: "MAP_POPULATE", populate: func(ctx context.Context, memMgr *MemoryManager, _ hostarch.Addr) (hostarch.Addr, error) {
 			return memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, PlatformEffect: memmap.PlatformEffectCommit})
 		}},
-		{name: "MAP_LOCKED", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+		{name: "MAP_LOCKED", populate: func(ctx context.Context, memMgr *MemoryManager, _ hostarch.Addr) (hostarch.Addr, error) {
 			return memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, MLockMode: memmap.MLockEager})
 		}},
-		{name: "mlock", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+		{name: "mlock", populate: func(ctx context.Context, memMgr *MemoryManager, _ hostarch.Addr) (hostarch.Addr, error) {
 			addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
 			if err != nil {
 				return 0, err
 			}
 			return addr, memMgr.MLock(ctx, addr, length, memmap.MLockEager)
 		}},
-		{name: "mlockall", populate: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+		{name: "mlockall", populate: func(ctx context.Context, memMgr *MemoryManager, _ hostarch.Addr) (hostarch.Addr, error) {
 			addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
 			if err != nil {
 				return 0, err
 			}
 			return addr, memMgr.MLockAll(ctx, MLockAllOpts{Current: true, Mode: memmap.MLockEager})
 		}},
+		{name: "mremap of a locked mapping", prepare: func(ctx context.Context, memMgr *MemoryManager) (hostarch.Addr, error) {
+			return memMgr.MMap(ctx, memmap.MMapOpts{Length: hostarch.PageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, MLockMode: memmap.MLockEager})
+		}, populate: func(ctx context.Context, memMgr *MemoryManager, prepared hostarch.Addr) (hostarch.Addr, error) {
+			return memMgr.MRemap(ctx, prepared, hostarch.PageSize, length, MRemapOpts{Move: MRemapMayMove})
+		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := contexttest.Context(t)
 			memMgr := testMemoryManager(ctx, t)
 			defer memMgr.DecUsers(ctx)
+			var prepared hostarch.Addr
+			if test.prepare != nil {
+				var err error
+				if prepared, err = test.prepare(ctx, memMgr); err != nil {
+					t.Fatalf("preparing: %v", err)
+				}
+			}
 			const room = 16 * hostarch.PageSize
 			before := memMgr.mf.AccountedBytes()
 			memMgr.mf.SetCommitLimit(before + room)
-			addr, err := test.populate(ctx, memMgr)
+			// The platform leaves what it maps to the application to commit,
+			// as it does a mapping of more than 1 GiB.
+			as := lazyAddressSpace{memMgr.as}
+			memMgr.as = as
+			addr, err := test.populate(ctx, memMgr, prepared)
+			memMgr.as = as.AddressSpace
 			if err != nil {
 				t.Fatalf("populating: %v", err)
 			}
-			if committed := memMgr.mf.AccountedBytes() - before; committed > room+hostarch.HugePageSize {
+			accounted := memMgr.mf.AccountedBytes()
+			if committed := accounted - before; committed > room+hostarch.HugePageSize {
 				t.Errorf("populating committed %d KiB with room for %d KiB", committed>>10, room>>10)
+			} else if committed == 0 {
+				t.Errorf("populating allocated nothing")
+			}
+			// The population gave back the room it reserved.
+			memMgr.mf.SetCommitLimit(accounted + room)
+			if left, _ := memMgr.mf.CommitHeadroom(); left != room {
+				t.Errorf("after populating, %d KiB of room left of %d KiB", left>>10, room>>10)
+			}
+			// What it allocated counts as populated until the host holds it,
+			// which a limit shared with other processes counts, as it does
+			// not count what the family has allocated otherwise without
+			// committing it.
+			if populated, _ := memMgr.mf.PopulatedUncommitted(); populated != accounted-before {
+				t.Errorf("after populating, PopulatedUncommitted() = %d KiB with %d KiB allocated", populated>>10, (accounted-before)>>10)
 			}
 			memMgr.mf.SetCommitLimit(0)
 			if _, err := memMgr.CopyOut(ctx, addr+length-hostarch.PageSize, []byte{1}, usermem.IOOpts{}); err != nil {
 				t.Fatalf("faulting in the last page: %v", err)
 			}
 		})
+	}
+}
+
+// lazyAddressSpace maps what it is asked to without committing it.
+type lazyAddressSpace struct {
+	platform.AddressSpace
+}
+
+// MapFile implements platform.AddressSpace.MapFile.
+func (as lazyAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	return as.AddressSpace.MapFile(addr, f, fr, at, false /* precommit */)
+}
+
+// Populations of several processes at once share what the commit limit
+// leaves room for, with what others about to allocate have reserved: each
+// took all of it, and the 64 processes of stress-ng's mmapfork, each
+// populating a mapping of nearly 1 GiB, took a family past its cgroup's
+// limit of 6 GiB within a second, the host killing the Sentry.
+func TestPopulationsShareTheCommitLimit(t *testing.T) {
+	const (
+		processes = 8
+		length    = 64 << 20
+		room      = 16 << 20
+	)
+	ctx := contexttest.Context(t)
+	var memMgrs []*MemoryManager
+	for range processes {
+		memMgr := testMemoryManager(ctx, t)
+		defer memMgr.DecUsers(ctx)
+		memMgrs = append(memMgrs, memMgr)
+	}
+	mf := memMgrs[0].mf
+	before := mf.AccountedBytes()
+	mf.SetCommitLimit(before + room)
+	defer mf.SetCommitLimit(0)
+	// Another population, about to allocate, holds half of the room.
+	held, _ := mf.ReserveCommit(room / 2)
+	// A population takes what it may populate out of the room until it
+	// gives it back.
+	ar := hostarch.AddrRange{Start: 1 << 30, End: 1<<30 + length}
+	populate, r := memMgrs[0].populatable(ar)
+	if populate.Length() != room/2 || r.Bytes() != room/2 {
+		t.Errorf("populatable(%d MiB) = %d MiB, %d MiB reserved, want %d MiB, all reserved", length>>20, populate.Length()>>20, r.Bytes()>>20, room>>21)
+	} else if left, _ := mf.CommitHeadroom(); left != 0 {
+		t.Errorf("CommitHeadroom() = %d KiB with all of the room reserved", left>>10)
+	}
+	r.Release()
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, memMgr := range memMgrs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess, PlatformEffect: memmap.PlatformEffectCommit}); err != nil {
+				t.Errorf("populating: %v", err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	accounted := mf.AccountedBytes()
+	if committed := accounted - before; committed > room/2+processes*hostarch.HugePageSize {
+		t.Errorf("%d populations at once committed %d MiB with room for %d MiB", processes, committed>>20, room>>21)
+	}
+	held.Release()
+	if left, _ := mf.CommitHeadroom(); left != before+room-min(accounted, before+room) {
+		t.Errorf("after populating, %d KiB of room left with %d KiB committed of %d KiB", left>>10, (accounted-before)>>10, room>>10)
 	}
 }
 

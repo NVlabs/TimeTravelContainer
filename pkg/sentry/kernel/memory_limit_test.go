@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -626,6 +629,121 @@ func TestMemoryLimiterSharedCgroup(t *testing.T) {
 	}
 }
 
+// What populations allocated counts against a shared limit until the host
+// holds it, which the family's other memory not yet committed does not: the
+// processes of stress-ng's mmapfork had allocated 1.7 GiB of populated pages
+// that the cgroup holding the family did not show yet when the limiter
+// checked, which let the family allocate as much again, and the host killed
+// the Sentry.
+func TestMemoryLimiterCountsPopulationsAgainstSharedLimits(t *testing.T) {
+	const mib = 1 << 20
+	mf := newMemfdMemoryFile(t)
+	if _, err := mf.Allocate(64*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := mf.TotalUsage(); err != nil || committed != 64*mib {
+		t.Skipf("the memfd shows %d MiB committed, %v; want 64 MiB", committed/mib, err)
+	}
+	current, stat := cgroupFile(t), cgroupFile(t)
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	enclosing := &MemoryLimit{Name: "the limit of the cgroup holding it", Total: 512 * mib, Memory: 512 * mib, Current: current, Stat: stat, Shared: true}
+	l := newTestLimiter(mf, 16*mib, enclosing)
+	checkHeld := func(step string, wantMiB, wantRoomMiB uint64) {
+		t.Helper()
+		if c := l.checkUsed(); !c.within || c.used != wantMiB*mib {
+			t.Fatalf("%s: checkUsed() = %d MiB, within %t; want %d MiB, within", step, c.used/mib, c.within, wantMiB)
+		}
+		if room, limited := mf.CommitHeadroom(); room != wantRoomMiB*mib || !limited {
+			t.Fatalf("%s: CommitHeadroom() = %d MiB, %t; want %d MiB, true", step, room/mib, limited, wantRoomMiB)
+		}
+	}
+	commit := func(fr memmap.FileRange) {
+		t.Helper()
+		if err := unix.Fallocate(int(mf.File().Fd()), 0, int64(fr.Start), int64(fr.Length())); err != nil {
+			t.Skipf("committing the MemoryFile's pages: %v", err)
+		}
+	}
+	// The cgroup holds 200 MiB, 296 short of its limit less the slack.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 200*mib))
+	checkHeld("before populating", 200, 296)
+	// A population reserves 200 MiB, which other allocations may not take.
+	r, _ := mf.ReserveCommit(200 * mib)
+	if r.Bytes() != 200*mib {
+		t.Fatalf("ReserveCommit(200 MiB) = %d MiB", r.Bytes()/mib)
+	}
+	if room, _ := mf.CommitHeadroom(); room != 96*mib {
+		t.Errorf("CommitHeadroom() = %d MiB with 200 MiB reserved; want 96 MiB", room/mib)
+	}
+	// It allocates them, and releases its reservation. The cgroup does not
+	// show them until the application commits them: the family holds them
+	// already, and may allocate 96 MiB more, not 296.
+	populated, err := mf.Allocate(200*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateCallerIndirectCommit, Populating: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Release()
+	if mf.OverCommitLimit() {
+		t.Error("OverCommitLimit() = true once a population allocated what it reserved")
+	}
+	checkHeld("populated", 400, 96)
+	// Memory allocated otherwise, which the application may never touch, as
+	// the pages around those a fault touched, or those restored and not yet
+	// loaded, does not count against a shared limit.
+	other, err := mf.Allocate(1024*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateUncommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkHeld("populated, with 1 GiB allocated otherwise", 400, 96)
+	// The application touches half of what was populated, which the cgroup
+	// then holds.
+	commit(memmap.FileRange{Start: populated.Start, End: populated.Start + 100*mib})
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 300*mib))
+	checkHeld("half touched", 400, 96)
+	// It discards the other half, which it may never touch again.
+	mf.Decommit(memmap.FileRange{Start: populated.Start + 100*mib, End: populated.End})
+	checkHeld("half discarded", 300, 196)
+	// What the application touches of other memory counts once the cgroup
+	// holds it.
+	commit(memmap.FileRange{Start: other.Start, End: other.Start + 50*mib})
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 350*mib))
+	checkHeld("other touched", 350, 146)
+	mf.DecRef(populated)
+	mf.DecRef(other)
+}
+
+// What populations allocated is the family's, against a shared limit: a family
+// over it by pages that populations allocated and the host does not hold yet
+// holds most of what counts against it, and is over it, rather than leaving it
+// to the host.
+func TestMemoryLimiterPopulatedMemoryIsTheFamilys(t *testing.T) {
+	const mib = 1 << 20
+	mf := newMemfdMemoryFile(t)
+	if _, err := mf.Allocate(64*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit}); err != nil {
+		t.Fatal(err)
+	}
+	if committed, err := mf.TotalUsage(); err != nil || committed != 64*mib {
+		t.Skipf("the memfd shows %d MiB committed, %v; want 64 MiB", committed/mib, err)
+	}
+	current, stat := cgroupFile(t), cgroupFile(t)
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	enclosing := &MemoryLimit{Name: "the limit of the cgroup holding it", Total: 512 * mib, Memory: 512 * mib, Current: current, Stat: stat, Shared: true}
+	l := newTestLimiter(mf, 16*mib, enclosing)
+	// The cgroup holds the family's 64 MiB and 36 MiB of other processes'.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+	if c := l.checkUsed(); !c.within || c.used != 100*mib {
+		t.Fatalf("checkUsed() = %d MiB, within %t; want 100 MiB, within", c.used/mib, c.within)
+	}
+	// Populations allocate 450 MiB, of which the cgroup shows none yet.
+	populated, err := mf.Allocate(450*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateCallerIndirectCommit, Populating: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(populated)
+	if c := l.checkUsed(); c.within || c.used != 550*mib {
+		t.Errorf("checkUsed() = %d MiB, within %t, with 514 MiB of 550 the family's; want 550 MiB, over", c.used/mib, c.within)
+	}
+}
+
 // A meminfo field is read in bytes, and a meminfo without one of the fields
 // asked for is an error.
 func TestReadMeminfoFields(t *testing.T) {
@@ -641,5 +759,99 @@ func TestReadMeminfoFields(t *testing.T) {
 	used, total, err := hostUsed(f)
 	if err != nil || total != (16000000+4019196)<<10 || used != (16000000-2000000+4019196-3036312)<<10 {
 		t.Errorf("hostUsed() = %d, %d, %v; want %d of %d", used, total, err, (16000000-2000000+4019196-3036312)<<10, (16000000+4019196)<<10)
+	}
+}
+
+// newKillTestKernel returns a started Kernel with only the state that the
+// limiter's kill uses, and the one process it holds, whose oom_score_adj is
+// adj.
+func newKillTestKernel(adj int32) (*Kernel, *ThreadGroup) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	k := &Kernel{tasks: ts, cgroupRegistry: sharedFakeRegistry}
+	tg := &ThreadGroup{
+		threadGroupNode: threadGroupNode{pidns: ts.Root},
+		signalHandlers:  NewSignalHandlers(),
+	}
+	tg.oomScoreAdj.Store(adj)
+	leader := newSignalTestTask(k, tg)
+	leader.image.MemoryManager = &mm.MemoryManager{}
+	ts.mu.Lock()
+	tg.leader = leader
+	tg.liveTasks = 1
+	ts.Root.tgids[tg] = 1
+	ts.mu.Unlock()
+	return k, tg
+}
+
+// A family over its limit whose only processes it may kill are in a paused
+// branch, as one is while it forks, waits for the branch to resume and kills
+// one of them then, rather than leave its limit to the host, which would let
+// every process run as the branch resumed. A paused branch holding no process
+// it may kill does not keep it waiting.
+func TestMemoryLimiterWaitsForPausedBranches(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name string
+		adj  int32
+	}{
+		{"killable", 0},
+		{"unkillable", oomScoreAdjMin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newMemfdMemoryFile(t)
+			current, stat := cgroupFile(t), cgroupFile(t)
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+			k, tg := newKillTestKernel(tc.adj)
+			k.setPaused(true)
+			l.mu.Lock()
+			l.kernels[k] = struct{}{}
+			l.mu.Unlock()
+			gaveUp := func() bool {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				return l.gaveUp
+			}
+			done := l.outOfMemory()
+			if tc.adj == oomScoreAdjMin {
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the family waits for a paused branch holding no process it may kill")
+				}
+				if !gaveUp() {
+					t.Error("the family is within its limit, though nothing freed memory")
+				}
+				return
+			}
+			select {
+			case <-done:
+				t.Fatalf("the family stopped bringing itself within its limit while its branch was paused; left it to the host: %t", gaveUp())
+			case <-time.After(200 * time.Millisecond):
+			}
+			if tg.oomKilled.Load() {
+				t.Fatal("the family killed a process in a paused branch")
+			}
+			k.setPaused(false)
+			for deadline := time.Now().Add(10 * time.Second); !tg.oomKilled.Load(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the family killed no process 10 s after its branch resumed")
+				}
+			}
+			if tg.pendingSignals.pendingSet.Load()&uint64(linux.SignalSetOf(linux.SIGKILL)) == 0 {
+				t.Error("the process killed has no SIGKILL pending")
+			}
+			// The process's memory is freed.
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the family is still over its limit 10 s after the process's memory was freed")
+			}
+			if gaveUp() {
+				t.Error("the family left its limit to the host")
+			}
+		})
 	}
 }

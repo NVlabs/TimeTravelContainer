@@ -768,6 +768,59 @@ func TestRegularFileSetsAreLazy(t *testing.T) {
 	sets("loaded", false, false)
 }
 
+// The pages that a population's translation allocates, as those of a shared
+// anonymous mmap(MAP_POPULATE), count as populated until the host holds
+// them, as a private mapping's do (see pgalloc.MemoryFile.PopulatedUncommitted):
+// stress-ng's mmapfork populates shared mappings.
+func TestPopulatingTranslationIsCounted(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	const ps = hostarch.PageSize
+	const size = 4 << 20
+	truncateTo(ctx, t, fd, size)
+	ms := &recordingMappingSpace{}
+	ar := hostarch.AddrRange{Start: 0x10000000, End: 0x10000000 + size}
+	if err := rf.AddMapping(ctx, ms, ar, 0, true); err != nil {
+		t.Fatalf("AddMapping: %v", err)
+	}
+	defer rf.RemoveMapping(ctx, ms, ar, 0, true)
+	mf.SetCommitLimit(mf.AccountedBytes() + 1<<30)
+	defer mf.SetCommitLimit(0)
+	// A population's translation allocates the pages around those it asks
+	// for, as a fault's does, all of which count.
+	before := mf.AccountedBytes()
+	populated := memmap.MappableRange{Start: 0, End: 8 * ps}
+	if ts, err := rf.Translate(context.WithValue(ctx, pgalloc.CtxPopulating, true), populated, populated, hostarch.Write); err != nil || len(ts) == 0 {
+		t.Fatalf("Translate(%v) populating: %v, %v", populated, ts, err)
+	}
+	allocated := mf.AccountedBytes() - before
+	if allocated < populated.Length() {
+		t.Fatalf("a population's translation of %d pages allocated %d", populated.Length()/ps, allocated/ps)
+	}
+	if got, _ := mf.PopulatedUncommitted(); got != allocated {
+		t.Errorf("PopulatedUncommitted() = %d pages once a population's translation allocated %d", got/ps, allocated/ps)
+	}
+	// A fault's do not.
+	before = mf.AccountedBytes()
+	faulted := memmap.MappableRange{Start: size - 8*ps, End: size}
+	if ts, err := rf.Translate(ctx, faulted, faulted, hostarch.Write); err != nil || len(ts) == 0 {
+		t.Fatalf("Translate(%v): %v, %v", faulted, ts, err)
+	}
+	if mf.AccountedBytes() == before {
+		t.Fatalf("a fault's translation of %d pages allocated none", faulted.Length()/ps)
+	}
+	if got, _ := mf.PopulatedUncommitted(); got != allocated {
+		t.Errorf("PopulatedUncommitted() = %d pages once a fault's translation allocated more, want %d", got/ps, allocated/ps)
+	}
+}
+
 func TestDiskVolumeLiveForkKeepsInheritedTranslationsTracked(t *testing.T) {
 	ctx := contexttest.Context(t)
 	fs := &filesystem{diskVolume: &diskVolumeState{}}

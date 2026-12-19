@@ -402,6 +402,10 @@ func (f *MemoryFile) AllocateAt(fr memmap.FileRange, opts AllocOpts) (memmap.Fil
 	node := f.placementNode(&opts)
 	f.mu.Lock()
 	waste, zero, bind, err := f.markHomeUsedLocked(fr, opts, huge, node)
+	if err == nil && opts.Populating {
+		// As findAllocatableAndMarkUsed notes a population's pages.
+		f.notePopulatedLocked(fr)
+	}
 	var view uintptr
 	if err == nil && huge && len(waste) == 0 {
 		view = f.hugeViewLocked(fr.Start / chunkSize)

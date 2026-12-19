@@ -201,7 +201,7 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	switch {
 	case opts.PlatformEffect >= memmap.PlatformEffectPopulate:
 		if opts.RequirePlatformEffect {
-			if err := mm.populateVMA(ctx, vseg, ar, opts.PlatformEffect); err != nil {
+			if err := mm.populateVMA(ctx, vseg, ar, opts.PlatformEffect, nil /* r */); err != nil {
 				_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 				mm.mappingMu.Unlock()
 				return 0, err
@@ -241,13 +241,41 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 // killer killed the Sentry, every process of the family with it. Linux fails
 // no population for want of memory either; what is not populated is
 // committed as the application faults it in, which the limiter sees.
-func (mm *MemoryManager) populatable(ar hostarch.AddrRange) hostarch.AddrRange {
-	room, limited := mm.mf.CommitHeadroom()
-	if !limited || uint64(ar.Length()) <= room {
-		return ar
+//
+// A population of more than 2 MiB reserves the room it takes, so that
+// populations at once share it, rather than each taking all of it (see
+// pgalloc.MemoryFile.ReserveCommit), and populatable also returns the
+// reservation, which the caller Releases once it has allocated the pages it
+// populates, when they count against the limit themselves. The caller
+// allocates them in the context that populating returns, so that a limit
+// shared with other processes counts them until the host holds them (see
+// pgalloc.MemoryFile.PopulatedUncommitted). Smaller populations only check
+// the room, as a fault's allocation does, which the family's slack covers
+// (see kernel.memorySlack).
+func (mm *MemoryManager) populatable(ar hostarch.AddrRange) (hostarch.AddrRange, pgalloc.CommitReservation) {
+	if ar.Length() <= 2<<20 {
+		room, limited := mm.mf.CommitHeadroom()
+		if !limited || uint64(ar.Length()) <= room {
+			return ar, pgalloc.CommitReservation{}
+		}
+		ar.End = ar.Start + hostarch.Addr(room).RoundDown()
+		return ar, pgalloc.CommitReservation{}
 	}
-	ar.End = ar.Start + hostarch.Addr(room).RoundDown()
-	return ar
+	r, limited := mm.mf.ReserveCommit(uint64(ar.Length()))
+	if !limited {
+		return ar, r
+	}
+	ar.End = ar.Start + hostarch.Addr(r.Bytes()).RoundDown()
+	return ar, r
+}
+
+// populating returns ctx for getPMAsLocked to allocate in the pages that a
+// population reserved r for, if r holds any (see populatable).
+func populating(ctx context.Context, r *pgalloc.CommitReservation) context.Context {
+	if r == nil || r.Bytes() == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, pgalloc.CtxPopulating, true)
 }
 
 // populateLockedVMA populates as much of ar in the given vma, which mlock
@@ -258,19 +286,22 @@ func (mm *MemoryManager) populatable(ar hostarch.AddrRange) hostarch.AddrRange {
 // +checklocksread:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) populateLockedVMA(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange) {
-	if ar = mm.populatable(ar); ar.Length() != 0 {
-		mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit)
+	ar, r := mm.populatable(ar)
+	if ar.Length() != 0 {
+		mm.populateVMA(ctx, vseg, ar, memmap.PlatformEffectCommit, &r)
 	}
+	r.Release()
 }
 
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
-// into mm.as if it is active.
+// into mm.as if it is active. If r is not nil, it is the reservation of
+// populatable's for ar, which populateVMA releases once it has the pmas.
 //
 // Preconditions: vseg.Range().IsSupersetOf(ar).
 //
 // +checklocksread:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect) error {
+func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, platformEffect memmap.MMapPlatformEffect, r *pgalloc.CommitReservation) error {
 	if !vseg.ValuePtr().effectivePerms.Any() {
 		// mm.mapASLocked() will no-op due to platform.AddressSpace.MapFile()
 		// precondition.
@@ -288,7 +319,10 @@ func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar h
 	}
 
 	// Ensure that we have usable pmas.
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(populating(ctx, r), vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	if r != nil {
+		r.Release()
+	}
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
@@ -322,7 +356,9 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 		mm.mappingMu.Unlock()
 		return
 	}
-	if ar = mm.populatable(ar); ar.Length() == 0 {
+	ar, r := mm.populatable(ar)
+	defer r.Release()
+	if ar.Length() == 0 {
 		mm.mappingMu.Unlock()
 		return
 	}
@@ -339,8 +375,9 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	// mm.mappingMu doesn't need to be write-locked for getPMAsLocked, and it
 	// isn't needed at all for mapASLocked.
 	mm.mappingMu.DowngradeLock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPMAsLocked(populating(ctx, &r), vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
 	mm.mappingMu.RUnlock()
+	r.Release()
 	if err != nil {
 		// mm/util.c:vm_mmap_pgoff() ignores the error, if any, from
 		// mm/gup.c:mm_populate(). If it matters, we'll get it again when
@@ -1082,11 +1119,13 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.mappingMu.RUnlock()
 				return linuxerr.ENOMEM
 			}
-			populate := mm.populatable(vseg.Range().Intersect(ar))
+			populate, r := mm.populatable(vseg.Range().Intersect(ar))
 			if populate.Length() == 0 {
+				r.Release()
 				continue
 			}
-			_, _, err := mm.getPMAsLocked(ctx, vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			_, _, err := mm.getPMAsLocked(populating(ctx, &r), vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			r.Release()
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
@@ -1183,9 +1222,16 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		mm.activeMu.Lock()
 		mm.mappingMu.DowngradeLock()
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
-			if populate := mm.populatable(vseg.Range()); vseg.ValuePtr().effectivePerms.Any() && populate.Length() != 0 {
-				mm.getPMAsLocked(ctx, vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			if !vseg.ValuePtr().effectivePerms.Any() {
+				continue
 			}
+			populate, r := mm.populatable(vseg.Range())
+			if populate.Length() == 0 {
+				r.Release()
+				continue
+			}
+			mm.getPMAsLocked(populating(ctx, &r), vseg, populate, hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			r.Release()
 		}
 
 		// Map all pmas into the active AddressSpace, if we have one.

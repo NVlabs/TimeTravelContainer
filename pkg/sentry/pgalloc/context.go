@@ -72,7 +72,20 @@ const (
 	// CtxMemoryPolicy is a Context.Value key for the MemoryPolicy of the task
 	// that allocates memory, if its kernel shows the host's CPU topology.
 	CtxMemoryPolicy
+
+	// CtxPopulating is a Context.Value key, true if the pages allocated in
+	// ctx are a population's; see IsPopulating.
+	CtxPopulating
 )
+
+// IsPopulating returns true if the pages allocated in ctx are a population's,
+// as mmap(MAP_POPULATE) and mlock make, which the application may commit with
+// no fault the Sentry sees, where Linux commits them before the system call
+// returns: their allocations set AllocOpts.Populating.
+func IsPopulating(ctx context.Context) bool {
+	v, _ := ctx.Value(CtxPopulating).(bool)
+	return v
+}
 
 // IsLiveForkClone returns true if ctx is loading an in-memory live fork.
 func IsLiveForkClone(ctx context.Context) bool {

@@ -3,9 +3,22 @@
 
 package pgalloc
 
+import (
+	"math"
+	"slices"
+	"sort"
+	"time"
+
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/gohacks"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+)
+
 // SetCommitLimit has OverCommitLimit return true once f may have more than
-// limit bytes of pages committed: in use, or freed but not yet released. 0 is
-// no limit.
+// limit bytes of pages committed: in use, freed but not yet released,
+// reserved by callers about to allocate them (see ReserveCommit), or released
+// since (see SetCommitLimitFrom). 0 is no limit.
 //
 // A page counts from its allocation, before its user commits it, so that a
 // caller that checks OverCommitLimit before letting a page's user at it never
@@ -15,6 +28,31 @@ func (f *MemoryFile) SetCommitLimit(limit uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.commitLimit = limit
+	f.commitFreed = 0
+	f.accountLocked(0)
+}
+
+// SetCommitLimitFrom sets a commit limit of room bytes beyond accounted, the
+// bytes that AccountedBytes or PopulatedUncommitted returned as the caller
+// found how much more f may commit. The pages that f stops accounting from
+// then until another limit is set count against the limit as if f still
+// accounted them: the caller counts what they freed once it finds it, as it
+// may have already, or not at all. A release decommits pages before f stops
+// accounting them, so that a family whose check found the 128 MiB that a
+// release freed gone from its cgroup, but still accounted, could allocate
+// them twice over once f stopped accounting them: a population did, and the
+// host killed the Sentry. And a limit shared with other processes counts
+// pages only once the host holds them, so that freeing pages the host never
+// held leaves no room.
+func (f *MemoryFile) SetCommitLimitFrom(accounted, room uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	limit := accounted + room
+	if limit < accounted {
+		limit = math.MaxUint64
+	}
+	f.commitLimit = max(limit, 1)
+	f.commitFreed = accounted - min(accounted, f.accountedBytes)
 	f.accountLocked(0)
 }
 
@@ -40,7 +78,252 @@ func (f *MemoryFile) CommitHeadroom() (uint64, bool) {
 	if f.commitLimit == 0 {
 		return 0, false
 	}
-	return f.commitLimit - min(f.accountedBytes, f.commitLimit), true
+	return f.commitLimit - min(f.committingLocked(), f.commitLimit), true
+}
+
+// CommitReservation is room under a MemoryFile's commit limit that a caller
+// reserved for pages it is about to allocate; see MemoryFile.ReserveCommit.
+// The zero value holds nothing.
+type CommitReservation struct {
+	f     *MemoryFile
+	bytes uint64
+}
+
+// ReserveCommit reserves as many of want bytes as CommitHeadroom leaves room
+// for, for a caller about to allocate as many bytes of pages, and returns the
+// reservation, which the caller Releases once it has allocated them, when
+// they count against the limit themselves, and false if f has no commit
+// limit, when it reserves nothing. Callers allocating at once so share the
+// headroom rather than each taking all of it: the 64 processes of stress-ng's
+// mmapfork, each populating a mapping of nearly 1 GiB, took a family past its
+// cgroup's limit of 6 GiB within a second, and the host killed the Sentry.
+//
+// Until it is released, what a reservation holds counts against the commit
+// limit as allocated bytes do, so that other allocations meanwhile, such as
+// faults', do not take the room it holds.
+func (f *MemoryFile) ReserveCommit(want uint64) (CommitReservation, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.commitLimit == 0 {
+		return CommitReservation{}, false
+	}
+	bytes := min(want, f.commitLimit-min(f.committingLocked(), f.commitLimit))
+	f.commitReserved += bytes
+	f.accountLocked(0)
+	return CommitReservation{f: f, bytes: bytes}, true
+}
+
+// Bytes returns the bytes r reserved.
+func (r *CommitReservation) Bytes() uint64 {
+	return r.bytes
+}
+
+// Release gives back what r holds, once the caller has allocated the pages it
+// reserved room for, or has given up allocating them.
+func (r *CommitReservation) Release() {
+	if r.bytes == 0 {
+		return
+	}
+	f := r.f
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.commitReserved -= min(r.bytes, f.commitReserved)
+	r.bytes = 0
+	f.accountLocked(0)
+}
+
+// populatedTTL is how long the pages that a population allocated count as
+// about to be committed, unless the host holds them before: the application
+// touches what it populated soon after, as Linux commits it at once, or may
+// never touch it, as the pages a fault allocated around the one it touched,
+// which a limit shared with other processes does not count.
+const populatedTTL = 10 * time.Second
+
+// populatedRange is pages that populations allocated, and when one of them was
+// last noted (gohacks.Nanotime).
+type populatedRange struct {
+	fr    memmap.FileRange
+	noted int64
+}
+
+// PopulatedUncommitted returns the bytes of the pages that populations
+// allocated while f had a commit limit (see AllocOpts.Populating) that the
+// host does not hold yet, and forgets those it holds, and those noted
+// populatedTTL ago. A population maps what it allocates without committing
+// it, if it maps more than 1 GiB at once, as mlockall does (see
+// mm.MemoryManager.mapASWindowLocked), and the application then commits it as
+// it touches it, with no fault the Sentry sees, where Linux commits it before
+// the system call returns. A limit shared with other processes counts these
+// pages (see kernel.memoryLimiter.held), but not the others that f has
+// allocated and the host does not hold, which the application may never
+// touch: those that madvise discarded, those that a fault allocated around the
+// page it touched, and those restored that are still to be loaded.
+//
+// PopulatedUncommitted also returns the bytes that f accounted as it took the
+// pages to look up. A population's pages are noted as they are accounted, so
+// that every page of a population that those bytes count is looked up, and
+// none allocated since is.
+func (f *MemoryFile) PopulatedUncommitted() (uncommitted, accounted uint64) {
+	now := gohacks.Nanotime()
+	f.mu.Lock()
+	accounted = f.accountedBytes
+	if len(f.populated) == 0 {
+		f.mu.Unlock()
+		return 0, accounted
+	}
+	ranges := slices.Clone(f.populated)
+	f.mu.Unlock()
+	var expired []populatedRange
+	var held []memmap.FileRange
+	for _, p := range ranges {
+		if now-p.noted >= int64(populatedTTL) {
+			expired = append(expired, p)
+			continue
+		}
+		n, ok := f.hostHeld(p.fr)
+		switch {
+		case !ok || n == 0:
+			uncommitted += p.fr.Length()
+		case n >= p.fr.Length():
+			held = append(held, p.fr)
+		default:
+			// Look up each 2 MiB of the range, so that those the host holds
+			// are forgotten, and later lookups take less.
+			for start := p.fr.Start; start < p.fr.End; {
+				piece := memmap.FileRange{Start: start, End: min(hostarch.HugePageRoundDown(start)+hostarch.HugePageSize, p.fr.End)}
+				if n, ok := f.hostHeld(piece); !ok {
+					uncommitted += piece.Length()
+				} else if n >= piece.Length() {
+					held = append(held, piece)
+				} else {
+					uncommitted += piece.Length() - n
+				}
+				start = piece.End
+			}
+		}
+	}
+	if len(expired) != 0 || len(held) != 0 {
+		f.mu.Lock()
+		// Pages noted again since, as pages freed and allocated again by a
+		// population, are not forgotten.
+		for _, p := range expired {
+			f.forgetPopulatedNotedLocked(p.fr, p.noted)
+		}
+		for _, fr := range held {
+			f.forgetPopulatedNotedLocked(fr, now)
+		}
+		f.mu.Unlock()
+	}
+	return uncommitted, accounted
+}
+
+// noPopulatedCachestat is set once the host has failed a cachestat(2) of
+// populated pages, which hostHeld looks up with mincore(2) since.
+var noPopulatedCachestat atomicbitops.Uint32
+
+// hostHeld returns how many bytes of fr the host holds, in memory or in swap
+// (cachestat(2)), or in memory (mincore(2), before Linux 6.5); and false if it
+// could not find out.
+func (f *MemoryFile) hostHeld(fr memmap.FileRange) (uint64, bool) {
+	if f.backing != nil {
+		var buf [512]byte
+		var held uint64
+		for start := fr.Start; start < fr.End; {
+			part := memmap.FileRange{Start: start, End: min(start+uint64(len(buf))*hostarch.PageSize, fr.End)}
+			committed := buf[:part.Length()/hostarch.PageSize]
+			if err := f.backing.QueryCommitment(part, committed); err != nil {
+				return 0, false
+			}
+			for _, c := range committed {
+				held += uint64(c&1) * hostarch.PageSize
+			}
+			start = part.End
+		}
+		return held, true
+	}
+	if noPopulatedCachestat.Load() == 0 {
+		cached, evicted, err := hostCachestat(int(f.file.Fd()), fr)
+		if err == nil {
+			return (cached + evicted) * hostarch.PageSize, true
+		}
+		noPopulatedCachestat.Store(1)
+	}
+	var vec [512]byte
+	var held uint64
+	if err := f.withMappingSlicesNoWait(fr, hostarch.Read, func(s []byte) error {
+		for len(s) != 0 {
+			n := min(len(s), len(vec)*hostarch.PageSize)
+			if err := mincore(s[:n], vec[:n/hostarch.PageSize]); err != nil {
+				return err
+			}
+			for _, v := range vec[:n/hostarch.PageSize] {
+				held += uint64(v&1) * hostarch.PageSize
+			}
+			s = s[n:]
+		}
+		return nil
+	}); err != nil {
+		return 0, false
+	}
+	return held, true
+}
+
+// notePopulatedLocked notes fr, pages that a population allocated, if f has a
+// commit limit, as they are accounted; see PopulatedUncommitted.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) notePopulatedLocked(fr memmap.FileRange) {
+	if f.commitLimit == 0 {
+		return
+	}
+	// Merge fr with the ranges it overlaps or adjoins, noted now.
+	i := sort.Search(len(f.populated), func(k int) bool { return f.populated[k].fr.End >= fr.Start })
+	j := i
+	for ; j < len(f.populated) && f.populated[j].fr.Start <= fr.End; j++ {
+		fr.Start = min(fr.Start, f.populated[j].fr.Start)
+		fr.End = max(fr.End, f.populated[j].fr.End)
+	}
+	f.populated = slices.Replace(f.populated, i, j, populatedRange{fr: fr, noted: gohacks.Nanotime()})
+}
+
+// forgetPopulatedLocked forgets fr's pages as populated.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) forgetPopulatedLocked(fr memmap.FileRange) {
+	f.forgetPopulatedNotedLocked(fr, math.MaxInt64)
+}
+
+// forgetPopulatedNotedLocked forgets fr's pages as populated where they were
+// last noted at or before noted.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) forgetPopulatedNotedLocked(fr memmap.FileRange, noted int64) {
+	if len(f.populated) == 0 {
+		return
+	}
+	i := sort.Search(len(f.populated), func(k int) bool { return f.populated[k].fr.End > fr.Start })
+	j := i
+	for j < len(f.populated) && f.populated[j].fr.Start < fr.End {
+		j++
+	}
+	if i == j {
+		return
+	}
+	var buf [2]populatedRange
+	keep := buf[:0]
+	for _, p := range f.populated[i:j] {
+		if p.noted > noted {
+			keep = append(keep, p)
+			continue
+		}
+		if p.fr.Start < fr.Start {
+			keep = append(keep, populatedRange{fr: memmap.FileRange{Start: p.fr.Start, End: fr.Start}, noted: p.noted})
+		}
+		if p.fr.End > fr.End {
+			keep = append(keep, populatedRange{fr: memmap.FileRange{Start: fr.End, End: p.fr.End}, noted: p.noted})
+		}
+	}
+	f.populated = slices.Replace(f.populated, i, j, keep...)
 }
 
 // HasWaste returns true if f may have waste: pages freed but not yet released,
@@ -58,7 +341,18 @@ func (f *MemoryFile) HasWaste() bool {
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) accountLocked(delta int64) {
 	f.accountedBytes = uint64(int64(f.accountedBytes) + delta)
-	f.overCommitLimit.Store(f.commitLimit != 0 && f.accountedBytes > f.commitLimit)
+	if delta < 0 && f.commitLimit != 0 {
+		f.commitFreed += uint64(-delta)
+	}
+	f.overCommitLimit.Store(f.commitLimit != 0 && f.committingLocked() > f.commitLimit)
+}
+
+// committingLocked returns the bytes that count against f's commit limit; see
+// SetCommitLimit.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) committingLocked() uint64 {
+	return f.accountedBytes + f.commitReserved + f.commitFreed
 }
 
 // recountAccountedLocked sets f.accountedBytes from f.memAcct, which a load

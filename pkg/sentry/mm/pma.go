@@ -478,6 +478,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						LogicalHugePages: huge,
 						Dir:              allocDir,
 						Placement:        placementOf(ctx, vma, allocAR.Start),
+						Populating:       pgalloc.IsPopulating(ctx),
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every

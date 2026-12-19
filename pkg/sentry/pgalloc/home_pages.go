@@ -564,6 +564,7 @@ func (f *MemoryFile) decRefHomeLocked(fr memmap.FileRange, unique *memmap.FileRa
 			usage.MemoryAccounting.Move(run.fr.Length(), usage.System, c.kind, c.memCgID)
 		}
 		f.cancelWasteLoadsLocked(run.fr)
+		f.forgetPopulatedLocked(run.fr)
 	}
 	return len(wasted) != 0
 }

@@ -1361,10 +1361,11 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	}
 	data := rf.dataSetForWrite()
 	pagesAlloced, cerr := data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
-		Kind:    rf.memoryUsageKind,
-		MemCgID: memCgID,
-		Mode:    allocMode,
-		Huge:    mayHuge,
+		Kind:       rf.memoryUsageKind,
+		MemCgID:    memCgID,
+		Mode:       allocMode,
+		Huge:       mayHuge,
+		Populating: pgalloc.IsPopulating(ctx),
 	}, nil)
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.

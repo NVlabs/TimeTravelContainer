@@ -460,28 +460,50 @@ type domainUse struct {
 // each can hold: what the cgroup, or the host, holds that counts, as use
 // returns, and, against a limit of the family's own, what the family's
 // MemoryFile has allocated but not committed, which the cgroup holds once the
-// family's processes touch it. It also returns the bytes the MemoryFile
-// accounts, from which a commit limit counts, and the bytes the family holds,
-// those the MemoryFile has committed. A limit the limiter has left to the host
-// for good counts nothing.
+// family's processes touch it, and against a shared limit the part of it that
+// populations allocated. It also returns the bytes the MemoryFile accounted
+// from which a commit limit counts, all of which count against the limits,
+// and the bytes the family holds of what counts against a shared limit: those
+// the MemoryFile has committed, and those that populations allocated. A limit
+// the limiter has left to the host for good counts nothing.
 //
 // The MemoryFile accounts a page from its allocation, and the cgroup from its
-// commit, which may come much later: under KVM, the application commits the
-// pages a mmap(MAP_POPULATE) allocated as it touches them, with no fault the
-// Sentry sees, and a restore accounts all the memory restored, which the
+// commit, which may come much later: the application commits the pages that a
+// mmap(MAP_POPULATE) of more than 1 GiB, or mlockall, allocated as it touches
+// them, with no fault the Sentry sees, as it does under KVM all those that a
+// fault mapped, and a restore accounts all the memory restored, which the
 // application loads as it touches it. A family that had allocated an 865 MiB
 // populated mapping within its limit of 1 GiB, which its cgroup showed none
 // of, was let allocate as much again by the next check, and the host killed
-// the Sentry. A shared limit, which the family has not set, counts only what
-// the host holds: a family restored onto a host with less memory available
-// than it restored would otherwise lose a process at once, though it may
-// never load most of it, and under KVM a populated mapping is committed when
-// it is mapped (see kvm's MapFile).
+// the Sentry. A shared limit, which the family has not set, counts of what
+// the family has allocated but not committed only what populations allocated
+// that the host does not hold yet (see
+// pgalloc.MemoryFile.PopulatedUncommitted), which Linux would have committed
+// before the system call returned: the processes of stress-ng's mmapfork,
+// each populating a mapping of nearly 1 GiB in a family whose enclosing
+// cgroup held 6 GiB, had allocated 1.7 GiB that the cgroup did not show yet
+// when the limiter checked, which let the family allocate as much again, and
+// the host killed the Sentry. A family restored onto a host with less memory
+// available than it restored would otherwise lose a process at once, though
+// it may never load most of it, and a process would lose its memory for pages
+// that madvise discarded, or that a fault allocated around the page it
+// touched, which it may never touch.
 func (l *memoryLimiter) held() (uses []domainUse, accounted, family uint64, err error) {
-	// What the MemoryFile has committed is read before what the limits'
-	// files show, which a commit grows first, and what it accounts after
-	// all of them, so that a commit or an allocation meanwhile makes the
-	// family seem to hold more, not less.
+	// What populations allocated that the host does not hold yet, and what
+	// the MemoryFile has committed, are read before what the limits' files
+	// show, which a commit grows first, so that a commit meanwhile makes the
+	// family seem to hold more, not less. A commit limit counts from the
+	// fewer of the bytes the MemoryFile accounted as the populations' pages
+	// were looked up and once all of them are read, so that it counts from
+	// no page allocated meanwhile, which nothing here counts: a check of
+	// mmapfork's families in a cgroup of 6 GiB, during which two populations
+	// allocated 1 GiB, counted from the bytes accounted last, which held the
+	// 1 GiB that nothing counted, and set a commit limit of 7.4 GiB; the
+	// host then killed the Sentry. The pages it releases meanwhile, and
+	// until the next check, count against that limit too (see
+	// pgalloc.MemoryFile.SetCommitLimitFrom). A limit of the family's own
+	// counts what is uncommitted of the more.
+	populated, before := l.mf.PopulatedUncommitted()
 	committed, err := l.mf.TotalUsage()
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("reading the memory committed: %w", err)
@@ -492,14 +514,22 @@ func (l *memoryLimiter) held() (uses []domainUse, accounted, family uint64, err 
 			uses[i].used, uses[i].total, uses[i].err = d.use()
 		}
 	}
-	accounted = l.mf.AccountedBytes()
-	uncommitted := accounted - min(committed, accounted)
+	after := l.mf.AccountedBytes()
+	uncommitted := after - min(committed, after)
+	populated = min(uncommitted, populated)
 	for i, d := range l.domains {
-		if !d.limit.Shared {
+		if d.limit.Shared {
+			uses[i].used += populated
+		} else {
 			uses[i].used += uncommitted
 		}
 	}
-	return uses, accounted, committed, nil
+	// What populations allocated is the family's, as what it has committed
+	// is: a family that had committed little yet of the mappings of nearly
+	// 4 GB that mmapfork populated on a host with 470 GB free, in a cgroup of
+	// 6 GiB, seemed to hold less than half of what counted against its
+	// limit, left the limit to the host (see checkUsed), and lost its Sentry.
+	return uses, min(before, after), committed + populated, nil
 }
 
 // readMeminfo returns the field of a /proc/meminfo, in bytes.
@@ -634,7 +664,7 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 	if room == math.MaxUint64 {
 		l.mf.SetCommitLimit(0)
 	} else {
-		l.mf.SetCommitLimit(accounted + room)
+		l.mf.SetCommitLimitFrom(accounted, room)
 	}
 	l.mu.Lock()
 	l.gaveUp = false
@@ -678,6 +708,9 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		l.mu.Unlock()
 		close(done)
 	}()
+	// waitingSince, unless zero, is when reclaim found the only processes to
+	// kill in paused branches.
+	var waitingSince time.Time
 	for {
 		c := l.checkUsed()
 		if c.within {
@@ -687,7 +720,30 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		// What the units free is released as waste, which stalled waits
 		// for.
 		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 {
-			killed := l.kill(c)
+			killed, paused := l.kill(c)
+			if len(killed) == 0 && paused {
+				// The processes to kill are in paused branches, as a branch
+				// is while it forks or checkpoints. None of them runs its
+				// code meanwhile, nor does any other process, as each waits
+				// for memory: kill once they resume. Leaving the limit to
+				// the host would let every process run as they resumed: a
+				// family running stress-ng's mmapfork in a cgroup of 6 GiB,
+				// over its limit while a branch of it forked, populated
+				// another 958 MiB once the fork resumed it, and the host
+				// killed the Sentry, every branch with it.
+				if waitingSince.IsZero() {
+					waitingSince = now
+					log.Warningf("Out of memory, with the processes to kill in paused branches: waiting for them to resume to keep within %s of %d MiB", c.name, c.total>>20)
+				}
+				// A branch a user paused may stay paused for long.
+				poll := memoryKillPollInterval
+				if now.Sub(waitingSince) >= memoryKillPatience {
+					poll = memoryCheckInterval
+				}
+				time.Sleep(poll)
+				continue
+			}
+			waitingSince = time.Time{}
 			if len(killed) == 0 {
 				// Nothing more to kill: the host's limit decides.
 				log.Warningf("Out of memory, with no process to kill: leaving %s of %d MiB to the host", c.name, c.total>>20)
@@ -782,8 +838,8 @@ func allExited(tgs []*ThreadGroup) bool {
 // within the limit c found the family over: the one with the most memory
 // resident, as its oom_score_adj weighs it, of those it may kill, in Kernels
 // that are not paused, and every other process sharing its memory. It
-// returns them.
-func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
+// returns them, and whether a paused Kernel holds a process it may kill.
+func (l *memoryLimiter) kill(c memoryCheck) (killed []*ThreadGroup, paused bool) {
 	total := c.total
 	l.mu.Lock()
 	kernels := make([]*Kernel, 0, len(l.kernels))
@@ -798,11 +854,8 @@ func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
 	}
 	var candidates []candidate
 	for _, k := range kernels {
-		if k.IsPaused() {
-			// A paused branch's processes would free nothing until it
-			// resumed.
-			continue
-		}
+		// A paused branch's processes would free nothing until it resumed.
+		kPaused := k.IsPaused()
 		k.tasks.mu.RLock()
 		for tg := range k.tasks.Root.tgids {
 			leader := tg.leader
@@ -821,7 +874,12 @@ func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
 			if m == nil {
 				continue
 			}
-			candidates = append(candidates, candidate{tg: tg, mm: m, adj: tg.oomScoreAdj.Load()})
+			adj := tg.oomScoreAdj.Load()
+			if kPaused {
+				paused = paused || adj != oomScoreAdjMin
+				continue
+			}
+			candidates = append(candidates, candidate{tg: tg, mm: m, adj: adj})
 		}
 		k.tasks.mu.RUnlock()
 	}
@@ -839,9 +897,8 @@ func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
 		}
 	}
 	if victim == nil {
-		return nil
+		return nil, paused
 	}
-	var killed []*ThreadGroup
 	for i := range candidates {
 		if c := &candidates[i]; c.mm == victim.mm {
 			c.tg.oomKilled.Store(true)
@@ -850,5 +907,5 @@ func (l *memoryLimiter) kill(c memoryCheck) []*ThreadGroup {
 		}
 	}
 	log.Warningf("Out of memory: killed process %d with %d MiB resident, and %d others sharing its memory, to keep within %s of %d MiB", victim.tg.ID(), victimRSS>>20, len(killed)-1, c.name, total>>20)
-	return killed
+	return killed, paused
 }
