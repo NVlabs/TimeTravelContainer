@@ -1460,6 +1460,15 @@ type regularFileFD struct {
 	diskGrew        bool   `state:"nosave"`
 	diskGrewFrom    uint64 `state:"nosave"`
 	diskGrowthSyncs uint8  `state:"nosave"`
+
+	// filledAhead spans what a write or fallocate(2) through the description
+	// filled of its file before it restarted (see reserveFillLocked), until
+	// a call through it completes. The description's release gives back
+	// what of it lies past the file's end: a call whose process the
+	// family's out-of-memory killer killed before it restarted would
+	// otherwise leave it there, where Linux's fallocate gives back what a
+	// fatal signal interrupts. It is protected by the file's inode.mu.
+	filledAhead memmap.MappableRange `state:"nosave"`
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -1473,6 +1482,12 @@ func (fd *regularFileFD) Release(ctx context.Context) {
 		if f.diskAheadOwner == fd {
 			f.trimDiskAheadLocked()
 		}
+		f.inode.mu.Unlock()
+	}
+	if fd.filledAhead.Length() != 0 {
+		f.inode.mu.Lock()
+		f.dropFilledAheadLocked(ctx, fd.filledAhead)
+		fd.filledAhead = memmap.MappableRange{}
 		f.inode.mu.Unlock()
 	}
 	// The host descriptor of the file's data stays for the next open, which
@@ -1612,6 +1627,11 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	if !ok {
 		return linuxerr.EFBIG
 	}
+	r, ok := fd.reserveFillLocked(ctx, memmap.MappableRange{Start: hostarch.PageRoundDown(offset), End: pgEnd}, false /* write */)
+	if !ok {
+		return linuxerr.ERESTARTNOINTR
+	}
+	defer r.Release()
 	// Allocate in chunks for the following reasons:
 	// 1. Size limit may permit really large fallocate, which can take a long
 	//    time to execute on the host. This can cause watchdog to timeout and
@@ -2263,9 +2283,14 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 
 	// Perform the write.
-	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
-	pageEnd, _ := hostarch.Addr(end).RoundUp()
+	pageEnd, _ := hostarch.Addr(offset + srclen).RoundUp()
 	writeRange := memmap.MappableRange{Start: uint64(hostarch.Addr(offset).RoundDown()), End: uint64(pageEnd)}
+	r, ok := fd.reserveFillLocked(ctx, writeRange, true /* write */)
+	if !ok {
+		return 0, offset, linuxerr.ERESTARTNOINTR
+	}
+	defer r.Release()
+	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
 	f.dataMu.RLock()
 	shared := f.cow != nil && !f.cow.IsEmptyRange(writeRange)
 	f.dataMu.RUnlock()

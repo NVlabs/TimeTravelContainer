@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package tmpfs
+
+import (
+	"bytes"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
+)
+
+// fillLimitTests fill length bytes of a file from its start, as a write and as
+// fallocate(2) do.
+var fillLimitTests = []struct {
+	name string
+	fill func(ctx context.Context, fd *vfs.FileDescription, length int) (int64, error)
+}{
+	{name: "write", fill: func(ctx context.Context, fd *vfs.FileDescription, length int) (int64, error) {
+		return fd.PWrite(ctx, usermem.BytesIOSequence(bytes.Repeat([]byte{0x5a}, length)), 0, vfs.WriteOptions{})
+	}},
+	{name: "fallocate", fill: func(ctx context.Context, fd *vfs.FileDescription, length int) (int64, error) {
+		if err := fd.Allocate(ctx, 0, 0, uint64(length)); err != nil {
+			return 0, err
+		}
+		return int64(length), nil
+	}},
+}
+
+// A write to a file in memory, or fallocate(2) of it, allocates no more than
+// the MemoryFile's commit limit leaves room for, and 2 MiB more, before it
+// returns ERESTARTNOINTR, having written nothing and left the file's size, as
+// a system call's I/O to memory does (see
+// mm.MemoryManager.reserveIOLocked): a write of 1 GiB to /dev/shm took a
+// family past its cgroup's limit before its task got back to the family's
+// memory limiter, and the host killed the Sentry. Its restarts allocate 2 MiB
+// more each with no room left, and the last fills everything.
+func TestLargeFillStopsAtTheCommitLimit(t *testing.T) {
+	const (
+		length = 64 << 20
+		room   = 16 << 20
+	)
+	for _, test := range fillLimitTests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			fd, cleanup, err := newFileFD(ctx, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			defer fd.DecRef(ctx)
+			mf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile).inode.fs.mf
+			before := mf.AccountedBytes()
+			mf.SetCommitLimit(before + room)
+			defer mf.SetCommitLimit(0)
+			mayRestart := context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, true)
+			n, err := test.fill(mayRestart, fd, length)
+			if n != 0 || !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+				t.Fatalf("filling %d MiB with room for %d MiB: n=%d, err=%v; want 0, ERESTARTNOINTR", length>>20, room>>20, n, err)
+			}
+			allocated := mf.AccountedBytes() - before
+			if allocated < room || allocated > room+hostarch.HugePageSize {
+				t.Errorf("filling with room for %d KiB allocated %d KiB before restarting", room>>10, allocated>>10)
+			}
+			if size := fileSize(ctx, t, fd); size != 0 {
+				t.Errorf("a fill that restarts left the file %d bytes long", size)
+			}
+			restarts := 0
+			for {
+				n, err = test.fill(mayRestart, fd, length)
+				if !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+					break
+				}
+				if n != 0 {
+					t.Fatalf("a restarted fill wrote %d bytes before restarting again", n)
+				}
+				if restarts++; restarts > (length-room)/hostarch.HugePageSize {
+					t.Fatalf("filling restarted %d times with no room, allocating %d KiB", restarts, (mf.AccountedBytes()-before)>>10)
+				}
+			}
+			if n != length || err != nil {
+				t.Fatalf("filling restarted %d times, then n=%d, err=%v; want %d, nil", restarts, n, err, length)
+			}
+			if allocated := mf.AccountedBytes() - before; allocated != length {
+				t.Errorf("filling %d KiB allocated %d KiB", length>>10, allocated>>10)
+			}
+			if size := fileSize(ctx, t, fd); size != length {
+				t.Errorf("filled, the file is %d bytes long, want %d", size, length)
+			}
+			if test.name == "write" {
+				if got := fileBytes(ctx, t, fd, length); !bytes.Equal(got, bytes.Repeat([]byte{0x5a}, length)) {
+					t.Errorf("the restarted write left other bytes")
+				}
+			}
+		})
+	}
+}
+
+// A fill of no more than 2 MiB, or whose system call cannot restart, fills
+// everything at once.
+func TestFillThatCannotRestartFillsAll(t *testing.T) {
+	for _, test := range fillLimitTests {
+		for _, c := range []struct {
+			name    string
+			length  int
+			restart bool
+		}{
+			{name: "2 MiB", length: pgalloc.SyscallAllocQuantum, restart: true},
+			{name: "no restart", length: 64 << 20},
+		} {
+			t.Run(test.name+" "+c.name, func(t *testing.T) {
+				ctx := contexttest.Context(t)
+				fd, cleanup, err := newFileFD(ctx, 0644)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanup()
+				defer fd.DecRef(ctx)
+				mf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile).inode.fs.mf
+				mf.SetCommitLimit(mf.AccountedBytes())
+				defer mf.SetCommitLimit(0)
+				n, err := test.fill(context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, c.restart), fd, c.length)
+				if n != int64(c.length) || err != nil {
+					t.Errorf("filling %d KiB with no room: n=%d, err=%v; want %d, nil", c.length>>10, n, err, c.length)
+				}
+			})
+		}
+	}
+}
+
+// A fill whose first pages, which it would fill before restarting, overflow
+// the filesystem ends there, as a write ends short of a full filesystem,
+// rather than restarting: a restart would meet the full filesystem again
+// without filling anything more, for ever.
+func TestFillErrorWithinTheCommitLimit(t *testing.T) {
+	const (
+		length = 64 << 20
+		room   = 16 << 20
+		size   = 8 << 20
+	)
+	ctx := contexttest.Context(t)
+	vfsObj, root, cleanup, err := newTmpfsRootWithOpts(ctx, "size=8m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	fd, err := vfsObj.OpenAt(ctx, auth.CredentialsFromContext(ctx), &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("f"),
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  linux.ModeRegular | 0644,
+	})
+	if err != nil {
+		t.Fatalf("creating the file: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	mf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile).inode.fs.mf
+	mf.SetCommitLimit(mf.AccountedBytes() + room)
+	defer mf.SetCommitLimit(0)
+	mayRestart := context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, true)
+	if n, err := fd.PWrite(mayRestart, usermem.BytesIOSequence(make([]byte, length)), 0, vfs.WriteOptions{}); n != size || err != nil {
+		t.Errorf("writing %d MiB to a filesystem of %d MiB, with room for %d MiB: n=%d, err=%v; want %d, nil", length>>20, size>>20, room>>20, n, err, size)
+	}
+	if err := fd.Allocate(mayRestart, 0, 0, length); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+		t.Errorf("allocating %d MiB in a full filesystem of %d MiB: %v, want ENOSPC", length>>20, size>>20, err)
+	}
+}
+
+// A write or fallocate(2) that never restarts, as one whose process the
+// family's out-of-memory killer killed first, leaves its file as it was once
+// its file description is released, as Linux's fallocate gives back what a
+// fatal signal interrupts: the pages that it filled past the file's end would
+// otherwise stay until the file is truncated or removed. One that completes
+// keeps what it filled past the end, as fallocate(FALLOC_FL_KEEP_SIZE) does.
+func TestFillThatNeverRestartsGivesBack(t *testing.T) {
+	const (
+		length = 64 << 20
+		room   = 16 << 20
+	)
+	for _, test := range []struct {
+		name     string
+		complete bool
+		fill     func(ctx context.Context, fd *vfs.FileDescription) error
+	}{
+		{name: "write", fill: func(ctx context.Context, fd *vfs.FileDescription) error {
+			_, err := fd.PWrite(ctx, usermem.BytesIOSequence(make([]byte, length)), 0, vfs.WriteOptions{})
+			return err
+		}},
+		{name: "fallocate", fill: func(ctx context.Context, fd *vfs.FileDescription) error {
+			return fd.Allocate(ctx, 0, 0, length)
+		}},
+		{name: "fallocate KEEP_SIZE that completes", complete: true, fill: func(ctx context.Context, fd *vfs.FileDescription) error {
+			return fd.Allocate(ctx, linux.FALLOC_FL_KEEP_SIZE, 0, length)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			fd, cleanup, err := newFileFD(ctx, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+			rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+			mf := rf.inode.fs.mf
+			mf.SetCommitLimit(mf.AccountedBytes() + room)
+			defer mf.SetCommitLimit(0)
+			mayRestart := context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, true)
+			if err := test.fill(mayRestart, fd); !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+				t.Fatalf("filling %d MiB with room for %d MiB: %v, want ERESTARTNOINTR", length>>20, room>>20, err)
+			}
+			want := uint64(0)
+			if test.complete {
+				mf.SetCommitLimit(0)
+				if err := test.fill(mayRestart, fd); err != nil {
+					t.Fatalf("restarted with room to spare: %v", err)
+				}
+				want = length
+			}
+			fd.DecRef(ctx)
+			var held uint64
+			rf.dataMu.RLock()
+			for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+				held += seg.Range().Length()
+			}
+			rf.dataMu.RUnlock()
+			if held != want {
+				t.Errorf("released, the file holds %d KiB, want %d KiB", held>>10, want>>10)
+			}
+			if size := rf.size.Load(); size != 0 {
+				t.Errorf("released, the file is %d bytes long, want 0", size)
+			}
+		})
+	}
+}
+
+// A write over pages that its file shares with another branch since a live
+// fork copies them (see regularFile.copyOnWriteLocked), and the copies count
+// as what the write allocates: it stops at the commit limit, as a write to
+// holes does, having written nothing, and its restarts copy the rest.
+func TestLargeSharedWriteStopsAtTheCommitLimit(t *testing.T) {
+	const (
+		length = 64 << 20
+		room   = 16 << 20
+	)
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+	old := bytes.Repeat([]byte{0x11}, length)
+	if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(old), 0, vfs.WriteOptions{}); n != length || err != nil {
+		t.Fatalf("writing %d MiB: n=%d, err=%v", length>>20, n, err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	mustPrepareLiveFork(t, rf, true /* share */)
+	// The other branch's references to the pages, which keep them after the
+	// file has copies of its own.
+	var shared []memmap.FileRange
+	rf.dataMu.RLock()
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		shared = append(shared, seg.FileRange())
+	}
+	rf.dataMu.RUnlock()
+	for _, fr := range shared {
+		mf.IncRef(fr, 0)
+	}
+	defer func() {
+		for _, fr := range shared {
+			mf.DecRef(fr)
+		}
+	}()
+	before := mf.AccountedBytes()
+	mf.SetCommitLimit(before + room)
+	defer mf.SetCommitLimit(0)
+	mayRestart := context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, true)
+	write := func() (int64, error) {
+		return fd.PWrite(mayRestart, usermem.BytesIOSequence(bytes.Repeat([]byte{0x5a}, length)), 0, vfs.WriteOptions{})
+	}
+	n, err := write()
+	if n != 0 || !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+		t.Fatalf("writing %d MiB over shared pages with room for %d MiB: n=%d, err=%v; want 0, ERESTARTNOINTR", length>>20, room>>20, n, err)
+	}
+	if allocated := mf.AccountedBytes() - before; allocated < room || allocated > room+hostarch.HugePageSize {
+		t.Errorf("writing over shared pages with room for %d KiB allocated %d KiB before restarting", room>>10, allocated>>10)
+	}
+	if got := fileBytes(ctx, t, fd, length); !bytes.Equal(got, old) {
+		t.Errorf("a write that restarts changed the file")
+	}
+	restarts := 0
+	for {
+		n, err = write()
+		if !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+			break
+		}
+		if n != 0 {
+			t.Fatalf("a restarted write wrote %d bytes before restarting again", n)
+		}
+		if restarts++; restarts > (length-room)/hostarch.HugePageSize {
+			t.Fatalf("writing restarted %d times with no room, allocating %d KiB", restarts, (mf.AccountedBytes()-before)>>10)
+		}
+	}
+	if n != length || err != nil {
+		t.Fatalf("writing restarted %d times, then n=%d, err=%v; want %d, nil", restarts, n, err, length)
+	}
+	if allocated := mf.AccountedBytes() - before; allocated != length {
+		t.Errorf("writing %d KiB over shared pages allocated %d KiB", length>>10, allocated>>10)
+	}
+	if got := fileBytes(ctx, t, fd, length); !bytes.Equal(got, bytes.Repeat([]byte{0x5a}, length)) {
+		t.Errorf("the restarted write left other bytes")
+	}
+	rf.dataMu.RLock()
+	stillShared := rf.cow != nil
+	rf.dataMu.RUnlock()
+	if stillShared {
+		t.Errorf("the write left pages shared")
+	}
+}
