@@ -23,6 +23,7 @@ import (
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
@@ -1512,6 +1513,13 @@ func (s *Stack) Pause() {
 // Restore implements inet.Stack.Restore.
 func (s *Stack) Restore() {
 	s.Stack.Restore()
+}
+
+// SetBufferAccounter sets the Accounter with which the stack's endpoints count
+// the bytes that their buffers hold against a memory limit; see
+// stack.Stack.BufferAccounter.
+func (s *Stack) SetBufferAccounter(a bufcharge.Accounter) {
+	s.Stack.SetBufferAccounter(a)
 }
 
 // ResetConfig implements inet.Stack.ResetConfig.

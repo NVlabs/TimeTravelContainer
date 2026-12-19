@@ -212,6 +212,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	netns := t.netns
 	if args.Flags&linux.CLONE_NEWNET != 0 {
 		netns = inet.NewNamespace(netns, userns)
+		t.k.accountNetworkNamespaceBuffers(netns)
 		inode := nsfs.NewInode(t, t.k.nsfsMount, netns)
 		netns.SetInode(inode)
 	} else {
@@ -1039,6 +1040,7 @@ func (t *Task) Unshare(flags int32) error {
 	}
 	if flags&linux.CLONE_NEWNET != 0 {
 		newNetNS = inet.NewNamespace(t.netns, creds.UserNamespace)
+		t.k.accountNetworkNamespaceBuffers(newNetNS)
 		newNetNS.SetInode(nsfs.NewInode(t, t.k.nsfsMount, newNetNS))
 	}
 	if flags&linux.CLONE_NEWUTS != 0 {

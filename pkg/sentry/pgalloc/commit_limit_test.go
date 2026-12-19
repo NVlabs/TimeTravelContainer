@@ -6,10 +6,12 @@
 package pgalloc
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -136,6 +138,76 @@ func TestCommitLimitFrom(t *testing.T) {
 	mf.SetCommitLimit(0)
 	mf.DecRef(kept)
 	mf.DecRef(more)
+}
+
+// Bytes the Sentry holds in kernel buffers count against the commit limit,
+// beyond what they were when the limit was set, which the check that set it
+// saw in its cgroup: OverCommitLimit is true once they grow past the room
+// that the pages leave, and the headroom shrinks as they grow. What they
+// release below what they were then, which the cgroup held when it was
+// checked, they hold again before it counts.
+func TestKernelBytesCountAgainstTheCommitLimit(t *testing.T) {
+	mf := newHomeTestMemoryFile(t, 1)
+	page := uint64(hostarch.PageSize)
+	headroom := func(when string, want uint64, over bool) {
+		t.Helper()
+		if got, limited := mf.CommitHeadroom(); got != want || !limited {
+			t.Errorf("%s: CommitHeadroom() = %d bytes, %t, want %d, true", when, got, limited, want)
+		}
+		if got := mf.OverCommitLimit(); got != over {
+			t.Errorf("%s: OverCommitLimit() = %t, want %t", when, got, over)
+		}
+	}
+	mf.HoldKernelBytes(int64(64 * page))
+	if mf.OverCommitLimit() {
+		t.Errorf("64 pages held without a limit: OverCommitLimit() = true")
+	}
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 4*page)
+	headroom("set while 64 pages are held", 4*page, false)
+	mf.HoldKernelBytes(int64(3 * page))
+	headroom("3 pages more held", page, false)
+	fr, err := mf.Allocate(page, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headroom("3 pages more held, 1 allocated", 0, false)
+	mf.HoldKernelBytes(1)
+	headroom("3 pages and a byte more held, 1 allocated", 0, true)
+	mf.ReleaseKernelBytes(int64(3*page) + 1)
+	if got, _ := mf.CommitHeadroom(); got != 3*page {
+		t.Errorf("3 pages and a byte released: CommitHeadroom() = %d bytes, want %d", got, 3*page)
+	}
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 4*page)
+	headroom("set again", 4*page, false)
+	mf.ReleaseKernelBytes(int64(64 * page))
+	headroom("64 pages released", 4*page, false)
+	mf.HoldKernelBytes(int64(64 * page))
+	headroom("64 pages held again", 4*page, false)
+	mf.HoldKernelBytes(int64(4 * page))
+	headroom("4 pages more held", 0, false)
+	mf.HoldKernelBytes(1)
+	headroom("4 pages and a byte more held", 0, true)
+	mf.ReleaseKernelBytes(int64(68*page) + 1)
+	mf.SetCommitLimit(0)
+	if mf.OverCommitLimit() {
+		t.Errorf("no limit: OverCommitLimit() = true")
+	}
+	mf.DecRef(fr)
+}
+
+// The buffers that a context fills count with its MemoryFile, or with none,
+// not a nil one, if it has none.
+func TestBufferAccounterFromContext(t *testing.T) {
+	mf := newHomeTestMemoryFile(t, 1)
+	ctx := context.WithValue(context.Background(), CtxMemoryFile, mf)
+	if got := BufferAccounterFromContext(ctx); got != bufcharge.Accounter(mf) {
+		t.Errorf("with a MemoryFile: BufferAccounterFromContext() = %v, want the MemoryFile", got)
+	}
+	for _, ctx := range []context.Context{context.Background(), nil} {
+		if got := BufferAccounterFromContext(ctx); got != nil {
+			t.Errorf("BufferAccounterFromContext(%v) = %#v, want nil", ctx, got)
+		}
+	}
 }
 
 // Callers about to allocate reserve what the commit limit leaves room for,

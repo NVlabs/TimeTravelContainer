@@ -378,6 +378,7 @@ go_library(
         "//pkg/bitmap",
         "//pkg/bits",
         "//pkg/bpf",
+        "//pkg/bufcharge",
         "//pkg/cleanup",
         "//pkg/context",
         "//pkg/coverage",
@@ -561,6 +562,19 @@ go_test(
         "//pkg/sentry/platform",
         "//pkg/sentry/syscalls/linux",
         "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
+    name = "network_buffers_test",
+    size = "small",
+    srcs = ["network_buffers_test.go"],
+    deps = [
+        ":kernel",
+        "//pkg/bufcharge",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/socket/netstack",
+        "//pkg/tcpip/stack",
     ],
 )
 

@@ -29,6 +29,7 @@ func (f *MemoryFile) SetCommitLimit(limit uint64) {
 	defer f.mu.Unlock()
 	f.commitLimit = limit
 	f.commitFreed = 0
+	f.kernelBase = f.kernelHeld.Load()
 	f.accountLocked(0)
 }
 
@@ -53,7 +54,31 @@ func (f *MemoryFile) SetCommitLimitFrom(accounted, room uint64) {
 	}
 	f.commitLimit = max(limit, 1)
 	f.commitFreed = accounted - min(accounted, f.accountedBytes)
+	f.kernelBase = f.kernelHeld.Load()
 	f.accountLocked(0)
+}
+
+// HoldKernelBytes counts n bytes that the Sentry holds for f's applications
+// outside f, in a kernel buffer such as a pipe's or a socket's, against f's
+// commit limit, as Linux charges such buffers to the cgroup of the process
+// that filled them, until ReleaseKernelBytes stops counting them. A commit
+// limit counts only what the Sentry holds beyond what it held when the limit
+// was set, which the check of the cgroup that set it saw there.
+//
+// The Sentry's own memory counted against a family's limit only as the
+// family's checks saw it in the cgroup, every 100 ms, leaving the family a
+// slack of 32 MiB in a cgroup of 256 MiB: a process that filled 512 pipes of
+// 1 MiB, or as much in unix sockets, under systrap filled the cgroup between
+// two checks, and the host killed the Sentry.
+func (f *MemoryFile) HoldKernelBytes(n int64) {
+	if limit := f.kernelLimit.Load(); f.kernelHeld.Add(n) >= limit && limit != 0 {
+		f.overCommitLimit.Store(true)
+	}
+}
+
+// ReleaseKernelBytes stops counting n bytes that HoldKernelBytes counted.
+func (f *MemoryFile) ReleaseKernelBytes(n int64) {
+	f.kernelHeld.Add(-n)
 }
 
 // OverCommitLimit returns true if f may have more pages committed than its
@@ -397,15 +422,45 @@ func (f *MemoryFile) accountLocked(delta int64) {
 	if delta < 0 && f.commitLimit != 0 {
 		f.commitFreed += uint64(-delta)
 	}
-	f.overCommitLimit.Store(f.commitLimit != 0 && f.committingLocked() > f.commitLimit)
+	if f.commitLimit == 0 {
+		if f.kernelLimit.Load() != 0 {
+			f.kernelLimit.Store(0)
+		}
+		if f.overCommitLimit.Load() {
+			f.overCommitLimit.Store(false)
+		}
+		return
+	}
+	// The kernel buffers' bytes may grow to the room the pages leave beyond
+	// what they held when the limit was set; see HoldKernelBytes.
+	pages := f.accountedBytes + f.commitReserved + f.commitFreed
+	room := f.commitLimit - min(pages, f.commitLimit)
+	limit := int64(0)
+	if room < math.MaxInt64/2 && f.kernelBase < math.MaxInt64/2 {
+		limit = max(f.kernelBase, 0) + int64(room) + 1
+	}
+	if f.kernelLimit.Load() != limit {
+		f.kernelLimit.Store(limit)
+	}
+	// Every task reads overCommitLimit before it runs application code, and
+	// pages are accounted as they are allocated and freed: only a change
+	// moves its cache line.
+	over := pages > f.commitLimit || (limit != 0 && f.kernelHeld.Load() >= limit)
+	if f.overCommitLimit.Load() != over {
+		f.overCommitLimit.Store(over)
+	}
 }
 
 // committingLocked returns the bytes that count against f's commit limit; see
-// SetCommitLimit.
+// SetCommitLimit and HoldKernelBytes.
 //
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) committingLocked() uint64 {
-	return f.accountedBytes + f.commitReserved + f.commitFreed
+	committing := f.accountedBytes + f.commitReserved + f.commitFreed
+	if grown := f.kernelHeld.Load() - f.kernelBase; grown > 0 {
+		committing += uint64(grown)
+	}
+	return committing
 }
 
 // recountAccountedLocked sets f.accountedBytes from f.memAcct, which a load

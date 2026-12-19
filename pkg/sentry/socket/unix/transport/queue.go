@@ -12,11 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package transport
 
 import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -42,6 +47,10 @@ type queue struct {
 	used     int64
 	limit    int64
 	dataList messageList
+
+	// charge counts used against the commit limit of the MemoryFile of its
+	// senders' kernel; see package bufcharge. It is protected by mu.
+	charge bufcharge.Charge `state:"nosave"`
 }
 
 // Close closes q for reading and writing. It is immediately not writable and
@@ -70,6 +79,7 @@ func (q *queue) Reset(ctx context.Context) {
 	dataList := q.dataList
 	q.dataList.Reset()
 	q.used = 0
+	q.charge.Clear()
 	q.mu.Unlock()
 
 	for cur := dataList.Front(); cur != nil; cur = cur.Next() {
@@ -182,6 +192,7 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 
 	notify = true
 	q.used += l
+	q.charge.Add(pgalloc.BufferAccounterFromContext(ctx), l)
 	if c.Rights != nil {
 		// `c` is passed by value, but `c.Rights` is an interface over a
 		// pointer pointing to the same `RightsControlMessage` implementation
@@ -226,6 +237,7 @@ func (q *queue) Dequeue() (e *message, notify bool, err *syserr.Error) {
 	e = q.dataList.Front()
 	q.dataList.Remove(e)
 	q.used -= e.Length()
+	q.charge.Sub(e.Length())
 
 	notify = q.bufWritable()
 

@@ -214,6 +214,7 @@ func (fd *VFSPipeFD) Release(context.Context) {
 	if event == 0 {
 		panic("invalid pipe flags: must be readable, writable, or both")
 	}
+	fd.pipe.releaseCharge()
 
 	fd.pipe.queue.Notify(event)
 }
@@ -379,7 +380,7 @@ func (fd *VFSPipeFD) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte
 		log.Traceback("Non-sequential VFSPipeFD.CopyOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.writeLocked(ctx, int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -394,7 +395,7 @@ func (fd *VFSPipeFD) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero int
 		log.Traceback("Non-sequential VFSPipeFD.ZeroOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.writeLocked(ctx, toZero, func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.ZeroSeq(dsts)
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -440,7 +441,7 @@ func (fd *VFSPipeFD) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq,
 			log.Traceback("Non-sequential VFSPipeFD.CopyOutFrom: lastAddr=%#x addr=%#x", fd.lastAddr, ar.Start)
 			return total, linuxerr.EINVAL
 		}
-		n, err := fd.pipe.writeLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
+		n, err := fd.pipe.writeLocked(ctx, int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
 			return src.ReadToBlocks(dsts)
 		})
 		fd.lastAddr = ar.Start + hostarch.Addr(n)
@@ -492,7 +493,7 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 	}
 
 	firstLocked, secondLocked := lockTwoPipes(dst.pipe, src.pipe)
-	n, err := dst.pipe.writeLocked(count, func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := dst.pipe.writeLocked(ctx, count, func(dsts safemem.BlockSeq) (uint64, error) {
 		n, err := src.pipe.peekLocked(0, int64(dsts.NumBytes()), func(srcs safemem.BlockSeq) (uint64, error) {
 			return safemem.CopySeq(dsts, srcs)
 		})

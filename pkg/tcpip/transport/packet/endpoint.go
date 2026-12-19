@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package packet provides the implementation of packet sockets (see
 // packet(7)). Packet sockets allow applications to:
 //
@@ -29,6 +32,7 @@ import (
 	"math"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -85,6 +89,11 @@ type endpoint struct {
 	rcvList packetList
 	// +checklocks:rcvMu
 	rcvBufSize int
+	// rcvCharge counts rcvBufSize against the memory limit of the
+	// endpoint's stack; see package bufcharge and Stack.BufferAccounter.
+	//
+	// +checklocks:rcvMu
+	rcvCharge bufcharge.Charge `state:"nosave"`
 	// +checklocks:rcvMu
 	rcvClosed bool
 	// +checklocks:rcvMu
@@ -165,6 +174,7 @@ func (ep *endpoint) Close() {
 	// Clear the receive list.
 	ep.rcvClosed = true
 	ep.rcvBufSize = 0
+	ep.rcvCharge.Clear()
 	for !ep.rcvList.Empty() {
 		p := ep.rcvList.Front()
 		ep.rcvList.Remove(p)
@@ -200,6 +210,7 @@ func (ep *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResul
 	} else {
 		ep.rcvList.Remove(packet)
 		ep.rcvBufSize -= packet.data.Size()
+		ep.rcvCharge.Sub(int64(packet.data.Size()))
 	}
 	defer packet.data.DecRef()
 
@@ -563,6 +574,7 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 
 	ep.rcvList.PushBack(&rcvdPkt)
 	ep.rcvBufSize += rcvdPkt.data.Size()
+	ep.rcvCharge.Add(ep.stack.BufferAccounter(), int64(rcvdPkt.data.Size()))
 	ep.rcvMu.Unlock()
 	return wasEmpty
 }

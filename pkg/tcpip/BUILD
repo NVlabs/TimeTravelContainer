@@ -69,6 +69,7 @@ deps_test(
         # gVisor deps.
         "//pkg/atomicbitops",
         "//pkg/bits",
+        "//pkg/bufcharge",
         "//pkg/context",
         "//pkg/buffer",
         "//pkg/cpuid",

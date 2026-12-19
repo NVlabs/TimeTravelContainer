@@ -43,6 +43,7 @@ go_library(
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
+        "//pkg/bufcharge",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
@@ -52,6 +53,7 @@ go_library(
         "//pkg/sentry/arch",
         "//pkg/sentry/fsutil",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/sync/locking",
@@ -65,6 +67,7 @@ go_test(
     name = "pipe_test",
     size = "small",
     srcs = [
+        "pipe_limit_test.go",
         "pipe_test.go",
     ],
     embed = [":pipe"],
@@ -72,6 +75,7 @@ go_test(
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
         "//pkg/waiter",

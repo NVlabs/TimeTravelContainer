@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
@@ -168,6 +170,37 @@ func (k *Kernel) limitMemory() {
 	// rather than from the first periodic check.
 	if !l.check() {
 		l.outOfMemory()
+	}
+}
+
+// bufferAccountingStack is a network stack whose endpoints count the bytes
+// that their buffers hold against a memory limit; see package bufcharge.
+type bufferAccountingStack interface {
+	SetBufferAccounter(a bufcharge.Accounter)
+}
+
+// accountNetworkBuffers has the buffers of the stacks of k's network
+// namespaces count against the commit limit of k's MemoryFile, as its pipes
+// and unix sockets count through the contexts of the tasks that fill them;
+// see package bufcharge. Each Kernel in a Sentry counts with its own
+// MemoryFile, which live forks, distributed forks and dehydration give child
+// Kernels of their own.
+//
+// Preconditions: k is starting.
+func (k *Kernel) accountNetworkBuffers() {
+	if k.rootNetworkNamespace == nil {
+		return
+	}
+	for _, ns := range k.rootNetworkNamespace.RelatedNamespaces() {
+		k.accountNetworkNamespaceBuffers(ns)
+	}
+}
+
+// accountNetworkNamespaceBuffers has the buffers of ns's stack count against
+// the commit limit of k's MemoryFile.
+func (k *Kernel) accountNetworkNamespaceBuffers(ns *inet.Namespace) {
+	if s, ok := ns.Stack().(bufferAccountingStack); ok && k.mf != nil {
+		s.SetBufferAccounter(k.mf)
 	}
 }
 

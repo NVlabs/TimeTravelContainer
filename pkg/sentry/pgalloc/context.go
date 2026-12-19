@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -137,6 +138,20 @@ func IsLiveForkSource(ctx context.Context) bool {
 func MemoryFileFromContext(ctx context.Context) *MemoryFile {
 	if v := ctx.Value(CtxMemoryFile); v != nil {
 		return v.(*MemoryFile)
+	}
+	return nil
+}
+
+// BufferAccounterFromContext returns the Accounter with which the kernel
+// buffers that ctx fills count against its MemoryFile's commit limit, or nil
+// if ctx has no MemoryFile, or is nil, as some callers of the buffers pass;
+// see MemoryFile.HoldKernelBytes.
+func BufferAccounterFromContext(ctx context.Context) bufcharge.Accounter {
+	if ctx == nil {
+		return nil
+	}
+	if mf := MemoryFileFromContext(ctx); mf != nil {
+		return mf
 	}
 	return nil
 }

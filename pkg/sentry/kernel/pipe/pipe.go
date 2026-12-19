@@ -24,9 +24,12 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/bufcharge"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -164,6 +167,13 @@ type Pipe struct {
 	//
 	// This is protected by mu.
 	hadWriter bool
+
+	// charge counts buf against the memory limit of the pipe's users, from
+	// its growth until the pipe has no reader or writer left; see package
+	// bufcharge.
+	//
+	// This is protected by mu.
+	charge bufcharge.Charge `state:"nosave"`
 }
 
 // NewPipe initializes and returns a pipe.
@@ -254,9 +264,12 @@ func (p *Pipe) consumeLocked(n int64) {
 // accordingly. Callers are still responsible for calling
 // p.queue.Notify(waiter.ReadableEvents) with p.mu unlocked.
 //
+// The buffer's growth counts against the commit limit of ctx's MemoryFile;
+// see Pipe.charge.
+//
 // Preconditions:
 //   - p.mu must be locked.
-func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+func (p *Pipe) writeLocked(ctx context.Context, count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	// Can't write to a pipe with no readers.
 	if !p.HasReaders() {
 		return 0, unix.EPIPE
@@ -292,6 +305,7 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 			newCap = p.max
 		}
 		newBuf := make([]byte, newCap)
+		p.charge.Add(pgalloc.BufferAccounterFromContext(ctx), newCap-oldCap)
 		// Copy the old buffer's contents to the beginning of the new one.
 		safemem.CopySeq(
 			safemem.BlockSeqOf(safemem.BlockFromSafeSlice(newBuf)),
@@ -325,6 +339,16 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 	}
 
 	return done, nil
+}
+
+// releaseCharge stops counting buf against a memory limit once the pipe has
+// no reader or writer left.
+func (p *Pipe) releaseCharge() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.HasReaders() && !p.HasWriters() {
+		p.charge.Clear()
+	}
 }
 
 // rOpen signals a new reader of the pipe.

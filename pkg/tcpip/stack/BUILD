@@ -266,6 +266,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/atomicbitops",
+        "//pkg/bufcharge",
         "//pkg/buffer",
         "//pkg/ilist",
         "//pkg/log",

@@ -28,6 +28,7 @@ go_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/bufcharge",
         "//pkg/buffer",
         "//pkg/log",
         "//pkg/sleep",

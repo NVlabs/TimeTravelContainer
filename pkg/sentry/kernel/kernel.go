@@ -1888,6 +1888,7 @@ func (k *Kernel) startLocked(resumeTime bool) error {
 	k.started = true
 	k.watchAddressSpaceDeaths()
 	k.limitMemory()
+	k.accountNetworkBuffers()
 	k.startFolds()
 	k.startMetadataWriteback()
 	k.cpuClockTickTimer = time.NewTimer(linux.ClockTick)

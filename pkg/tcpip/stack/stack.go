@@ -32,6 +32,7 @@ import (
 
 	"golang.org/x/time/rate"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/log"
 	cryptorand "gvisor.dev/gvisor/pkg/rand"
@@ -155,6 +156,10 @@ type Stack struct {
 	// nftablesConfigured indicates whether NFTables is configured with at
 	// least one rule on a chain at a network hook.
 	nftablesConfigured atomicbitops.Bool
+
+	// bufferAccounter is the Accounter with which the stack's endpoints'
+	// buffers count against a memory limit; see BufferAccounter.
+	bufferAccounter atomic.Pointer[bufcharge.Accounter] `state:"nosave"`
 
 	// restoredEndpoints is a list of endpoints that need to be restored if the
 	// stack is being restored.
@@ -2554,6 +2559,27 @@ func (s *Stack) SetNFTables(nft NFTablesInterface) {
 		s.nftables.Store(nil)
 	} else {
 		s.nftables.Store(&nft)
+	}
+}
+
+// BufferAccounter returns the Accounter with which the stack's endpoints count
+// the bytes that their buffers hold against a memory limit, that of the
+// kernel whose stack s is, or nil if they count against none; see package
+// bufcharge.
+func (s *Stack) BufferAccounter() bufcharge.Accounter {
+	if a := s.bufferAccounter.Load(); a != nil {
+		return *a
+	}
+	return nil
+}
+
+// SetBufferAccounter sets the Accounter that BufferAccounter returns from now
+// on, or none if a is nil.
+func (s *Stack) SetBufferAccounter(a bufcharge.Accounter) {
+	if a == nil {
+		s.bufferAccounter.Store(nil)
+	} else {
+		s.bufferAccounter.Store(&a)
 	}
 }
 

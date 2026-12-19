@@ -226,6 +226,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/bitmap",
+        "//pkg/bufcharge",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/gohacks",
@@ -274,6 +275,7 @@ go_test(
     ],
     embed = [":pgalloc"],
     deps = [
+        "//pkg/bufcharge",
         "//pkg/context",
         "//pkg/hostarch",
         "//pkg/memutil",

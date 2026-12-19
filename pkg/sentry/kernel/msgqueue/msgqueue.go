@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package msgqueue implements System V message queues.
 package msgqueue
 
@@ -19,11 +22,13 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -117,6 +122,12 @@ type Queue struct {
 	// +checklocks:mu
 	byteCount uint64
 
+	// charge counts the queue's messages against the commit limit of the
+	// MemoryFile of its senders' kernel; see package bufcharge and chargeOf.
+	//
+	// +checklocks:mu
+	charge bufcharge.Charge `state:"nosave"`
+
 	// messageCount is the current number of messages in the queue.
 	//
 	// +checklocks:mu
@@ -158,6 +169,17 @@ type Message struct {
 
 	// Text is an untyped block of memory.
 	Text []byte
+}
+
+// messageSize is the memory a Message takes besides its text on a 64-bit
+// host: its list links, type and text's slice header, as many bytes as
+// Linux's message header.
+const messageSize = 48
+
+// chargeOf returns what a queue holding m holds of memory: its text, and the
+// message, which takes memory even when it has no text, as msgsnd(2) notes.
+func chargeOf(m *Message) int64 {
+	return int64(len(m.Text)) + messageSize
 }
 
 func (m *Message) makeCopy() *Message {
@@ -380,6 +402,7 @@ func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pi
 	q.messages.PushBack(&m)
 
 	q.byteCount += uint64(len(m.Text))
+	q.charge.AddNow(pgalloc.BufferAccounterFromContext(ctx), chargeOf(&m))
 	q.messageCount++
 	q.sendPID = pid
 	q.sendTime = ktime.NowFromContext(ctx)
@@ -494,6 +517,7 @@ func (q *Queue) pop(ctx context.Context, creds *auth.Credentials, mType int64, m
 		q.messages.Remove(msg)
 
 		q.byteCount -= uint64(len(msg.Text))
+		q.charge.Sub(chargeOf(msg))
 		q.messageCount--
 		q.receivePID = pid
 		q.receiveTime = ktime.NowFromContext(ctx)
@@ -655,6 +679,7 @@ func (q *Queue) Object() *ipc.Object {
 // +checklocksexclude:q.senders.mu
 func (q *Queue) Destroy() {
 	q.dead = true
+	q.charge.Clear()
 
 	// Notify waiters. Senders and receivers will try to run, and return an
 	// error (EIDRM). Waiters should remove themselves from the queue after

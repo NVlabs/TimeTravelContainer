@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package udp
 
 import (
@@ -21,6 +24,7 @@ import (
 	"math"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -76,6 +80,11 @@ type endpoint struct {
 	rcvList udpPacketList
 	// +checklocks:rcvMu
 	rcvBufSize int
+	// rcvCharge counts rcvBufSize against the memory limit of the
+	// endpoint's stack; see package bufcharge and Stack.BufferAccounter.
+	//
+	// +checklocks:rcvMu
+	rcvCharge bufcharge.Charge `state:"nosave"`
 	// +checklocks:rcvMu
 	rcvClosed bool
 
@@ -226,6 +235,7 @@ func (e *endpoint) closeLocked() {
 	e.rcvMu.Lock()
 	e.rcvClosed = true
 	e.rcvBufSize = 0
+	e.rcvCharge.Clear()
 	for !e.rcvList.Empty() {
 		p := e.rcvList.Front()
 		e.rcvList.Remove(p)
@@ -270,6 +280,7 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	} else {
 		e.rcvList.Remove(p)
 		e.rcvBufSize -= p.pkt.MemSize()
+		e.rcvCharge.Sub(int64(p.pkt.MemSize()))
 	}
 	defer p.pkt.DecRef()
 	e.rcvMu.Unlock()
@@ -1048,6 +1059,7 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	}
 	e.rcvList.PushBack(packet)
 	e.rcvBufSize += packet.pkt.MemSize()
+	e.rcvCharge.Add(e.stack.BufferAccounter(), int64(packet.pkt.MemSize()))
 
 	// Save any useful information from the network header to the packet.
 	packet.tosOrTClass, _ = pkt.Network().TOS()

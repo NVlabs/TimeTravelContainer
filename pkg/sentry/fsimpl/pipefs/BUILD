@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -21,5 +21,18 @@ go_library(
         "//pkg/sentry/ktime",
         "//pkg/sentry/vfs",
         "//pkg/sync",
+    ],
+)
+
+go_test(
+    name = "pipefs_test",
+    size = "small",
+    srcs = ["pipe_limit_test.go"],
+    deps = [
+        ":pipefs",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel/pipe",
+        "//pkg/sentry/vfs",
+        "//pkg/usermem",
     ],
 )

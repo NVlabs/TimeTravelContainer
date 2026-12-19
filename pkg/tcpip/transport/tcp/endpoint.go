@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sleep"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -292,6 +293,12 @@ type sndQueueInfo struct {
 
 	// +checklocks:sndQueueMu
 	TCPSndBufState
+
+	// charge counts SndBufUsed against the memory limit of the endpoint's
+	// stack; see package bufcharge and Stack.BufferAccounter.
+	//
+	// +checklocks:sndQueueMu
+	charge bufcharge.Charge `state:"nosave"`
 }
 
 // CloneState clones sq into other. The caller must exclusively own other.
@@ -398,6 +405,13 @@ type Endpoint struct {
 
 	// +checklocks:rcvQueueMu
 	TCPRcvBufState
+
+	// rcvCharge counts the memory of the segments in rcvQueue against the
+	// memory limit of the endpoint's stack; see package bufcharge and
+	// Stack.BufferAccounter.
+	//
+	// +checklocks:rcvQueueMu
+	rcvCharge bufcharge.Charge `state:"nosave"`
 
 	// rcvMemUsed tracks the total amount of memory in use by received segments
 	// held in rcvQueue, pendingRcvdSegments and the segment queue. This is used to
@@ -1049,6 +1063,7 @@ func (e *Endpoint) purgeReadQueue() {
 			s.DecRef()
 		}
 		e.RcvBufUsed = 0
+		e.rcvCharge.Clear()
 	}
 }
 
@@ -1063,6 +1078,7 @@ func (e *Endpoint) purgeWriteQueue() {
 			s.DecRef()
 		}
 		e.sndQueueInfo.SndBufUsed = 0
+		e.sndQueueInfo.charge.Clear()
 		e.sndQueueInfo.SndClosed = true
 		e.snd.SndNxt = e.snd.SndUna
 	}
@@ -1526,6 +1542,7 @@ func (e *Endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 			}
 			e.rcvQueueMu.Lock()
 			e.RcvBufUsed -= n
+			e.rcvCharge.Sub(int64(memDelta))
 			s = e.rcvQueue.Front()
 
 			if memDelta > 0 {
@@ -1721,6 +1738,7 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	size := int(buf.Size())
 	s := newOutgoingSegment(e.TransportEndpointInfo.ID, e.stack.Clock(), buf, e.ops.GetMark())
 	e.sndQueueInfo.SndBufUsed += size
+	e.sndQueueInfo.charge.Add(e.stack.BufferAccounter(), int64(size))
 	e.snd.writeList.PushBack(s)
 
 	return s, size, nil
@@ -3159,6 +3177,7 @@ func (e *Endpoint) updateSndBufferUsage(v int) {
 	e.sndQueueInfo.sndQueueMu.Lock()
 	notify := e.sndQueueInfo.SndBufUsed >= sendBufferSize>>1
 	e.sndQueueInfo.SndBufUsed -= v
+	e.sndQueueInfo.charge.Sub(int64(v))
 
 	// Get the new send buffer size with auto tuning, but do not set it
 	// unless we decide to notify the writers.
@@ -3185,6 +3204,7 @@ func (e *Endpoint) readyToRead(s *segment) {
 	e.rcvQueueMu.Lock()
 	if s != nil {
 		e.RcvBufUsed += s.payloadSize()
+		e.rcvCharge.Add(e.stack.BufferAccounter(), int64(s.segMemSize()))
 		s.IncRef()
 		e.rcvQueue.PushBack(s)
 	} else {

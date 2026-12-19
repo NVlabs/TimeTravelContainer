@@ -329,6 +329,22 @@ type MemoryFile struct {
 	commitFreed     uint64
 	overCommitLimit atomic.Bool
 
+	// kernelHeld is the bytes that the Sentry holds for f's applications in
+	// kernel buffers, which count against f's commit limit beyond
+	// kernelBase, what they were when the limit was set; see
+	// HoldKernelBytes. kernelLimit is one more than the most kernelHeld may
+	// be before f is over its commit limit, or 0 if f has none. kernelBase
+	// is protected by mu.
+	//
+	// kernelHeld has a cache line of its own: buffers write it as they fill
+	// and drain, and every task reads overCommitLimit before it runs
+	// application code.
+	_           [hostarch.CacheLineSize]byte
+	kernelHeld  atomicbitops.Int64
+	_           [hostarch.CacheLineSize - 8]byte
+	kernelBase  int64
+	kernelLimit atomicbitops.Int64
+
 	// populated is the pages, in order and apart, that populations
 	// allocated while f had a commit limit, until the host is seen to hold
 	// them, they are freed or decommitted, or populatedTTL has passed; see

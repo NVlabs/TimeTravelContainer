@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package pipe
 
 import (
@@ -36,6 +39,7 @@ import (
 func (p *Pipe) Release(context.Context) {
 	p.rClose()
 	p.wClose()
+	p.releaseCharge()
 
 	// Wake up readers and writers.
 	p.queue.Notify(waiter.ReadableEvents | waiter.WritableEvents)
@@ -86,7 +90,7 @@ func (p *Pipe) WriteTo(ctx context.Context, w io.Writer, count int64, dup bool) 
 
 // Write writes to the Pipe from src.
 func (p *Pipe) Write(ctx context.Context, src usermem.IOSequence) (int64, error) {
-	n, err := p.write(src.NumBytes(), func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := p.write(ctx, src.NumBytes(), func(dsts safemem.BlockSeq) (uint64, error) {
 		var done uint64
 		for !dsts.IsEmpty() {
 			dst := dsts.Head()
@@ -112,15 +116,15 @@ func (p *Pipe) Write(ctx context.Context, src usermem.IOSequence) (int64, error)
 	return n, err
 }
 
-func (p *Pipe) write(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+func (p *Pipe) write(ctx context.Context, count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.writeLocked(count, f)
+	return p.writeLocked(ctx, count, f)
 }
 
 // ReadFrom reads from r to the Pipe.
 func (p *Pipe) ReadFrom(ctx context.Context, r io.Reader, count int64) (int64, error) {
-	n, err := p.write(count, func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := p.write(ctx, count, func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.FromIOReader{r}.ReadToBlocks(dsts)
 	})
 	if n > 0 {

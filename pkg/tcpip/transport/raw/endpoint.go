@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package raw provides the implementation of raw sockets (see raw(7)). Raw
 // sockets allow applications to:
 //
@@ -30,6 +33,7 @@ import (
 	"io"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -87,6 +91,11 @@ type endpoint struct {
 	rcvList rawPacketList
 	// +checklocks:rcvMu
 	rcvBufSize int
+	// rcvCharge counts rcvBufSize against the memory limit of the
+	// endpoint's stack; see package bufcharge and Stack.BufferAccounter.
+	//
+	// +checklocks:rcvMu
+	rcvCharge bufcharge.Charge `state:"nosave"`
 	// +checklocks:rcvMu
 	rcvClosed bool
 	// +checklocks:rcvMu
@@ -203,6 +212,7 @@ func (e *endpoint) Close() {
 	// Clear the receive list.
 	e.rcvClosed = true
 	e.rcvBufSize = 0
+	e.rcvCharge.Clear()
 	for !e.rcvList.Empty() {
 		p := e.rcvList.Front()
 		e.rcvList.Remove(p)
@@ -241,6 +251,7 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	} else {
 		e.rcvList.Remove(pkt)
 		e.rcvBufSize -= pkt.data.Data().Size()
+		e.rcvCharge.Sub(int64(pkt.data.Data().Size()))
 	}
 	defer pkt.data.DecRef()
 
@@ -731,6 +742,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 
 		e.rcvList.PushBack(packet)
 		e.rcvBufSize += packet.data.Data().Size()
+		e.rcvCharge.Add(e.stack.BufferAccounter(), int64(packet.data.Data().Size()))
 		e.stats.PacketsReceived.Increment()
 
 		// Notify waiters that there is data to be read now.
