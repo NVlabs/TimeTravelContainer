@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	ucspb "gvisor.dev/gvisor/pkg/sentry/kernel/uncaught_signal_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -650,9 +651,9 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 	if group {
 		q = &t.tg.pendingSignals
 	}
-	if !q.enqueue(info, timer) {
-		if sig.IsRealtime() {
-			return linuxerr.EAGAIN
+	if queued, err := t.queueSignalLocked(q, info, timer); !queued {
+		if err != nil {
+			return err
 		}
 		t.Debugf("Discarding duplicate signal %d", sig)
 		if timer != nil {
@@ -679,6 +680,98 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 	}
 	t.Debugf("No task notified of signal %d", sig)
 	return nil
+}
+
+// queueSignalLocked queues info, sent to t, in q, which is t's queue or its
+// thread group's, as Linux's kernel/signal.c:__send_signal_locked() does. It
+// returns true if the signal is pending, and false if it is not: with a nil
+// error if it is a standard signal that is already pending, so that it is
+// discarded, and with EAGAIN if it is a realtime signal that its user cannot
+// queue.
+//
+// +checklocks:t.tg.signalHandlers.mu
+func (t *Task) queueSignalLocked(q *pendingSignals, info *linux.SignalInfo, timer *IntervalTimer) (bool, error) {
+	sig := linux.Signal(info.Signo)
+	// "If multiple instances of a standard signal are delivered while that
+	// signal is currently blocked, then only one instance is queued." -
+	// signal(7)
+	if sig.IsStandard() && q.count(sig) != 0 {
+		return false, nil
+	}
+	lim, counts := t.tg.queuedSignalsLimit()
+	if !counts {
+		if !q.enqueue(info, timer) {
+			return false, linuxerr.EAGAIN
+		}
+		return true, nil
+	}
+	ps := &pendingSignal{SignalInfo: info, timer: timer}
+	// A timer's signal is queued at most once (IntervalTimer.sigpending), and
+	// Linux counts it when it creates the timer, not when it fires.
+	if timer == nil {
+		// Count the signal among those queued to its receiver's user, against
+		// the receiver's limit, as Linux's sig_get_ucounts() does. A standard
+		// signal sent by the kernel or by kill(2) (si_code >= 0) may exceed
+		// it.
+		uc := t.sigPendingCounters()
+		if n := uc.sigPending.Add(1); uint64(n) <= lim.Cur || (sig.IsStandard() && info.Code >= 0) {
+			ps.uc = uc
+		} else {
+			uc.sigPending.Add(-1)
+			// "Queue overflow, abort. We may abort if the signal was rt and
+			// sent by user using something other than kill()." -
+			// __send_signal_locked()
+			if sig.IsRealtime() && info.Code != linux.SI_USER && info.Code != linux.SI_KERNEL {
+				return false, linuxerr.EAGAIN
+			}
+			// "This is a silent loss of information. We still send the
+			// signal, but the *info bits are lost." Linux marks the signal
+			// pending, and if no instance of it is queued, delivers it with
+			// the information of kill(2) from no process.
+			if q.count(sig) != 0 {
+				return true, nil
+			}
+			ps = &pendingSignal{
+				SignalInfo: &linux.SignalInfo{Signo: info.Signo, Code: linux.SI_USER},
+				infoLost:   true,
+			}
+		}
+	}
+	q.push(ps)
+	return true, nil
+}
+
+// queuedSignalsLimit returns tg's RLIMIT_SIGPENDING, and whether tg counts the
+// signals queued to it and its tasks among their users' queued signals, which
+// the limit limits. A limit of 0/0 is the limit of sandboxes from before the
+// Sentry counted them; see legacyRTSignalCap. (So are no limits, which only
+// tests' thread groups have.)
+func (tg *ThreadGroup) queuedSignalsLimit() (limits.Limit, bool) {
+	if tg.limits == nil {
+		return limits.Limit{}, false
+	}
+	lim := tg.limits.Get(limits.SignalsPending)
+	return lim, lim.Cur != 0 || lim.Max != 0
+}
+
+// sigPendingCounters returns the counters of t's real user, among whose queued
+// signals the signals sent to t count, as Linux counts them in the receiver's
+// ucounts.
+func (t *Task) sigPendingCounters() *UserCounters {
+	uid := t.Credentials().RealKUID
+	// t.userCounters is set when t starts, and never changes.
+	if uc := t.userCounters; uc.uid == uid {
+		return uc
+	}
+	return t.k.GetUserCounters(uid)
+}
+
+// QueuedSignals returns the number of signals queued to t's real user that
+// count against RLIMIT_SIGPENDING, and t's RLIMIT_SIGPENDING, as
+// /proc/[pid]/status reports them.
+func (t *Task) QueuedSignals() (int64, uint64) {
+	lim, _ := t.tg.queuedSignalsLimit()
+	return t.sigPendingCounters().sigPending.Load(), lim.Cur
 }
 
 // signalIgnoredLocked reports whether sig, sent to t, is discarded without

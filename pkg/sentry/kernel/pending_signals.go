@@ -30,12 +30,14 @@ const (
 	// one instance is queued.") - signal(7)
 	stdSignalCap = 1
 
-	// rtSignalCap is the maximum number of instances of a given realtime
-	// signal that may be pending.
-	//
-	// TODO(igudger): In Linux, the minimum signal queue size is
-	// RLIMIT_SIGPENDING, which is by default max_threads/2.
-	rtSignalCap = 32
+	// legacyRTSignalCap is the maximum number of instances of a given
+	// realtime signal that may be pending in a queue of a thread group whose
+	// RLIMIT_SIGPENDING is 0/0. Elsewhere, as in Linux, RLIMIT_SIGPENDING
+	// limits the signals queued to all of a user's tasks; see
+	// Task.queueSignalLocked. Before the Sentry counted them, every sandbox
+	// had that limit and this cap instead, so sandboxes restored from the
+	// images of those builds keep them.
+	legacyRTSignalCap = 32
 )
 
 // pendingSignals holds a collection of pending signals. The zero value of
@@ -81,29 +83,83 @@ type pendingSignal struct {
 
 	// If timer is not nil, it is the IntervalTimer which sent this signal.
 	timer *IntervalTimer
+
+	// If uc is not nil, the signal is counted among the signals queued to
+	// uc's user (UserCounters.sigPending) until it is dequeued or discarded,
+	// or its task or thread group is released.
+	//
+	// uc and infoLost are saved with the signal, in savedPendingSignal.
+	uc *UserCounters `state:"nosave"`
+
+	// infoLost is true if the signal was sent while its user's queued
+	// signals were at RLIMIT_SIGPENDING, so that it was queued without its
+	// sender's information. Linux then marks the signal pending without
+	// queueing anything, and a later instance of the signal that is queued
+	// takes its place; see dequeueSpecific.
+	infoLost bool `state:"nosave"`
 }
 
-// enqueue enqueues the given signal. enqueue returns true on success and false
-// on failure (if the given signal's queue is full).
+// release stops counting ps among the signals queued to its user.
+func (ps *pendingSignal) release() {
+	if ps.uc != nil {
+		ps.uc.sigPending.Add(-1)
+		ps.uc = nil
+	}
+}
+
+// enqueue enqueues the given signal, without counting it among its user's
+// queued signals. enqueue returns true on success and false on failure (if the
+// given signal is a standard one that is already pending, or a realtime one of
+// which legacyRTSignalCap are).
 //
 // Preconditions: info represents a valid signal.
 func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer) bool {
 	sig := linux.Signal(info.Signo)
+	if n := p.count(sig); sig.IsStandard() {
+		if n >= stdSignalCap {
+			return false
+		}
+	} else if n >= legacyRTSignalCap {
+		return false
+	}
+	p.push(&pendingSignal{SignalInfo: info, timer: timer})
+	return true
+}
+
+// push queues ps after any other pending signals with its number.
+//
+// Preconditions: ps.SignalInfo represents a valid signal.
+func (p *pendingSignals) push(ps *pendingSignal) {
+	sig := linux.Signal(ps.Signo)
 	if p.signals == nil {
 		p.signals = new([linux.SignalMaximum]pendingSignalQueue)
 	}
 	q := &p.signals[sig.Index()]
-	if sig.IsStandard() {
-		if q.length >= stdSignalCap {
-			return false
-		}
-	} else if q.length >= rtSignalCap {
-		return false
-	}
-	q.pendingSignalList.PushBack(&pendingSignal{SignalInfo: info, timer: timer})
+	q.pendingSignalList.PushBack(ps)
 	q.length++
 	p.pendingSet.Store(p.pendingSet.RacyLoad() | uint64(linux.SignalSetOf(sig)))
-	return true
+}
+
+// count returns the number of pending signals with number sig.
+func (p *pendingSignals) count(sig linux.Signal) int {
+	if p.signals == nil {
+		return 0
+	}
+	return p.signals[sig.Index()].length
+}
+
+// releaseCounts stops counting the pending signals among the signals queued to
+// their users, as Linux's flush_sigqueue() does when it releases a task or
+// thread group.
+func (p *pendingSignals) releaseCounts() {
+	if p.signals == nil {
+		return
+	}
+	for i := range p.signals {
+		for ps := p.signals[i].pendingSignalList.Front(); ps != nil; ps = ps.Next() {
+			ps.release()
+		}
+	}
 }
 
 // dequeue dequeues and returns any pending signal not masked by mask. If no
@@ -161,11 +217,21 @@ func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *linux.SignalInfo {
 	if ps == nil {
 		return nil
 	}
+	// A signal queued without its information is queued first, as no other
+	// instance of its signal was pending (Task.queueSignalLocked). Like Linux's
+	// kernel/signal.c:collect_signal(), deliver it only if no later instance
+	// was queued since.
+	if ps.infoLost && q.length > 1 {
+		q.pendingSignalList.Remove(ps)
+		q.length--
+		ps = q.pendingSignalList.Front()
+	}
 	q.pendingSignalList.Remove(ps)
 	q.length--
 	if q.length == 0 {
 		p.pendingSet.Store(p.pendingSet.RacyLoad() &^ uint64(linux.SignalSetOf(sig)))
 	}
+	ps.release()
 	if ps.timer != nil {
 		ps.timer.updateDequeuedSignalLocked(ps.SignalInfo)
 	}
@@ -179,6 +245,7 @@ func (p *pendingSignals) discardSpecific(sig linux.Signal) {
 	}
 	q := &p.signals[sig.Index()]
 	for ps := q.pendingSignalList.Front(); ps != nil; ps = ps.Next() {
+		ps.release()
 		if ps.timer != nil {
 			ps.timer.signalRejectedLocked()
 		}

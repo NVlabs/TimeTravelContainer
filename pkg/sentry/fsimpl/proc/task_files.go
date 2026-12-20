@@ -1095,9 +1095,10 @@ func (s *statusFD) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "VmData:\t%d kB\n", data>>10)
 
 	fmt.Fprintf(buf, "Threads:\t%d\n", s.task.ThreadGroup().Count())
-	// Signal masks are rendered as in Linux's fs/proc/array.c:task_sig().
-	// SigQ is omitted since the sentry does not account queued signals per
-	// user.
+	// SigQ and the signal masks are rendered as in Linux's
+	// fs/proc/array.c:task_sig().
+	queued, queueLimit := s.task.QueuedSignals()
+	fmt.Fprintf(buf, "SigQ:\t%d/%d\n", queued, queueLimit)
 	fmt.Fprintf(buf, "SigPnd:\t%016x\n", s.task.TaskPendingSignals())
 	fmt.Fprintf(buf, "ShdPnd:\t%016x\n", s.task.ThreadGroup().PendingSignals())
 	fmt.Fprintf(buf, "SigBlk:\t%016x\n", s.task.SignalMask())

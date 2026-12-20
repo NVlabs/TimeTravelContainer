@@ -100,6 +100,13 @@ type UserCounters struct {
 
 	// +checkatomic
 	rlimitNProc atomicbitops.Uint64
+
+	// sigPending is the number of signals queued to the user's tasks that
+	// count against RLIMIT_SIGPENDING, Linux's UCOUNT_RLIMIT_SIGPENDING; see
+	// Task.queueSignalLocked.
+	//
+	// +checkatomic
+	sigPending atomicbitops.Int64
 }
 
 // incRLimitNProc increments the rlimitNProc counter.

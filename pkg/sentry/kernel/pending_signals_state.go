@@ -27,6 +27,10 @@ import (
 type savedPendingSignal struct {
 	si    *linux.SignalInfo
 	timer *IntervalTimer
+
+	// uc and infoLost are pendingSignal's.
+	uc       *UserCounters
+	infoLost bool
 }
 
 // saveSignals is invoked by stateify.
@@ -38,8 +42,10 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 	for _, q := range p.signals {
 		for ps := q.pendingSignalList.Front(); ps != nil; ps = ps.Next() {
 			pending = append(pending, savedPendingSignal{
-				si:    ps.SignalInfo,
-				timer: ps.timer,
+				si:       ps.SignalInfo,
+				timer:    ps.timer,
+				uc:       ps.uc,
+				infoLost: ps.infoLost,
 			})
 		}
 	}
@@ -48,7 +54,14 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 
 // loadSignals is invoked by stateify.
 func (p *pendingSignals) loadSignals(_ context.Context, pending []savedPendingSignal) {
+	// The signals were queued, so they are restored without limits, and
+	// still counted where they were: UserCounters.sigPending is saved too.
 	for _, sps := range pending {
-		p.enqueue(sps.si, sps.timer)
+		p.push(&pendingSignal{
+			SignalInfo: sps.si,
+			timer:      sps.timer,
+			uc:         sps.uc,
+			infoLost:   sps.infoLost,
+		})
 	}
 }

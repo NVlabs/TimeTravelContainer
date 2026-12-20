@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package boot
 
 import (
@@ -79,8 +82,20 @@ func (d *defs) initDefaults() error {
 	ls.SetUnchecked(limits.Rss, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
 	ls.SetUnchecked(limits.RealTimePriority, limits.Limit{Cur: 0, Max: 0})
 	ls.SetUnchecked(limits.Rttime, limits.Limit{Cur: limits.Infinity, Max: limits.Infinity})
-	ls.SetUnchecked(limits.SignalsPending, limits.Limit{Cur: 0, Max: 0})
 	ls.SetUnchecked(limits.Stack, limits.Limit{Cur: 8388608, Max: limits.Infinity})
+
+	// Containers inherit RLIMIT_SIGPENDING from the host, where Linux sets it
+	// to half of its default thread limit, and so does the sandbox. (Its 0/0
+	// default is what sandboxes had before the Sentry counted queued signals;
+	// see kernel.legacyRTSignalCap.)
+	var hostSigPending unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_SIGPENDING, &hostSigPending); err != nil {
+		return err
+	}
+	ls.SetUnchecked(limits.SignalsPending, limits.Limit{
+		Cur: limits.FromLinux(hostSigPending.Cur),
+		Max: limits.FromLinux(hostSigPending.Max),
+	})
 
 	// Read host limits that directly affect the sandbox and adjust the defaults
 	// based on them.

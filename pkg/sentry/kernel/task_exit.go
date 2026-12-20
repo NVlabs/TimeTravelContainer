@@ -834,6 +834,14 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 		t.tg.tasks.Remove(t)
 		t.tg.tasksCount--
 		tc := t.tg.tasksCount
+		// Like Linux's __exit_signal(), stop counting the signals still
+		// queued to t, and to its thread group once it has no tasks, among
+		// their users' queued signals. No signal can be sent to them since:
+		// t's exit state is TaskExitDead.
+		t.pendingSignals.releaseCounts()
+		if tc == 0 {
+			t.tg.pendingSignals.releaseCounts()
+		}
 		t.tg.signalHandlers.mu.Unlock()
 		t.tg.ioUsage.Accumulate(t.ioUsage)
 		if t != t.tg.leader {

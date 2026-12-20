@@ -21,6 +21,20 @@ func init() {
 		Fields: []string{"liveForkQuarantine", "featureSet", "timekeeper", "tasks", "rootUserNamespace", "rootNetworkNamespace", "applicationCores", "useHostCores", "extraAuxv", "vdso", "vdsoParams", "rootUTSNamespace", "rootIPCNamespace", "rootCgroupNamespace", "cpuTopology", "cpuTopologyFingerprint", "futexes", "globalInit", "syslog", "internalConsoles", "nextInternalConsoleEpoch", "runningTasks", "cpuClockTickerRunning", "cpuClock", "userCPUClock", "userSysCPUClock", "uniqueID", "nextInotifyCookie", "netlinkPorts", "danglingEndpoints", "sockets", "nextSocketRecord", "SpecialOpts", "vfs", "hostMount", "pipeMount", "nsfsMount", "shmMount", "socketMount", "sysVShmDevID", "SleepForAddressSpaceActivation", "ptraceExceptions", "YAMAPtraceScope", "cgroupRegistry", "cgroupMountsMap", "userCountersMap", "MaxFDLimit", "RandomizeVASpace", "KptrRestrict", "DmesgRestrict", "MmapRndBits", "MmapRndCompatBits", "ebpf", "containerNames", "additionalCheckpointState", "CheckpointWait", "checkpointGen", "SaveRestoreExecConfig", "NvidiaDriverVersion", "AllowSUID", "IOUringEnabled", "LiveForkEligible", "MaxKeySetSize", "HostNamePoller", "DomainNamePoller"},
 		Zero:   []string{"signalUnkillable", "dumpGoroutinesSignal", "containerEnvs"},
 	})
+	// Older builds did not count the signals queued to a user's tasks; no
+	// signal that they saved counts (savedPendingSignal).
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/kernel.UserCounters",
+		Fields: []string{"uid", "rlimitNProc"},
+		Zero:   []string{"sigPending"},
+	})
+	// Older builds queued every signal with its information, and counted
+	// none among its user's queued signals.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/kernel.savedPendingSignal",
+		Fields: []string{"si", "timer"},
+		Zero:   []string{"uc", "infoLost"},
+	})
 	// Older builds had no PID namespace without an init.
 	state.RegisterMigration(state.Migration{
 		Type:   "pkg/sentry/kernel.PIDNamespace",

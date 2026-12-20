@@ -738,9 +738,11 @@ type Task struct {
 	// memCgID is the memory cgroup id.
 	memCgID atomicbitops.Uint32
 
-	// userCounters is a pointer to a set of user counters.
+	// userCounters is a pointer to the set of counters of the user that the
+	// task was created as.
 	//
-	// The userCounters pointer is exclusive to the task goroutine, but the
+	// The userCounters pointer does not change after the task is created, so
+	// other goroutines may read it (Task.sigPendingCounters), but the
 	// userCounters instance must be atomically accessed.
 	userCounters *UserCounters
 
