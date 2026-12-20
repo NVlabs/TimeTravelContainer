@@ -3056,7 +3056,7 @@ func (k *Kernel) GetUserCounters(uid auth.KUID) *UserCounters {
 		return uc
 	}
 
-	uc := &UserCounters{}
+	uc := &UserCounters{uid: uid}
 	k.userCountersMap[uid] = uc
 	return uc
 }
