@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -804,14 +805,21 @@ func TestMemoryLimiterPopulatedMemoryIsTheFamilys(t *testing.T) {
 func TestReadMeminfoFields(t *testing.T) {
 	f := cgroupFile(t)
 	setCgroupFile(t, f, "MemTotal:       16000000 kB\nMemFree:          100000 kB\nMemAvailable:    2000000 kB\nSwapTotal:       4019196 kB\nSwapFree:        3036312 kB\n")
-	v, err := readMeminfoFields(f, "SwapFree", "MemAvailable", "MemTotal")
-	if err != nil || len(v) != 3 || v[0] != 3036312<<10 || v[1] != 2000000<<10 || v[2] != 16000000<<10 {
+	v := make([]uint64, 3)
+	if err := readMeminfoFields(f, nil, v, "SwapFree", "MemAvailable", "MemTotal"); err != nil || v[0] != 3036312<<10 || v[1] != 2000000<<10 || v[2] != 16000000<<10 {
 		t.Errorf("readMeminfoFields() = %v, %v; want [%d %d %d]", v, err, 3036312<<10, 2000000<<10, 16000000<<10)
 	}
-	if _, err := readMeminfoFields(f, "MemTotal", "Hugetlb"); err == nil {
+	if err := readMeminfoFields(f, nil, make([]uint64, 2), "MemTotal", "Hugetlb"); err == nil {
 		t.Error("readMeminfoFields() of a field the meminfo lacks succeeded")
 	}
-	used, total, err := hostUsed(f)
+	for _, line := range []string{"MemTotal:       16000000\n", "MemTotal:       16000000 MB\n", "MemTotal:       16000000 kB 1\n", "MemTotal:       16 000 kB\n"} {
+		bad := cgroupFile(t)
+		setCgroupFile(t, bad, line)
+		if err := readMeminfoFields(bad, nil, make([]uint64, 1), "MemTotal"); err == nil {
+			t.Errorf("readMeminfoFields() of %q succeeded", line)
+		}
+	}
+	used, total, err := hostUsed(f, nil)
 	if err != nil || total != (16000000+4019196)<<10 || used != (16000000-2000000+4019196-3036312)<<10 {
 		t.Errorf("hostUsed() = %d, %d, %v; want %d of %d", used, total, err, (16000000-2000000+4019196-3036312)<<10, (16000000+4019196)<<10)
 	}
@@ -1409,6 +1417,135 @@ func TestMemoryLimiterReleasesPlatformCachesBeforeKilling(t *testing.T) {
 				t.Error("the family killed a process, though what its platform released brought it within its limit")
 			}
 		})
+	}
+}
+
+// A family near its limit has the Go runtime collect the Sentry's garbage
+// before the runtime holds more than the family's room, and half its slack,
+// beyond what it held as the family was checked: the host would kill the
+// Sentry once the family filled its cgroup between two checks. Far from its
+// limit, the runtime collects as it would without one. The nearest family
+// sets the runtime's limit, and a family whose limiter is gone, or left its
+// limits to the host, sets none.
+func TestMemoryLimiterLimitsGoMemory(t *testing.T) {
+	const mib = 1 << 20
+	goMemory.mu.Lock()
+	oldLimits, oldSet := goMemory.limits, goMemory.set
+	goMemory.limits, goMemory.set = nil, 0
+	goMemory.mu.Unlock()
+	oldRuntimeMemory, oldSetLimit := goRuntimeMemory, setGoMemoryLimit
+	var limit int64
+	held := uint64(50 * mib)
+	goRuntimeMemory = func() uint64 { return held }
+	setGoMemoryLimit = func(n int64) int64 {
+		old := limit
+		limit = n
+		return old
+	}
+	t.Cleanup(func() {
+		goRuntimeMemory, setGoMemoryLimit = oldRuntimeMemory, oldSetLimit
+		goMemory.mu.Lock()
+		goMemory.limits, goMemory.set = oldLimits, oldSet
+		goMemory.mu.Unlock()
+	})
+	// family returns the limiter of a family holding used MiB of a cgroup
+	// limited to 256 MiB, with a slack of 32 MiB, and the cgroup's
+	// memory.current.
+	family := func(used uint64) (*memoryLimiter, *os.File) {
+		current, stat := cgroupFile(t), cgroupFile(t)
+		setCgroupFile(t, current, fmt.Sprintf("%d\n", used*mib))
+		setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+		return newTestLimiter(newMemfdMemoryFile(t), 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat}), current
+	}
+	expect := func(what string, want int64) {
+		t.Helper()
+		if limit != want {
+			t.Errorf("%s: the Go runtime's memory limit is %d KiB; want %d KiB", what, limit>>10, want>>10)
+		}
+	}
+	a, current := family(200)
+	a.check()
+	expect("200 MiB of 256, 24 MiB short of the threshold", (50+24+16)*mib)
+	// What the runtime gains counts against the limit: the soft limit stays.
+	held = 70 * mib
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 220*mib))
+	a.check()
+	expect("the runtime 20 MiB larger", (70+4+16)*mib)
+	// The limiter checks every 2 ms while a family is over its limit: a
+	// change of less than 1 MiB waits.
+	held += 512 << 10
+	a.check()
+	expect("the runtime 512 KiB larger", (70+4+16)*mib)
+	held = 50 * mib
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 230*mib))
+	if a.check() {
+		t.Fatal("a family holding 230 MiB of 256 is within its limit")
+	}
+	expect("6 MiB over the threshold", (50+10)*mib)
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+	a.check()
+	expect("past halfway to the limit", 50*mib)
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+	a.check()
+	expect("100 MiB of 256", (50+124+16)*mib)
+	b, bCurrent := family(214)
+	b.check()
+	expect("another family 10 MiB short of its threshold", (50+10+16)*mib)
+
+	// The other family's last Kernel goes, and its limiter with it.
+	k := &Kernel{}
+	b.mu.Lock()
+	b.kernels[k] = struct{}{}
+	b.mu.Unlock()
+	if !b.remove(k) {
+		t.Fatal("a limiter whose only Kernel was removed has Kernels left")
+	}
+	expect("the nearer family's limiter removed", (50+124+16)*mib)
+	// A check that its reclaim makes later finds its family within its limit:
+	// another limiter may keep its MemoryFile within it by then.
+	setCgroupFile(t, bCurrent, fmt.Sprintf("%d\n", 250*mib))
+	if !b.check() {
+		t.Error("a removed limiter finds its family over its limit")
+	}
+	expect("a removed limiter checked", (50+124+16)*mib)
+
+	a.mu.Lock()
+	a.failed = true
+	a.mu.Unlock()
+	a.check()
+	expect("the last family's limits left to the host", math.MaxInt64)
+}
+
+// A check reads the limit's files into a buffer of the limit's own: the
+// limiter checks every 2 ms while its family is over its limit, and a buffer
+// for each check made 8 MB of garbage a second, which counts against the
+// limit until the Go runtime collects it.
+func TestMemoryLimiterChecksReuseTheirBuffer(t *testing.T) {
+	const mib = 1 << 20
+	current, stat, swap, meminfo := cgroupFile(t), cgroupFile(t), cgroupFile(t), cgroupFile(t)
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 150*mib))
+	setCgroupFile(t, stat, fmt.Sprintf("anon %d\nfile %d\nactive_file %d\ninactive_file %d\nshmem %d\nslab_reclaimable %d\n", 60*mib, 80*mib, 16*mib, 8*mib, 50*mib, 6*mib))
+	setCgroupFile(t, swap, fmt.Sprintf("%d\n", 10*mib))
+	setCgroupFile(t, meminfo, "MemTotal:       16000000 kB\nMemFree:         1000000 kB\nMemAvailable:    2000000 kB\nSwapTotal:       4019196 kB\nSwapFree:        3036312 kB\n")
+	for _, d := range []*memoryDomain{
+		{limit: &MemoryLimit{Name: "a cgroup's limit", Total: 512 * mib, Memory: 256 * mib, Current: current, Stat: stat, SwapCurrent: swap, HostMeminfo: meminfo}, slack: 32 * mib},
+		{limit: &MemoryLimit{Name: "the host's limit", Host: true, HostMeminfo: meminfo}},
+	} {
+		if _, _, err := d.use(); err != nil {
+			t.Fatalf("use: %v", err)
+		}
+		var before, after runtime.MemStats
+		const checks = 1000
+		runtime.ReadMemStats(&before)
+		for i := 0; i < checks; i++ {
+			d.use()
+		}
+		runtime.ReadMemStats(&after)
+		// A check allocates nothing, but what else the test's process runs
+		// may.
+		if per := (after.TotalAlloc - before.TotalAlloc) / checks; per >= 64 {
+			t.Errorf("%s: a check allocates %d bytes; want none", d.limit.Name, per)
+		}
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"sync"
@@ -107,6 +108,91 @@ var sentryHeapFrees struct {
 	//
 	// +checklocks:mu
 	last time.Time
+}
+
+// goMemory keeps the Go runtime's soft memory limit (see
+// debug.SetMemoryLimit) where the family nearest its limit would hold half
+// the slack between the limit's threshold and the limit: what the runtime held
+// as the family's limiter last checked, and what the family may still hold
+// before it holds that much. What the runtime holds counts against the
+// family's limits, so what it gains between two checks the family's room
+// loses, and the next check leaves the soft limit where it was: the runtime
+// collects its garbage as it allocates before it takes the family past that
+// point. Left alone, the runtime collects its garbage only once its heap has
+// grown by as much as was live after the last collection, and a family's
+// limit sees the Sentry's heap only as its checks do, every 100 ms: under
+// KVM, as 1,860 processes sharing the mappings of one program exited at once,
+// each mapping that one of them removed copied the sets of the others' that
+// the program's file kept (see memmap.MappingSet), and the Sentry's heap grew
+// by 57 MiB within half a second, in a family limited to 256 MiB, with a slack
+// of 32 MiB; the host could kill the Sentry, every branch with it. Far from
+// its limits, a family's runtime collects as it would without one.
+var goMemory struct {
+	mu sync.Mutex
+
+	// limits holds, for each family whose limiter checked it last within or
+	// over a limit, the most that the family lets the runtime hold.
+	//
+	// +checklocks:mu
+	limits map[*memoryLimiter]uint64
+
+	// set is the soft memory limit last set, or zero if none was.
+	//
+	// +checklocks:mu
+	set uint64
+
+	// samples reads what the runtime holds; see goRuntimeMemory.
+	//
+	// +checklocks:mu
+	samples [2]metrics.Sample
+}
+
+// setGoMemoryLimit sets the Go runtime's soft memory limit; it is
+// debug.SetMemoryLimit, replaced in tests.
+var setGoMemoryLimit = debug.SetMemoryLimit
+
+// goRuntimeMemory returns the bytes of the host's memory that the Go runtime
+// holds, as its soft memory limit counts them; it is replaced in tests.
+//
+// Preconditions: goMemory.mu is locked.
+var goRuntimeMemory = func() uint64 {
+	s := goMemory.samples[:] // +checklocksignore
+	s[0].Name = "/memory/classes/total:bytes"
+	s[1].Name = "/memory/classes/heap/released:bytes"
+	metrics.Read(s)
+	total, released := s[0].Value.Uint64(), s[1].Value.Uint64()
+	return total - min(released, total)
+}
+
+// limitGoMemory records that the family lets the Go runtime hold room beyond
+// what it holds now, or nothing that limits it if room is math.MaxUint64; it
+// then sets the runtime's soft memory limit to the least that any family lets
+// it hold (see goMemory). The family's checks, serialized by l.checkMu, call
+// it.
+//
+// +checklocks:l.checkMu
+func (l *memoryLimiter) limitGoMemory(room uint64) {
+	goMemory.mu.Lock()
+	defer goMemory.mu.Unlock()
+	if room != math.MaxUint64 {
+		if goMemory.limits == nil {
+			goMemory.limits = make(map[*memoryLimiter]uint64)
+		}
+		held := min(goRuntimeMemory(), math.MaxInt64)
+		goMemory.limits[l] = held + min(room, math.MaxInt64-held)
+	} else {
+		delete(goMemory.limits, l)
+	}
+	limit := uint64(math.MaxInt64)
+	for _, n := range goMemory.limits {
+		limit = min(limit, n)
+	}
+	// The limiter checks every 2 ms while a family is over its limit: a
+	// change of less than 1 MiB waits.
+	if set := goMemory.set; max(limit, set)-min(limit, set) >= 1<<20 {
+		setGoMemoryLimit(int64(limit))
+		goMemory.set = limit
+	}
 }
 
 var memoryLimits struct {
@@ -308,6 +394,19 @@ type memoryDomain struct {
 	// less than half of what counts against it, which the limiter leaves to
 	// the host.
 	leftToHost bool
+
+	// buf holds what a check reads of the limit's files; the limiter's
+	// checkMu serializes the checks. Allocating it for each check, every 2 ms
+	// while the family is over its limit, made 8 MB of garbage a second.
+	buf []byte
+}
+
+// scratch returns d's buffer for reading its limit's files.
+func (d *memoryDomain) scratch() []byte {
+	if d.buf == nil {
+		d.buf = make([]byte, 16<<10)
+	}
+	return d.buf
 }
 
 // slackFor returns the slack of the domain, with total the most it can hold.
@@ -330,6 +429,12 @@ type memoryLimiter struct {
 
 	// checkMu serializes checks, which read the limits' files.
 	checkMu sync.Mutex
+
+	// removed is true once the limiter has no Kernel left, when its checks
+	// no longer limit the Go runtime's memory (see goMemory).
+	//
+	// +checklocks:checkMu
+	removed bool
 
 	mu sync.Mutex
 
@@ -396,16 +501,23 @@ func (l *memoryLimiter) add(k *Kernel) {
 // remove removes k, and returns true if no Kernel is left.
 func (l *memoryLimiter) remove(k *Kernel) bool {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	delete(l.kernels, k)
 	if len(l.kernels) != 0 {
+		l.mu.Unlock()
 		return false
 	}
 	if l.stop != nil {
 		close(l.stop)
 		l.stop = nil
 	}
+	l.mu.Unlock()
+	// A check under way finishes first, and those that reclaim makes later
+	// find the limiter removed: another limiter may limit mf by then.
+	l.checkMu.Lock()
+	defer l.checkMu.Unlock()
+	l.removed = true
 	l.mf.SetCommitLimit(0)
+	l.limitGoMemory(math.MaxUint64)
 	return true
 }
 
@@ -621,13 +733,15 @@ func (d *memoryDomain) used() (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, fmt.Errorf("reading memory.current: %w", err)
 	}
-	var stat [16 << 10]byte
-	n, err := limit.Stat.ReadAt(stat[:], 0)
+	stat := d.scratch()
+	n, err := limit.Stat.ReadAt(stat, 0)
 	if err != nil && n == 0 {
 		return 0, 0, fmt.Errorf("reading memory.stat: %w", err)
 	}
 	var reclaimable uint64
-	for _, line := range bytes.Split(stat[:n], []byte{'\n'}) {
+	for rest := stat[:n]; len(rest) != 0; {
+		var line []byte
+		line, rest = nextLine(rest)
 		key, value, ok := bytes.Cut(line, []byte{' '})
 		if !ok {
 			continue
@@ -670,7 +784,7 @@ func (d *memoryDomain) total(swap uint64) (uint64, error) {
 	if limit.HostMeminfo == nil || limit.SwapCurrent == nil {
 		return limit.Total, nil
 	}
-	free, err := readMeminfo(limit.HostMeminfo, "SwapFree")
+	free, err := readMeminfo(limit.HostMeminfo, d.scratch(), "SwapFree")
 	if err != nil {
 		return 0, fmt.Errorf("reading the host's free swap: %w", err)
 	}
@@ -682,12 +796,12 @@ func (d *memoryDomain) total(swap uint64) (uint64, error) {
 }
 
 // hostUsed returns what counts against the host's memory and swap, which its
-// /proc/meminfo f tells: what the host does not have available, as the file
-// cache and slab its memory reclaim may take are. It also returns the most
-// they hold.
-func hostUsed(f *os.File) (uint64, uint64, error) {
-	v, err := readMeminfoFields(f, "MemTotal", "MemAvailable", "SwapTotal", "SwapFree")
-	if err != nil {
+// /proc/meminfo f tells, read into buf (see readMeminfoFields): what the host
+// does not have available, as the file cache and slab its memory reclaim may
+// take are. It also returns the most they hold.
+func hostUsed(f *os.File, buf []byte) (uint64, uint64, error) {
+	var v [4]uint64
+	if err := readMeminfoFields(f, buf, v[:], "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"); err != nil {
 		return 0, 0, fmt.Errorf("reading the host's memory: %w", err)
 	}
 	total := v[0] + v[2]
@@ -698,7 +812,7 @@ func hostUsed(f *os.File) (uint64, uint64, error) {
 // the most it can hold.
 func (d *memoryDomain) use() (uint64, uint64, error) {
 	if d.limit.Host {
-		return hostUsed(d.limit.HostMeminfo)
+		return hostUsed(d.limit.HostMeminfo, d.scratch())
 	}
 	used, swap, err := d.used()
 	if err != nil {
@@ -794,26 +908,32 @@ func (l *memoryLimiter) held() (uses []domainUse, accounted, family uint64, err 
 	return uses, min(before, after), committed + populated, nil
 }
 
-// readMeminfo returns the field of a /proc/meminfo, in bytes.
-func readMeminfo(f *os.File, field string) (uint64, error) {
-	v, err := readMeminfoFields(f, field)
-	if err != nil {
+// readMeminfo returns the field of a /proc/meminfo, in bytes, read into buf
+// (see readMeminfoFields).
+func readMeminfo(f *os.File, buf []byte, field string) (uint64, error) {
+	var v [1]uint64
+	if err := readMeminfoFields(f, buf, v[:], field); err != nil {
 		return 0, err
 	}
 	return v[0], nil
 }
 
-// readMeminfoFields returns the fields of a /proc/meminfo, in bytes, in the
-// order given.
-func readMeminfoFields(f *os.File, fields ...string) ([]uint64, error) {
-	var buf [8 << 10]byte
-	n, err := f.ReadAt(buf[:], 0)
-	if err != nil && n == 0 {
-		return nil, err
+// readMeminfoFields reads the fields of a /proc/meminfo into values, in bytes,
+// in the order given, reading the file into buf, or into a buffer of its own
+// if buf is nil.
+func readMeminfoFields(f *os.File, buf []byte, values []uint64, fields ...string) error {
+	if buf == nil {
+		buf = make([]byte, 16<<10)
 	}
-	values := make([]uint64, len(fields))
-	found := make([]bool, len(fields))
-	for _, line := range bytes.Split(buf[:n], []byte{'\n'}) {
+	n, err := f.ReadAt(buf, 0)
+	if err != nil && n == 0 {
+		return err
+	}
+	// found has bit i set once fields[i] is read.
+	var found uint64
+	for rest := buf[:n]; len(rest) != 0; {
+		var line []byte
+		line, rest = nextLine(rest)
 		key, value, ok := bytes.Cut(line, []byte{':'})
 		if !ok {
 			continue
@@ -823,22 +943,31 @@ func readMeminfoFields(f *os.File, fields ...string) ([]uint64, error) {
 			continue
 		}
 		// As in "SwapFree:        3036312 kB".
-		parts := bytes.Fields(value)
-		if len(parts) != 2 || string(parts[1]) != "kB" {
-			return nil, fmt.Errorf("parsing %s %q", fields[i], value)
+		number, unit, ok := bytes.Cut(bytes.TrimSpace(value), []byte{' '})
+		if !ok || string(bytes.TrimSpace(unit)) != "kB" {
+			return fmt.Errorf("parsing %s %q", fields[i], value)
 		}
-		kib, err := strconv.ParseUint(string(parts[0]), 10, 64)
+		kib, err := strconv.ParseUint(string(number), 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("parsing %s: %w", fields[i], err)
+			return fmt.Errorf("parsing %s: %w", fields[i], err)
 		}
-		values[i], found[i] = kib<<10, true
+		values[i] = kib << 10
+		found |= 1 << i
 	}
-	for i, ok := range found {
-		if !ok {
-			return nil, fmt.Errorf("no %s", fields[i])
+	for i, field := range fields {
+		if found&(1<<i) == 0 {
+			return fmt.Errorf("no %s", field)
 		}
 	}
-	return values, nil
+	return nil
+}
+
+// nextLine returns the first line of b, and what follows it.
+func nextLine(b []byte) (line, rest []byte) {
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		return b[:i], b[i+1:]
+	}
+	return b, nil
 }
 
 func readCgroupUint(f *os.File) (uint64, error) {
@@ -881,10 +1010,14 @@ type memoryCheck struct {
 func (l *memoryLimiter) checkUsed() memoryCheck {
 	l.checkMu.Lock()
 	defer l.checkMu.Unlock()
+	if l.removed {
+		return memoryCheck{within: true}
+	}
 	l.mu.Lock()
 	failed := l.failed
 	l.mu.Unlock()
 	if failed {
+		l.limitGoMemory(math.MaxUint64)
 		return memoryCheck{within: true}
 	}
 	uses, accounted, family, err := l.held()
@@ -894,10 +1027,13 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 		l.failed = true
 		l.mu.Unlock()
 		l.mf.SetCommitLimit(0)
+		l.limitGoMemory(math.MaxUint64)
 		return memoryCheck{within: true}
 	}
 	nearest := memoryCheck{within: true}
 	room := uint64(math.MaxUint64)
+	// goRoom is the least that a limit lets the Go runtime gain; see goMemory.
+	goRoom := uint64(math.MaxUint64)
 	for i, d := range l.domains {
 		if d.failed {
 			continue
@@ -909,9 +1045,12 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 			continue
 		}
 		threshold := u.total - min(d.slackFor(u.total), u.total/8)
+		// mid is halfway from the threshold to the limit.
+		mid := threshold + (u.total-threshold)/2
 		if u.used+faultAllocMax > threshold {
 			if !d.limit.Shared || family >= u.used-min(family, u.used) {
 				d.leftToHost = false
+				l.limitGoMemory(mid - min(u.used, mid))
 				return memoryCheck{used: u.used, total: u.total, name: d.limit.Name, shared: d.limit.Shared}
 			}
 			if !d.leftToHost {
@@ -921,6 +1060,7 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 			continue
 		}
 		d.leftToHost = false
+		goRoom = min(goRoom, mid-u.used)
 		if threshold-u.used < room {
 			room = threshold - u.used
 			nearest = memoryCheck{used: u.used, total: u.total, name: d.limit.Name, within: true}
@@ -928,8 +1068,10 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 	}
 	if room == math.MaxUint64 {
 		l.mf.SetCommitLimit(0)
+		l.limitGoMemory(math.MaxUint64)
 	} else {
 		l.mf.SetCommitLimitFrom(accounted, room)
+		l.limitGoMemory(goRoom)
 	}
 	l.mu.Lock()
 	l.gaveUp = false
