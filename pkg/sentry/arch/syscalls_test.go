@@ -7,9 +7,12 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/cpuid"
 )
 
 func TestPrepareSyscallEntryPtraceRegisters(t *testing.T) {
+	// New sizes the floating-point state for the host's CPU.
+	cpuid.Initialize()
 	ctx := New(Host)
 	const firstArg = uintptr(0x12345678)
 	ctx.SetReturn(firstArg)
