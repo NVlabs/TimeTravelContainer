@@ -21,6 +21,8 @@
 package futex
 
 import (
+	"sync/atomic"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -514,8 +516,12 @@ func bucketIndexForAddr(addr hostarch.Addr) uintptr {
 // +stateify savable
 type Manager struct {
 	// privateBuckets holds buckets for KindPrivate and KindSharedPrivate
-	// futexes.
-	privateBuckets [bucketCount]bucket `state:"zerovalue"`
+	// futexes once one is used; see private. They take 32 KiB of the heap,
+	// and many address spaces, as most single-threaded processes', never
+	// have a private futex waited on. A saved Manager has no waiters (as
+	// zero buckets were checked to be), and a loaded one allocates them
+	// again when it needs them.
+	privateBuckets atomic.Pointer[[bucketCount]bucket] `state:"nosave"`
 
 	// sharedBucket is the bucket for KindSharedMappable futexes. sharedBucket
 	// may be shared by multiple Managers. The sharedBucket pointer is
@@ -538,6 +544,15 @@ func (m *Manager) Fork() *Manager {
 	}
 }
 
+// private returns m's private buckets, allocating them if m has none.
+func (m *Manager) private() *[bucketCount]bucket {
+	if p := m.privateBuckets.Load(); p != nil {
+		return p
+	}
+	m.privateBuckets.CompareAndSwap(nil, new([bucketCount]bucket))
+	return m.privateBuckets.Load()
+}
+
 // lockBucket returns a locked bucket for the given key.
 //
 // +checklocksacquire:b.mu
@@ -546,7 +561,7 @@ func (m *Manager) lockBucket(k *Key) (b *bucket) {
 	if k.Kind == KindSharedMappable {
 		b = m.sharedBucket
 	} else {
-		b = &m.privateBuckets[bucketIndexForAddr(k.addr())]
+		b = &m.private()[bucketIndexForAddr(k.addr())]
 	}
 	b.mu.Lock()
 	return b
@@ -567,16 +582,16 @@ func (m *Manager) lockBucket(k *Key) (b *bucket) {
 // +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2, lockedFirst, lockedSecond *bucket) {
 	// Buckets must be consistently ordered to avoid circular lock
-	// dependencies. We order buckets in m.privateBuckets by index (lowest
-	// index first), and all buckets in m.privateBuckets precede
-	// m.sharedBucket.
+	// dependencies. We order m's private buckets by index (lowest index
+	// first), and all of them precede m.sharedBucket.
 
 	// Handle the common case first:
 	if k1.Kind != KindSharedMappable && k2.Kind != KindSharedMappable {
 		i1 := bucketIndexForAddr(k1.addr())
 		i2 := bucketIndexForAddr(k2.addr())
-		b1 = &m.privateBuckets[i1]
-		b2 = &m.privateBuckets[i2]
+		private := m.private()
+		b1 = &private[i1]
+		b2 = &private[i2]
 		switch {
 		case i1 < i2:
 			b1.mu.Lock()
@@ -633,6 +648,14 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 	k, err := getKey(t, addr, private)
 	if err != nil {
 		return 0, err
+	}
+	if k.Kind != KindSharedMappable && m.privateBuckets.Load() == nil {
+		// No private futex was waited on: a waiter that allocates the
+		// buckets after this load reads addr after the caller changed it.
+		// A thread's exit wakes its clear_child_tid's, and an exiting
+		// process's would otherwise allocate them only to find none.
+		k.release(t)
+		return 0, nil
 	}
 
 	bits := waiterBits(t, &k)

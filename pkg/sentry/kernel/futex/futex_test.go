@@ -211,6 +211,51 @@ func TestFutexWake(t *testing.T) {
 	}
 }
 
+// A Manager allocates its private buckets once a private futex is waited on:
+// a wake that can find no waiters, as an exiting thread's of its
+// clear_child_tid, allocates none.
+func TestManagerAllocatesPrivateBucketsToWait(t *testing.T) {
+	for _, private := range []bool{false, true} {
+		t.Run(futexKind(private), func(t *testing.T) {
+			m := NewManager().Fork()
+			d := newTestData(sizeofInt32)
+			// A shared futex in private memory uses the private buckets.
+			d.sharedKind = KindSharedPrivate
+			if n, err := m.Wake(d, 0, private, ^uint32(0), 1); err != nil || n != 0 {
+				t.Fatalf("Wake: got (%d, %v), want (0, nil)", n, err)
+			}
+			if m.privateBuckets.Load() != nil {
+				t.Fatal("a wake allocated the private buckets")
+			}
+			w := newPreparedTestWaiter(t, m, d, 0, private, 0, ^uint32(0))
+			defer m.WaitComplete(w, d)
+			if m.privateBuckets.Load() == nil {
+				t.Fatal("a wait allocated no private buckets")
+			}
+			if n, err := m.Wake(d, 0, private, ^uint32(0), 1); err != nil || n != 1 || !w.woken() {
+				t.Errorf("Wake: got (%d, %v), woken %t; want (1, nil), true", n, err, w.woken())
+			}
+		})
+	}
+}
+
+// Forks of a Manager allocate no private buckets, which are 32 KiB.
+func TestManagerForksAllocateNoBuckets(t *testing.T) {
+	m := NewManager()
+	const forks = 100
+	ms := make([]*Manager, 0, forks)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < forks; i++ {
+		ms = append(ms, m.Fork())
+	}
+	runtime.ReadMemStats(&after)
+	if per := (after.TotalAlloc - before.TotalAlloc) / forks; per >= 1<<10 {
+		t.Errorf("a fork of a Manager allocates %d bytes; want less than 1 KiB", per)
+	}
+	runtime.KeepAlive(ms)
+}
+
 func TestFutexWakeBitmask(t *testing.T) {
 	for _, private := range []bool{false, true} {
 		t.Run(futexKind(private), func(t *testing.T) {
