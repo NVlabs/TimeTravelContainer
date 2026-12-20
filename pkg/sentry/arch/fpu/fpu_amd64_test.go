@@ -10,6 +10,27 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 )
 
+func TestAfterLoadFromReleasedState(t *testing.T) {
+	cpuid.Initialize()
+	// A task that has exited released its state
+	// (arch.Context64.ReleaseFloatingPointData), and saves, clones and
+	// restores load it.
+	var released State
+	released.AfterLoadFrom(HostXstateLayout())
+	if len(released) != 0 {
+		t.Fatalf("released state loaded as %d bytes, want none", len(released))
+	}
+	inUse := NewState()
+	inUse.SetMXCSR(0x1f80 | 0x6000) // round toward zero
+	inUse.AfterLoadFrom(HostXstateLayout())
+	if len(inUse) == 0 {
+		t.Fatal("state in use loaded as none")
+	}
+	if got := inUse.GetMXCSR(); got != 0x1f80|0x6000 {
+		t.Fatalf("MXCSR %#x after load, want %#x", got, 0x1f80|0x6000)
+	}
+}
+
 func TestConvertXstateLayoutRelocatesComponents(t *testing.T) {
 	const componentSize = 256
 	source := XstateLayout{UseXsave: true, Size: 1024}

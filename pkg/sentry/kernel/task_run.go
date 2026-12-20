@@ -119,6 +119,10 @@ func (t *Task) run(threadID uintptr) {
 			t.goroutineStopped.Done()
 			t.tg.liveGoroutines.Done()
 			t.p.Release()
+			// t is a zombie now: it never runs again, and ptrace can
+			// no longer stop it to read its floating-point registers.
+			// Saves wait for runningGoroutines below.
+			t.image.Arch.ReleaseFloatingPointData()
 
 			ts := t.tg.pidns.owner
 			ts.mu.Lock()

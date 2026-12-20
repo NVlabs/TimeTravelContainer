@@ -461,6 +461,11 @@ func (s *State) AfterLoadFrom(sourceLayout XstateLayout) {
 }
 
 func (s *State) afterLoadFrom(sourceLayout XstateLayout) {
+	if len(*s) == 0 {
+		// The state of a task that has exited, which released it (see
+		// arch.Context64.ReleaseFloatingPointData).
+		return
+	}
 	old := s.Slice()
 
 	// Recreate the slice. This is done to ensure that it is aligned

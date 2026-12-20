@@ -398,3 +398,11 @@ func (c *Context64) PtracePokeUser(addr, data uintptr) error {
 func (c *Context64) FloatingPointData() *fpu.State {
 	return &c.State.fpState
 }
+
+// ReleaseFloatingPointData frees the state of the floating-point unit, and
+// what signal handlers saved of it, which a task that has exited never uses
+// again. FloatingPointData then returns an empty state.
+func (c *Context64) ReleaseFloatingPointData() {
+	c.State.fpState = nil
+	c.sigFPState = nil
+}

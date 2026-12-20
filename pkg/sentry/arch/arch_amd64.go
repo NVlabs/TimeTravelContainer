@@ -127,6 +127,15 @@ func (c *Context64) FloatingPointData() *fpu.State {
 	return &c.State.fpState
 }
 
+// ReleaseFloatingPointData frees the state of the floating-point unit, which
+// a task that has exited never uses again: the buffer is sized for every
+// state the host's CPU can save, 12 KiB with AMX, and a zombie would
+// otherwise keep it until its parent reaps it. FloatingPointData then returns
+// an empty state.
+func (c *Context64) ReleaseFloatingPointData() {
+	c.State.fpState = nil
+}
+
 // Fork returns an exact copy of this context.
 func (c *Context64) Fork() *Context64 {
 	return &Context64{
