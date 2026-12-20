@@ -4,13 +4,75 @@
 package tmpfs
 
 import (
+	"errors"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+// limitedContext is the context of the copies that a limited write makes (see
+// regularFileReadWriter.limited).
+var limitedContext = context.WithValue(context.Background(), pgalloc.CtxLimited, true)
+
+// pwrite returns the number of bytes written, final offset and error. The
+// final offset should be ignored by PWrite.
+//
+// A write of 2 MiB or less, for which reserveFillLocked reserves no room
+// under the commit limit, allocates its pages limited until it has written a
+// byte (see pgalloc.IsLimited): where the limit refuses them, it has written
+// nothing, and its task waits for the family to be within its limit without
+// the file's lock, then tries again, as I/O to an application's memory does
+// (see pgalloc.WaitForMemory). The processes of a family, each writing 2 MiB
+// to a file of its own in /dev/shm as they were let run after a kill, took it
+// past its limit together.
+func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+	limited := true
+	for {
+		written, finalOff, err = fd.pwriteOnce(ctx, src, offset, opts, limited)
+		if !limited || written != 0 || !errors.Is(err, pgalloc.ErrOverCommitLimit) {
+			return written, finalOff, err
+		}
+		if limited, err = pgalloc.WaitForMemory(ctx); err != nil {
+			return 0, offset, err
+		}
+	}
+}
+
+// Allocate implements vfs.FileDescriptionImpl.Allocate.
+//
+// fallocate(2) of 2 MiB or less fills limited, as a small write does (see
+// pwrite): where the limit refuses the pages, its task waits for room without
+// the file's lock, then tries again.
+func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
+	limited := true
+	for {
+		err := fd.allocate(ctx, mode, offset, length, limited)
+		if !limited || !errors.Is(err, pgalloc.ErrOverCommitLimit) {
+			return err
+		}
+		if limited, err = pgalloc.WaitForMemory(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+// noteRefusedFillLocked notes, if err is the commit limit's refusal of pages
+// that fallocate(2) fills in mr, that those it filled past the file's end
+// before the refusal go if the call never completes, as when its process is
+// killed while its task waits for room (see regularFileFD.filledAhead).
+//
+// Preconditions: The file's inode.mu is locked.
+func (fd *regularFileFD) noteRefusedFillLocked(err error, mr memmap.MappableRange) {
+	if errors.Is(err, pgalloc.ErrOverCommitLimit) {
+		fd.noteFilledAheadLocked(mr)
+	}
+}
 
 // reserveFillLocked bounds what filling the holes of fd's file's data in mr,
 // for a write if write is true and for fallocate(2) otherwise, allocates by
@@ -74,13 +136,22 @@ func (fd *regularFileFD) reserveFillLocked(ctx context.Context, mr memmap.Mappab
 		fd.filledAhead = memmap.MappableRange{}
 		return pgalloc.CommitReservation{}, true
 	}
+	fd.noteFilledAheadLocked(mr)
+	return pgalloc.CommitReservation{}, false
+}
+
+// noteFilledAheadLocked notes that a write or fallocate(2) through fd that has
+// yet to complete may have filled pages in mr past its file's end (see
+// regularFileFD.filledAhead).
+//
+// Preconditions: The file's inode.mu is locked.
+func (fd *regularFileFD) noteFilledAheadLocked(mr memmap.MappableRange) {
 	if fd.filledAhead.Length() == 0 {
 		fd.filledAhead = mr
 	} else {
 		fd.filledAhead.Start = min(fd.filledAhead.Start, mr.Start)
 		fd.filledAhead.End = max(fd.filledAhead.End, mr.End)
 	}
-	return pgalloc.CommitReservation{}, false
 }
 
 // dropFilledAheadLocked gives back the pages of rf's data past its end in mr,

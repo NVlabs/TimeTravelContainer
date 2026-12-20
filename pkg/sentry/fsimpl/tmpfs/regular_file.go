@@ -1555,11 +1555,12 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	return nil
 }
 
-// Allocate implements vfs.FileDescriptionImpl.Allocate. As Linux's
-// mm/shmem.c:shmem_fallocate(), it allocates the range, growing the file to
-// its end unless mode has FALLOC_FL_KEEP_SIZE, or with FALLOC_FL_PUNCH_HOLE
-// gives up the range's data (see punchHoleLocked).
-func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
+// allocate implements Allocate. As Linux's mm/shmem.c:shmem_fallocate(), it
+// allocates the range, growing the file to its end unless mode has
+// FALLOC_FL_KEEP_SIZE, or with FALLOC_FL_PUNCH_HOLE gives up the range's data
+// (see punchHoleLocked). If limited, the pages it fills beyond the room that
+// reserveFillLocked reserves are limited (see pgalloc.AllocOpts.Limited).
+func (fd *regularFileFD) allocate(ctx context.Context, mode, offset, length uint64, limited bool) error {
 	if mode&^uint64(linux.FALLOC_FL_KEEP_SIZE|linux.FALLOC_FL_PUNCH_HOLE) != 0 || mode == linux.FALLOC_FL_PUNCH_HOLE {
 		return linuxerr.EOPNOTSUPP
 	}
@@ -1630,11 +1631,16 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	if !ok {
 		return linuxerr.EFBIG
 	}
-	r, ok := fd.reserveFillLocked(ctx, memmap.MappableRange{Start: hostarch.PageRoundDown(offset), End: pgEnd}, false /* write */)
+	fillRange := memmap.MappableRange{Start: hostarch.PageRoundDown(offset), End: pgEnd}
+	r, ok := fd.reserveFillLocked(ctx, fillRange, false /* write */)
 	if !ok {
 		return linuxerr.ERESTARTNOINTR
 	}
 	defer r.Release()
+	fillCtx := ctx
+	if limited && r.Bytes() == 0 {
+		fillCtx = context.WithValue(ctx, pgalloc.CtxLimited, true)
+	}
 	// Allocate in chunks for the following reasons:
 	// 1. Size limit may permit really large fallocate, which can take a long
 	//    time to execute on the host. This can cause watchdog to timeout and
@@ -1650,7 +1656,8 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			newSize = curPgEnd
 		}
 		required := memmap.MappableRange{Start: curPgStart, End: curPgEnd}
-		if err := f.allocateLocked(ctx, mode, newSize, required, memCgID); err != nil {
+		if err := f.allocateLocked(fillCtx, mode, newSize, required, memCgID); err != nil {
+			fd.noteRefusedFillLocked(err, fillRange)
 			return err
 		}
 		// This loop can take a long time to process, so periodically check for
@@ -1700,6 +1707,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 		MemCgID: memCgID,
 		Mode:    allocMode,
 		Huge:    rf.huge && rf.inode.fs.mf.HugepagesEnabled(),
+		Limited: pgalloc.IsLimited(ctx),
 	}, nil /* r */)
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
@@ -2059,9 +2067,10 @@ func (fd *regularFileFD) PWrite(ctx context.Context, src usermem.IOSequence, off
 	return n, err
 }
 
-// pwrite returns the number of bytes written, final offset and error. The
-// final offset should be ignored by PWrite.
-func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (written, finalOff int64, err error) {
+// pwriteOnce implements pwrite. If limited, the pages that the write
+// allocates beyond the room that reserveFillLocked reserves are limited until
+// it writes a byte (see regularFileReadWriter.limited).
+func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions, limited bool) (written, finalOff int64, err error) {
 	if offset < 0 {
 		return 0, offset, linuxerr.EINVAL
 	}
@@ -2294,6 +2303,7 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	}
 	defer r.Release()
 	rw := getRegularFileReadWriter(f, offset, pgalloc.MemoryCgroupIDFromContext(ctx))
+	rw.limited = limited && r.Bytes() == 0
 	f.dataMu.RLock()
 	shared := f.cow != nil && !f.cow.IsEmptyRange(writeRange)
 	f.dataMu.RUnlock()
@@ -2424,6 +2434,12 @@ type regularFileReadWriter struct {
 	// memCgID is the memory cgroup ID used for accounting the allocated
 	// pages.
 	memCgID uint32
+
+	// limited is true if the pages that WriteFromBlocks allocates, and the
+	// copies it makes of pages shared with another branch, are limited (see
+	// pgalloc.AllocOpts.Limited) until it has written a byte: a write whose
+	// pages the limit refuses writes nothing (see regularFileFD.pwrite).
+	limited bool
 }
 
 var regularFileReadWriterPool = sync.Pool{
@@ -2437,6 +2453,7 @@ func getRegularFileReadWriter(file *regularFile, offset int64, memCgID uint32) *
 	rw.file = file
 	rw.off = uint64(offset)
 	rw.memCgID = memCgID
+	rw.limited = false
 	return rw
 }
 
@@ -2591,7 +2608,11 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 	pgstartaddr := hostarch.Addr(rw.off).RoundDown()
 	pgendaddr, _ := hostarch.Addr(end).RoundUp()
 	pgMR := memmap.MappableRange{uint64(pgstartaddr), uint64(pgendaddr)}
-	if err := rw.file.copyOnWriteLocked(context.Background(), pgMR); err != nil {
+	cowCtx := context.Background()
+	if rw.limited {
+		cowCtx = limitedContext
+	}
+	if err := rw.file.copyOnWriteLocked(cowCtx, pgMR); err != nil {
 		return 0, err
 	}
 	fs := rw.file.inode.fs
@@ -2651,7 +2672,8 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 				// hugepage, but either start or end are not hugepage-aligned,
 				// consider allocating small pages on either end and huge pages
 				// in the middle.
-				Huge: mayHuge && hostarch.IsHugePageAligned(gapMR.Start) && hostarch.IsHugePageAligned(gapMR.End),
+				Huge:    mayHuge && hostarch.IsHugePageAligned(gapMR.Start) && hostarch.IsHugePageAligned(gapMR.End),
+				Limited: rw.limited && done == 0,
 			})
 			if err != nil {
 				retErr = err
@@ -2674,7 +2696,9 @@ exitLoop:
 	}
 	// A write that failed before it filled a page leaves no data.
 	rw.file.dropEmptyDataLocked()
-
+	if done != 0 {
+		rw.limited = false
+	}
 	return done, retErr
 }
 

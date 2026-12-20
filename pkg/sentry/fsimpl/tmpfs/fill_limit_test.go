@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -129,7 +130,7 @@ func TestFillThatCannotRestartFillsAll(t *testing.T) {
 				defer cleanup()
 				defer fd.DecRef(ctx)
 				mf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile).inode.fs.mf
-				mf.SetCommitLimit(mf.AccountedBytes())
+				mf.SetCommitLimitFrom(mf.AccountedBytes(), 0)
 				defer mf.SetCommitLimit(0)
 				n, err := test.fill(context.WithValue(ctx, pgalloc.CtxSyscallMayRestart, c.restart), fd, c.length)
 				if n != int64(c.length) || err != nil {
@@ -282,6 +283,297 @@ func TestFillThatNeverRestartsGivesBack(t *testing.T) {
 				t.Errorf("released, the file is %d bytes long, want 0", size)
 			}
 		})
+	}
+}
+
+// fillWaiter is the context of a task that waits for room under the commit
+// limit (see pgalloc.MemoryWaiter) by calling wait.
+type fillWaiter struct {
+	context.Context
+	wait   func() bool
+	killed bool
+	waits  int
+}
+
+// Value implements context.Context.Value.
+func (c *fillWaiter) Value(key any) any {
+	if key == pgalloc.CtxMemoryWaiter {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+// WaitForMemory implements pgalloc.MemoryWaiter.WaitForMemory.
+func (c *fillWaiter) WaitForMemory() bool {
+	c.waits++
+	return c.wait()
+}
+
+// Killed implements pgalloc.MemoryWaiter.Killed.
+func (c *fillWaiter) Killed() bool {
+	return c.killed
+}
+
+// A write or fallocate(2) of 2 MiB or less, for which reserveFillLocked
+// reserves no room under the commit limit, fills limited: where the limit
+// refuses its pages, its task waits for the family to be within its limit,
+// without the file's lock, then tries again, having written nothing. A task
+// killed meanwhile returns EINTR, having filled nothing; one interrupted
+// otherwise fills past the limit.
+func TestSmallFillWaitsForRoom(t *testing.T) {
+	const length = hostarch.HugePageSize / 2
+	for _, test := range fillLimitTests {
+		for _, c := range []struct {
+			name                string
+			interrupted, killed bool
+			wantErr             error
+		}{
+			{name: "waits, then fills"},
+			{name: "killed while it waits", interrupted: true, killed: true, wantErr: linuxerr.EINTR},
+			{name: "interrupted while it waits", interrupted: true},
+		} {
+			t.Run(test.name+" "+c.name, func(t *testing.T) {
+				base := contexttest.Context(t)
+				fd, cleanup, err := newFileFD(base, 0644)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer cleanup()
+				defer fd.DecRef(base)
+				rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+				mf := rf.inode.fs.mf
+				before := mf.AccountedBytes()
+				mf.SetCommitLimitFrom(before, 0)
+				defer mf.SetCommitLimit(0)
+				waiter := &fillWaiter{Context: context.WithValue(base, pgalloc.CtxSyscallMayRestart, true), killed: c.killed}
+				waiter.wait = func() bool {
+					if accounted := mf.AccountedBytes(); accounted != before {
+						t.Errorf("a fill that waits for room allocated %d KiB first", (accounted-before)>>10)
+					}
+					locked := make(chan struct{})
+					go func() {
+						rf.inode.mu.Lock()
+						close(locked)
+						rf.inode.mu.Unlock()
+					}()
+					select {
+					case <-locked:
+					case <-time.After(10 * time.Second):
+						t.Errorf("the task waits holding the file's lock")
+					}
+					if c.interrupted {
+						return false
+					}
+					// The family's limiter brought it within its limit.
+					mf.SetCommitLimit(0)
+					return true
+				}
+				n, err := test.fill(waiter, fd, length)
+				if waiter.waits != 1 {
+					t.Errorf("the task waited %d times, want 1", waiter.waits)
+				}
+				if c.wantErr != nil {
+					if err != c.wantErr || n != 0 {
+						t.Fatalf("filling %d KiB: n=%d, err=%v; want 0, %v", length>>10, n, err, c.wantErr)
+					}
+					if accounted := mf.AccountedBytes(); accounted != before {
+						t.Errorf("a fill that failed allocated %d KiB", (accounted-before)>>10)
+					}
+					if size := fileSize(base, t, fd); size != 0 {
+						t.Errorf("a fill that failed left the file %d bytes long", size)
+					}
+					return
+				}
+				if n != length || err != nil {
+					t.Fatalf("filling %d KiB: n=%d, err=%v; want %d, nil", length>>10, n, err, length)
+				}
+				if size := fileSize(base, t, fd); size != length {
+					t.Errorf("filled, the file is %d bytes long, want %d", size, length)
+				}
+			})
+		}
+	}
+}
+
+// A small write that has written a byte fills the rest past the limit rather
+// than wait: a write writes all its bytes or none.
+func TestSmallWriteThatHasWrittenFillsPastTheLimit(t *testing.T) {
+	base := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(base, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(base)
+	if n, err := fd.PWrite(base, usermem.BytesIOSequence(make([]byte, hostarch.PageSize)), 0, vfs.WriteOptions{}); n != hostarch.PageSize || err != nil {
+		t.Fatalf("writing a page: n=%d, err=%v", n, err)
+	}
+	mf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile).inode.fs.mf
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 0)
+	defer mf.SetCommitLimit(0)
+	waiter := &fillWaiter{Context: context.WithValue(base, pgalloc.CtxSyscallMayRestart, true), wait: func() bool { return false }}
+	if n, err := fd.PWrite(waiter, usermem.BytesIOSequence(make([]byte, 2*hostarch.PageSize)), 0, vfs.WriteOptions{}); n != 2*hostarch.PageSize || err != nil {
+		t.Errorf("writing over a page and a hole with no room: n=%d, err=%v; want %d, nil", n, err, 2*hostarch.PageSize)
+	}
+	if waiter.waits != 0 {
+		t.Errorf("the task waited %d times, want 0", waiter.waits)
+	}
+}
+
+// A small write over a page that its file shares with another branch since a
+// live fork copies it limited, and waits for room as a write to a hole does.
+func TestSmallSharedWriteWaitsForRoom(t *testing.T) {
+	base := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(base, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(base)
+	if n, err := fd.PWrite(base, usermem.BytesIOSequence(bytes.Repeat([]byte{0x11}, hostarch.PageSize)), 0, vfs.WriteOptions{}); n != hostarch.PageSize || err != nil {
+		t.Fatalf("writing a page: n=%d, err=%v", n, err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	mustPrepareLiveFork(t, rf, true /* share */)
+	var shared []memmap.FileRange
+	rf.dataMu.RLock()
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		shared = append(shared, seg.FileRange())
+	}
+	rf.dataMu.RUnlock()
+	for _, fr := range shared {
+		mf.IncRef(fr, 0)
+	}
+	defer func() {
+		for _, fr := range shared {
+			mf.DecRef(fr)
+		}
+	}()
+	before := mf.AccountedBytes()
+	mf.SetCommitLimitFrom(before, 0)
+	defer mf.SetCommitLimit(0)
+	waiter := &fillWaiter{Context: context.WithValue(base, pgalloc.CtxSyscallMayRestart, true)}
+	waiter.wait = func() bool {
+		if accounted := mf.AccountedBytes(); accounted != before {
+			t.Errorf("a write that waits for room copied %d KiB first", (accounted-before)>>10)
+		}
+		mf.SetCommitLimit(0)
+		return true
+	}
+	if n, err := fd.PWrite(waiter, usermem.BytesIOSequence(bytes.Repeat([]byte{0x5a}, hostarch.PageSize)), 0, vfs.WriteOptions{}); n != hostarch.PageSize || err != nil {
+		t.Fatalf("writing over a shared page: n=%d, err=%v", n, err)
+	}
+	if waiter.waits != 1 {
+		t.Errorf("the task waited %d times, want 1", waiter.waits)
+	}
+	if got := fileBytes(base, t, fd, hostarch.PageSize); !bytes.Equal(got, bytes.Repeat([]byte{0x5a}, hostarch.PageSize)) {
+		t.Errorf("the write left other bytes")
+	}
+}
+
+// A small write over pages that its file shares with another branch, which
+// it moves through a bounce buffer (see copyInToWithBounce), makes the copies
+// and fills of its later chunks past the limit once an earlier chunk has
+// written: a write writes all its bytes or none.
+func TestSmallSharedWriteThatHasWrittenCopiesPastTheLimit(t *testing.T) {
+	const (
+		chunk  = diskBounceBytes
+		length = 2 * chunk
+	)
+	base := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(base, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(base)
+	// A page at the start of the second chunk, which a live fork shares.
+	if n, err := fd.PWrite(base, usermem.BytesIOSequence(bytes.Repeat([]byte{0x11}, hostarch.PageSize)), chunk, vfs.WriteOptions{}); n != hostarch.PageSize || err != nil {
+		t.Fatalf("writing a page: n=%d, err=%v", n, err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	mustPrepareLiveFork(t, rf, true /* share */)
+	var shared []memmap.FileRange
+	rf.dataMu.RLock()
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		shared = append(shared, seg.FileRange())
+	}
+	rf.dataMu.RUnlock()
+	for _, fr := range shared {
+		mf.IncRef(fr, 0)
+	}
+	defer func() {
+		for _, fr := range shared {
+			mf.DecRef(fr)
+		}
+	}()
+	// The first chunk, which the file holds of its own.
+	if n, err := fd.PWrite(base, usermem.BytesIOSequence(make([]byte, chunk)), 0, vfs.WriteOptions{}); n != chunk || err != nil {
+		t.Fatalf("writing the first chunk: n=%d, err=%v", n, err)
+	}
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 0)
+	defer mf.SetCommitLimit(0)
+	waiter := &fillWaiter{Context: context.WithValue(base, pgalloc.CtxSyscallMayRestart, true), wait: func() bool { return false }}
+	if n, err := fd.PWrite(waiter, usermem.BytesIOSequence(bytes.Repeat([]byte{0x5a}, length)), 0, vfs.WriteOptions{}); n != length || err != nil {
+		t.Errorf("writing %d KiB over a page of the file's own, a shared page and a hole, with no room: n=%d, err=%v; want %d, nil", length>>10, n, err, length)
+	}
+	if waiter.waits != 0 {
+		t.Errorf("the task waited %d times, want 0", waiter.waits)
+	}
+	if got := fileBytes(base, t, fd, length); !bytes.Equal(got, bytes.Repeat([]byte{0x5a}, length)) {
+		t.Errorf("the write left other bytes")
+	}
+}
+
+// fallocate(2) whose pages the limit refuses after it filled some past its
+// file's end, and whose process is killed while it waits for room, leaves the
+// file as it was once its file description is released, as one that restarts
+// does (see TestFillThatNeverRestartsGivesBack).
+func TestRefusedSmallFallocateGivesBack(t *testing.T) {
+	const (
+		length = hostarch.HugePageSize
+		room   = length / 2
+	)
+	base := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(base, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	// A page past the file's end, in the middle of what the fallocate fills,
+	// so that it fills two holes.
+	if err := fd.Allocate(base, linux.FALLOC_FL_KEEP_SIZE, room, hostarch.PageSize); err != nil {
+		t.Fatalf("allocating a page past the end: %v", err)
+	}
+	before := mf.AccountedBytes()
+	mf.SetCommitLimitFrom(before, room)
+	defer mf.SetCommitLimit(0)
+	waiter := &fillWaiter{Context: context.WithValue(base, pgalloc.CtxSyscallMayRestart, true), killed: true}
+	waiter.wait = func() bool {
+		if allocated := mf.AccountedBytes() - before; allocated != room {
+			t.Errorf("fallocate with room for %d KiB allocated %d KiB before it waited", room>>10, allocated>>10)
+		}
+		return false
+	}
+	if err := fd.Allocate(waiter, 0, 0, length); err != linuxerr.EINTR {
+		t.Fatalf("fallocate of %d KiB killed while it waits: %v, want EINTR", length>>10, err)
+	}
+	fd.DecRef(base)
+	var held uint64
+	rf.dataMu.RLock()
+	for seg := rf.dataSet().FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		held += seg.Range().Length()
+	}
+	rf.dataMu.RUnlock()
+	if held != 0 {
+		t.Errorf("released, the file holds %d KiB, want 0", held>>10)
+	}
+	if size := rf.size.Load(); size != 0 {
+		t.Errorf("released, the file is %d bytes long, want 0", size)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/bufcharge"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -133,6 +134,37 @@ type MemoryWaiter interface {
 func MemoryWaiterFromContext(ctx context.Context) MemoryWaiter {
 	w, _ := ctx.Value(CtxMemoryWaiter).(MemoryWaiter)
 	return w
+}
+
+// WaitForMemory has the task of ctx wait, for an allocation that the commit
+// limit refused (see AllocOpts.Limited) before its caller did anything, for
+// its family to be within its memory limit (see MemoryWaiter), and returns
+// true if the caller tries again limited, false if it tries again allocating
+// past the limit, or EINTR, which the caller returns, if the task was killed
+// meanwhile: its process exits. The caller holds no lock but those of the
+// system call it serves (see kernel.memoryLimiter.releaseIOWaiters).
+//
+// With no task to wait in ctx, as AIO's I/O has, the allocation goes past the
+// limit, as all did. So does that of a task interrupted otherwise, as by a
+// signal, as Linux charges a cgroup past its limit for what it does not fail:
+// the caller does not know whether its system call may restart, nor, as for
+// a signal frame, whether it has one; that of a task that the family's
+// out-of-memory killer lets go past the limit, as it does before it kills
+// again while the processes it killed have yet to exit; and that of a family
+// within its limit, whose room an allocation of two 2 MiB pages may need more
+// than.
+func WaitForMemory(ctx context.Context) (bool, error) {
+	w := MemoryWaiterFromContext(ctx)
+	if w == nil {
+		return false, nil
+	}
+	if w.WaitForMemory() {
+		return true, nil
+	}
+	if w.Killed() {
+		return false, linuxerr.EINTR
+	}
+	return false, nil
 }
 
 // IsPopulating returns true if the pages allocated in ctx are a population's,
