@@ -88,31 +88,28 @@ func (d *defs) initDefaults() error {
 	// to half of its default thread limit, and so does the sandbox. (Its 0/0
 	// default is what sandboxes had before the Sentry counted queued signals;
 	// see kernel.legacyRTSignalCap.)
-	var hostSigPending unix.Rlimit
-	if err := unix.Getrlimit(unix.RLIMIT_SIGPENDING, &hostSigPending); err != nil {
+	sigPending, err := hostSignalsPending()
+	if err != nil {
 		return err
 	}
-	ls.SetUnchecked(limits.SignalsPending, limits.Limit{
-		Cur: limits.FromLinux(hostSigPending.Cur),
-		Max: limits.FromLinux(hostSigPending.Max),
-	})
+	ls.SetUnchecked(limits.SignalsPending, sigPending)
 
 	// Read host limits that directly affect the sandbox and adjust the defaults
-	// based on them.
-	for _, res := range []int{unix.RLIMIT_FSIZE, unix.RLIMIT_NOFILE} {
+	// based on them. The host's resources are named by the host's numbers,
+	// which are not Linux's on every host (RLIMIT_NOFILE is 8 on macOS,
+	// Linux's RLIMIT_MEMLOCK).
+	for _, r := range []struct {
+		res int
+		lt  limits.LimitType
+	}{
+		{unix.RLIMIT_FSIZE, limits.FileSize},
+		{unix.RLIMIT_NOFILE, limits.NumberOfFiles},
+	} {
 		var hl unix.Rlimit
-		if err := unix.Getrlimit(res, &hl); err != nil {
+		if err := unix.Getrlimit(r.res, &hl); err != nil {
 			return err
 		}
-
-		lt, ok := limits.FromLinuxResource[res]
-		if !ok {
-			return fmt.Errorf("unknown rlimit type %v", res)
-		}
-		hostLimit := limits.Limit{
-			Cur: limits.FromLinux(hl.Cur),
-			Max: limits.FromLinux(hl.Max),
-		}
+		lt, hostLimit := r.lt, fromHostRlimit(hl)
 
 		defaultLimit := ls.Get(lt)
 		if hostLimit.Cur != limits.Infinity && hostLimit.Cur < defaultLimit.Cur {
@@ -126,6 +123,19 @@ func (d *defs) initDefaults() error {
 
 	d.set = ls
 	return nil
+}
+
+// fromHostRlimit returns a limit of the host as a limit of the sandbox. The
+// host's RLIM_INFINITY, which is not Linux's on every host (2^63-1 on macOS),
+// is infinite.
+func fromHostRlimit(rl unix.Rlimit) limits.Limit {
+	v := func(x uint64) uint64 {
+		if x == unix.RLIM_INFINITY {
+			return limits.Infinity
+		}
+		return x
+	}
+	return limits.Limit{Cur: v(rl.Cur), Max: v(rl.Max)}
 }
 
 func createLimitSet(spec *specs.Spec, enableTPUProxy bool) (*limits.LimitSet, error) {
