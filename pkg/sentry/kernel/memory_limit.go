@@ -349,6 +349,16 @@ type memoryLimiter struct {
 	// +checklocks:mu
 	oom chan struct{}
 
+	// ioWake, while the family is over its limit, is closed once it is
+	// within it again, or once reclaim lets the tasks whose I/O waits for
+	// memory allocate past it (see releaseIOWaiters), when another replaces
+	// it; ioWaiters is how many tasks wait on it (see Task.WaitForMemory).
+	//
+	// +checklocks:mu
+	ioWake chan struct{}
+	// +checklocks:mu
+	ioWaiters int
+
 	// failed is true once reading what the MemoryFile has committed failed,
 	// when the limiter leaves every limit to the host.
 	//
@@ -437,6 +447,107 @@ func (k *Kernel) waitForMemory(t *Task) {
 	}
 	// Interrupted, as when it is killed, t goes back to the run loop.
 	_ = t.Block(oom)
+}
+
+// WaitForMemory implements pgalloc.MemoryWaiter.WaitForMemory, for I/O
+// whose allocation t's family's limit refused, as runApp waits for a fault's.
+// It returns false, and the I/O allocates past the limit, if t was
+// interrupted, if the family's reclaim let the I/O do so (see
+// releaseIOWaiters), or if the family is within its limit (see
+// waitForIOMemory).
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) WaitForMemory() bool {
+	l := t.k.memoryLimiter
+	if l == nil {
+		return false
+	}
+	return l.waitForIOMemory(t.Block, t.interrupted)
+}
+
+// waitForIOMemory is Task.WaitForMemory for a task that block blocks until
+// the channel it is passed is closed, or returns an error once the task is
+// interrupted, which interrupted returns true after.
+//
+// A family that a check finds within its limit has room under it for a
+// fault's allocation at least (see faultAllocMax), but the I/O's pages may be
+// more, as two 2 MiB pages, and pages freed or reserved since the last check
+// may have taken the room the limit had counted: such I/O, refused again and
+// again in a family within its limit, allocates past it at once.
+func (l *memoryLimiter) waitForIOMemory(block func(<-chan struct{}) error, interrupted func() bool) bool {
+	wake, oom := l.waitForIO()
+	if wake == nil {
+		return false
+	}
+	err := block(wake)
+	l.ioWaitDone()
+	if err != nil {
+		return false
+	}
+	select {
+	case <-oom:
+		return true
+	default:
+		// Released.
+		return false
+	}
+}
+
+// waitForIO returns the channel that a task whose I/O's pages the family's
+// limit refused waits on, counting it as one of ioWaiters until it calls
+// ioWaitDone, and the channel closed once the family is within its limit
+// again, after starting to bring it back within it; or nil if the family is
+// within its limit, or has left it to the host, when the I/O tries again.
+func (l *memoryLimiter) waitForIO() (wake, oom chan struct{}) {
+	l.mu.Lock()
+	oom, gaveUp := l.oom, l.gaveUp
+	l.mu.Unlock()
+	if oom == nil {
+		if l.check() || gaveUp {
+			return nil, nil
+		}
+		oom = l.outOfMemory()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.oom != oom {
+		// The family is within its limit again.
+		return nil, nil
+	}
+	l.ioWaiters++
+	return l.ioWake, oom
+}
+
+// ioWaitDone counts a task that waitForIO returned a channel to as waiting no
+// more.
+func (l *memoryLimiter) ioWaitDone() {
+	l.mu.Lock()
+	l.ioWaiters--
+	l.mu.Unlock()
+}
+
+// releaseIOWaiters lets the tasks whose I/O waits for memory allocate past the
+// family's limit, if there are some and no more than max, and returns true if
+// it did.
+func (l *memoryLimiter) releaseIOWaiters(max int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.ioWake == nil || l.ioWaiters == 0 || l.ioWaiters > max {
+		return false
+	}
+	close(l.ioWake)
+	l.ioWake = make(chan struct{})
+	return true
+}
+
+// ioReleaseMax returns how many tasks whose I/O waits for memory reclaim may
+// let allocate past the limit c found the family over: half the room left
+// under it, each allocating at most two 2 MiB pages.
+func ioReleaseMax(c memoryCheck) int {
+	if c.used >= c.total {
+		return 0
+	}
+	return int((c.total - c.used) / 2 / (2 * faultAllocMax))
 }
 
 // OverMemoryLimit returns true if t's family may be over its memory limit,
@@ -788,6 +899,7 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 	defer l.mu.Unlock()
 	if l.oom == nil {
 		l.oom = make(chan struct{})
+		l.ioWake = make(chan struct{})
 		// Every task about to run application code waits.
 		l.mf.SetCommitLimit(1)
 		go l.reclaim(l.oom) // S/R-SAFE: not saved; see Kernel.memoryLimiter.
@@ -819,9 +931,14 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 	defer func() {
 		l.mu.Lock()
 		l.oom = nil
+		wake := l.ioWake
+		l.ioWake = nil
 		l.victims, l.reclaimed = victims, r
 		l.mu.Unlock()
+		// The tasks whose I/O waits see the family within its limit as they
+		// wake.
 		close(done)
+		close(wake)
 	}()
 	// waitingSince, unless zero, is when reclaim found the only processes to
 	// kill in paused branches.
@@ -835,6 +952,18 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		// What the units free is released as waste, which stalled waits
 		// for.
 		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.freeHeap(now, l.endTimeWaits) {
+			// The processes killed last may wait to exit for a lock that a
+			// task whose I/O waits for memory holds, taken by its system
+			// call before the I/O; Linux would not wait for another
+			// process there. Before killing another, reclaim lets the few
+			// tasks that wait allocate past the limit, once, and waits
+			// for the victims again.
+			if !r.ioReleased && !allExited(victims) && l.releaseIOWaiters(ioReleaseMax(c)) {
+				r.ioReleased = true
+				r.progressAt = now
+				time.Sleep(memoryKillPollInterval)
+				continue
+			}
 			killed, paused := l.kill(c)
 			if len(killed) == 0 && paused {
 				// The processes to kill are in paused branches, as a branch
@@ -963,6 +1092,11 @@ type memoryReclaim struct {
 	// heapFreed is true once reclaim has returned the Sentry's free heap
 	// memory to the host since it last killed; see freeHeap.
 	heapFreed bool
+
+	// ioReleased is true once reclaim has let the tasks whose I/O waits for
+	// memory allocate past the limit since it last killed; see
+	// releaseIOWaiters.
+	ioReleased bool
 }
 
 // freeHeap returns the Sentry's free heap memory to the host, with what a

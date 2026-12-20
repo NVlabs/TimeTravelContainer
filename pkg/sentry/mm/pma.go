@@ -158,8 +158,8 @@ type faultRemap struct {
 // allocLimit tells getPMAsInternalLocked whether the pages it allocates are
 // limited (see pgalloc.AllocOpts.Limited): those of an application's fault
 // are (see faultRemap.userFault), and those that its context limits (see
-// pgalloc.IsLimited), as a small population's does. It looks the context up
-// only once it is asked, as most calls allocate nothing.
+// pgalloc.IsLimited), as that of I/O that waits for room does. It looks the
+// context up only once it is asked, as most calls allocate nothing.
 type allocLimit struct {
 	ctx     context.Context
 	fault   bool

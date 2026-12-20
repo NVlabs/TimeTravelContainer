@@ -214,3 +214,133 @@ func TestIOErrorWithinTheCommitLimit(t *testing.T) {
 		t.Errorf("ZeroOut of %d MiB of a mapping of %d MiB: n=%d, err=%v; want %d, EFAULT", length>>20, held>>20, n, err, held)
 	}
 }
+
+// waitingContext is the context of a task that waits for room under the
+// commit limit (see pgalloc.MemoryWaiter) by calling wait.
+type waitingContext struct {
+	context.Context
+	wait   func() bool
+	killed bool
+	waits  int
+}
+
+// Value implements context.Context.Value.
+func (c *waitingContext) Value(key any) any {
+	if key == pgalloc.CtxMemoryWaiter {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+// WaitForMemory implements pgalloc.MemoryWaiter.WaitForMemory.
+func (c *waitingContext) WaitForMemory() bool {
+	c.waits++
+	return c.wait()
+}
+
+// Killed implements pgalloc.MemoryWaiter.Killed.
+func (c *waitingContext) Killed() bool {
+	return c.killed
+}
+
+// I/O of no more than 2 MiB, which reserves no room under the commit limit
+// (see reserveIOLocked), allocates its pages limited: where the limit refuses
+// them, its task waits for the family to be within its limit, and the I/O
+// tries again, having done nothing. A task killed meanwhile returns EINTR,
+// having allocated nothing; one interrupted otherwise, and I/O with no task to
+// wait, allocate past the limit.
+func TestIOWaitsForRoom(t *testing.T) {
+	const length = hostarch.HugePageSize / 2
+	for _, test := range []struct {
+		name string
+		// noWaiter is true if the I/O's context has no task to wait.
+		noWaiter bool
+		// interrupted is true if the wait is interrupted, and killed if
+		// the waiting task is killed.
+		interrupted, killed bool
+		// vec is true if the I/O is to two ranges of addresses.
+		vec bool
+
+		wantWaits int
+		wantErr   error
+	}{
+		{name: "waits, then copies", wantWaits: 1},
+		{name: "waits, then copies to two ranges", vec: true, wantWaits: 1},
+		{name: "killed while it waits", interrupted: true, killed: true, wantWaits: 1, wantErr: linuxerr.EINTR},
+		{name: "killed while it waits, two ranges", interrupted: true, killed: true, vec: true, wantWaits: 1, wantErr: linuxerr.EINTR},
+		{name: "interrupted while it waits", interrupted: true, wantWaits: 1},
+		{name: "no task to wait", noWaiter: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			base := contexttest.Context(t)
+			memMgr := testMemoryManager(base, t)
+			defer memMgr.DecUsers(base)
+			// More than 2 MiB, which MMap would populate.
+			addr, err := memMgr.MMap(base, memmap.MMapOpts{Length: 2 * hostarch.HugePageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+			if err != nil {
+				t.Fatalf("MMap: %v", err)
+			}
+			before := memMgr.mf.AccountedBytes()
+			memMgr.mf.SetCommitLimitFrom(before, 0)
+			defer memMgr.mf.SetCommitLimit(0)
+
+			waiter := &waitingContext{Context: base, killed: test.killed}
+			waiter.wait = func() bool {
+				if accounted := memMgr.mf.AccountedBytes(); accounted != before {
+					t.Errorf("I/O that waits for room allocated %d KiB first", (accounted-before)>>10)
+				}
+				if test.interrupted {
+					return false
+				}
+				// The family's limiter brought it within its limit.
+				memMgr.mf.SetCommitLimit(0)
+				return true
+			}
+			var ctx context.Context = waiter
+			if test.noWaiter {
+				ctx = base
+			}
+
+			src := bytes.Repeat([]byte{7}, length)
+			var n int64
+			if test.vec {
+				ars := hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+					{Start: addr, End: addr + length/2},
+					{Start: addr + hostarch.HugePageSize, End: addr + hostarch.HugePageSize + length/2},
+				})
+				n, err = memMgr.CopyOutFrom(ctx, ars, safemem.FromIOReader{Reader: bytes.NewReader(src)}, usermem.IOOpts{})
+			} else {
+				var m int
+				m, err = memMgr.CopyOut(ctx, addr, src, usermem.IOOpts{})
+				n = int64(m)
+			}
+			if waiter.waits != test.wantWaits {
+				t.Errorf("the task waited %d times, want %d", waiter.waits, test.wantWaits)
+			}
+			if test.wantErr != nil {
+				if err != test.wantErr || n != 0 {
+					t.Fatalf("I/O: %d bytes, %v; want 0 bytes, %v", n, err, test.wantErr)
+				}
+				if accounted := memMgr.mf.AccountedBytes(); accounted != before {
+					t.Errorf("I/O that failed allocated %d KiB", (accounted-before)>>10)
+				}
+				return
+			}
+			if err != nil || n != length {
+				t.Fatalf("I/O: %d bytes, %v; want %d bytes", n, err, length)
+			}
+			got := make([]byte, length/2)
+			for _, a := range []hostarch.Addr{addr, addr + hostarch.HugePageSize} {
+				if !test.vec && a != addr {
+					break
+				}
+				if _, err := memMgr.CopyIn(base, a, got, usermem.IOOpts{}); err != nil {
+					t.Fatalf("CopyIn at %#x: %v", a, err)
+				}
+				if !bytes.Equal(got, src[:length/2]) {
+					t.Errorf("at %#x, read back other than what the I/O wrote", a)
+				}
+			}
+		})
+	}
+}

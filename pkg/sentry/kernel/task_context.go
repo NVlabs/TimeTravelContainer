@@ -130,6 +130,15 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 	case pgalloc.CtxSyscallMayRestart:
 		// Another goroutine's I/O, as AIO's, returns no system call.
 		return isTaskGoroutine
+	case pgalloc.CtxMemoryWaiter:
+		// Only t's goroutine may block t, and only while it runs the
+		// Sentry's code: I/O that the platform does for t as t runs
+		// application code, as systrap's patching of a system call
+		// instruction, may not.
+		if !isTaskGoroutine || t.ownTaskGoroutineState() != TaskGoroutineRunningSys {
+			return nil
+		}
+		return t
 	case platform.CtxPlatform:
 		return t.k
 	case platform.CtxFileCoherence:

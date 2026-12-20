@@ -4,10 +4,69 @@
 package mm
 
 import (
+	"errors"
+
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
+
+// errIORefused is withNewInternalMappings' error when the memory limit
+// refused the pages its I/O needs, before the I/O did anything.
+var errIORefused = errors.New("I/O refused pages past the memory limit")
+
+// limitIOContext returns the context in which I/O in ctx gets pmas, having
+// reserved r (see reserveIOLocked): one that limits the pages it allocates
+// (see pgalloc.IsLimited), if limited and r reserved nothing. Pages that r
+// holds room for count against the limit already.
+func limitIOContext(ctx context.Context, r *pgalloc.CommitReservation, limited bool) context.Context {
+	if !limited || r.Bytes() != 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, pgalloc.CtxLimited, true)
+}
+
+// ioRefused returns true if err, the error that ended getting pmas for
+// limited I/O short of what it needs, is the limit's refusal.
+func ioRefused(err error, limited bool) bool {
+	return limited && errors.Is(err, pgalloc.ErrOverCommitLimit)
+}
+
+// waitForIOMemory waits for room under the memory limit for I/O in ctx whose
+// pages the limit refused, as a task waits for a fault's (see
+// kernel.runApp), and returns true if the I/O tries again limited, false if
+// it tries again allocating past the limit, or the error the I/O returns
+// instead.
+//
+// I/O whose context has no task to wait, as AIO's, allocates past the limit,
+// as all I/O did. A task killed while it waits returns EINTR, as its process
+// exits. A task interrupted otherwise, as by a signal, allocates past the
+// limit, as Linux charges a cgroup past its limit for what it does not fail:
+// I/O does not know whether its system call may restart, nor, as for a
+// signal frame, whether it has one. So does a task that the family's
+// out-of-memory killer lets go past the limit, as it does before it kills
+// again while the processes it killed have yet to exit: they may wait for a
+// lock that the task's system call holds. So does I/O in a family that is
+// within its limit, as two 2 MiB pages may be more than the room it has.
+//
+// The I/O of a system call allocated all its pages past the limit, but for
+// what it read or wrote beyond 2 MiB (see reserveIOLocked), and the processes
+// of a family, each reading 2 MiB into a page shared with its parent as they
+// were let run after a kill, took it past its limit together.
+func waitForIOMemory(ctx context.Context) (bool, error) {
+	w := pgalloc.MemoryWaiterFromContext(ctx)
+	if w == nil {
+		return false, nil
+	}
+	if w.WaitForMemory() {
+		return true, nil
+	}
+	if w.Killed() {
+		return false, linuxerr.EINTR
+	}
+	return false, nil
+}
 
 // reserveIOLocked bounds what getting pmas for ars, for I/O of type at in
 // ctx, allocates by the room left under mm's commit limit, if ctx's system

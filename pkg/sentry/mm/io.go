@@ -636,6 +636,28 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	}
 	mm.activeMu.RUnlock()
 
+	// The pages that the I/O allocates beyond any room it reserved are
+	// limited; see waitForIOMemory.
+	limited := true
+	for {
+		n, err := mm.withNewInternalMappings(ctx, ar, at, ignorePermissions, f, limited)
+		if err != errIORefused {
+			return n, err
+		}
+		if limited, err = waitForIOMemory(ctx); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// withNewInternalMappings is withInternalMappings once pmas are found to be
+// missing. If limited, the pages it allocates beyond the room that
+// reserveIOLocked reserves are limited (see pgalloc.AllocOpts.Limited), and it
+// returns errIORefused, having done no I/O, if the limit refuses them.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) withNewInternalMappings(ctx context.Context, ar hostarch.AddrRange, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error), limited bool) (int64, error) {
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vseg, vend, verr := mm.getVMAsLocked(ctx, ar, at, ignorePermissions)
@@ -661,11 +683,15 @@ func (mm *MemoryManager) withInternalMappings(ctx context.Context, ar hostarch.A
 	if remap != nil {
 		defer remap.release()
 	}
-	pseg, pend, perr := mm.getPMAsRemappingLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */, remap)
+	pseg, pend, perr := mm.getPMAsRemappingLocked(limitIOContext(ctx, &r, limited), vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */, remap)
 	r.Release()
 	mm.mappingMu.RUnlock()
 	mm.mapInsertedLocked(ctx, remap)
 	if pendaddr := pend.Start(); pendaddr < ar.End {
+		if ioRefused(perr, limited) {
+			mm.activeMu.Unlock()
+			return 0, errIORefused
+		}
 		if pendaddr <= ar.Start {
 			mm.activeMu.Unlock()
 			return 0, translateIOError(ctx, perr)
@@ -732,6 +758,25 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	}
 	mm.activeMu.RUnlock()
 
+	// As in withInternalMappings.
+	limited := true
+	for {
+		n, err := mm.withNewVecInternalMappings(ctx, ars, at, ignorePermissions, f, limited)
+		if err != errIORefused {
+			return n, err
+		}
+		if limited, err = waitForIOMemory(ctx); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// withNewVecInternalMappings is withVecInternalMappings once pmas are found
+// to be missing, as withNewInternalMappings is withInternalMappings.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) withNewVecInternalMappings(ctx context.Context, ars hostarch.AddrRangeSeq, at hostarch.AccessType, ignorePermissions bool, f func(safemem.BlockSeq) (uint64, error), limited bool) (int64, error) {
 	// Ensure that we have usable vmas.
 	mm.mappingMu.RLock()
 	vars, verr := mm.getVecVMAsLocked(ctx, ars, at, ignorePermissions)
@@ -748,9 +793,13 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 		mm.mappingMu.RUnlock()
 		return 0, linuxerr.ERESTARTNOINTR
 	}
-	pars, perr := mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
+	pars, perr := mm.getVecPMAsLocked(limitIOContext(ctx, &r, limited), vars, at, true /* callerIndirectCommit */)
 	r.Release()
 	mm.mappingMu.RUnlock()
+	if pars.NumBytes() < vars.NumBytes() && ioRefused(perr, limited) {
+		mm.activeMu.Unlock()
+		return 0, errIORefused
+	}
 	if pars.NumBytes() == 0 {
 		mm.activeMu.Unlock()
 		return 0, translateIOError(ctx, perr)

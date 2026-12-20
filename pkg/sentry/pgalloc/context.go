@@ -87,6 +87,10 @@ const (
 	// CtxLimited is a Context.Value key, true if the pages allocated in ctx
 	// are limited; see IsLimited.
 	CtxLimited
+
+	// CtxMemoryWaiter is a Context.Value key for the MemoryWaiter of the
+	// task whose goroutine ctx is, if it is one; see MemoryWaiterFromContext.
+	CtxMemoryWaiter
 )
 
 // SyscallMayRestart returns true if I/O in ctx may stop short of the memory
@@ -100,12 +104,35 @@ func SyscallMayRestart(ctx context.Context) bool {
 // AllocOpts.Limited): an allocation that would take what counts against the
 // commit limit past it allocates nothing, and fails with ErrOverCommitLimit.
 // Those of a fill for an application's fault are, as the fault's own are,
-// and those of a small population, which stops: allocations that tasks make
-// at once, after the check that they may run, take a family past its limit
+// and those of I/O that waits for room and tries again (see MemoryWaiter),
+// and of a small population, which stops: allocations that tasks make at
+// once, after the check that they may run, take a family past its limit
 // together.
 func IsLimited(ctx context.Context) bool {
 	v, _ := ctx.Value(CtxLimited).(bool)
 	return v
+}
+
+// MemoryWaiter waits, for an allocation that a commit limit refused (see
+// AllocOpts.Limited), for its family to be within its memory limit again.
+type MemoryWaiter interface {
+	// WaitForMemory blocks while the family is over its memory limit, after
+	// its out-of-memory killer has killed a process to bring it back within
+	// it. It returns false if it was interrupted, as when the waiting task is
+	// killed, if the killer let the allocation go past the limit rather than
+	// kill again, or, without blocking, if the family is within its limit,
+	// whose room the allocation may need more than.
+	WaitForMemory() bool
+
+	// Killed returns true if the waiting task is being killed.
+	Killed() bool
+}
+
+// MemoryWaiterFromContext returns the MemoryWaiter of ctx, if it is the
+// context of a task's goroutine, or nil.
+func MemoryWaiterFromContext(ctx context.Context) MemoryWaiter {
+	w, _ := ctx.Value(CtxMemoryWaiter).(MemoryWaiter)
+	return w
 }
 
 // IsPopulating returns true if the pages allocated in ctx are a population's,

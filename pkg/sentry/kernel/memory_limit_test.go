@@ -998,6 +998,186 @@ func TestMemoryLimiterWaitsForPausedBranches(t *testing.T) {
 	}
 }
 
+// A task waits for room under its family's memory limit (see
+// pgalloc.MemoryWaiter) only on its own goroutine, while it runs the Sentry's
+// code: I/O that the platform does for it as it runs application code, as
+// systrap's patching of a system call instruction in the application's text,
+// may not block it, and allocates past the limit. Blocking there panicked
+// the Sentry, and the family was lost.
+func TestMemoryWaiterOnlyInTheSentry(t *testing.T) {
+	_, tg := newKillTestKernel(t, 0)
+	task := tg.leader
+	for _, c := range []struct {
+		state         TaskGoroutineState
+		taskGoroutine bool
+		want          bool
+	}{
+		{state: TaskGoroutineRunningSys, taskGoroutine: true, want: true},
+		{state: TaskGoroutineRunningApp, taskGoroutine: true, want: false},
+		{state: TaskGoroutineRunningSys, taskGoroutine: false, want: false},
+	} {
+		task.setGostate(c.state)
+		if got := task.contextValue(pgalloc.CtxMemoryWaiter, c.taskGoroutine) != nil; got != c.want {
+			t.Errorf("a task in state %v, on its goroutine: %t, is a memory waiter: %t, want %t", c.state, c.taskGoroutine, got, c.want)
+		}
+	}
+}
+
+// A task whose I/O's pages the commit limit refused, in a family that a check
+// finds within its limit, allocates them past the commit limit at once rather
+// than wait: they may be two 2 MiB pages, where a family within its limit is
+// sure to have room for one, and the I/O would be refused again and again.
+func TestIOWaiterWithinTheLimitAllocates(t *testing.T) {
+	const mib = 1 << 20
+	mf := newMemfdMemoryFile(t)
+	current, stat := cgroupFile(t), cgroupFile(t)
+	// 3 MiB under the limit of 256 MiB less its slack of 32 MiB.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 221*mib))
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+	blocked := false
+	block := func(c <-chan struct{}) error {
+		blocked = true
+		<-c
+		return nil
+	}
+	if l.waitForIOMemory(block, func() bool { return false }) {
+		t.Error("I/O refused in a family within its limit tries again limited, as it would again and again")
+	}
+	if blocked {
+		t.Error("I/O refused in a family within its limit waited")
+	}
+	l.mu.Lock()
+	oom, waiters := l.oom, l.ioWaiters
+	l.mu.Unlock()
+	if oom != nil {
+		t.Error("a family within its limit started to bring itself back within it")
+	}
+	if waiters != 0 {
+		t.Errorf("%d I/O waiters counted, none waiting", waiters)
+	}
+}
+
+// A family over its limit whose victim has not exited once nothing has freed
+// memory for memoryKillPatience may have it wait for a lock that a task whose
+// I/O waits for memory holds: before it kills another process, it lets the
+// tasks that wait allocate past its limit, if they are too few to take it
+// past what it may hold, and waits for its victim again.
+func TestMemoryLimiterReleasesIOWaitersBeforeKillingAgain(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name    string
+		waiters int
+		// released is true if the family lets the waiters allocate past its
+		// limit, under which it has room for 4.
+		released bool
+	}{
+		{"few waiters", 2, true},
+		{"too many waiters", 5, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newMemfdMemoryFile(t)
+			current, stat := cgroupFile(t), cgroupFile(t)
+			// Over the limit of 256 MiB less its slack of 32 MiB, with 33
+			// MiB left under it.
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 223*mib))
+			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+			// The process killed first, which never exits, and the one
+			// killed next.
+			kFirst, first := newKillTestKernel(t, 500)
+			kNext, next := newKillTestKernel(t, 0)
+			l.mu.Lock()
+			l.kernels[kFirst] = struct{}{}
+			l.kernels[kNext] = struct{}{}
+			l.mu.Unlock()
+			old := freeSentryHeap
+			freeSentryHeap = func() {}
+			t.Cleanup(func() { freeSentryHeap = old })
+			sentryHeapFrees.mu.Lock()
+			sentryHeapFrees.last = time.Time{}
+			sentryHeapFrees.mu.Unlock()
+
+			// woke receives, from each waiter as it wakes, true if the
+			// family let it allocate past its limit.
+			done := l.outOfMemory()
+			woke := make(chan bool, tc.waiters)
+			block := func(c <-chan struct{}) error {
+				<-c
+				return nil
+			}
+			for range tc.waiters {
+				go func() {
+					woke <- !l.waitForIOMemory(block, func() bool { return false })
+				}()
+			}
+			for deadline := time.Now().Add(10 * time.Second); !first.oomKilled.Load(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the family killed no process in 10 s, over its limit")
+				}
+			}
+			killedAt := time.Now()
+			if tc.released {
+				for range tc.waiters {
+					select {
+					case released := <-woke:
+						if !released {
+							t.Fatal("a waiter woke with the family within its limit")
+						}
+					case <-time.After(10 * time.Second):
+						t.Fatal("the family let no waiter allocate in 10 s, its victim not exiting")
+					}
+				}
+				if since := time.Since(killedAt); since < memoryKillPatience-100*time.Millisecond {
+					t.Errorf("the family let the waiters allocate %v after it killed, before its victim had %v to exit", since, memoryKillPatience)
+				}
+				// The victim has memoryKillPatience again to exit.
+				time.Sleep(memoryKillPatience / 2)
+				if next.oomKilled.Load() {
+					t.Error("the family killed another process, having let the waiters allocate, before its victim had time to exit")
+				}
+			}
+			for deadline := time.Now().Add(10 * time.Second); !next.oomKilled.Load(); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the family killed no other process in 10 s, its victim not exiting")
+				}
+			}
+			if !tc.released {
+				select {
+				case <-woke:
+					t.Error("a waiter woke before the family was within its limit")
+				default:
+				}
+			}
+			// The memory is freed.
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the family is still over its limit 10 s after its memory was freed")
+			}
+			if !tc.released {
+				for range tc.waiters {
+					select {
+					case released := <-woke:
+						if released {
+							t.Error("the family let more waiters allocate past its limit than it has room for")
+						}
+					case <-time.After(10 * time.Second):
+						t.Fatal("a waiter did not wake in 10 s, the family within its limit")
+					}
+				}
+			}
+			l.mu.Lock()
+			waiters := l.ioWaiters
+			l.mu.Unlock()
+			if waiters != 0 {
+				t.Errorf("%d waiters counted once all woke", waiters)
+			}
+		})
+	}
+}
+
 // A family over its limit returns the Sentry's free heap memory to the host,
 // with what a collection finds dead, before it kills a process, and again
 // once the process it killed has exited, before it kills another: Linux frees
