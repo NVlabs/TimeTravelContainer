@@ -36,7 +36,10 @@ import (
 )
 
 // HandleUserFault handles an application page fault. sp is the faulting
-// application thread's stack pointer.
+// application thread's stack pointer. It returns pgalloc.ErrOverCommitLimit,
+// mapping nothing, if the pages the fault needs would take mm's family past
+// its memory limit: the caller waits for the family to be within it, and the
+// application faults again.
 //
 // Preconditions: mm.as != nil.
 //
@@ -68,7 +71,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	if at.Write {
 		ar = mm.writeFaultRangeLocked(vseg, ar)
 	}
-	remap := faultRemap{ar: ar}
+	remap := faultRemap{ar: ar, userFault: true}
 	defer remap.release()
 	pseg, pend, err := mm.getPMAsRemappingLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */, &remap)
 	mm.mappingMu.RUnlock()

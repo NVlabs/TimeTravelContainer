@@ -287,6 +287,94 @@ func TestReserveCommit(t *testing.T) {
 	waitForRelease(t, mf)
 }
 
+// A limited allocation that would take what counts against the commit limit
+// past it, at a home's slots or not, allocates nothing: not while what was
+// freed, reserved or held in kernel buffers fills the limit, nor while the
+// limit lets nothing be allocated. One that fits, or one with no limit, is
+// allocated, as is one not limited.
+func TestLimitedAllocation(t *testing.T) {
+	mf := newHomeTestMemoryFile(t, 1)
+	page := uint64(hostarch.PageSize)
+	limited := AllocOpts{Kind: usage.Anonymous, Limited: true}
+	home, err := mf.ReserveHome(NewHomeOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frs []memmap.FileRange
+	allocate := func(step string, pages uint64, opts AllocOpts, want error) {
+		t.Helper()
+		before := mf.AccountedBytes()
+		fr, err := mf.Allocate(pages*page, opts)
+		if err != want {
+			t.Fatalf("%s: Allocate(%d pages) = %v, want %v", step, pages, err, want)
+		}
+		if err == nil {
+			frs = append(frs, fr)
+			return
+		}
+		if fr.Length() != 0 || mf.AccountedBytes() != before {
+			t.Errorf("%s: a refused allocation returned %v, and accounted %d bytes", step, fr, mf.AccountedBytes()-before)
+		}
+	}
+	allocateAt := func(step string, slots memmap.FileRange, want error) {
+		t.Helper()
+		before := mf.AccountedBytes()
+		fr, err := mf.AllocateAt(slots, limited)
+		if err != want {
+			t.Fatalf("%s: AllocateAt(%v) = %v, want %v", step, slots, err, want)
+		}
+		if err == nil {
+			frs = append(frs, fr)
+			return
+		}
+		if fr.Length() != 0 || mf.AccountedBytes() != before {
+			t.Errorf("%s: a refused allocation returned %v, and accounted %d bytes", step, fr, mf.AccountedBytes()-before)
+		}
+	}
+
+	allocate("no limit", 64, limited, nil)
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 4*page)
+	allocate("3 pages of 4", 3, limited, nil)
+	allocate("2 more pages", 2, limited, ErrOverCommitLimit)
+	allocateAt("2 more pages in a home", slotRange(home, 0, 2), ErrOverCommitLimit)
+	// The slots refused are free still.
+	allocateAt("the last page, in a home", slotRange(home, 0, 1), nil)
+	allocate("a page past the limit", 1, limited, ErrOverCommitLimit)
+	allocate("a page past the limit, not limited", 1, AllocOpts{Kind: usage.Anonymous}, nil)
+	if !mf.OverCommitLimit() {
+		t.Error("OverCommitLimit() = false with 5 pages allocated of 4")
+	}
+	allocateAt("a page in a home, past the limit", slotRange(home, 1, 1), ErrOverCommitLimit)
+
+	// Pages freed count until another limit is set, and pages reserved and
+	// kernel bytes held until they are released.
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 4*page)
+	mf.DecRef(frs[len(frs)-1])
+	frs = frs[:len(frs)-1]
+	waitForRelease(t, mf)
+	allocate("a page freed", 5, limited, ErrOverCommitLimit)
+	r, _ := mf.ReserveCommit(2 * page)
+	allocate("2 pages reserved", 3, limited, ErrOverCommitLimit)
+	allocate("2 pages reserved, 2 allocated", 2, limited, nil)
+	r.Release()
+	mf.HoldKernelBytes(int64(page) + 1)
+	allocate("a page and a byte held", 1, limited, ErrOverCommitLimit)
+	mf.ReleaseKernelBytes(int64(page) + 1)
+	allocate("a page and a byte released", 1, limited, nil)
+
+	// A limit that lets nothing be allocated, as while the family's
+	// out-of-memory killer runs, refuses every limited allocation; no limit
+	// refuses none.
+	mf.SetCommitLimit(1)
+	allocate("a limit of 1", 1, limited, ErrOverCommitLimit)
+	mf.SetCommitLimit(0)
+	allocate("no limit again", 1, limited, nil)
+	for _, fr := range frs {
+		mf.DecRef(fr)
+	}
+	waitForRelease(t, mf)
+}
+
 // populatedRanges returns the ranges of mf's populated set.
 func populatedRanges(mf *MemoryFile) []memmap.FileRange {
 	mf.mu.Lock()

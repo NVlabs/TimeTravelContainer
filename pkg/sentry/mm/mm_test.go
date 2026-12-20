@@ -1385,6 +1385,95 @@ func TestPopulationStopsAtTheCommitLimit(t *testing.T) {
 	}
 }
 
+// A fault allocates none of the pages that would take its family past the
+// commit limit, and fails with pgalloc.ErrOverCommitLimit, for its task to
+// wait for the family to be within its limit and fault again (see
+// kernel.runApp): neither fresh pages nor a copy of a page that a fork shares,
+// nor a 2 MiB page's copy, which it makes whole or not at all. Tasks that a
+// kill let run again faulted together, each copying 2 MiB, and the host
+// killed the Sentry. The Sentry's own writes are not refused; reserveIOLocked
+// bounds them.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestFaultStopsAtTheCommitLimit(t *testing.T) {
+	// fault faults at addr with room under the commit limit, wanting err.
+	fault := func(t *testing.T, ctx context.Context, memMgr *MemoryManager, addr hostarch.Addr, room uint64, want error) {
+		t.Helper()
+		before := memMgr.mf.AccountedBytes()
+		memMgr.mf.SetCommitLimitFrom(before, room)
+		defer memMgr.mf.SetCommitLimit(0)
+		err := memMgr.HandleUserFault(ctx, addr, hostarch.Write, 0)
+		if err != want {
+			t.Fatalf("a write fault at %#x with %d KiB of room: %v, want %v", addr, room>>10, err, want)
+		}
+		if err != nil {
+			if accounted := memMgr.mf.AccountedBytes(); accounted != before {
+				t.Errorf("a refused fault allocated %d KiB", (accounted-before)>>10)
+			}
+		}
+	}
+
+	t.Run("fresh pages", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		memMgr := testMemoryManager(ctx, t)
+		defer memMgr.DecUsers(ctx)
+		// More than 2 MiB, which MMap would populate.
+		addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: 2 * hostarch.HugePageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+		if err != nil {
+			t.Fatalf("MMap: %v", err)
+		}
+		fault(t, ctx, memMgr, addr, 0, pgalloc.ErrOverCommitLimit)
+		if memMgr.pmas.FindSegment(addr).Ok() {
+			t.Error("a refused fault left a pma")
+		}
+		fault(t, ctx, memMgr, addr, hostarch.HugePageSize, nil)
+	})
+
+	t.Run("a page that a fork shares", func(t *testing.T) {
+		ctx := contexttest.Context(t)
+		parent := testMemoryManager(ctx, t)
+		defer parent.DecUsers(ctx)
+		addr := populatedPrivateMapping(ctx, t, parent, 4*hostarch.PageSize)
+		child, err := cloneMemoryManagerMetadata(ctx, parent)
+		if err != nil {
+			t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+		}
+		defer child.DecUsers(ctx)
+		fault(t, ctx, child, addr, 0, pgalloc.ErrOverCommitLimit)
+		if !sharesPage(t, child, parent, addr) {
+			t.Error("a refused fault copied the page")
+		}
+		// The Sentry's write copies the page that it writes.
+		child.mf.SetCommitLimitFrom(child.mf.AccountedBytes(), 0)
+		_, err = child.CopyOut(ctx, addr+hostarch.PageSize, []byte{2}, usermem.IOOpts{})
+		child.mf.SetCommitLimit(0)
+		if err != nil {
+			t.Fatalf("CopyOut with no room: %v", err)
+		}
+		fault(t, ctx, child, addr, hostarch.PageSize, nil)
+		if sharesPage(t, child, parent, addr) {
+			t.Error("the page written still shares the parent's version")
+		}
+	})
+
+	t.Run("a 2 MiB page that a fork shares", func(t *testing.T) {
+		ctx, parent, child, base := hugePageFork(t)
+		block := hostarch.AddrRange{Start: base, End: base + hostarch.HugePageSize}
+		target := base + 7*hostarch.PageSize
+		fault(t, ctx, child, target, hostarch.HugePageSize-hostarch.PageSize, pgalloc.ErrOverCommitLimit)
+		for _, addr := range []hostarch.Addr{base, target, block.End - hostarch.PageSize} {
+			if !sharesPage(t, child, parent, addr) {
+				t.Errorf("a refused fault copied the page at %#x", addr)
+			}
+		}
+		fault(t, ctx, child, target, hostarch.HugePageSize, nil)
+		if pseg := child.pmas.FindSegment(target); pseg.Range() != block || !pseg.ValuePtr().huge {
+			t.Errorf("the child's copy is pma %v (huge %t), want one huge pma %v", pseg.Range(), pseg.ValuePtr().huge, block)
+		}
+		checkHugePageContents(ctx, t, child, base)
+	})
+}
+
 // lazyAddressSpace maps what it is asked to without committing it.
 type lazyAddressSpace struct {
 	platform.AddressSpace

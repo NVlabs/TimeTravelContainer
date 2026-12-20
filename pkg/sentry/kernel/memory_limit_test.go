@@ -114,6 +114,49 @@ func TestMemoryLimiterCheck(t *testing.T) {
 	}
 }
 
+// A family is within its limit only with room under it for a fault's
+// allocation: a fault refused for want of room waits for the family to be
+// within its limit, then faults again (see pgalloc.AllocOpts.Limited), which,
+// with less room, it would be again and again, as the out-of-memory killer,
+// finding the family within its limit, would kill nothing.
+func TestMemoryLimiterLeavesRoomForAFault(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "memory-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableIMAWorkAround:    true,
+		DisableMemoryAccounting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.Destroy()
+	const mib = 1 << 20
+	current, stat := cgroupFile(t), cgroupFile(t)
+	l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+	// The limit less the slack is 224 MiB.
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 223*mib))
+	if l.check() {
+		t.Error("check() says a family 1 MiB short of its limit less the slack is within it")
+	}
+	setCgroupFile(t, current, fmt.Sprintf("%d\n", 222*mib))
+	if !l.check() {
+		t.Fatal("check() says a family 2 MiB short of its limit less the slack is over it")
+	}
+	if room, _ := mf.CommitHeadroom(); room != 2*mib {
+		t.Errorf("CommitHeadroom() = %d KiB, want 2 MiB", room>>10)
+	}
+	fr, err := mf.Allocate(2*mib, pgalloc.AllocOpts{Kind: usage.Anonymous, Limited: true})
+	if err != nil {
+		t.Fatalf("a fault's allocation of 2 MiB with room for it: %v", err)
+	}
+	mf.SetCommitLimit(0)
+	mf.DecRef(fr)
+}
+
 // A family holds what its MemoryFile has allocated but not committed, which
 // its cgroup shows only once its processes touch it, as well as what the
 // cgroup holds, and what they touched it holds once.
@@ -217,13 +260,13 @@ func TestMemoryLimiterFreesUnusedRestoredMemoryFirst(t *testing.T) {
 	if unit == 0 {
 		t.Fatal("the installed unit is not accounted")
 	}
-	// The cgroup holds 100 MiB, short of the limit less the slack by half the
-	// unit, which takes the family over it.
+	// The cgroup holds 100 MiB, short of the limit less the slack and a
+	// fault's room by half the unit, which takes the family over it.
 	const mib = 1 << 20
 	current, stat := cgroupFile(t), cgroupFile(t)
 	setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
 	setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
-	total := 100*mib + unit/2 + 4*mib
+	total := 100*mib + unit/2 + 4*mib + faultAllocMax
 	l := newTestLimiter(mf, 4*mib, &MemoryLimit{Total: total, Memory: total, Current: current, Stat: stat})
 	if l.check() {
 		t.Fatal("check() says a family that the unit takes over its limit is within it")

@@ -4,6 +4,7 @@
 package pgalloc
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"sort"
@@ -100,6 +101,26 @@ func (f *MemoryFile) CountKernelObjects(n int64) {
 // commit limit; see SetCommitLimit.
 func (f *MemoryFile) OverCommitLimit() bool {
 	return f.overCommitLimit.Load()
+}
+
+// ErrOverCommitLimit is the error of an allocation with AllocOpts.Limited
+// that would take what counts against its MemoryFile's commit limit (see
+// SetCommitLimit and HoldKernelBytes) past the limit, which allocates nothing.
+var ErrOverCommitLimit = errors.New("allocation would pass the commit limit")
+
+// checkLimitedLocked returns ErrOverCommitLimit if opts is Limited and
+// allocating length bytes would take what counts against f's commit limit
+// past it.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) checkLimitedLocked(length uint64, opts *AllocOpts) error {
+	if !opts.Limited || f.commitLimit == 0 {
+		return nil
+	}
+	if committing := f.committingLocked(); committing > f.commitLimit || length > f.commitLimit-committing {
+		return ErrOverCommitLimit
+	}
+	return nil
 }
 
 // AccountedBytes returns the bytes of pages f may have committed: those in

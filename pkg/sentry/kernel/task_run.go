@@ -18,6 +18,7 @@
 package kernel
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"runtime/trace"
@@ -30,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
@@ -356,6 +358,19 @@ func (app *runApp) execute(t *Task) taskRunState {
 		if at.Any() {
 			faultCounter.Increment()
 
+			// A family that may be over its memory limit allocates nothing
+			// for a fault until it is within the limit, as it runs no
+			// application code meanwhile (see above): a task that was
+			// running application code as the family went over the limit
+			// would otherwise allocate for its next fault, whatever memory
+			// it maps. Unhandled, the fault recurs once the task runs again.
+			if t.k.mf.OverCommitLimit() {
+				t.k.waitForMemory(t)
+				if t.interrupted() {
+					return (*runInterrupt)(nil)
+				}
+			}
+
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
 			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
@@ -363,6 +378,22 @@ func (app *runApp) execute(t *Task) taskRunState {
 			if err == nil {
 				// The fault was handled appropriately.
 				// We can resume running the application.
+				return (*runApp)(nil)
+			}
+
+			// Nor does a fault allocate the private pages that would take the
+			// family past its limit (see pgalloc.AllocOpts.Limited), which
+			// the check above, made before the fault allocates, cannot tell:
+			// the tasks that a kill let run again passed it together. The
+			// 300 children of a fork, each writing to the 2 MiB pages they
+			// shared with their parent, each copied 2 MiB as they did, and
+			// the host killed the Sentry of a family limited to 1 GiB. The
+			// task waits as above, then faults again.
+			if errors.Is(err, pgalloc.ErrOverCommitLimit) {
+				t.k.waitForMemory(t)
+				if t.interrupted() {
+					return (*runInterrupt)(nil)
+				}
 				return (*runApp)(nil)
 			}
 

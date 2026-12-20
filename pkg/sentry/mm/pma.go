@@ -18,6 +18,7 @@
 package mm
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -145,6 +146,13 @@ type faultRemap struct {
 	// recycled is how many bytes of the pages that the fault allocated
 	// recycle waste that the host holds; see HandleUserFault.
 	recycled uint64
+
+	// userFault is true if the pmas are for an application's page fault,
+	// whose allocations are limited (see pgalloc.AllocOpts.Limited): they
+	// fail with pgalloc.ErrOverCommitLimit where they would take the
+	// family past its memory limit, and the faulting task waits for the
+	// family to be within it, then faults again (see kernel.runApp).
+	userFault bool
 }
 
 // noteInserted records in remap, if any, that the fault inserted pmas for ar.
@@ -402,6 +410,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	vma := vseg.ValuePtr()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	allocDir := mm.getAllocationDirection(ar, vma)
+	limited := remap != nil && remap.userFault
 	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
@@ -497,6 +506,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						Dir:              allocDir,
 						Placement:        placementOf(ctx, vma, allocAR.Start),
 						Populating:       pgalloc.IsPopulating(ctx),
+						Limited:          limited,
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -614,7 +624,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// whole.
 					addr := max(pseg.Start(), ar.Start)
 					if block, page, ok := mm.hugePageBlockLocked(pseg, addr); ok {
-						if seg, ok := mm.breakHugePageCOWLocked(ctx, block, page, addr, memCgID, allocDir, &unmapAR, &pfdrs); ok {
+						seg, ok, err := mm.breakHugePageCOWLocked(ctx, block, page, addr, memCgID, allocDir, limited, &unmapAR, &pfdrs)
+						if err != nil {
+							return pstart, pseg.PrevGap(), err
+						}
+						if ok {
 							remap.noteInserted(block)
 							pstart = pmaIterator{} // iterators invalidated
 							pseg, pgap = seg, pmaGapIterator{}
@@ -648,7 +662,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// copies of others split into many host mappings, if the
 					// platform runs short of them.
 					if block, ok := mm.densifyBlockLocked(addr); ok {
-						if seg, ok := mm.densifyBlockCOWLocked(ctx, block, addr, memCgID, allocDir, &unmapAR, &pfdrs); ok {
+						if seg, ok := mm.densifyBlockCOWLocked(ctx, block, addr, memCgID, allocDir, limited, &unmapAR, &pfdrs); ok {
 							remap.noteInserted(block)
 							pstart = pmaIterator{} // iterators invalidated
 							pseg, pgap = seg, pmaGapIterator{}
@@ -763,6 +777,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// A copy goes where the page that the faulting task
 						// writes would, not where the original is.
 						Placement: placementOf(ctx, vma, copyAR.Start),
+						Limited:   limited,
 					})
 					if _, ok := err.(safecopy.BusError); ok {
 						// If we got SIGBUS during the copy, deliver SIGBUS to
@@ -1028,7 +1043,10 @@ func (mm *MemoryManager) hugePageBlockLocked(pseg pmaIterator, addr hostarch.Add
 // ownership of the page if mm holds the only reference on it, and otherwise
 // copies it whole into a new 2 MiB page, which takes its identity and one new
 // version. It returns the pma that then maps addr, or false if it could do
-// neither, for the caller to copy what it needs a base page at a time.
+// neither, for the caller to copy what it needs a base page at a time. If
+// limited, the copy's allocation is (see pgalloc.AllocOpts.Limited), and
+// breakHugePageCOWLocked returns pgalloc.ErrOverCommitLimit if it is refused:
+// a 2 MiB page is copied whole, or not yet.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked.
@@ -1039,7 +1057,7 @@ func (mm *MemoryManager) hugePageBlockLocked(pseg pmaIterator, addr hostarch.Add
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hostarch.AddrRange, page memmap.FileRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
+func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hostarch.AddrRange, page memmap.FileRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, limited bool, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool, error) {
 	first := mm.pmas.FindSegment(block.Start)
 	file := first.ValuePtr().file
 	if file == memmap.File(mm.mf) && mm.mf.OwnForWrite(page) {
@@ -1055,23 +1073,23 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 			p.effectivePerms = vseg.ValuePtr().effectivePerms
 			p.maxPerms = vseg.ValuePtr().maxPerms
 		}
-		return mm.pmas.FindSegment(addr), true
+		return mm.pmas.FindSegment(addr), true, nil
 	}
 	source, ok := file.(*pgalloc.MemoryFile)
 	if !ok {
-		return pmaIterator{}, false
+		return pmaIterator{}, false, nil
 	}
 	for seg := first; seg.Ok() && seg.Start() < block.End; seg = seg.NextSegment() {
 		// A part that mm owns, which a device's DMA may use, stays; see
 		// prepareLiveFork.
 		if !seg.ValuePtr().needCOW {
-			return pmaIterator{}, false
+			return pmaIterator{}, false, nil
 		}
 	}
 	// Mapping the page waits for it to load, as its huge view does not.
 	ims, err := mm.getInternalMappingsOfLocked(first, block)
 	if err != nil {
-		return pmaIterator{}, false
+		return pmaIterator{}, false, nil
 	}
 	// Pages that mm discarded read as zeroes, and stay unallocated in the
 	// original, which the other side of a fork still maps (see
@@ -1099,16 +1117,20 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 		// A copy goes where the page that the faulting task writes would,
 		// not where the original is.
 		Placement: placementOf(ctx, mm.vmas.FindSegment(addr).ValuePtr(), addr),
+		Limited:   limited,
 	})
+	if errors.Is(err, pgalloc.ErrOverCommitLimit) {
+		return pmaIterator{}, false, err
+	}
 	if err != nil || fr.Length() != hostarch.HugePageSize {
 		if fr.Length() != 0 {
 			mm.mf.DecRef(fr)
 		}
-		return pmaIterator{}, false
+		return pmaIterator{}, false, nil
 	}
 	if err := mm.mf.AdoptCOWIdentities(source, page, fr); err != nil {
 		mm.mf.DecRef(fr)
-		return pmaIterator{}, false
+		return pmaIterator{}, false, nil
 	}
 	// Replace the pmas with the copy, each part of it with the permissions
 	// of the vma it is in. This doesn't change RSS.
@@ -1128,7 +1150,7 @@ func (mm *MemoryManager) breakHugePageCOWLocked(ctx context.Context, block hosta
 			huge:           huge,
 		}).NextGap()
 	}
-	return mm.pmas.FindSegment(addr), true
+	return mm.pmas.FindSegment(addr), true, nil
 }
 
 // bufferedReader returns a reader of file from offset off that reads it with
@@ -1198,7 +1220,9 @@ func (mm *MemoryManager) densifyBlockLocked(addr hostarch.Addr) (hostarch.AddrRa
 // holds alone, which goes with it. Each page takes its original's identity
 // and a new version, as a copy does. It returns the pma that then maps addr,
 // or false if it could not copy, for the caller to copy what it needs alone:
-// a page that a device's DMA uses, or that is still to be loaded, stays.
+// a page that a device's DMA uses, or that is still to be loaded, stays. If
+// limited, the copy's allocation is (see pgalloc.AllocOpts.Limited): a family
+// near its memory limit copies only what it needs.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked.
@@ -1209,7 +1233,7 @@ func (mm *MemoryManager) densifyBlockLocked(addr hostarch.Addr) (hostarch.AddrRa
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostarch.AddrRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
+func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostarch.AddrRange, addr hostarch.Addr, memCgID uint32, allocDir pgalloc.Direction, limited bool, unmapAR *hostarch.AddrRange, pfdrs **pendingFileDecRefs) (pmaIterator, bool) {
 	first := mm.pmas.FindSegment(block.Start)
 	writable := false
 	for seg := first; seg.Ok() && seg.Start() < block.End; seg = seg.NextSegment() {
@@ -1251,6 +1275,7 @@ func (mm *MemoryManager) densifyBlockCOWLocked(ctx context.Context, block hostar
 		ReaderFunc: readerFunc,
 		// A copy goes where the page that the faulting task writes would.
 		Placement: placementOf(ctx, mm.vmas.FindSegment(addr).ValuePtr(), addr),
+		Limited:   limited,
 	})
 	if err != nil || fr.Length() != hostarch.HugePageSize {
 		if fr.Length() != 0 {

@@ -1332,6 +1332,13 @@ type AllocOpts struct {
 	// PopulatedUncommitted).
 	Populating bool
 
+	// If Limited is true, an allocation that would take what counts against
+	// the commit limit past it allocates nothing, and fails with
+	// ErrOverCommitLimit. Unlike a check of OverCommitLimit before it, which
+	// allocations at once all pass, this check is atomic with the
+	// allocation.
+	Limited bool
+
 	// If Recycled is not nil, AllocateAt adds to it how many bytes of the
 	// waste that the allocation recycles, pages freed earlier, the host
 	// holds, roughly: pages that their user touched, and likely touches
@@ -1639,6 +1646,9 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.checkLimitedLocked(alloc.length, &alloc.opts); err != nil {
+		return memmap.FileRange{}, err
+	}
 	// A population's pages are noted as they are accounted, before the
 	// allocation commits or fills them, so that PopulatedUncommitted counts
 	// each of them that the bytes accounted with it count.

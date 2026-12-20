@@ -275,6 +275,13 @@ func memorySlack(total uint64, cores uint) uint64 {
 	return min(16<<20+2<<20*uint64(cores), total/8)
 }
 
+// faultAllocMax is the most that a fault allocates, and the least room that a
+// family within a limit has under it: a fault whose allocation would take the
+// family past it allocates nothing, and faults again once the family is within
+// its limits (see pgalloc.AllocOpts.Limited), which, with less room, it would
+// be again and again.
+const faultAllocMax = 2 << 20
+
 // hostMemoryReserve is what a family leaves the host of its memory and swap,
 // besides the slack: its other processes allocate too, which the family does
 // not see until it checks again, and the host kills once it has none left.
@@ -707,7 +714,8 @@ type memoryCheck struct {
 }
 
 // checkUsed is check, and also returns what it found of the limit the family
-// is over or nearest; see held.
+// is over or nearest; see held. A family is over a limit once it is within
+// faultAllocMax of the limit less its slack.
 //
 // A family over a shared limit holding less than half of what counts against
 // it is within it, which it leaves to the host until it is within it again:
@@ -745,7 +753,7 @@ func (l *memoryLimiter) checkUsed() memoryCheck {
 			continue
 		}
 		threshold := u.total - min(d.slackFor(u.total), u.total/8)
-		if u.used >= threshold {
+		if u.used+faultAllocMax > threshold {
 			if !d.limit.Shared || family >= u.used-min(family, u.used) {
 				d.leftToHost = false
 				return memoryCheck{used: u.used, total: u.total, name: d.limit.Name, shared: d.limit.Shared}
