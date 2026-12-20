@@ -179,6 +179,11 @@ struct thread_context {
   // host's, rather than the Sentry.
   uint32_t stub_getrandom;
   uint64_t wake_time;
+  // stub_sched_yield is non-zero if the stub thread may complete the
+  // context's sched_yield(2) itself, by yielding its host CPU, rather than
+  // the Sentry.
+  uint32_t stub_sched_yield;
+  uint32_t unused;
 };
 
 // STUB_GETRANDOM_MAX is the most bytes of a getrandom(2) that a stub thread

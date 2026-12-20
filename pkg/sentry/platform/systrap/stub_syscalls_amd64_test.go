@@ -461,6 +461,94 @@ func TestStubGetrandom(t *testing.T) {
 	}
 }
 
+// schedYieldCode is user code that calls sched_yield(), stores its result at
+// %r8, then calls getpid(), forever.
+var schedYieldCode = []byte{
+	0xb8, 0x18, 0x00, 0x00, 0x00, // mov $SYS_sched_yield, %eax
+	0x0f, 0x05, // syscall
+	0x49, 0x89, 0x00, // mov %rax, (%r8)
+	0xb8, 0x27, 0x00, 0x00, 0x00, // mov $SYS_getpid, %eax
+	0x0f, 0x05, // syscall
+	0xeb, 0xed, // jmp back to the first mov
+}
+
+// TestStubSchedYield runs schedYieldCode in a stub process: a stub thread
+// completes sched_yield(2) itself, with 0, as the Sentry lets it, and leaves
+// it to the Sentry otherwise.
+func TestStubSchedYield(t *testing.T) {
+	s, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	code, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the code page: %v", err)
+	}
+	writePage(t, s, code, schedYieldCode)
+	as.Unmap(userCodeAddr, hostarch.PageSize)
+	if err := as.MapFile(userCodeAddr, s.memoryFile, code, hostarch.AccessType{Read: true, Execute: true}, false); err != nil {
+		t.Fatalf("mapping the code page: %v", err)
+	}
+	data, err := s.memoryFile.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatalf("allocating the data page: %v", err)
+	}
+	if err := as.MapFile(userDataAddr, s.memoryFile, data, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("mapping the data page: %v", err)
+	}
+	regs := &ac.StateData().Regs
+	// The Sentry's result, which the test gives a sched_yield that reaches
+	// it.
+	const sentryResult = 0x77
+
+	// call runs sched_yield() until the next system call that reaches the
+	// Sentry, and returns whether the stub thread completed it and the
+	// result the code stored.
+	call := func(ss platform.StubSyscalls) (bool, uint64) {
+		t.Helper()
+		writePage(t, s, data, bytes.Repeat([]byte{0xff}, 8))
+		regs.Rip = uint64(userCodeAddr)
+		regs.R8 = uint64(userDataAddr)
+		ctx := &stubSyscallsContext{Context: pkgcontext.Background(), ss: ss}
+		if err := switchApp(ctx, pctx, mm, ac); err != nil {
+			t.Fatalf("Switch: %v", err)
+		}
+		sysno := ac.SyscallNo()
+		if sysno == unix.SYS_SCHED_YIELD {
+			// Run on to the getpid that follows.
+			ac.SetReturn(sentryResult)
+			if err := switchApp(ctx, pctx, mm, ac); err != nil {
+				t.Fatalf("Switch: %v", err)
+			}
+			if got := ac.SyscallNo(); got != unix.SYS_GETPID {
+				t.Fatalf("system call %d after sched_yield, want getpid", got)
+			}
+		} else if sysno != unix.SYS_GETPID {
+			t.Fatalf("system call %d, want sched_yield or getpid", sysno)
+		}
+		ac.SetReturn(0)
+		return sysno == unix.SYS_GETPID, binary.LittleEndian.Uint64(readPage(t, s, data, 8))
+	}
+
+	for _, tc := range []struct {
+		name      string
+		ss        platform.StubSyscalls
+		completed bool
+		result    uint64
+	}{
+		{"yielded", platform.StubSyscalls{SchedYield: true}, true, 0},
+		{"yielded with the others", platform.StubSyscalls{FutexWake: true, Getrandom: true, SchedYield: true}, true, 0},
+		{"left to the Sentry", platform.StubSyscalls{FutexWake: true, Getrandom: true}, false, sentryResult},
+		{"left to the Sentry without any", platform.StubSyscalls{}, false, sentryResult},
+	} {
+		completed, result := call(tc.ss)
+		if completed != tc.completed {
+			t.Errorf("%s: the stub thread completed it: %t, want %t", tc.name, completed, tc.completed)
+		}
+		if result != tc.result {
+			t.Errorf("%s: the code stored %#x, want %#x", tc.name, result, tc.result)
+		}
+	}
+}
+
 func writePage(t *testing.T, s *Systrap, fr memmap.FileRange, b []byte) {
 	t.Helper()
 	bs, err := s.memoryFile.MapInternal(fr, hostarch.Write)

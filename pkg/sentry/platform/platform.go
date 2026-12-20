@@ -545,6 +545,12 @@ type StubSyscalls struct {
 	// reading the host's urandom pool, as the Sentry's does whatever the
 	// flags, which it only checks.
 	Getrandom bool
+
+	// SchedYield is true if the thread may complete sched_yield(2) by
+	// yielding its host CPU: the host then runs another thread that waits
+	// for that CPU, as it would for the application natively, where the
+	// Sentry's only lets other goroutines run.
+	SchedYield bool
 }
 
 // StubSleeper is implemented by a Context whose application thread may sleep

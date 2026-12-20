@@ -370,6 +370,11 @@ type ThreadContext struct {
 	// platform.StubSyscalls).
 	StubGetrandom uint32
 	WakeTime      uint64
+	// StubSchedYield is non-zero if the stub thread may complete the
+	// context's sched_yield(2) itself, by yielding its host CPU, rather than
+	// the Sentry (see platform.StubSyscalls).
+	StubSchedYield uint32
+	_              uint32
 }
 
 // StubGetrandomMax is the most bytes of a getrandom(2) that a stub thread

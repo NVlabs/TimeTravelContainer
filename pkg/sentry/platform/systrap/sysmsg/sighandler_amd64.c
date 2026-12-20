@@ -454,6 +454,20 @@ static bool stub_getrandom(struct thread_context *ctx, uint64_t sysno,
   return true;
 }
 
+// stub_sched_yield returns whether the system call sysno of ctx, a 64-bit
+// one, is sched_yield(2) that the stub thread completed by yielding its own
+// host CPU, as the Sentry lets it (see platform.StubSyscalls.SchedYield).
+// The stub thread runs the application thread on the host: the host's
+// scheduler then runs another thread waiting for that CPU, as it would for
+// the application natively. Its result is 0, as Linux's always is.
+static bool stub_sched_yield(struct thread_context *ctx, uint64_t sysno) {
+  if (sysno != __NR_sched_yield || atomic_load(&ctx->stub_sched_yield) == 0) {
+    return false;
+  }
+  __syscall(__NR_sched_yield, 0, 0, 0, 0, 0, 0);
+  return true;
+}
+
 // stub_completes returns whether the stub thread completed the system call
 // sysno of ctx, a 64-bit one, itself, rather than the Sentry; *ret is then
 // the call's result.
@@ -461,7 +475,8 @@ static bool stub_completes(struct sysmsg *sysmsg, struct thread_context *ctx,
                            uint64_t sysno, long *ret) {
   *ret = 0;
   return unwaited_futex_wake(ctx, sysno) || stub_getcpu(sysmsg, ctx, sysno) ||
-         stub_sleep(sysmsg, ctx, sysno) || stub_getrandom(ctx, sysno, ret);
+         stub_sleep(sysmsg, ctx, sysno) || stub_getrandom(ctx, sysno, ret) ||
+         stub_sched_yield(ctx, sysno);
 }
 
 // record_frame records the frame the handler resumes a context from, unless
