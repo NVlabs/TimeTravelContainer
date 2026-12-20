@@ -84,6 +84,13 @@ type machine struct {
 	// maxVCPUs is the maximum number of vCPUs supported by the machine.
 	maxVCPUs int
 
+	// waiting is the number of Get calls that wait for a vCPU. It is
+	// protected by mu.
+	waiting int
+
+	// slicing is true while slice runs. It is protected by mu.
+	slicing bool
+
 	// hostCalls is the number of host calls that bluepill handlers are
 	// making (see hostcall_amd64.go).
 	hostCalls atomicbitops.Int32
@@ -149,6 +156,18 @@ const (
 	// not steal the vCPU.
 	vCPUHostCall uint32 = 1 << 3
 )
+
+// vCPUTimeSlice is how long a thread may run application code on a vCPU
+// while other threads wait for one, before the machine takes the vCPU from it
+// for them (see machine.slice). A machine has at most maxVCPUs vCPUs, and a
+// thread that does not leave application code, such as one spinning on a flag
+// that a waiting thread would set, would otherwise keep its vCPU for good.
+// Systrap preempts its contexts after as long (contextPreemptTimeout).
+const vCPUTimeSlice = 10 * time.Millisecond
+
+// yieldedTIDs is or'ed with the ID of a vCPU that its thread has yielded, to
+// key it in vCPUsByTID (see machine.yield): no thread has such a TID.
+const yieldedTIDs = 1 << 63
 
 // Field values for the get_vcpu metric acquisition path used.
 var (
@@ -271,6 +290,11 @@ type vCPU struct {
 
 	// lastCtx is the last context that was scheduled on this vCPU
 	lastCtx atomic.Pointer[platformContext]
+
+	// yield is set by machine.slice when the thread that holds the vCPU
+	// has run application code on it for a whole time slice while other
+	// threads wait for a vCPU; Put then gives the vCPU to them.
+	yield atomicbitops.Bool
 }
 
 type dieState struct {
@@ -620,7 +644,9 @@ func (m *machine) Destroy() {
 // It is guaranteed that if any OS thread TID is in guest, m.vCPUs[TID] points
 // to the vCPU in which the OS thread TID is running. So if Get() returns with
 // the current context in guest, the vCPU of it must be the same as what
-// Get() returns.
+// Get() returns. The exception is a thread that has yielded its vCPU (see
+// yield), which Get may give another vCPU while it is still in guest mode on
+// the yielded one: bluepill leaves that one first (the wrong vCPU path).
 func (m *machine) Get() *vCPU {
 	m.mu.RLock()
 	runtime.LockOSThread()
@@ -644,6 +670,7 @@ func (m *machine) Get() *vCPU {
 	runtime.UnlockOSThread()
 	m.mu.Lock()
 
+	waited := false
 	for {
 		runtime.LockOSThread()
 		tid = hosttid.Current()
@@ -668,8 +695,15 @@ func (m *machine) Get() *vCPU {
 			return c
 		}
 
+		// A vCPU that its thread has yielded is for the threads that
+		// waited for one, while they do (see yield).
+		reserved := m.waiting > 0 && !waited
+
 		// Scan for an available vCPU.
 		for origTID, c := range m.vCPUsByTID {
+			if reserved && origTID&yieldedTIDs != 0 {
+				continue
+			}
 			if c.state.CompareAndSwap(vCPUReady, vCPUUser) {
 				delete(m.vCPUsByTID, origTID)
 				m.vCPUsByTID[tid] = c
@@ -682,6 +716,9 @@ func (m *machine) Get() *vCPU {
 
 		// Scan for something not in user mode.
 		for origTID, c := range m.vCPUsByTID {
+			if reserved && origTID&yieldedTIDs != 0 {
+				continue
+			}
 			if !c.state.CompareAndSwap(vCPUGuest, vCPUGuest|vCPUWaiter) {
 				continue
 			}
@@ -712,19 +749,103 @@ func (m *machine) Get() *vCPU {
 		// do this to avoid spawning additional system threads. Note that
 		// signaling the condition variable will have the extra effect of
 		// kicking the vCPUs out of guest mode if that's where they were.
+		//
+		// Threads that run application code put their vCPUs only when
+		// it traps, so slice takes vCPUs for the waiting threads from
+		// those that run it too long.
 		runtime.UnlockOSThread()
+		m.waiting++
+		if !m.slicing {
+			m.slicing = true
+			go m.slice()
+		}
 		m.available.Wait()
+		m.waiting--
+		waited = true
 	}
 }
 
 // Put puts the current vCPU.
 func (m *machine) Put(c *vCPU) {
+	if c.yield.Load() {
+		m.yield(c)
+		return
+	}
 	c.unlock()
 	runtime.UnlockOSThread()
 
 	m.mu.RLock()
 	m.available.Signal()
 	m.mu.RUnlock()
+}
+
+// yield puts the current vCPU, which slice has taken from its thread: while
+// other threads wait for a vCPU, the vCPU is for them, and the thread's next
+// Get does not take it back by its TID, nor at all until they stop waiting.
+func (m *machine) yield(c *vCPU) {
+	c.yield.Store(false)
+	m.mu.Lock()
+	if tid := c.tid.Load(); m.waiting > 0 && m.vCPUsByTID[tid] == c {
+		// Until the thread leaves guest mode, it still runs on c, and
+		// its next Get may give it another vCPU: bluepill then leaves c
+		// for it (the wrong vCPU path), and Get steals c only after it
+		// has (see the scan for something not in user mode).
+		delete(m.vCPUsByTID, tid)
+		m.vCPUsByTID[yieldedTIDs|uint64(c.id)] = c
+	}
+	c.unlock()
+	runtime.UnlockOSThread()
+	m.available.Signal()
+	m.mu.Unlock()
+}
+
+// slice runs while threads wait for vCPUs. Every vCPUTimeSlice, it takes a
+// vCPU for each waiting thread, as far as there are, from threads that have
+// run application code on it for the whole slice: it bounces them to the
+// kernel, and their Put gives the vCPU to the waiting threads (see yield).
+func (m *machine) slice() {
+	// last has each vCPU's userExits at the last look, with ranUser set if
+	// a thread ran application code on it then: one that still does, with
+	// no exit since, has run it for the whole slice. (A thread that holds
+	// a vCPU to change page tables has no active address space on it.)
+	const ranUser = 1 << 63
+	last := make([]uint64, len(m.vCPUsByID))
+	look := func(c *vCPU) uint64 {
+		n := c.userExits.Load()
+		if c.state.Load()&(vCPUUser|vCPUGuest) == vCPUUser|vCPUGuest && c.active.get() != nil {
+			n |= ranUser
+		}
+		return n
+	}
+	m.mu.Lock()
+	for _, c := range m.vCPUsByID[:m.usedVCPUs] {
+		last[c.id] = look(c)
+	}
+	m.mu.Unlock()
+	var bounce []*vCPU
+	for {
+		time.Sleep(vCPUTimeSlice)
+		m.mu.Lock()
+		if m.waiting == 0 {
+			m.slicing = false
+			m.mu.Unlock()
+			return
+		}
+		bounce = bounce[:0]
+		for _, c := range m.vCPUsByID[:m.usedVCPUs] {
+			n := look(c)
+			if n&ranUser != 0 && n == last[c.id] && len(bounce) < m.waiting && !c.yield.Load() {
+				c.yield.Store(true)
+				bounce = append(bounce, c)
+			}
+			last[c.id] = n
+		}
+		m.mu.Unlock()
+		for _, c := range bounce {
+			// BounceToKernel waits for the vCPU to bounce.
+			go c.BounceToKernel()
+		}
+	}
 }
 
 // newDirtySet returns a new dirty set.
