@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -29,6 +32,9 @@ type savedPendingSignal struct {
 // saveSignals is invoked by stateify.
 func (p *pendingSignals) saveSignals() []savedPendingSignal {
 	var pending []savedPendingSignal
+	if p.signals == nil {
+		return pending
+	}
 	for _, q := range p.signals {
 		for ps := q.pendingSignalList.Front(); ps != nil; ps = ps.Next() {
 			pending = append(pending, savedPendingSignal{

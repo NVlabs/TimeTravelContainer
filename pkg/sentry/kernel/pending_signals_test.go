@@ -12,13 +12,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
+	"context"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 )
+
+func TestPendingSignalsQueuesFromFirstSignal(t *testing.T) {
+	var p pendingSignals
+	// With nothing pending, dequeues, discards and saves find nothing and
+	// allocate no queues.
+	if info := p.dequeue(0); info != nil {
+		t.Fatalf("dequeue of an empty collection = %+v", info)
+	}
+	if info := p.dequeueSpecific(linux.SIGUSR1); info != nil {
+		t.Fatalf("dequeueSpecific of an empty collection = %+v", info)
+	}
+	p.discardSpecific(linux.SIGUSR1)
+	if saved := p.saveSignals(); len(saved) != 0 {
+		t.Fatalf("saveSignals of an empty collection = %v", saved)
+	}
+	if p.signals != nil {
+		t.Fatal("an empty collection allocated its queues")
+	}
+	usr1 := &linux.SignalInfo{Signo: int32(linux.SIGUSR1)}
+	rt := &linux.SignalInfo{Signo: int32(linux.FirstRTSignal)}
+	if !p.enqueue(usr1, nil) || !p.enqueue(rt, nil) {
+		t.Fatal("enqueue failed")
+	}
+	if p.signals == nil {
+		t.Fatal("a pending signal has no queue")
+	}
+	// A save and load, as of a checkpoint or a live fork, keep the
+	// signals in order.
+	var loaded pendingSignals
+	loaded.loadSignals(context.Background(), p.saveSignals())
+	for _, c := range []*pendingSignals{&p, &loaded} {
+		if got := c.dequeue(0); got == nil || got.Signo != usr1.Signo {
+			t.Fatalf("first dequeue = %+v, want SIGUSR1", got)
+		}
+		if got := c.dequeue(0); got == nil || got.Signo != rt.Signo {
+			t.Fatalf("second dequeue = %+v, want the first realtime signal", got)
+		}
+		if got := c.dequeue(0); got != nil {
+			t.Fatalf("third dequeue = %+v, want none", got)
+		}
+	}
+}
 
 func TestAnyFatalPending(t *testing.T) {
 	// customHandler is any non-SIG_DFL handler: what a signal looks like once

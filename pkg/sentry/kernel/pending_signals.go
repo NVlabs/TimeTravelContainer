@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -40,7 +43,9 @@ const (
 //
 // +stateify savable
 type pendingSignals struct {
-	// signals contains all pending signals.
+	// signals contains all pending signals once a signal has been pending,
+	// and is nil until then: most tasks and thread groups never have one
+	// queued, and the queues of the 64 signals take 1.5 KiB.
 	//
 	// Note that signals is zero-indexed, but signal 1 is the first valid
 	// signal, so signals[0] contains signals with signo 1 etc. This offset is
@@ -48,7 +53,7 @@ type pendingSignals struct {
 	//
 	// signals is protected by the signal mutex for the containing Task or
 	// ThreadGroup.
-	signals [linux.SignalMaximum]pendingSignalQueue `state:".([]savedPendingSignal)"`
+	signals *[linux.SignalMaximum]pendingSignalQueue `state:".([]savedPendingSignal)"`
 
 	// Bit i of pendingSet is set iff there is at least one signal with signo
 	// i+1 pending.
@@ -84,6 +89,9 @@ type pendingSignal struct {
 // Preconditions: info represents a valid signal.
 func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer) bool {
 	sig := linux.Signal(info.Signo)
+	if p.signals == nil {
+		p.signals = new([linux.SignalMaximum]pendingSignalQueue)
+	}
 	q := &p.signals[sig.Index()]
 	if sig.IsStandard() {
 		if q.length >= stdSignalCap {
@@ -145,6 +153,9 @@ func anyFatalPending(pendingSet uint64, mask linux.SignalSet, actions map[linux.
 }
 
 func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *linux.SignalInfo {
+	if p.signals == nil {
+		return nil
+	}
 	q := &p.signals[sig.Index()]
 	ps := q.pendingSignalList.Front()
 	if ps == nil {
@@ -163,6 +174,9 @@ func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *linux.SignalInfo {
 
 // discardSpecific causes all pending signals with number sig to be discarded.
 func (p *pendingSignals) discardSpecific(sig linux.Signal) {
+	if p.signals == nil {
+		return
+	}
 	q := &p.signals[sig.Index()]
 	for ps := q.pendingSignalList.Front(); ps != nil; ps = ps.Next() {
 		if ps.timer != nil {
