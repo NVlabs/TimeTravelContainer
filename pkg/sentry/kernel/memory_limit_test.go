@@ -985,13 +985,13 @@ func TestMemoryLimiterWaitsForPausedBranches(t *testing.T) {
 				t.Fatal("the family killed a process in a paused branch")
 			}
 			k.setPaused(false)
-			for deadline := time.Now().Add(10 * time.Second); !tg.oomKilled.Load(); time.Sleep(time.Millisecond) {
+			// The family marks the process killed for memory, for its exit to
+			// tell, and then sends it SIGKILL.
+			sigkill := uint64(linux.SignalSetOf(linux.SIGKILL))
+			for deadline := time.Now().Add(10 * time.Second); !tg.oomKilled.Load() || tg.pendingSignals.pendingSet.Load()&sigkill == 0; time.Sleep(time.Millisecond) {
 				if time.Now().After(deadline) {
-					t.Fatal("the family killed no process 10 s after its branch resumed")
+					t.Fatalf("the family killed no process 10 s after its branch resumed: killed for memory %t, SIGKILL pending %t", tg.oomKilled.Load(), tg.pendingSignals.pendingSet.Load()&sigkill != 0)
 				}
-			}
-			if tg.pendingSignals.pendingSet.Load()&uint64(linux.SignalSetOf(linux.SIGKILL)) == 0 {
-				t.Error("the process killed has no SIGKILL pending")
 			}
 			// The process's memory is freed.
 			setCgroupFile(t, current, fmt.Sprintf("%d\n", 100*mib))
