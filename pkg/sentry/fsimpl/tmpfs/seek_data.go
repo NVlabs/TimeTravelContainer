@@ -46,9 +46,15 @@ func (rf *regularFile) subDataPagesLocked(n uint64) {
 // only an fstat(2) (opening) does, as a read would, of a file that may have
 // holes or of a large one that the Sentry has not looked at, such as a fork
 // or a restore leaves: cp(1) decides on the fstat(2) of the file it copies.
-func (rf *regularFile) statBlocks(size uint64, opening bool) uint64 {
+//
+// It returns false, for no blocks, rather than ask the host for the object's
+// when the caller does not ask for them (asked): a lock from the end of a
+// file that a truncation had grown fstat'ed the object for its blocks as it
+// looked up the file's size, which cost two VM exits in each loop of
+// stress-ng's fcntl stressor on KVM, 15% of its rate.
+func (rf *regularFile) statBlocks(size uint64, asked, opening bool) (uint64, bool) {
 	if rf.inode.fs.diskVolume == nil {
-		return rf.dataPages.Load() * blocksPerPage
+		return rf.dataPages.Load() * blocksPerPage, true
 	}
 	pages := size >> hostarch.PageShift
 	if size&(hostarch.PageSize-1) != 0 {
@@ -57,14 +63,17 @@ func (rf *regularFile) statBlocks(size uint64, opening bool) uint64 {
 	dense := pages * blocksPerPage
 	state := rf.diskBlocks.Load()
 	if state == diskBlocksDense {
-		return dense
+		return dense, true
+	}
+	if !asked {
+		return 0, false
 	}
 	blocks, ok := rf.hostBlocks()
 	if !ok && opening && (state == diskBlocksHost || size >= diskBlocksOpenMin) {
 		blocks, ok = rf.openHostBlocks()
 	}
 	if !ok {
-		return dense
+		return dense, true
 	}
 	// Zeros written past the size are the object's, not the file's.
 	blocks -= min(blocks, rf.diskAheadBlocks(pages))
@@ -73,11 +82,11 @@ func (rf *regularFile) statBlocks(size uint64, opening bool) uint64 {
 		// preallocation that an earlier sandbox made.
 		if blocks >= dense {
 			rf.diskBlocks.CompareAndSwap(diskBlocksUnknown, diskBlocksDense)
-			return dense
+			return dense, true
 		}
 		rf.diskBlocks.CompareAndSwap(diskBlocksUnknown, diskBlocksHost)
 	}
-	return blocks
+	return blocks, true
 }
 
 // diskBlocksOpenMin is the size from which fstat(2) of a volume file that the

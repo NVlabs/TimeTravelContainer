@@ -70,6 +70,35 @@ func fileBlocks(ctx context.Context, t *testing.T, fd *vfs.FileDescription) uint
 	return stat.Blocks
 }
 
+// sizeStat returns the stat of fd's file for its size alone, as a lock from
+// the file's end takes it (see vfs.FileDescription.ComputeLockRange).
+func sizeStat(ctx context.Context, t *testing.T, fd *vfs.FileDescription) linux.Statx {
+	t.Helper()
+	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_SIZE})
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if stat.Mask&linux.STATX_SIZE == 0 {
+		t.Errorf("a stat for the size has mask %#x, without STATX_SIZE", stat.Mask)
+	}
+	return stat
+}
+
+// pathStat returns the stat(2) by path, for mask, of the file "f" at the root
+// of ctx's mount namespace, as newDiskVolumeFileFD makes it, in fd's
+// VFS.
+func pathStat(ctx context.Context, t *testing.T, fd *vfs.FileDescription, mask uint32) linux.Statx {
+	t.Helper()
+	root := vfs.MountNamespaceFromContext(ctx).Root(ctx)
+	defer root.DecRef(ctx)
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("f")}
+	stat, err := fd.Mount().Filesystem().VirtualFilesystem().StatAt(ctx, auth.CredentialsFromContext(ctx), pop, &vfs.StatOptions{Mask: mask})
+	if err != nil {
+		t.Fatalf("StatAt: %v", err)
+	}
+	return stat
+}
+
 // checkDataPages checks that rf's count of its data's pages is the count.
 func checkDataPages(t *testing.T, step string, rf *regularFile) {
 	t.Helper()
@@ -140,6 +169,11 @@ func TestSeekDataHole(t *testing.T) {
 	})
 	if got, want := fileBlocks(ctx, t, fd), uint64(2*ps/512); got != want {
 		t.Errorf("a file with 2 pages of data has %d blocks, want %d", got, want)
+	}
+	// A file in memory has its blocks without asking the host, and a stat
+	// for anything has them, as Linux's tmpfs fills every field.
+	if stat := sizeStat(ctx, t, fd); stat.Mask&linux.STATX_BLOCKS == 0 || stat.Blocks != uint64(2*ps/512) {
+		t.Errorf("a stat for the size: mask %#x, %d blocks, want STATX_BLOCKS and %d", stat.Mask, stat.Blocks, 2*ps/512)
 	}
 
 	// Filling the hole joins the data: the hole starts after page 3.
@@ -306,13 +340,22 @@ func TestDiskVolumeSeekDataHole(t *testing.T) {
 	if got := fileBlocks(ctx, t, fd); got < 2*(64<<10)/512 || got >= 3*mib/512 {
 		t.Errorf("a 3 MiB file with 128 KiB of data has %d blocks", got)
 	}
+	// A stat for the size alone, as a lock from the file's end takes, has
+	// no blocks rather than ask the host for them.
+	stat := sizeStat(ctx, t, fd)
+	st := pathStat(ctx, t, fd, linux.STATX_SIZE)
+	if stat.Size != 3*mib || stat.Mask&linux.STATX_BLOCKS != 0 || stat.Blocks != 0 {
+		t.Errorf("fstat for the size: size %d, mask %#x, %d blocks; want %d, no STATX_BLOCKS, none", stat.Size, stat.Mask, stat.Blocks, 3*mib)
+	}
+	if st.Size != 3*mib || st.Mask&linux.STATX_BLOCKS != 0 || st.Blocks != 0 {
+		t.Errorf("stat by path for the size: size %d, mask %#x, %d blocks; want %d, no STATX_BLOCKS, none", st.Size, st.Mask, st.Blocks, 3*mib)
+	}
 	// Without it, a stat(2) by path does not open the object: the size's
 	// pages.
 	rf.invalidateDiskIO()
-	var st linux.Statx
-	rf.inode.statTo(&st)
-	if want := uint64(3 * mib / 512); st.Blocks != want {
-		t.Errorf("stat by path without an open descriptor: %d blocks, want %d", st.Blocks, want)
+	st = pathStat(ctx, t, fd, linux.STATX_BASIC_STATS)
+	if want := uint64(3 * mib / 512); st.Blocks != want || st.Mask&linux.STATX_BLOCKS == 0 {
+		t.Errorf("stat by path without an open descriptor: mask %#x, %d blocks, want STATX_BLOCKS and %d", st.Mask, st.Blocks, want)
 	}
 	// fstat(2) opens it, as a read would, for a file that may have holes...
 	if got := fileBlocks(ctx, t, fd); got >= 3*mib/512 {

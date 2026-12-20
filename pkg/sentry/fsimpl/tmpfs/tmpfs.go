@@ -1159,13 +1159,18 @@ func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) e
 //
 // Note that Linux does not guarantee to return consistent data (in the case of
 // a concurrent modification), so we do not require holding inode.mu.
-func (i *inode) statTo(stat *linux.Statx) {
-	i.statToOpening(stat, false)
+//
+// mask is what the caller asked for. A volume file's st_blocks may be its
+// object's, which cost an fstat(2) of the object, a VM exit on KVM: a caller
+// that does not ask for them, as a lock from the file's end that wants only
+// its size, gets none instead (see regularFile.statBlocks).
+func (i *inode) statTo(stat *linux.Statx, mask uint32) {
+	i.statToOpening(stat, mask, false)
 }
 
 // statToOpening is statTo; opening says whether a volume file's st_blocks may
 // open its object, as fstat(2)'s may (see regularFile.statBlocks).
-func (i *inode) statToOpening(stat *linux.Statx, opening bool) {
+func (i *inode) statToOpening(stat *linux.Statx, mask uint32, opening bool) {
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK |
 		linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE |
 		linux.STATX_BLOCKS | linux.STATX_ATIME | linux.STATX_BTIME |
@@ -1185,7 +1190,11 @@ func (i *inode) statToOpening(stat *linux.Statx, opening bool) {
 	switch impl := i.impl.(type) {
 	case *regularFile:
 		stat.Size = uint64(impl.size.Load())
-		stat.Blocks = impl.statBlocks(stat.Size, opening)
+		if blocks, ok := impl.statBlocks(stat.Size, mask&linux.STATX_BLOCKS != 0, opening); ok {
+			stat.Blocks = blocks
+		} else {
+			stat.Mask &^= linux.STATX_BLOCKS
+		}
 	case *directory:
 		stat.Size = direntSize * (2 + uint64(impl.numChildren.Load()))
 		// stat.Blocks is 0.
@@ -1635,7 +1644,7 @@ func (fd *fileDescription) inode() *inode {
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
 	var stat linux.Statx
-	fd.inode().statToOpening(&stat, opts.Mask&linux.STATX_BLOCKS != 0)
+	fd.inode().statToOpening(&stat, opts.Mask, true)
 	return stat, nil
 }
 

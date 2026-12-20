@@ -1057,7 +1057,7 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		}
 	}
 	var stat linux.Statx
-	d.inode.statTo(&stat)
+	d.inode.statTo(&stat, opts.Mask)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
 	return stat, nil
 }
