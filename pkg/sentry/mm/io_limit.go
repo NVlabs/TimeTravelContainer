@@ -77,18 +77,27 @@ func waitForIOMemory(ctx context.Context) (bool, error) {
 // returns ERESTARTNOINTR: a read or write moves all its bytes or none, as on
 // Linux, where only a bad address ends one short.
 //
-// I/O of no more than pgalloc.SyscallAllocQuantum bytes is never bounded, so
-// that the kernel's own, such as a signal frame's, never restarts.
+// I/O of no more than pgalloc.SyscallAllocQuantum bytes is not bounded, so
+// that the kernel's own, such as a signal frame's, never restarts, unless its
+// ranges, which only the vectored I/O of a system call has more than one of,
+// would allocate more than smallIOAllocMax bytes: a readv(2) of 2 MiB in
+// 1,024 iovecs, each in a 2 MiB page of its own that its reader had not
+// touched, would allocate 2 GiB at once, and all of it past the family's
+// memory limit if its task does not wait for room (see waitForIOMemory).
 //
 // Preconditions: vmas exist for all addresses in ars.
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) reserveIOLocked(ctx context.Context, ars hostarch.AddrRangeSeq, at hostarch.AccessType) (pgalloc.CommitReservation, bool) {
-	if ars.NumBytes() <= pgalloc.SyscallAllocQuantum || !pgalloc.SyscallMayRestart(ctx) {
+	small := ars.NumBytes() <= pgalloc.SyscallAllocQuantum
+	if (small && ars.NumRanges() <= 1) || !pgalloc.SyscallMayRestart(ctx) {
 		return pgalloc.CommitReservation{}, true
 	}
 	need := mm.ioAllocBytesLocked(ars, at)
+	if small && need <= smallIOAllocMax {
+		return pgalloc.CommitReservation{}, true
+	}
 	r, allowed := mm.mf.ReserveForSyscall(need)
 	if allowed >= need {
 		return r, true
@@ -104,6 +113,12 @@ func (mm *MemoryManager) reserveIOLocked(ctx context.Context, ars hostarch.AddrR
 	// ars meets having allocated no more than for the prefix.
 	return pgalloc.CommitReservation{}, err != nil
 }
+
+// smallIOAllocMax is the most bytes of pages that getting pmas for I/O of one
+// range of no more than pgalloc.SyscallAllocQuantum bytes allocates: those of
+// the two 2 MiB pages that the range may span, which a private anonymous
+// mapping allocates whole (see forEachIOAllocLocked).
+const smallIOAllocMax = 2 * pgalloc.SyscallAllocQuantum
 
 // forEachIOAllocLocked calls fn, in order of addresses, with each range of
 // addresses whose pages getting pmas for ars, for an access of type at, may

@@ -141,11 +141,124 @@ func TestSmallIONeverRestarts(t *testing.T) {
 		t.Fatalf("MMap: %v", err)
 	}
 	mf := memMgr.mf
-	mf.SetCommitLimit(mf.AccountedBytes())
+	mf.SetCommitLimitFrom(mf.AccountedBytes(), 0)
 	defer mf.SetCommitLimit(0)
 	at := addr + hostarch.HugePageSize - hostarch.PageSize
 	if n, err := memMgr.ZeroOut(mayRestart(ctx), at, pgalloc.SyscallAllocQuantum, usermem.IOOpts{}); n != pgalloc.SyscallAllocQuantum || err != nil {
 		t.Errorf("ZeroOut of 2 MiB with no room: n=%d, err=%v; want %d, nil", n, err, pgalloc.SyscallAllocQuantum)
+	}
+}
+
+// scattered returns n ranges of length bytes, one at the start of each of the
+// n 2 MiB pages from addr.
+func scattered(addr hostarch.Addr, n int, length hostarch.Addr) hostarch.AddrRangeSeq {
+	ars := make([]hostarch.AddrRange, n)
+	for i := range ars {
+		start := addr + hostarch.Addr(i)*hostarch.HugePageSize
+		ars[i] = hostarch.AddrRange{Start: start, End: start + length}
+	}
+	return hostarch.AddrRangeSeqFromSlice(ars)
+}
+
+// hugeAlignedMapping maps length bytes of private anonymous memory, starting
+// at a 2 MiB boundary, and returns their address.
+func hugeAlignedMapping(ctx context.Context, t *testing.T, memMgr *MemoryManager, length uint64) hostarch.Addr {
+	t.Helper()
+	addr, err := memMgr.MMap(ctx, memmap.MMapOpts{Length: length + hostarch.HugePageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	aligned, ok := addr.HugeRoundUp()
+	if !ok {
+		t.Fatalf("%#x rounds up past the address space", addr)
+	}
+	return aligned
+}
+
+// scatteredIOTests are vectored I/O to ars through each of a MemoryManager's
+// ways of it.
+var scatteredIOTests = []struct {
+	name string
+	io   func(ctx context.Context, memMgr *MemoryManager, ars hostarch.AddrRangeSeq) (int64, error)
+}{
+	{name: "CopyOutFrom", io: func(ctx context.Context, memMgr *MemoryManager, ars hostarch.AddrRangeSeq) (int64, error) {
+		return memMgr.CopyOutFrom(ctx, ars, safemem.FromIOReader{Reader: bytes.NewReader(bytes.Repeat([]byte{0x5a}, int(ars.NumBytes())))}, usermem.IOOpts{})
+	}},
+	{name: "CopyInTo", io: func(ctx context.Context, memMgr *MemoryManager, ars hostarch.AddrRangeSeq) (int64, error) {
+		return memMgr.CopyInTo(ctx, ars, safemem.FromIOWriter{Writer: io.Discard}, usermem.IOOpts{})
+	}},
+}
+
+// Vectored I/O of no more than 2 MiB whose ranges lie in more than two 2 MiB
+// pages of a private anonymous mapping, which allocates them whole, stops at
+// the commit limit as larger I/O does, rather than allocate them all at once:
+// a readv(2) of 2 MiB in 1,024 iovecs, each in a 2 MiB page of its own, would
+// allocate 2 GiB. Its restarts allocate 2 MiB each with no room left, until
+// the pages it has yet to allocate are those of two 2 MiB pages, which it
+// allocates as other small I/O does.
+func TestScatteredSmallIOStopsAtTheCommitLimit(t *testing.T) {
+	const (
+		pages = 32
+		room  = 16 << 20
+	)
+	for _, test := range scatteredIOTests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			memMgr := testMemoryManager(ctx, t)
+			defer memMgr.DecUsers(ctx)
+			addr := hugeAlignedMapping(ctx, t, memMgr, pages*hostarch.HugePageSize)
+			ars := scattered(addr, pages, hostarch.PageSize)
+			mf := memMgr.mf
+			before := mf.AccountedBytes()
+			mf.SetCommitLimit(before + room)
+			defer mf.SetCommitLimit(0)
+			n, err := test.io(mayRestart(ctx), memMgr, ars)
+			if n != 0 || !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+				t.Fatalf("I/O of %d KiB in %d 2 MiB pages with room for %d MiB: n=%d, err=%v; want 0, ERESTARTNOINTR", ars.NumBytes()>>10, pages, room>>20, n, err)
+			}
+			if allocated := mf.AccountedBytes() - before; allocated < room || allocated > room+hostarch.HugePageSize {
+				t.Errorf("I/O with room for %d KiB allocated %d KiB before restarting", room>>10, allocated>>10)
+			}
+			restarts := 0
+			for {
+				n, err = test.io(mayRestart(ctx), memMgr, ars)
+				if !linuxerr.Equals(linuxerr.ERESTARTNOINTR, err) {
+					break
+				}
+				if n != 0 {
+					t.Fatalf("a restarted I/O moved %d bytes before restarting again", n)
+				}
+				if restarts++; restarts > pages {
+					t.Fatalf("I/O restarted %d times, allocating %d KiB", restarts, (mf.AccountedBytes()-before)>>10)
+				}
+			}
+			if n != ars.NumBytes() || err != nil {
+				t.Fatalf("I/O restarted %d times, then n=%d, err=%v; want %d, nil", restarts, n, err, ars.NumBytes())
+			}
+			if allocated := mf.AccountedBytes() - before; allocated != pages*hostarch.HugePageSize {
+				t.Errorf("I/O in %d 2 MiB pages allocated %d KiB", pages, allocated>>10)
+			}
+		})
+	}
+}
+
+// Vectored I/O of no more than 2 MiB whose ranges lie in two 2 MiB pages
+// allocates them, as I/O of one range may, rather than restart.
+func TestSmallIOInTwoHugePagesNeverRestarts(t *testing.T) {
+	for _, test := range scatteredIOTests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			memMgr := testMemoryManager(ctx, t)
+			defer memMgr.DecUsers(ctx)
+			addr := hugeAlignedMapping(ctx, t, memMgr, 2*hostarch.HugePageSize)
+			ars := scattered(addr, 2, hostarch.PageSize)
+			mf := memMgr.mf
+			mf.SetCommitLimitFrom(mf.AccountedBytes(), 0)
+			defer mf.SetCommitLimit(0)
+			if n, err := test.io(mayRestart(ctx), memMgr, ars); n != ars.NumBytes() || err != nil {
+				t.Errorf("I/O of %d KiB in two 2 MiB pages with no room: n=%d, err=%v; want %d, nil", ars.NumBytes()>>10, n, err, ars.NumBytes())
+			}
+		})
 	}
 }
 
