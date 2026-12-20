@@ -19,6 +19,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -496,6 +497,297 @@ func TestHandOffWakesForPlacement(t *testing.T) {
 	}
 }
 
+// lingerTest is a context whose task blocks in the Sentry between its system
+// calls, with the fast paths on, for tests of how its stub thread lingers.
+type lingerTest struct {
+	t    *testing.T
+	sp   *subprocess
+	pctx *platformContext
+	mm   *testMemoryManager
+	ac   *arch.Context64
+}
+
+// newLingerTest returns a lingerTest whose context made a system call.
+func newLingerTest(t *testing.T) *lingerTest {
+	if runtime.NumCPU() < 2 {
+		t.Skip("a thread that spins for a context needs a CPU beside the Sentry's")
+	}
+	_, as, pctx, ac := newSystrapTest(t)
+
+	// Turn the fast paths on, as the fast path monitor does when they pay
+	// (see call).
+	limit, stub, sentry := fastPathContextLimit, fastpath.stubFastPathEnabled.Load(), fastpath.sentryFastPathEnabled.Load()
+	t.Cleanup(func() {
+		fastPathContextLimit = limit
+		fastpath.stubFastPathEnabled.Store(stub)
+		fastpath.sentryFastPathEnabled.Store(sentry)
+	})
+	fastPathContextLimit = uint32(2 * maxSysmsgThreads)
+
+	// The goroutine of the context polls for it as long as the stub takes
+	// to give it back (see call), rather than waits for it through the
+	// dispatcher (see pollState), which takes longer where the stub thread
+	// slept: the Sentry then takes the context's system calls in time for
+	// the stub thread, which spins for them only so long, whatever the
+	// thread did before.
+	timeout, alone := selfPollTimeout, selfPollAlone
+	t.Cleanup(func() { selfPollTimeout, selfPollAlone = timeout, alone })
+	selfPollTimeout = cputicksFreq() / 100 // 10ms
+	selfPollAlone = selfPollTimeout
+
+	lt := &lingerTest{t: t, sp: as.(*subprocess), pctx: pctx, mm: &testMemoryManager{as: as}, ac: ac}
+	lt.call(0)
+	return lt
+}
+
+// thread returns the stub thread that ran the context last.
+func (lt *lingerTest) thread() *sysmsgThread {
+	lt.t.Helper()
+	tid := lt.pctx.sharedContext.Load().lastThreadID()
+	th := lt.sp.stubThreads[tid].Load()
+	if th == nil {
+		lt.t.Fatalf("no stub thread %d", tid)
+	}
+	return th
+}
+
+// wakes returns how many times the Sentry has woken the subprocess's stub
+// threads.
+func (lt *lingerTest) wakes() uint64 {
+	var n uint64
+	for i := range lt.sp.stubThreads {
+		if th := lt.sp.stubThreads[i].Load(); th != nil {
+			n += uint64(atomic.LoadUint32(&th.msg.WakeSeq))
+		}
+	}
+	return n
+}
+
+// call runs the context to its next system call after its task blocked in
+// the Sentry for d, as one that waits in a system call does. It returns
+// whether the task blocked late: so long after the stub thread gave the
+// context back that the thread may have stopped spinning for it before it
+// found itself spare, as where the host keeps the Sentry from the system
+// call. The thread then neither lingered for the context nor learned from
+// the block.
+func (lt *lingerTest) call(d time.Duration) bool {
+	lt.t.Helper()
+	// The fast path monitor turns the fast paths off where they do not pay,
+	// as on a busy host: the stub threads then do not spin at all.
+	fastpath.stubFastPathEnabled.Store(true)
+	fastpath.sentryFastPathEnabled.Store(true)
+	// The thread spins from when it gave the context back, at the end of
+	// the context's round trip, for twice its spinning queue timeout, which
+	// is no shorter than the first linger (see get_context_fast).
+	late := false
+	sc := lt.pctx.sharedContext.Load()
+	if sc != nil && sc.roundTrip > 0 {
+		late = cputicks()-sc.startWaitingTS-sc.roundTrip > int64(2*deepSleepTimeout)
+	}
+	lt.pctx.PrepareSleep()
+	for deadline := time.Now().Add(d); time.Now().Before(deadline); {
+	}
+	if sc != nil {
+		// As though the stub took half the longest poll the last time: the
+		// goroutine polls for the context (see newLingerTest).
+		sc.roundTrip = int64(selfPollTimeout / 2)
+	}
+	if err := switchApp(pkgcontext.Background(), lt.pctx, lt.mm, lt.ac); err != nil {
+		lt.t.Fatalf("Switch failed: %v", err)
+	}
+	if sysno := lt.ac.SyscallNo(); sysno != unix.SYS_GETPID {
+		lt.t.Fatalf("unexpected syscall %d", sysno)
+	}
+	lt.ac.SetReturn(0)
+	return late
+}
+
+// callCounts counts the calls of lingerTest.run.
+type callCounts struct {
+	// timely is how many calls were not late (see lingerTest.call), and
+	// woken how many of those the Sentry woke a stub thread for.
+	timely, woken int
+	// late is how many calls were late.
+	late int
+}
+
+// lateError is the error of a linger check that gave up as most of its calls
+// were late (see lingerTest.call): the host kept the Sentry from the
+// context's system calls for longer than its stub thread spins for them.
+type lateError struct {
+	c callCounts
+	d time.Duration
+}
+
+// Error implements error.Error.
+func (e *lateError) Error() string {
+	return fmt.Sprintf("%d of %d calls after blocks of %v were late", e.c.late, e.c.timely+e.c.late, e.d)
+}
+
+// run makes calls after blocks of d until done, if not nil, returns true, or
+// until n of them were not late (see call), and returns its callCounts; or a
+// lateError if it gave up, after lingerLateFactor times n calls, most of them
+// late.
+func (lt *lingerTest) run(n int, d time.Duration, done func() bool) (callCounts, error) {
+	lt.t.Helper()
+	var c callCounts
+	for c.timely < n && (done == nil || !done()) {
+		if c.timely+c.late >= lingerLateFactor*n {
+			return c, &lateError{c: c, d: d}
+		}
+		w := lt.wakes()
+		if lt.call(d) {
+			c.late++
+			continue
+		}
+		c.timely++
+		if lt.wakes() != w {
+			c.woken++
+		}
+	}
+	return c, nil
+}
+
+// lingerState has the linger chances, deficit and linger of each stub thread
+// of a lingerTest's subprocess, by thread ID: where a thread lingers as the
+// host preempts it, the Sentry wakes or kicks another for the context, which
+// may run there from then on.
+type lingerState struct {
+	chances, deficit []uint32
+	linger           []uint64
+}
+
+// state returns the lingerState of the subprocess's stub threads.
+func (lt *lingerTest) state() lingerState {
+	n := len(lt.sp.stubThreads)
+	s := lingerState{chances: make([]uint32, n), deficit: make([]uint32, n), linger: make([]uint64, n)}
+	for i := range lt.sp.stubThreads {
+		if th := lt.sp.stubThreads[i].Load(); th != nil {
+			s.chances[i] = atomic.LoadUint32(&th.msg.LingerChances)
+			s.deficit[i] = atomic.LoadUint32(&th.msg.LingerDeficit)
+			s.linger[i] = atomic.LoadUint64(&th.msg.Linger)
+		}
+	}
+	return s
+}
+
+// stopped returns the stub threads that counted chances to probe since was:
+// those that stopped lingering.
+func (s lingerState) stopped(was lingerState) []int {
+	var ids []int
+	for i := range s.chances {
+		if s.chances[i] != was.chances[i] {
+			ids = append(ids, i)
+		}
+	}
+	return ids
+}
+
+// runDelay returns how long, in nanoseconds, the threads of the test and the
+// stub threads of the subprocess have waited for a CPU while they could run
+// (the second field of /proc/<tid>/schedstat), and whether the host tells.
+func (lt *lingerTest) runDelay() (uint64, bool) {
+	tasks, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		return 0, false
+	}
+	var tids []int32
+	for _, task := range tasks {
+		tid, err := strconv.ParseInt(task.Name(), 10, 32)
+		if err != nil {
+			return 0, false
+		}
+		tids = append(tids, int32(tid))
+	}
+	for i := range lt.sp.stubThreads {
+		if th := lt.sp.stubThreads[i].Load(); th != nil && th.thread != nil {
+			tids = append(tids, th.thread.tid)
+		}
+	}
+	var sum uint64
+	for _, tid := range tids {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", tid))
+		if os.IsNotExist(err) {
+			continue // Exited meanwhile.
+		}
+		if err != nil {
+			return 0, false
+		}
+		f := strings.Fields(string(b))
+		if len(f) < 2 {
+			return 0, false
+		}
+		d, err := strconv.ParseUint(f[1], 10, 64)
+		if err != nil {
+			return 0, false
+		}
+		sum += d
+	}
+	return sum, true
+}
+
+const (
+	// lingerTries is how many times the linger tests try their checks,
+	// each time with a new context: they depend on how the host schedules
+	// the stub threads beside the Sentry's goroutines, which a busy host
+	// upsets. A thread that the host preempts as it lingers finds its
+	// context late, or the Sentry wakes or kicks another thread for it;
+	// and a Sentry that the host keeps from a context's system call takes
+	// it late (see lingerTest.call).
+	lingerTries = 3
+
+	// lingerBusyPercent is the share of a try's time, in percent, that its
+	// threads may wait for a CPU for its timing to count. (A host that
+	// busy runs the sandbox's stub threads without the fast paths: see
+	// controlFastPath.)
+	lingerBusyPercent = 10
+
+	// lingerLateFactor is how many times the calls it counts a linger check
+	// makes at most, as most of them are late: the try then counts as
+	// busy.
+	lingerLateFactor = 5
+)
+
+// tryLinger runs check with a new lingerTest until it returns no error, up to
+// lingerTries times, and fails t with its last error otherwise, unless every
+// try was busy: most of its calls late, or its threads kept from their CPUs.
+func tryLinger(t *testing.T, check func(lt *lingerTest) error) {
+	t.Helper()
+	var err error
+	busy := 0
+	for try := 1; try <= lingerTries; try++ {
+		lt := newLingerTest(t)
+		before, ok := lt.runDelay()
+		start := time.Now()
+		err = check(lt)
+		took := time.Since(start)
+		after, ok2 := lt.runDelay()
+		// The context counts as awake until it is released, which would
+		// keep the goroutine of the next try's context from polling for it
+		// (see sharedContext.mayPoll).
+		lt.pctx.Release()
+		if err == nil {
+			return
+		}
+		var late *lateError
+		if errors.As(err, &late) {
+			busy++
+			t.Logf("try %d of %d: %v", try, lingerTries, err)
+			continue
+		}
+		if ok && ok2 && after > before && time.Duration(after-before) > took*lingerBusyPercent/100 {
+			busy++
+			t.Logf("try %d of %d, whose threads waited %v for a CPU in %v: %v", try, lingerTries, time.Duration(after-before), took, err)
+			continue
+		}
+		t.Logf("try %d of %d: %v", try, lingerTries, err)
+	}
+	if busy == lingerTries {
+		t.Skipf("the host kept the threads or the Sentry from their CPUs in all %d tries: %v", lingerTries, err)
+	}
+	t.Error(err)
+}
+
 // TestSpareStubThreadLingers checks that the stub thread of a context whose
 // task blocks in the Sentry for a few microseconds lingers for the context,
 // spinning rather than sleeping, while its lingers find it: the context comes
@@ -503,101 +795,101 @@ func TestHandOffWakesForPlacement(t *testing.T) {
 // lingers find no context stops lingering, but for probes, one of which
 // finds a context again and brings it back.
 func TestSpareStubThreadLingers(t *testing.T) {
-	if runtime.NumCPU() < 2 {
-		t.Skip("a thread that spins for a context needs a CPU beside the Sentry's")
-	}
-	_, as, pctx, ac := newSystrapTest(t)
-	mm := &testMemoryManager{as: as}
-	ctx := pkgcontext.Background()
-
-	// Turn the fast paths on, as the fast path monitor does when they pay.
-	defer func(limit uint32, stub, sentry bool) {
-		fastPathContextLimit = limit
-		fastpath.stubFastPathEnabled.Store(stub)
-		fastpath.sentryFastPathEnabled.Store(sentry)
-	}(fastPathContextLimit, fastpath.stubFastPathEnabled.Load(), fastpath.sentryFastPathEnabled.Load())
-	fastPathContextLimit = uint32(2 * maxSysmsgThreads)
-	fastpath.stubFastPathEnabled.Store(true)
-	fastpath.sentryFastPathEnabled.Store(true)
-
-	sp := as.(*subprocess)
-	// thread returns the stub thread that ran the context last.
-	thread := func() *sysmsgThread {
-		t.Helper()
-		tid := pctx.sharedContext.Load().lastThreadID()
-		th := sp.stubThreads[tid].Load()
-		if th == nil {
-			t.Fatalf("no stub thread %d", tid)
-		}
-		return th
-	}
-	// wakes returns how many times the Sentry has woken the subprocess's stub
-	// threads.
-	wakes := func() uint64 {
-		var n uint64
-		for i := range sp.stubThreads {
-			if th := sp.stubThreads[i].Load(); th != nil {
-				n += uint64(atomic.LoadUint32(&th.msg.WakeSeq))
-			}
-		}
-		return n
-	}
-	// call runs the context to its next system call after its task blocked
-	// in the Sentry for d, as one that waits in a system call does.
-	call := func(d time.Duration) {
-		t.Helper()
-		pctx.PrepareSleep()
-		for deadline := time.Now().Add(d); time.Now().Before(deadline); {
-		}
-		if err := switchApp(ctx, pctx, mm, ac); err != nil {
-			t.Fatalf("Switch failed: %v", err)
-		}
-		if sysno := ac.SyscallNo(); sysno != unix.SYS_GETPID {
-			t.Fatalf("unexpected syscall %d", sysno)
-		}
-		ac.SetReturn(0)
-	}
-	call(0)
-
 	const (
 		short = 2 * time.Microsecond
 		long  = time.Millisecond
 		calls = 200
 	)
-	w := wakes()
-	for i := 0; i < calls; i++ {
-		call(short)
-	}
-	n := wakes() - w
-	t.Logf("the Sentry woke stub threads %d times for %d contexts back after %v", n, calls, short)
-	if n >= calls/2 {
-		t.Errorf("the Sentry woke stub threads %d times for %d contexts back after %v; want fewer than %d", n, calls, short, calls/2)
-	}
+	tryLinger(t, func(lt *lingerTest) error {
+		c, err := lt.run(calls, short, nil)
+		if err != nil {
+			return err
+		}
+		t.Logf("the Sentry woke stub threads for %d of %d contexts back after %v (and %d late)", c.woken, c.timely, short, c.late)
+		if c.woken >= calls/2 {
+			return fmt.Errorf("the Sentry woke stub threads for %d of %d contexts back after %v; want fewer than %d", c.woken, c.timely, short, calls/2)
+		}
 
-	// Lingers through blocks of a millisecond find no context: the thread
-	// stops lingering, and counts its chances to probe. (A thread of a
-	// subprocess from the pool may have counted some already.)
-	chances := atomic.LoadUint32(&thread().msg.LingerChances)
-	blocks := 0
-	for blocks < calls && atomic.LoadUint32(&thread().msg.LingerChances) == chances {
-		call(long)
-		blocks++
-	}
-	deficit := atomic.LoadUint32(&thread().msg.LingerDeficit)
-	t.Logf("the stub thread stopped lingering after %d blocks of %v, deficit %d", blocks, long, deficit)
-	if atomic.LoadUint32(&thread().msg.LingerChances) == chances {
-		t.Fatalf("the stub thread lingered on through %d blocks of %v (deficit %d)", calls, long, deficit)
-	}
-	blocks = 0
-	for blocks < calls && atomic.LoadUint32(&thread().msg.LingerDeficit) >= deficit {
-		call(short)
-		blocks++
-	}
-	d := atomic.LoadUint32(&thread().msg.LingerDeficit)
-	t.Logf("the stub thread lingered again after %d blocks of %v, deficit %d", blocks, short, d)
-	if d >= deficit {
-		t.Errorf("the stub thread did not linger again in %d blocks of %v after it stopped (deficit %d)", calls, short, d)
-	}
+		// Lingers through blocks of a millisecond find no context: a thread
+		// stops lingering, and counts its chances to probe. (A thread of a
+		// subprocess from the pool may have counted some already.)
+		was := lt.state()
+		if c, err = lt.run(calls, long, func() bool { return len(lt.state().stopped(was)) > 0 }); err != nil {
+			return err
+		}
+		end := lt.state()
+		stopped := end.stopped(was)
+		t.Logf("stub threads %v stopped lingering after %d blocks of %v (and %d late), deficits %v", stopped, c.timely, long, c.late, end.deficit)
+		if len(stopped) == 0 {
+			return fmt.Errorf("the stub threads lingered on through %d blocks of %v (deficits %v)", c.timely, long, end.deficit)
+		}
+
+		// A probe of a thread that stopped finds a context again.
+		again := func() bool {
+			now := lt.state()
+			for _, i := range stopped {
+				if now.deficit[i] < end.deficit[i] {
+					return true
+				}
+			}
+			return false
+		}
+		if c, err = lt.run(calls, short, again); err != nil {
+			return err
+		}
+		t.Logf("a stub thread of %v lingered again after %d blocks of %v (and %d late), deficits %v", stopped, c.timely, short, c.late, lt.state().deficit)
+		if !again() {
+			return fmt.Errorf("no stub thread of %v lingered again in %d blocks of %v after they stopped (deficits %v)", stopped, c.timely, short, lt.state().deficit)
+		}
+		return nil
+	})
+}
+
+// TestStubThreadLingerAdapts checks that a stub thread whose context comes
+// back later than its linger ends, but within the longest linger, lingers
+// longer, until its lingers find the context and the Sentry wakes no thread
+// for it; and that contexts that come back later than the longest linger bring
+// its linger back down.
+func TestStubThreadLingerAdapts(t *testing.T) {
+	const (
+		calls = 200
+		long  = time.Millisecond
+	)
+	// Blocks of 2.25 times the first linger: the linger doubles twice to
+	// find them, past twice the spinning queue's first timeout.
+	medium := time.Duration(deepSleepTimeoutNS) * 9 / 4
+	tryLinger(t, func(lt *lingerTest) error {
+		c, err := lt.run(calls, medium, nil)
+		if err != nil {
+			return err
+		}
+		t.Logf("the Sentry woke stub threads for %d of %d contexts back after %v (and %d late)", c.woken, c.timely, medium, c.late)
+		if c.woken >= calls/2 {
+			return fmt.Errorf("the Sentry woke stub threads for %d of %d contexts back after %v; want fewer than %d", c.woken, c.timely, medium, calls/2)
+		}
+		// The longest linger of the subprocess's threads: a thread of a
+		// subprocess from the pool may have run the context last.
+		var linger uint64
+		for _, l := range lt.state().linger {
+			linger = max(linger, l)
+		}
+		t.Logf("a stub thread lingers %d ticks (first %d)", linger, deepSleepTimeout)
+		if linger <= deepSleepTimeout {
+			return fmt.Errorf("no stub thread lingers longer than %d ticks after %d blocks of %v", deepSleepTimeout, c.timely, medium)
+		}
+
+		// Blocks of a millisecond halve the linger, down to the first.
+		down := func() bool { return atomic.LoadUint64(&lt.thread().msg.Linger) <= deepSleepTimeout }
+		if c, err = lt.run(calls, long, down); err != nil {
+			return err
+		}
+		linger = atomic.LoadUint64(&lt.thread().msg.Linger)
+		t.Logf("the stub thread lingers %d ticks after %d blocks of %v (and %d late)", linger, c.timely, long, c.late)
+		if linger > deepSleepTimeout {
+			return fmt.Errorf("the stub thread lingers %d ticks after %d blocks of %v; want %d", linger, c.timely, long, deepSleepTimeout)
+		}
+		return nil
+	})
 }
 
 func TestSpinningQueueLayout(t *testing.T) {

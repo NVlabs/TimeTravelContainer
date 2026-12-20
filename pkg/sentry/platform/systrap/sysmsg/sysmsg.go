@@ -190,6 +190,10 @@ type Msg struct {
 	// sysmsg_lib.c:get_context_fast. Only the stub uses them.
 	LingerDeficit uint32
 	LingerChances uint32
+	// Linger is how long, in cputicks, the thread spins for a context once
+	// spare, or 0 for the Sentry's deepSleepTimeout; see
+	// sysmsg_lib.c:linger_learn. Only the stub uses it.
+	Linger uint64
 }
 
 // Values of Msg.Handoff.

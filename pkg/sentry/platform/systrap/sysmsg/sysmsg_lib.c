@@ -471,7 +471,44 @@ static void linger_ended(struct sysmsg* sysmsg, bool found) {
   }
 }
 
-// get_context_fast sets nr_active_threads_p only if it deactivates the thread.
+// A thread lingers for __export_deep_sleep_timeout at first, and then adapts
+// its linger to how soon contexts come back once it is spare, as KVM adapts
+// how long a vCPU polls before it halts. A thread that slept for want of a
+// context and took one within LINGER_MAX_FACTOR times
+// __export_deep_sleep_timeout of finding itself spare, which a longer linger
+// would have found, doubles its linger, up to that; one that took a context
+// later halves it, down to __export_deep_sleep_timeout. A linger that finds
+// a context leaves it as it is. Where the Sentry takes longer than
+// __export_deep_sleep_timeout to bring a context back, as with many
+// processes that pass messages, the threads then linger long enough to find
+// their contexts rather than sleep, which spares the Sentry the wakes and
+// the contexts their latency.
+#define LINGER_MAX_FACTOR 5
+
+// linger_ticks returns how long the thread lingers.
+static uint64_t linger_ticks(struct sysmsg* sysmsg) {
+  uint64_t linger = sysmsg->linger;
+  return linger > __export_deep_sleep_timeout ? linger
+                                              : __export_deep_sleep_timeout;
+}
+
+// linger_learn adapts the thread's linger to a context it took waited ticks
+// after it found itself spare and then slept.
+static void linger_learn(struct sysmsg* sysmsg, uint64_t waited) {
+  uint64_t base = __export_deep_sleep_timeout;
+  uint64_t longest = base * LINGER_MAX_FACTOR;
+  uint64_t linger = linger_ticks(sysmsg);
+  if (waited <= longest) {
+    linger = linger * 2 < longest ? linger * 2 : longest;
+  } else {
+    linger = linger / 2 > base ? linger / 2 : base;
+  }
+  sysmsg->linger = linger;
+}
+
+// get_context_fast sets nr_active_threads_p only if it deactivates the thread,
+// and spare_since_p to when the thread found itself spare if it deactivates
+// after that.
 //
 // A thread is spare once its subprocess has fewer awake contexts than active
 // threads, as when the context it ran blocks in the Sentry; a spare thread
@@ -479,19 +516,26 @@ static void linger_ended(struct sysmsg* sysmsg, bool found) {
 // that blocks for a few microseconds, as one side of a pipe, futex or eventfd
 // that two processes pass a message through does, comes back before the host
 // wakes a thread for it, which takes 4 to 30 microseconds: so a spare thread
-// lingers, spinning for a context up to __export_deep_sleep_timeout before it
-// deactivates. A linger that finds no context only costs CPU time, which on a
-// busy host the threads that have contexts to run want: a thread whose
-// lingers seldom find one stops lingering (see LINGER_GAIN).
+// lingers, spinning for a context up to its linger (see LINGER_MAX_FACTOR)
+// before it deactivates. A linger that finds no context only costs CPU time,
+// which on a busy host the threads that have contexts to run want: a thread
+// whose lingers seldom find one stops lingering (see LINGER_GAIN).
 static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
                                                struct context_queue* queue,
-                                               uint32_t* nr_active_threads_p) {
+                                               uint32_t* nr_active_threads_p,
+                                               uint64_t* spare_since_p) {
   uint32_t nr_active_threads, nr_awake_contexts;
   struct thread_context* ctx;
   // linger is whether the thread lingers (1) or not (0) since it first found
   // itself spare, at linger_start, and -1 until then.
   int linger = -1;
   uint64_t linger_start = 0;
+  uint64_t linger_for = linger_ticks(sysmsg);
+  // The spinning queue lets a thread spin twice its timeout (see
+  // MAX_RE_ENQUEUE): no shorter than it lingers.
+  uint64_t spin_timeout = linger_for / 2 > __export_deep_sleep_timeout
+                              ? linger_for / 2
+                              : __export_deep_sleep_timeout;
 
   if (!spinning_queue_push(0)) return NULL;
   atomic_store(&queue->used_fast_path, 1);
@@ -532,7 +576,7 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
         linger = may_linger(sysmsg);
         linger_start = rdtsc();
       }
-      if (!linger || rdtsc() - linger_start > __export_deep_sleep_timeout) {
+      if (!linger || rdtsc() - linger_start > linger_for) {
         if (!close_handoff(sysmsg)) continue;
         if (atomic_compare_exchange(&queue->num_active_threads,
                                     &nr_active_threads,
@@ -541,6 +585,7 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
           if (!spinning_queue_remove_first(0))
             panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
           *nr_active_threads_p = nr_active_threads;
+          *spare_since_p = linger_start;
           if (linger > 0) linger_ended(sysmsg, false);
           break;
         }
@@ -548,13 +593,14 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
       }
     }
 
-    if (spinning_queue_remove_first(__export_deep_sleep_timeout)) {
+    if (spinning_queue_remove_first(spin_timeout)) {
       // This thread no longer counts as spinning; a context handed to it
       // in the meantime is still its to run.
       if (!close_handoff(sysmsg)) {
         ctx = take_handoff(sysmsg);
         goto found;
       }
+      if (linger >= 0) *spare_since_p = linger_start;
       if (linger > 0) linger_ended(sysmsg, false);
       break;
     }
@@ -648,8 +694,11 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     bool fast_path_enabled = atomic_load(&queue->fast_path_disabled) == 0;
 
     nr_active_threads = NR_IF_THREAD_IS_ACTIVE;
+    // spare_since is when the thread found itself spare before it
+    // deactivated, or 0.
+    uint64_t spare_since = 0;
     if (fast_path_enabled) {
-      ctx = get_context_fast(sysmsg, queue, &nr_active_threads);
+      ctx = get_context_fast(sysmsg, queue, &nr_active_threads, &spare_since);
       if (ctx) goto exit;
     }
     if (nr_active_threads == NR_IF_THREAD_IS_ACTIVE) {
@@ -669,6 +718,7 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     if (nr_active_threads < nr_active_contexts) {
       ctx = queue_get_context(sysmsg, false);
       if (ctx) {
+        if (spare_since != 0) linger_learn(sysmsg, rdtsc() - spare_since);
         atomic_store(&sysmsg->state, THREAD_STATE_PREP);
         atomic_add(&queue->num_active_threads, 1);
         return ctx;
@@ -685,6 +735,7 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
       // Mark this thread as being active only if it can get a context.
       ctx = queue_get_context(sysmsg, false);
       if (ctx) {
+        if (spare_since != 0) linger_learn(sysmsg, rdtsc() - spare_since);
         atomic_store(&sysmsg->state, THREAD_STATE_PREP);
         atomic_add(&queue->num_active_threads, 1);
         return ctx;

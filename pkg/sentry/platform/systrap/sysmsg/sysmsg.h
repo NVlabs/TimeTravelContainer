@@ -103,6 +103,10 @@ struct sysmsg {
   // uses them.
   uint32_t linger_deficit;
   uint32_t linger_chances;
+  // linger is how long, in rdtsc ticks, the thread spins for a context once
+  // spare, or 0 for __export_deep_sleep_timeout (see linger_learn). Only the
+  // thread uses it.
+  uint64_t linger;
 };
 
 #define HANDOFF_CLOSED 0
