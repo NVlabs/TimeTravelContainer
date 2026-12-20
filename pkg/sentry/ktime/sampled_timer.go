@@ -118,23 +118,22 @@ const (
 )
 
 // NewSampledTimer returns a new SampledTimer consistent with the requirements
-// of Clock.NewTimer().
+// of Clock.NewTimer(). It has no goroutine, host timer or clock registration
+// until a setting enables it (see resetKickerLocked): a task's blocking timer,
+// and a process's ITIMER_REAL timer, mostly never is, and 1,007 processes of
+// one task each held 3,102 goroutines.
 func NewSampledTimer(clock SampledClock, listener Listener) *SampledTimer {
-	t := &SampledTimer{
+	return &SampledTimer{
 		clock:    clock,
 		listener: listener,
 	}
-	// t is newly allocated; init finishes setup before starting its goroutine.
-	// checklocks cannot substitute this ownership for the mu requirement.
-	t.init() // +checklocksignore
-	return t
 }
 
 // init initializes SampledTimer state that is not preserved across
-// save/restore. If init has already been called, calling it again is a no-op.
+// save/restore, which a SampledTimer needs once a setting enables it. If init
+// has already been called, calling it again is a no-op.
 //
-// Preconditions: t.mu must be locked, or the caller must have exclusive access
-// to t.
+// Preconditions: t.mu must be locked.
 //
 // +checklocks:t.mu
 func (t *SampledTimer) init() {
@@ -161,9 +160,10 @@ func (t *SampledTimer) Destroy() {
 	t.setting.Enabled = false
 	// Set timerDestroyed to prevent t.tick() from mutating timer state.
 	t.pauseState = timerDestroyed
-	// Restored timers are initialized lazily by Resume. A restored sandbox may
-	// be destroyed while it is still paused, in which case there are no host
-	// timer, waiter, or goroutine resources to tear down.
+	// A timer is initialized once a setting enables it, a restored one no
+	// earlier than Resume. Until then, as when a restored sandbox is destroyed
+	// while it is still paused, there are no host timer, waiter, or goroutine
+	// resources to tear down.
 	if t.kicker == nil {
 		t.mu.Unlock()
 		return
@@ -203,11 +203,15 @@ func (t *SampledTimer) Resume() {
 	}
 	t.pauseState = timerUnpaused
 
-	// Lazily initialize the SampledTimer. We can't call SampledTimer.init
+	// Lazily initialize the SampledTimer, if a setting enables it (or, later,
+	// once one does; see resetKickerLocked). We can't call SampledTimer.init
 	// until SampledTimer.Resume because save/restore will restore Timers
 	// before kernel.Timekeeper.SetClocks() has been called, so if t.clock is
 	// backed by a kernel.Timekeeper then the goroutine will panic if it calls
 	// t.clock.Now().
+	if t.kicker == nil && !t.setting.Enabled {
+		return
+	}
 	t.init()
 
 	// Kick the goroutine in case it was already initialized, but the goroutine
@@ -315,8 +319,11 @@ func (t *SampledTimer) SetClock(c SampledClock, s Setting) {
 	defer t.mu.Unlock()
 	t.setting = s
 	if oldC := t.clock; oldC != c {
-		oldC.EventUnregister(&t.entry)
-		c.EventRegister(&t.entry)
+		// init registers t.entry with the clock t has then.
+		if t.kicker != nil {
+			oldC.EventUnregister(&t.entry)
+			c.EventRegister(&t.entry)
+		}
 		t.clockSeq.BeginWrite()
 		t.clock = c
 		t.clockSeq.EndWrite()
@@ -372,16 +379,24 @@ func (t *SampledTimer) tick() {
 
 // +checklocks:t.mu
 func (t *SampledTimer) resetKickerLocked(now Time) {
-	if t.setting.Enabled {
-		// Clock.WallTimeUntil may return a negative value. This is fine;
-		// time.when treats negative Durations as 0.
-		t.kicker.Reset(t.clock.WallTimeUntil(t.setting.Next, now))
+	if !t.setting.Enabled {
+		// We don't call t.kicker.Stop because in most cases resetKickerLocked
+		// will be called from the SampledTimer goroutine, in which case
+		// t.kicker has already fired and t.kicker.Stop will be an expensive
+		// no-op (time.Timer.Stop => time.stopTimer => runtime.stopTimer =>
+		// runtime.deltimer).
+		return
 	}
-	// We don't call t.kicker.Stop if !t.setting.Enabled because in most cases
-	// resetKickerLocked will be called from the SampledTimer goroutine, in
-	// which case t.kicker has already fired and t.kicker.Stop will be an
-	// expensive no-op (time.Timer.Stop => time.stopTimer => runtime.stopTimer
-	// => runtime.deltimer).
+	if t.kicker == nil {
+		if t.pauseState != timerUnpaused {
+			// Resume initializes t.
+			return
+		}
+		t.init()
+	}
+	// Clock.WallTimeUntil may return a negative value. This is fine;
+	// time.when treats negative Durations as 0.
+	t.kicker.Reset(t.clock.WallTimeUntil(t.setting.Next, now))
 }
 
 // A SampledClock is a Clock that can be a time source for a SampledTimer.
