@@ -20,10 +20,31 @@
 
 package arch
 
-import "gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+import (
+	"context"
+
+	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
+)
+
+// saveFpStateLayout is invoked by stateify.
+func (s *State) saveFpStateLayout() fpu.XstateLayout {
+	if s.fpStateLayout == nil {
+		return fpu.HostXstateLayout()
+	}
+	return *s.fpStateLayout
+}
+
+// loadFpStateLayout is invoked by stateify.
+func (s *State) loadFpStateLayout(_ context.Context, layout fpu.XstateLayout) {
+	s.fpStateLayout = &layout
+}
 
 // afterLoadFPState is invoked by afterLoad.
 func (s *State) afterLoadFPState() {
-	s.fpState.AfterLoadFrom(s.fpStateLayout)
-	s.fpStateLayout = fpu.HostXstateLayout()
+	var saved fpu.XstateLayout
+	if s.fpStateLayout != nil {
+		saved = *s.fpStateLayout
+	}
+	s.fpState.AfterLoadFrom(saved)
+	s.fpStateLayout = fpu.SharedHostXstateLayout()
 }

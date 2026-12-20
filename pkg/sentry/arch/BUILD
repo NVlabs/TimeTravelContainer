@@ -27,6 +27,7 @@ go_library(
         "syscalls_amd64.go",
         "syscalls_arm64.go",
     ],
+    imports = ["gvisor.dev/gvisor/pkg/sentry/arch/fpu"],
     marshal = True,
     visibility = ["//:sandbox"],
     deps = [
@@ -60,6 +61,7 @@ go_test(
     srcs = [
         "signal_arm64_test.go",
         "signal_fault_amd64_test.go",
+        "xstate_layout_amd64_test.go",
     ],
     library = ":arch",
     deps = [
@@ -67,6 +69,7 @@ go_test(
         "//pkg/cpuid",
         "//pkg/hostarch",
         "//pkg/sentry/arch/fpu",
+        "//pkg/state",
         "//pkg/usermem",
     ],
 )

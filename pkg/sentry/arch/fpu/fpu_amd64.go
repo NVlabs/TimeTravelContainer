@@ -59,18 +59,28 @@ type XstateLayout struct {
 // a process of 200 threads.
 var hostXstateLayout atomic.Pointer[XstateLayout]
 
-// HostXstateLayout returns the standard XSAVE layout used by this process.
-func HostXstateLayout() XstateLayout {
+// SharedHostXstateLayout returns the standard XSAVE layout used by this
+// process, shared: callers must not modify it.
+func SharedHostXstateLayout() *XstateLayout {
 	if layout := hostXstateLayout.Load(); layout != nil {
-		return *layout
+		return layout
 	}
 	fs := cpuid.HostFeatureSet()
 	layout := xstateLayoutOf(fs)
-	if fs.Function != nil {
-		// cpuid.Initialize has made the FeatureSet, which never changes.
-		hostXstateLayout.Store(&layout)
+	if fs.Function == nil {
+		// cpuid.Initialize has not made the FeatureSet yet.
+		return &layout
 	}
-	return layout
+	// It has, and the FeatureSet never changes.
+	if hostXstateLayout.CompareAndSwap(nil, &layout) {
+		return &layout
+	}
+	return hostXstateLayout.Load()
+}
+
+// HostXstateLayout returns the standard XSAVE layout used by this process.
+func HostXstateLayout() XstateLayout {
+	return *SharedHostXstateLayout()
 }
 
 // xstateLayoutOf returns the standard XSAVE layout of fs.

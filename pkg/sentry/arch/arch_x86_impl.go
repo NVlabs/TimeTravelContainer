@@ -38,8 +38,12 @@ type State struct {
 	// Our floating point state.
 	fpState fpu.State `state:"wait"`
 
-	// The physical XSAVE layout used by fpState.
-	fpStateLayout fpu.XstateLayout
+	// The physical XSAVE layout used by fpState: the host's, which all
+	// tasks share (fpu.SharedHostXstateLayout), except in a State loaded
+	// from an image until afterLoad has converted fpState from the layout
+	// saved with it. A layout takes 520 bytes, a third of a Task; it is
+	// saved as the layout it points to, as when it was one.
+	fpStateLayout *fpu.XstateLayout `state:".(fpu.XstateLayout)"`
 }
 
 // afterLoad is invoked by stateify.

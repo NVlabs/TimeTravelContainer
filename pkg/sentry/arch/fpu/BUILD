@@ -34,6 +34,9 @@ go_library(
 go_test(
     name = "fpu_test",
     size = "small",
-    srcs = ["fpu_amd64_test.go"],
+    srcs = [
+        "fpu_amd64_test.go",
+        "xstate_layout_amd64_test.go",
+    ],
     library = ":fpu",
 )
