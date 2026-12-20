@@ -45,6 +45,20 @@ type SyscallRestartBlock interface {
 	Restart(t *Task) (uintptr, error)
 }
 
+// InterruptibleSyscallRestartBlock is a SyscallRestartBlock whose syscall has
+// more to do than fail with EINTR when a signal handler interrupts it. The
+// syscall does it then rather than as it is interrupted: a checkpoint or a
+// live fork also interrupts it, and the syscall then resumes as if it had
+// never stopped.
+type InterruptibleSyscallRestartBlock interface {
+	SyscallRestartBlock
+
+	// Interrupted is called as a signal handler interrupts the syscall, which
+	// does not restart, and returns the error the syscall fails with: EINTR,
+	// or another error it meets.
+	Interrupted(t *Task) error
+}
+
 // SyscallControl is returned by syscalls to control the behavior of
 // Task.doSyscallInvoke.
 type SyscallControl struct {

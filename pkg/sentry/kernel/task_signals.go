@@ -211,6 +211,20 @@ func (tg *ThreadGroup) PendingSignals() linux.SignalSet {
 	return linux.SignalSet(tg.pendingSignals.pendingSet.Load())
 }
 
+// interruptRestartBlock ends the syscall that a signal handler interrupts with
+// ERESTART_RESTARTBLOCK pending, and returns true, if its restart block is an
+// InterruptibleSyscallRestartBlock.
+func (t *Task) interruptRestartBlock(info *linux.SignalInfo) bool {
+	r, ok := t.syscallRestartBlock.(InterruptibleSyscallRestartBlock)
+	if !ok {
+		return false
+	}
+	err := r.Interrupted(t)
+	t.Debugf("Not restarting syscall %d after error %v: interrupted by signal %d, fails with %v", t.Arch().SyscallNo(), linuxerr.ERESTART_RESTARTBLOCK, info.Signo, err)
+	t.Arch().SetReturn(uintptr(-ExtractErrno(err, -1)))
+	return true
+}
+
 // deliverSignal delivers the given signal and returns the following run state.
 func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRunState {
 	sig := linux.Signal(info.Signo)
@@ -231,6 +245,8 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 			// signal that is actually handled (by userspace).
 			if sigact == SignalActionHandler {
 				switch {
+				case sre == linuxerr.ERESTART_RESTARTBLOCK && t.interruptRestartBlock(info):
+					// The restart block set what the syscall returns.
 				case sre == linuxerr.ERESTARTNOHAND:
 					fallthrough
 				case sre == linuxerr.ERESTART_RESTARTBLOCK:

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -141,6 +146,55 @@ TEST_P(WallClockNanosleepTest, UninterruptedNanosleep) {
     EXPECT_EQ(remaining.tv_sec, kRemainingMagic);
     EXPECT_EQ(remaining.tv_nsec, kRemainingMagic);
     break;
+  }
+}
+
+// A signal handler that interrupts a sleep has it write the time it had left.
+TEST_P(WallClockNanosleepTest, InterruptedNanosleepRemaining) {
+  constexpr absl::Duration kSleepDuration = absl::Seconds(60);
+  const struct timespec duration = absl::ToTimespec(kSleepDuration);
+
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int signo) {};
+  const auto cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGALRM, sa));
+
+  const absl::Time before = ASSERT_NO_ERRNO_AND_VALUE(GetTime(GetParam()));
+  struct itimerval timer = {};
+  timer.it_value.tv_sec = 1;
+  timer.it_interval.tv_sec = 1;
+  const auto cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedItimer(ITIMER_REAL, timer));
+
+  // Unlike InterruptedNanosleep's, the remaining time does not start out as
+  // the whole sleep.
+  struct timespec remaining = {.tv_sec = 0, .tv_nsec = 0};
+  EXPECT_THAT(sys_clock_nanosleep(GetParam(), 0, &duration, &remaining),
+              SyscallFailsWithErrno(EINTR));
+  const absl::Time after = ASSERT_NO_ERRNO_AND_VALUE(GetTime(GetParam()));
+
+  const absl::Duration left = absl::DurationFromTimespec(remaining);
+  EXPECT_GT(left, absl::ZeroDuration());
+  EXPECT_LT(left, kSleepDuration);
+  EXPECT_GE(after - before + left, kSleepDuration);
+}
+
+// A sleep that no signal handler interrupts leaves the remaining time alone,
+// even if a save stops it: tests that are saved and restored now and then as
+// they run have many of these sleeps stopped.
+TEST_P(WallClockNanosleepTest, UninterruptedNanosleeps) {
+  constexpr absl::Duration kSleepDuration = absl::Milliseconds(10);
+  const struct timespec duration = absl::ToTimespec(kSleepDuration);
+  constexpr int kRemainingMagic = 42;
+
+  for (int i = 0; i < 200; i++) {
+    struct timespec remaining = {.tv_sec = kRemainingMagic,
+                                 .tv_nsec = kRemainingMagic};
+    ASSERT_THAT(sys_clock_nanosleep(GetParam(), 0, &duration, &remaining),
+                SyscallSucceeds());
+    ASSERT_EQ(remaining.tv_sec, kRemainingMagic) << "sleep " << i;
+    ASSERT_EQ(remaining.tv_nsec, kRemainingMagic) << "sleep " << i;
   }
 }
 

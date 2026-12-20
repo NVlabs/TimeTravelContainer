@@ -271,6 +271,13 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 //
 // If blocking is interrupted, the syscall is restarted with the original
 // arguments.
+//
+// Linux writes the time left to rem as anything interrupts the sleep, even a
+// stop that it then resumes the sleep after. The sentry writes it as a signal
+// handler interrupts the sleep, which then fails with EINTR (see
+// clockNanosleepRestartBlock.Interrupted): a checkpoint or a live fork also
+// interrupts it, and a sleep they resume leaves rem as one no signal
+// interrupted does.
 func clockNanosleepUntil(t *kernel.Task, c ktime.Clock, end ktime.Time, rem hostarch.Addr, needRestartBlock bool) error {
 	err := t.BlockWithDeadlineFrom(nil, c, true, end)
 
@@ -280,17 +287,8 @@ func clockNanosleepUntil(t *kernel.Task, c ktime.Clock, end ktime.Time, rem host
 		return nil
 	case err == linuxerr.ErrInterrupted:
 		// Interrupted.
-		remaining := end.Sub(c.Now())
-		if remaining <= 0 {
+		if end.Sub(c.Now()) <= 0 {
 			return nil
-		}
-
-		// Copy out remaining time.
-		if rem != 0 {
-			timeleft := linux.NsecToTimespec(remaining.Nanoseconds())
-			if err := copyTimespecOut(t, rem, &timeleft); err != nil {
-				return err
-			}
 		}
 		if needRestartBlock {
 			// Arrange for a restart with the remaining duration.
@@ -320,6 +318,20 @@ type clockNanosleepRestartBlock struct {
 // Restart implements kernel.SyscallRestartBlock.Restart.
 func (n *clockNanosleepRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
 	return 0, clockNanosleepUntil(t, n.c, n.end, n.rem, true)
+}
+
+// Interrupted implements kernel.InterruptibleSyscallRestartBlock.Interrupted.
+func (n *clockNanosleepRestartBlock) Interrupted(t *kernel.Task) error {
+	if n.rem != 0 {
+		// A stop may have outlasted the sleep. Linux, which would have written
+		// what was left as the stop began, fails it with EINTR too.
+		remaining := max(n.end.Sub(n.c.Now()), 0)
+		timeleft := linux.NsecToTimespec(remaining.Nanoseconds())
+		if err := copyTimespecOut(t, n.rem, &timeleft); err != nil {
+			return err
+		}
+	}
+	return linuxerr.EINTR
 }
 
 // Gettimeofday implements linux syscall gettimeofday(2).
