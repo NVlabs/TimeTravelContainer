@@ -208,6 +208,7 @@ func (cache *fileCache) copyOnWriteLocked(ctx context.Context, fs *filesystem, m
 			Kind:    usage.PageCache,
 			MemCgID: memCgID,
 			Mode:    pgalloc.AllocateAndWritePopulate,
+			Limited: pgalloc.IsLimited(ctx),
 		})
 		if err != nil {
 			return err
@@ -761,6 +762,7 @@ func (fd *regularFileFD) Translate(ctx context.Context, required, optional memma
 		MemCgID:                     pgalloc.MemoryCgroupIDFromContext(ctx),
 		Mode:                        pgalloc.AllocateAndWritePopulate,
 		ReaderMayWaitForApplication: true,
+		Limited:                     pgalloc.IsLimited(ctx),
 	}, fd.readToBlocksAt)
 
 	var translations []memmap.Translation

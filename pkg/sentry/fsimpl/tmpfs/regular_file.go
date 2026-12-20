@@ -883,6 +883,7 @@ func (rf *regularFile) copyOnWriteLocked(ctx context.Context, mr memmap.Mappable
 			MemCgID: memCgID,
 			Mode:    pgalloc.AllocateAndWritePopulate,
 			Huge:    rf.huge && hostarch.IsHugePageAligned(cowRange.Start) && hostarch.IsHugePageAligned(cowRange.End),
+			Limited: pgalloc.IsLimited(ctx),
 		})
 		if err != nil {
 			return err
@@ -1367,6 +1368,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 		Mode:       allocMode,
 		Huge:       mayHuge,
 		Populating: pgalloc.IsPopulating(ctx),
+		Limited:    pgalloc.IsLimited(ctx),
 	}, nil)
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.

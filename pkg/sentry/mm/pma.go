@@ -155,6 +155,43 @@ type faultRemap struct {
 	userFault bool
 }
 
+// allocLimit tells getPMAsInternalLocked whether the pages it allocates are
+// limited (see pgalloc.AllocOpts.Limited): those of an application's fault
+// are (see faultRemap.userFault), and those that its context limits (see
+// pgalloc.IsLimited), as a small population's does. It looks the context up
+// only once it is asked, as most calls allocate nothing.
+type allocLimit struct {
+	ctx     context.Context
+	fault   bool
+	looked  bool
+	limited bool
+}
+
+// get returns true if the pages are limited.
+func (l *allocLimit) get() bool {
+	if l.fault {
+		return true
+	}
+	if !l.looked {
+		l.limited = pgalloc.IsLimited(l.ctx)
+		l.looked = true
+	}
+	return l.limited
+}
+
+// translateContext returns the context in which getPMAsInternalLocked has a
+// Mappable translate: one that limits what the Mappable allocates to fill the
+// pages (see pgalloc.IsLimited) for an application's fault, whose context
+// does not say. The pages of a shared memory file that the processes of a
+// family each wrote to their own part of, as they were let run after a kill,
+// took the family past its limit together.
+func (l *allocLimit) translateContext() context.Context {
+	if l.fault {
+		return context.WithValue(l.ctx, pgalloc.CtxLimited, true)
+	}
+	return l.ctx
+}
+
 // noteInserted records in remap, if any, that the fault inserted pmas for ar.
 func (remap *faultRemap) noteInserted(ar hostarch.AddrRange) {
 	if remap == nil {
@@ -410,7 +447,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	vma := vseg.ValuePtr()
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	allocDir := mm.getAllocationDirection(ar, vma)
-	limited := remap != nil && remap.userFault
+	lim := allocLimit{ctx: ctx, fault: remap != nil && remap.userFault}
 	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
@@ -506,7 +543,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						Dir:              allocDir,
 						Placement:        placementOf(ctx, vma, allocAR.Start),
 						Populating:       pgalloc.IsPopulating(ctx),
-						Limited:          limited,
+						Limited:          lim.get(),
 					}
 					// If the allocation is hugepage-backed and
 					// callerIndirectCommit is true, the caller will commit every
@@ -566,7 +603,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						perms.Read = true
 						perms.Write = false
 					}
-					ts, err := vma.mappable.Translate(ctx, reqMR, optMR, perms)
+					ts, err := vma.mappable.Translate(lim.translateContext(), reqMR, optMR, perms)
 					if checkInvariants {
 						if err := memmap.CheckTranslateResult(reqMR, optMR, perms, ts, err); err != nil {
 							panic(fmt.Sprintf("Mappable(%T).Translate(%v, %v, %v): %v", vma.mappable, reqMR, optMR, perms, err))
@@ -624,7 +661,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// whole.
 					addr := max(pseg.Start(), ar.Start)
 					if block, page, ok := mm.hugePageBlockLocked(pseg, addr); ok {
-						seg, ok, err := mm.breakHugePageCOWLocked(ctx, block, page, addr, memCgID, allocDir, limited, &unmapAR, &pfdrs)
+						seg, ok, err := mm.breakHugePageCOWLocked(ctx, block, page, addr, memCgID, allocDir, lim.get(), &unmapAR, &pfdrs)
 						if err != nil {
 							return pstart, pseg.PrevGap(), err
 						}
@@ -662,7 +699,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// copies of others split into many host mappings, if the
 					// platform runs short of them.
 					if block, ok := mm.densifyBlockLocked(addr); ok {
-						if seg, ok := mm.densifyBlockCOWLocked(ctx, block, addr, memCgID, allocDir, limited, &unmapAR, &pfdrs); ok {
+						if seg, ok := mm.densifyBlockCOWLocked(ctx, block, addr, memCgID, allocDir, lim.get(), &unmapAR, &pfdrs); ok {
 							remap.noteInserted(block)
 							pstart = pmaIterator{} // iterators invalidated
 							pseg, pgap = seg, pmaGapIterator{}
@@ -777,7 +814,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						// A copy goes where the page that the faulting task
 						// writes would, not where the original is.
 						Placement: placementOf(ctx, vma, copyAR.Start),
-						Limited:   limited,
+						Limited:   lim.get(),
 					})
 					if _, ok := err.(safecopy.BusError); ok {
 						// If we got SIGBUS during the copy, deliver SIGBUS to
@@ -834,7 +871,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					reqAR := optAR.Intersect(ar)
 					reqMR := vseg.mappableRangeOf(reqAR)
 					perms := oldpma.translatePerms.Union(at)
-					ts, err := vma.mappable.Translate(ctx, reqMR, optMR, perms)
+					ts, err := vma.mappable.Translate(lim.translateContext(), reqMR, optMR, perms)
 					if checkInvariants {
 						if err := memmap.CheckTranslateResult(reqMR, optMR, perms, ts, err); err != nil {
 							panic(fmt.Sprintf("Mappable(%T).Translate(%v, %v, %v): %v", vma.mappable, reqMR, optMR, perms, err))

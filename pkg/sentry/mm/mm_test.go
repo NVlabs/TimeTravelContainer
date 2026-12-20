@@ -1511,13 +1511,13 @@ func TestPopulationsShareTheCommitLimit(t *testing.T) {
 	// A population takes what it may populate out of the room until it
 	// gives it back.
 	ar := hostarch.AddrRange{Start: 1 << 30, End: 1<<30 + length}
-	populate, r := memMgrs[0].populatable(ar)
-	if populate.Length() != room/2 || r.Bytes() != room/2 {
-		t.Errorf("populatable(%d MiB) = %d MiB, %d MiB reserved, want %d MiB, all reserved", length>>20, populate.Length()>>20, r.Bytes()>>20, room>>21)
+	populate, p := memMgrs[0].populatable(ar)
+	if populate.Length() != room/2 || p.r.Bytes() != room/2 {
+		t.Errorf("populatable(%d MiB) = %d MiB, %d MiB reserved, want %d MiB, all reserved", length>>20, populate.Length()>>20, p.r.Bytes()>>20, room>>21)
 	} else if left, _ := mf.CommitHeadroom(); left != 0 {
 		t.Errorf("CommitHeadroom() = %d KiB with all of the room reserved", left>>10)
 	}
-	r.Release()
+	p.Release()
 	start := make(chan struct{})
 	var wg sync.WaitGroup
 	for _, memMgr := range memMgrs {

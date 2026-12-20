@@ -231,6 +231,13 @@ func (b *BusError) Error() string {
 	return fmt.Sprintf("BusError: %v", b.Err.Error())
 }
 
+// Unwrap returns the original error, so that errors.Is sees through b: a
+// fault whose fill a memory limit refused waits for room and faults again,
+// rather than take a SIGBUS (see pgalloc.ErrOverCommitLimit).
+func (b *BusError) Unwrap() error {
+	return b.Err
+}
+
 // MappableRange represents a range of uint64 offsets into a Mappable.
 //
 // type MappableRange <generated using go_generics>

@@ -83,12 +83,28 @@ const (
 	// what their I/O returns, so that I/O may stop short of the memory it
 	// needs and have its call restart; see MemoryFile.ReserveForSyscall.
 	CtxSyscallMayRestart
+
+	// CtxLimited is a Context.Value key, true if the pages allocated in ctx
+	// are limited; see IsLimited.
+	CtxLimited
 )
 
 // SyscallMayRestart returns true if I/O in ctx may stop short of the memory
 // it needs and have its system call restart; see CtxSyscallMayRestart.
 func SyscallMayRestart(ctx context.Context) bool {
 	v, _ := ctx.Value(CtxSyscallMayRestart).(bool)
+	return v
+}
+
+// IsLimited returns true if the pages allocated in ctx are limited (see
+// AllocOpts.Limited): an allocation that would take what counts against the
+// commit limit past it allocates nothing, and fails with ErrOverCommitLimit.
+// Those of a fill for an application's fault are, as the fault's own are,
+// and those of a small population, which stops: allocations that tasks make
+// at once, after the check that they may run, take a family past its limit
+// together.
+func IsLimited(ctx context.Context) bool {
+	v, _ := ctx.Value(CtxLimited).(bool)
 	return v
 }
 

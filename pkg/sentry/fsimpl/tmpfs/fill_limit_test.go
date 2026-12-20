@@ -5,6 +5,7 @@ package tmpfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -136,6 +137,44 @@ func TestFillThatCannotRestartFillsAll(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A fill for an application's fault is limited, as the fault's own
+// allocations are (see pgalloc.IsLimited): with no room under the commit
+// limit, Translate allocates nothing, and fails with a BusError of
+// pgalloc.ErrOverCommitLimit, which the faulting task waits out rather than
+// take its family past its limit. The same fill not limited allocates.
+func TestLimitedFillStopsAtTheCommitLimit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	defer fd.DecRef(ctx)
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: hostarch.HugePageSize}}); err != nil {
+		t.Fatal(err)
+	}
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	mf := rf.inode.fs.mf
+	before := mf.AccountedBytes()
+	mf.SetCommitLimitFrom(before, 0)
+	defer mf.SetCommitLimit(0)
+	page := memmap.MappableRange{Start: 0, End: hostarch.PageSize}
+	_, err = rf.Translate(context.WithValue(ctx, pgalloc.CtxLimited, true), page, page, hostarch.Write)
+	var busErr *memmap.BusError
+	if !errors.Is(err, pgalloc.ErrOverCommitLimit) || !errors.As(err, &busErr) {
+		t.Errorf("a limited fill with no room: %v, want a BusError of %v", err, pgalloc.ErrOverCommitLimit)
+	}
+	if accounted := mf.AccountedBytes(); accounted != before {
+		t.Errorf("a limited fill with no room allocated %d KiB", (accounted-before)>>10)
+	}
+	if ts, err := rf.Translate(ctx, page, page, hostarch.Write); err != nil || len(ts) == 0 {
+		t.Fatalf("a fill that is not limited, with no room: %v, %v; want a translation", ts, err)
+	}
+	if accounted := mf.AccountedBytes(); accounted == before {
+		t.Error("a fill that is not limited allocated nothing")
 	}
 }
 

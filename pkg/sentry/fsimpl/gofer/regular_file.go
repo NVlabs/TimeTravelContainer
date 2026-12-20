@@ -810,6 +810,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		Kind:    usage.PageCache,
 		MemCgID: memCgID,
 		Mode:    pgalloc.AllocateAndWritePopulate,
+		Limited: pgalloc.IsLimited(ctx),
 	}, h.readToBlocksAt)
 
 	var ts []memmap.Translation
