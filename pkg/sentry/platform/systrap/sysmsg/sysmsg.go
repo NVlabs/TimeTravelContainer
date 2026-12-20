@@ -185,6 +185,11 @@ type Msg struct {
 	// Sentry increments as it wakes the thread; see
 	// sysmsg_lib.c:stub_thread_sleep.
 	WakeSeq uint32
+	// LingerDeficit and LingerChances govern whether the thread spins for
+	// a context a while before it sleeps; see
+	// sysmsg_lib.c:get_context_fast. Only the stub uses them.
+	LingerDeficit uint32
+	LingerChances uint32
 }
 
 // Values of Msg.Handoff.

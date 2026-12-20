@@ -496,6 +496,110 @@ func TestHandOffWakesForPlacement(t *testing.T) {
 	}
 }
 
+// TestSpareStubThreadLingers checks that the stub thread of a context whose
+// task blocks in the Sentry for a few microseconds lingers for the context,
+// spinning rather than sleeping, while its lingers find it: the context comes
+// back to a thread that is awake, and the Sentry wakes none. A thread whose
+// lingers find no context stops lingering, but for probes, one of which
+// finds a context again and brings it back.
+func TestSpareStubThreadLingers(t *testing.T) {
+	if runtime.NumCPU() < 2 {
+		t.Skip("a thread that spins for a context needs a CPU beside the Sentry's")
+	}
+	_, as, pctx, ac := newSystrapTest(t)
+	mm := &testMemoryManager{as: as}
+	ctx := pkgcontext.Background()
+
+	// Turn the fast paths on, as the fast path monitor does when they pay.
+	defer func(limit uint32, stub, sentry bool) {
+		fastPathContextLimit = limit
+		fastpath.stubFastPathEnabled.Store(stub)
+		fastpath.sentryFastPathEnabled.Store(sentry)
+	}(fastPathContextLimit, fastpath.stubFastPathEnabled.Load(), fastpath.sentryFastPathEnabled.Load())
+	fastPathContextLimit = uint32(2 * maxSysmsgThreads)
+	fastpath.stubFastPathEnabled.Store(true)
+	fastpath.sentryFastPathEnabled.Store(true)
+
+	sp := as.(*subprocess)
+	// thread returns the stub thread that ran the context last.
+	thread := func() *sysmsgThread {
+		t.Helper()
+		tid := pctx.sharedContext.Load().lastThreadID()
+		th := sp.stubThreads[tid].Load()
+		if th == nil {
+			t.Fatalf("no stub thread %d", tid)
+		}
+		return th
+	}
+	// wakes returns how many times the Sentry has woken the subprocess's stub
+	// threads.
+	wakes := func() uint64 {
+		var n uint64
+		for i := range sp.stubThreads {
+			if th := sp.stubThreads[i].Load(); th != nil {
+				n += uint64(atomic.LoadUint32(&th.msg.WakeSeq))
+			}
+		}
+		return n
+	}
+	// call runs the context to its next system call after its task blocked
+	// in the Sentry for d, as one that waits in a system call does.
+	call := func(d time.Duration) {
+		t.Helper()
+		pctx.PrepareSleep()
+		for deadline := time.Now().Add(d); time.Now().Before(deadline); {
+		}
+		if err := switchApp(ctx, pctx, mm, ac); err != nil {
+			t.Fatalf("Switch failed: %v", err)
+		}
+		if sysno := ac.SyscallNo(); sysno != unix.SYS_GETPID {
+			t.Fatalf("unexpected syscall %d", sysno)
+		}
+		ac.SetReturn(0)
+	}
+	call(0)
+
+	const (
+		short = 2 * time.Microsecond
+		long  = time.Millisecond
+		calls = 200
+	)
+	w := wakes()
+	for i := 0; i < calls; i++ {
+		call(short)
+	}
+	n := wakes() - w
+	t.Logf("the Sentry woke stub threads %d times for %d contexts back after %v", n, calls, short)
+	if n >= calls/2 {
+		t.Errorf("the Sentry woke stub threads %d times for %d contexts back after %v; want fewer than %d", n, calls, short, calls/2)
+	}
+
+	// Lingers through blocks of a millisecond find no context: the thread
+	// stops lingering, and counts its chances to probe. (A thread of a
+	// subprocess from the pool may have counted some already.)
+	chances := atomic.LoadUint32(&thread().msg.LingerChances)
+	blocks := 0
+	for blocks < calls && atomic.LoadUint32(&thread().msg.LingerChances) == chances {
+		call(long)
+		blocks++
+	}
+	deficit := atomic.LoadUint32(&thread().msg.LingerDeficit)
+	t.Logf("the stub thread stopped lingering after %d blocks of %v, deficit %d", blocks, long, deficit)
+	if atomic.LoadUint32(&thread().msg.LingerChances) == chances {
+		t.Fatalf("the stub thread lingered on through %d blocks of %v (deficit %d)", calls, long, deficit)
+	}
+	blocks = 0
+	for blocks < calls && atomic.LoadUint32(&thread().msg.LingerDeficit) >= deficit {
+		call(short)
+		blocks++
+	}
+	d := atomic.LoadUint32(&thread().msg.LingerDeficit)
+	t.Logf("the stub thread lingered again after %d blocks of %v, deficit %d", blocks, short, d)
+	if d >= deficit {
+		t.Errorf("the stub thread did not linger again in %d blocks of %v after it stopped (deficit %d)", calls, short, d)
+	}
+}
+
 func TestSpinningQueueLayout(t *testing.T) {
 	newSystrapTest(t)
 	queueStart := stubContextQueueRegion + stubContextQueueRegionLen

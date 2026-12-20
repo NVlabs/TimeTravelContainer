@@ -97,6 +97,12 @@ struct sysmsg {
   // wake_seq is the futex the thread sleeps on for a context: the Sentry
   // increments it as it wakes the thread (see stub_thread_sleep).
   uint32_t wake_seq;
+  // linger_deficit and linger_chances govern whether the thread, once the
+  // contexts of its subprocess that are awake have other threads, spins for
+  // one a while before it sleeps (see get_context_fast). Only the thread
+  // uses them.
+  uint32_t linger_deficit;
+  uint32_t linger_chances;
 };
 
 #define HANDOFF_CLOSED 0

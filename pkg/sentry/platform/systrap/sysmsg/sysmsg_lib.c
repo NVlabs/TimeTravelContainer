@@ -445,12 +445,53 @@ static bool close_handoff(struct sysmsg* sysmsg) {
   return h < HANDOFF_CONTEXT;
 }
 
+// A thread's linger deficit grows by one with each linger that finds no
+// context and shrinks by LINGER_GAIN with each that finds one. The thread
+// lingers while the deficit is below LINGER_DEFICIT_LIMIT, so for as long as
+// more than one in LINGER_GAIN + 1 of its lingers find a context; and
+// otherwise at every LINGER_PROBE-th chance only, to learn whether they
+// would again.
+#define LINGER_GAIN 4
+#define LINGER_DEFICIT_LIMIT 8
+#define LINGER_PROBE 16
+
+// may_linger returns whether a thread that finds itself spare lingers.
+static bool may_linger(struct sysmsg* sysmsg) {
+  if (sysmsg->linger_deficit < LINGER_DEFICIT_LIMIT) return true;
+  return ++sysmsg->linger_chances % LINGER_PROBE == 0;
+}
+
+// linger_ended records whether the thread found a context as it lingered.
+static void linger_ended(struct sysmsg* sysmsg, bool found) {
+  uint32_t deficit = sysmsg->linger_deficit;
+  if (found) {
+    sysmsg->linger_deficit = deficit > LINGER_GAIN ? deficit - LINGER_GAIN : 0;
+  } else if (deficit < LINGER_DEFICIT_LIMIT) {
+    sysmsg->linger_deficit = deficit + 1;
+  }
+}
+
 // get_context_fast sets nr_active_threads_p only if it deactivates the thread.
+//
+// A thread is spare once its subprocess has fewer awake contexts than active
+// threads, as when the context it ran blocks in the Sentry; a spare thread
+// deactivates, to sleep until the Sentry wakes it for a context. But a context
+// that blocks for a few microseconds, as one side of a pipe, futex or eventfd
+// that two processes pass a message through does, comes back before the host
+// wakes a thread for it, which takes 4 to 30 microseconds: so a spare thread
+// lingers, spinning for a context up to __export_deep_sleep_timeout before it
+// deactivates. A linger that finds no context only costs CPU time, which on a
+// busy host the threads that have contexts to run want: a thread whose
+// lingers seldom find one stops lingering (see LINGER_GAIN).
 static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
                                                struct context_queue* queue,
                                                uint32_t* nr_active_threads_p) {
   uint32_t nr_active_threads, nr_awake_contexts;
   struct thread_context* ctx;
+  // linger is whether the thread lingers (1) or not (0) since it first found
+  // itself spare, at linger_start, and -1 until then.
+  int linger = -1;
+  uint64_t linger_start = 0;
 
   if (!spinning_queue_push(0)) return NULL;
   atomic_store(&queue->used_fast_path, 1);
@@ -463,7 +504,7 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
     ctx = take_handoff(sysmsg);
     if (ctx) {
       spinning_queue_pop();
-      return ctx;
+      goto found;
     }
 
     if (!is_empty(queue)) {
@@ -471,7 +512,7 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
       ctx = queue_get_context(sysmsg, rdtsc() - spin_start < PICKY_TICKS);
       if (ctx) {
         spinning_queue_pop();
-        return ctx;
+        goto found;
       }
       atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
     }
@@ -487,27 +528,43 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
     nr_awake_contexts = atomic_load(&queue->num_awake_contexts);
 
     if (nr_awake_contexts < nr_active_threads) {
-      if (!close_handoff(sysmsg)) continue;
-      if (atomic_compare_exchange(&queue->num_active_threads,
-                                  &nr_active_threads, nr_active_threads - 1)) {
-        nr_active_threads -= 1;
-        if (!spinning_queue_remove_first(0))
-          panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
-        *nr_active_threads_p = nr_active_threads;
-        break;
+      if (linger < 0) {
+        linger = may_linger(sysmsg);
+        linger_start = rdtsc();
       }
-      atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+      if (!linger || rdtsc() - linger_start > __export_deep_sleep_timeout) {
+        if (!close_handoff(sysmsg)) continue;
+        if (atomic_compare_exchange(&queue->num_active_threads,
+                                    &nr_active_threads,
+                                    nr_active_threads - 1)) {
+          nr_active_threads -= 1;
+          if (!spinning_queue_remove_first(0))
+            panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
+          *nr_active_threads_p = nr_active_threads;
+          if (linger > 0) linger_ended(sysmsg, false);
+          break;
+        }
+        atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+      }
     }
 
     if (spinning_queue_remove_first(__export_deep_sleep_timeout)) {
       // This thread no longer counts as spinning; a context handed to it
       // in the meantime is still its to run.
-      if (!close_handoff(sysmsg)) return take_handoff(sysmsg);
+      if (!close_handoff(sysmsg)) {
+        ctx = take_handoff(sysmsg);
+        goto found;
+      }
+      if (linger > 0) linger_ended(sysmsg, false);
       break;
     }
     spinloop();
   }
   return NULL;
+
+found:
+  if (linger > 0) linger_ended(sysmsg, true);
+  return ctx;
 }
 
 #define NR_IF_THREAD_IS_ACTIVE (~0)
