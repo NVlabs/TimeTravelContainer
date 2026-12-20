@@ -64,7 +64,8 @@ type Key struct {
 
 	// MappingIdentity is the MappingIdentity associated with Mappable.
 	// MappingIdentity is always nil is Mappable is nil, and may be nil even if
-	// it isn't.
+	// it isn't: it is nil in the Keys of wakes, which only find the waiters
+	// whose Keys match theirs (see getKey).
 	MappingIdentity memmap.MappingIdentity
 
 	// If Kind is KindPrivate or KindSharedPrivate, Offset is the represented
@@ -120,10 +121,11 @@ type Target interface {
 	// GetSharedKey returns a Key with kind KindSharedPrivate or
 	// KindSharedMappable corresponding to the memory mapped at address addr.
 	//
-	// If GetSharedKey returns a Key with a non-nil MappingIdentity, a
-	// reference is held on the MappingIdentity, which must be dropped by the
-	// caller when the Key is no longer in use.
-	GetSharedKey(addr hostarch.Addr) (Key, error)
+	// If ref is true and GetSharedKey returns a Key with a non-nil
+	// MappingIdentity, a reference is held on the MappingIdentity, which must
+	// be dropped by the caller when the Key is no longer in use. If ref is
+	// false, the Key's MappingIdentity is nil.
+	GetSharedKey(addr hostarch.Addr, ref bool) (Key, error)
 
 	// FutexWaiterBits returns the WaiterBits of the address space whose
 	// private futexes the Manager serves, or nil if its application threads
@@ -455,7 +457,15 @@ const (
 )
 
 // getKey returns a Key representing address addr in c.
-func getKey(t Target, addr hostarch.Addr, private bool) (Key, error) {
+//
+// If ref is false, a Key of a shared mapping holds no reference on the
+// mapping's identity: it then serves only to find the waiters whose Keys
+// match it, which hold their own, and must not become a waiter's, as a
+// Requeue's second Key does. A wake's Key need not keep the object it
+// matches alive, and so leaves the shared count of references alone, on
+// which the wakes of a futex that many processes share would otherwise
+// contend; Linux takes none either.
+func getKey(t Target, addr hostarch.Addr, private, ref bool) (Key, error) {
 	addr = hostarch.UntaggedUserAddr(addr)
 	// Ensure the address is aligned.
 	// It must be a DWORD boundary.
@@ -465,7 +475,7 @@ func getKey(t Target, addr hostarch.Addr, private bool) (Key, error) {
 	if private {
 		return Key{Kind: KindPrivate, Offset: uint64(addr)}, nil
 	}
-	return t.GetSharedKey(addr)
+	return t.GetSharedKey(addr, ref)
 }
 
 // waiterBits returns the WaiterBits that waiters of k count in: t's, if k is
@@ -656,7 +666,7 @@ func (m *Manager) unlockBuckets(lockedFirst, lockedSecond *bucket) {
 // The number of waiters woken is returned.
 func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint32, n int) (int, error) {
 	// This function is very hot; avoid defer.
-	k, err := getKey(t, addr, private)
+	k, err := getKey(t, addr, private, false /* ref */)
 	if err != nil {
 		return 0, err
 	}
@@ -665,7 +675,6 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 		// buckets after this load reads addr after the caller changed it.
 		// A thread's exit wakes its clear_child_tid's, and an exiting
 		// process's would otherwise allocate them only to find none.
-		k.release(t)
 		return 0, nil
 	}
 
@@ -674,17 +683,16 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 	r := b.wakeLocked(bits, &k, bitmask, n)
 
 	b.mu.Unlock()
-	k.release(t)
 	return r, nil
 }
 
 func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, checkval bool, val uint32, nwake int, nreq int) (int, error) {
-	k1, err := getKey(t, addr, private)
+	k1, err := getKey(t, addr, private, false /* ref */)
 	if err != nil {
 		return 0, err
 	}
-	defer k1.release(t)
-	k2, err := getKey(t, naddr, private)
+	// The waiters requeued take references on k2's identity from k2's.
+	k2, err := getKey(t, naddr, private, true /* ref */)
 	if err != nil {
 		return 0, err
 	}
@@ -729,16 +737,14 @@ func (m *Manager) RequeueCmp(t Target, addr, naddr hostarch.Addr, private bool, 
 // and a comparison encoded in op, wakes up to nwake2 waiters from addr2.
 // It returns the total number of waiters woken.
 func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwake1 int, nwake2 int, op uint32) (int, error) {
-	k1, err := getKey(t, addr1, private)
+	k1, err := getKey(t, addr1, private, false /* ref */)
 	if err != nil {
 		return 0, err
 	}
-	defer k1.release(t)
-	k2, err := getKey(t, addr2, private)
+	k2, err := getKey(t, addr2, private, false /* ref */)
 	if err != nil {
 		return 0, err
 	}
-	defer k2.release(t)
 
 	bits := waiterBits(t, &k1)
 	b1, b2, lockedFirst, lockedSecond := m.lockBuckets(&k1, &k2)
@@ -769,7 +775,7 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 // Waiter must be subsequently removed by calling WaitComplete, whether or not
 // a wakeup is received on w.C.
 func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private bool, val uint32, bitmask uint32) error {
-	k, err := getKey(t, addr, private)
+	k, err := getKey(t, addr, private, true /* ref */)
 	if err != nil {
 		return err
 	}
@@ -860,7 +866,7 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 // exit_robust_list()). Given we don't support robust lists, although handled
 // below, it's never set.
 func (m *Manager) LockPI(w *Waiter, t Target, addr hostarch.Addr, tid uint32, private, try bool) (bool, error) {
-	k, err := getKey(t, addr, private)
+	k, err := getKey(t, addr, private, true /* ref */)
 	if err != nil {
 		return false, err
 	}
@@ -953,7 +959,7 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 // TID of the next waiter (FIFO) is set to the given address, and the waiter
 // woken up. If there are no waiters, 0 is set to the address.
 func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private bool) error {
-	k, err := getKey(t, addr, private)
+	k, err := getKey(t, addr, private, false /* ref */)
 	if err != nil {
 		return err
 	}
@@ -961,7 +967,6 @@ func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private boo
 
 	err = m.unlockPILocked(t, addr, tid, b, &k)
 
-	k.release(t)
 	b.mu.Unlock()
 	return err
 }

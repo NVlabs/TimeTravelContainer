@@ -1857,10 +1857,11 @@ func (mm *MemoryManager) MSync(ctx context.Context, addr hostarch.Addr, length u
 	return nil
 }
 
-// GetSharedFutexKey is used by kernel.Task.GetSharedKey.
+// GetSharedFutexKey is used by kernel.Task.GetSharedKey (see
+// futex.Target.GetSharedKey).
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Addr) (futex.Key, error) {
+func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Addr, ref bool) (futex.Key, error) {
 	ar, ok := addr.ToRange(4) // sizeof(int32).
 	if !ok {
 		return futex.Key{}, linuxerr.EFAULT
@@ -1881,13 +1882,15 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 		}, nil
 	}
 
-	if vma.id != nil {
+	var id memmap.MappingIdentity
+	if ref && vma.id != nil {
 		vma.id.IncRef()
+		id = vma.id
 	}
 	return futex.Key{
 		Kind:            futex.KindSharedMappable,
 		Mappable:        vma.mappable,
-		MappingIdentity: vma.id,
+		MappingIdentity: id,
 		Offset:          vseg.mappableOffsetAt(addr),
 	}, nil
 }

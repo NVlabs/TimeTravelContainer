@@ -140,9 +140,17 @@ func (t testData) LoadUint32(addr hostarch.Addr) (uint32, error) {
 	return (*atomicbitops.Uint32)(unsafe.Pointer(&t.data[addr])).Load(), nil
 }
 
-func (t testData) GetSharedKey(addr hostarch.Addr) (Key, error) {
+func (t testData) GetSharedKey(addr hostarch.Addr, ref bool) (Key, error) {
 	if t.sharedKey != nil {
-		return t.sharedKey(addr), nil
+		k := t.sharedKey(addr)
+		if k.MappingIdentity != nil {
+			if ref {
+				k.MappingIdentity.IncRef()
+			} else {
+				k.MappingIdentity = nil
+			}
+		}
+		return k, nil
 	}
 	return Key{
 		Kind:   t.sharedKind,
@@ -930,6 +938,97 @@ func TestSharedFutexWake(t *testing.T) {
 	if n, err := m.Fork().Wake(d.sharedKeyOf(testMappable{id: 3}, 16), 0, false, ^uint32(0), 1); err != nil || n != 1 || !w.woken() {
 		t.Errorf("Wake by an equal object: got (%d, %v), woken %t; want (1, nil), true", n, err, w.woken())
 	}
+}
+
+// testIdentity is a memmap.MappingIdentity that counts its references and the
+// references taken on it: its other methods are not called.
+type testIdentity struct {
+	memmap.MappingIdentity
+	refs  atomicbitops.Int64
+	taken atomicbitops.Int64
+}
+
+// IncRef implements memmap.MappingIdentity.IncRef.
+func (i *testIdentity) IncRef() {
+	i.refs.Add(1)
+	i.taken.Add(1)
+}
+
+// DecRef implements memmap.MappingIdentity.DecRef.
+func (i *testIdentity) DecRef(context.Context) {
+	if i.refs.Add(-1) < 0 {
+		panic("testIdentity's references dropped below zero")
+	}
+}
+
+// A waiter's key holds a reference on its shared mapping's identity until the
+// waiter completes or is requeued, when the key it takes holds one on its new
+// futex's. The keys of wakes, which only find waiters, take none: on a futex
+// that many processes share, they would contend on the count.
+func TestSharedFutexReferences(t *testing.T) {
+	obj := &testMappable{id: 1}
+	ids := []*testIdentity{{}, {}}
+	d := newTestData(2 * sizeofInt32)
+	d.sharedKey = func(addr hostarch.Addr) Key {
+		return Key{
+			Kind:            KindSharedMappable,
+			Mappable:        obj,
+			MappingIdentity: ids[addr/sizeofInt32],
+			Offset:          uint64(addr),
+		}
+	}
+	addrs := []hostarch.Addr{0, sizeofInt32}
+	m := NewManager()
+	// check checks the references that addrs' identities hold and that
+	// were taken on them.
+	check := func(when string, refs, taken []int64) {
+		t.Helper()
+		for i, id := range ids {
+			if r, k := id.refs.Load(), id.taken.Load(); r != refs[i] || k != taken[i] {
+				t.Errorf("%s: futex %#x's identity holds %d references, %d taken; want %d, %d taken", when, addrs[i], r, k, refs[i], taken[i])
+			}
+		}
+	}
+	a, b := addrs[0], addrs[1]
+
+	w := newPreparedTestWaiter(t, m, d, a, false, 0, ^uint32(0))
+	check("waiting on a", []int64{1, 0}, []int64{1, 0})
+	if n, err := m.Wake(d, b, false, ^uint32(0), 1); err != nil || n != 0 {
+		t.Errorf("Wake(b): got (%d, %v), want (0, nil)", n, err)
+	}
+	setZero := encodeWakeOp(linux.FUTEX_OP_SET, 0, linux.FUTEX_OP_CMP_EQ, 0)
+	if n, err := m.WakeOp(d, b, b, false, 1, 1, setZero); err != nil || n != 0 {
+		t.Errorf("WakeOp(b, b): got (%d, %v), want (0, nil)", n, err)
+	}
+	check("woken on b", []int64{1, 0}, []int64{1, 0})
+	if n, err := m.Requeue(d, a, b, false, 0, 1); err != nil || n != 0 {
+		t.Errorf("Requeue(a, b): got (%d, %v), want (0, nil)", n, err)
+	}
+	// The waiter's key on b is a copy of the one Requeue took.
+	check("requeued to b", []int64{0, 1}, []int64{1, 2})
+	if n, err := m.WakeOp(d, a, b, false, 1, 1, setZero); err != nil || n != 1 || !w.woken() {
+		t.Errorf("WakeOp(a, b): got (%d, %v), woken %t; want (1, nil), true", n, err, w.woken())
+	}
+	check("woken", []int64{0, 1}, []int64{1, 2})
+	m.WaitComplete(w, d)
+	check("complete", []int64{0, 0}, []int64{1, 2})
+
+	// A priority-inheritance futex's: tid 1 owns a.
+	d.word(a).Store(1)
+	w = NewWaiter()
+	if locked, err := m.LockPI(w, d, a, 2, false, false); err != nil || locked {
+		t.Fatalf("LockPI(a) by tid 2: got (%t, %v), want (false, nil)", locked, err)
+	}
+	check("waiting for a", []int64{1, 0}, []int64{2, 2})
+	if err := m.UnlockPI(d, a, 1, false); err != nil || !w.woken() {
+		t.Errorf("UnlockPI(a) by tid 1: got %v, woken %t; want nil, true", err, w.woken())
+	}
+	if v := d.word(a).Load(); v != 2 {
+		t.Errorf("a after UnlockPI: got %#x, want 2", v)
+	}
+	check("unlocked", []int64{1, 0}, []int64{2, 2})
+	m.WaitComplete(w, d)
+	check("owned", []int64{0, 0}, []int64{2, 2})
 }
 
 // Waiters requeued and woken back and forth between futexes of different

@@ -228,6 +228,52 @@ func TestCaptureMemoryFileRangesIncludesUnfaultedAliasedMappableOwnerOnce(t *tes
 	}
 }
 
+// A futex key of a shared mapping holds a reference on the mapping's identity
+// if its caller asks for one, as a waiter's must, and none otherwise, as a
+// wake's need not (see futex.Target.GetSharedKey).
+func TestSharedFutexKeyReferences(t *testing.T) {
+	ctx := contexttest.Context(t)
+	memMgr := testMemoryManager(ctx, t)
+	defer memMgr.DecUsers(ctx)
+	fr, err := memMgr.mf.Allocate(hostarch.PageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mappable := NewSpecialMappable("[futex-test]", memMgr.mf, fr)
+	defer mappable.DecRef(ctx)
+	addr, err := memMgr.MMap(ctx, memmap.MMapOpts{
+		Length: hostarch.PageSize, MappingIdentity: mappable, Mappable: mappable,
+		Perms: hostarch.Read, MaxPerms: hostarch.Read,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const off = 8
+	refs := mappable.ReadRefs()
+	for _, ref := range []bool{false, true} {
+		k, err := memMgr.GetSharedFutexKey(ctx, addr+off, ref)
+		if err != nil {
+			t.Fatalf("GetSharedFutexKey(ref %t): %v", ref, err)
+		}
+		if k.Mappable != memmap.Mappable(mappable) || k.Offset != off {
+			t.Errorf("GetSharedFutexKey(ref %t): got the key of %v at %d, want the mapping's at %d", ref, k.Mappable, k.Offset, off)
+		}
+		want, wantRefs := memmap.MappingIdentity(nil), refs
+		if ref {
+			want, wantRefs = mappable, refs+1
+		}
+		if k.MappingIdentity != want {
+			t.Errorf("GetSharedFutexKey(ref %t): got identity %v, want %v", ref, k.MappingIdentity, want)
+		}
+		if got := mappable.ReadRefs(); got != wantRefs {
+			t.Errorf("GetSharedFutexKey(ref %t): the identity holds %d references, want %d", ref, got, wantRefs)
+		}
+		if k.MappingIdentity != nil {
+			k.MappingIdentity.DecRef(ctx)
+		}
+	}
+}
+
 // countingMappable counts the calls of its InvalidateUnsavable.
 type countingMappable struct {
 	*SpecialMappable

@@ -50,8 +50,8 @@ func (t *Task) LoadUint32(addr hostarch.Addr) (uint32, error) {
 }
 
 // GetSharedKey implements futex.Target.GetSharedKey.
-func (t *Task) GetSharedKey(addr hostarch.Addr) (futex.Key, error) {
-	return t.MemoryManager().GetSharedFutexKey(t, addr)
+func (t *Task) GetSharedKey(addr hostarch.Addr, ref bool) (futex.Key, error) {
+	return t.MemoryManager().GetSharedFutexKey(t, addr, ref)
 }
 
 // FutexWaiterBits implements futex.Target.FutexWaiterBits.
