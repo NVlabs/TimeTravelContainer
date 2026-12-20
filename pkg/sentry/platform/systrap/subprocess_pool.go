@@ -73,15 +73,36 @@ func (p *subprocessPool) shrink(n int) int {
 	clear(p.available[kept:])
 	p.available = p.available[:kept]
 	p.mu.Unlock()
+	destroyPooled(victims)
+	return n
+}
+
+// release destroys every subprocess that the pool keeps, and returns how
+// many it destroyed. Each holds the host's memory for its stub (see
+// stubHostBytes), and the context pages of its threads in the MemoryFile:
+// after 400 processes of an application had exited, in a family limited to
+// 256 MiB, the subprocesses that the pool kept for them held 74 MiB, 49 MiB
+// of the host's kernel memory and 25 MiB of context pages, and a process
+// filling memory was killed at 92 MiB, where it filled 184 MiB before.
+func (p *subprocessPool) release() int {
+	p.mu.Lock()
+	victims := p.available
+	p.available = nil
+	p.mu.Unlock()
+	destroyPooled(victims)
+	return len(victims)
+}
+
+// destroyPooled destroys subprocesses taken from the pool.
+func destroyPooled(victims []*subprocess) {
 	for _, s := range victims {
 		s.destroy()
-		// The reaper closes it once it has reaped the stub; the budget
+		// The reaper closes it once it has reaped the stub; the fd budget
 		// needs it now, and the killed stub has no use for it.
 		if t := s.syscallThread; t != nil && t.seccompNotify != nil {
 			t.seccompNotify.Close()
 		}
 	}
-	return n
 }
 
 func (p *subprocessPool) fetchAvailable() *subprocess {

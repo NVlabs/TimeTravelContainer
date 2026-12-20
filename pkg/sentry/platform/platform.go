@@ -168,6 +168,15 @@ type AddressSpaceHostMemory interface {
 	AddressSpaceHostBytes() uint64
 }
 
+// CacheReleaser is optionally implemented by platforms that keep memory for
+// reuse, as systrap keeps the stub processes of released AddressSpaces, which
+// a family over its memory limit has them release before it kills a process.
+type CacheReleaser interface {
+	// ReleaseCaches releases what the platform keeps for reuse, and returns
+	// true if it kept anything.
+	ReleaseCaches() bool
+}
+
 // MemoryCompaction reports the physical effect of one platform memory
 // compaction. Logical pages and their contents remain unchanged.
 type MemoryCompaction struct {

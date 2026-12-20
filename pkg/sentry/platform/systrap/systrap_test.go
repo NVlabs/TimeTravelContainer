@@ -597,3 +597,49 @@ func TestAddressSpacesCountTheirStubs(t *testing.T) {
 		t.Errorf("AddressSpaceHostBytes() = %d, want 192 KiB at least, more than a stub's 155 KiB", got)
 	}
 }
+
+// ReleaseCaches destroys every subprocess that the pool keeps for reuse,
+// whose stubs are killed and reaped, and reports whether it kept any.
+func TestReleaseCachesDestroysPooledSubprocesses(t *testing.T) {
+	s, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
+	if err != nil {
+		t.Fatalf("failed to create Systrap platform: %v", err)
+	}
+	ases := make([]platform.AddressSpace, 8)
+	for i := range ases {
+		if ases[i], err = s.NewAddressSpace(); err != nil {
+			t.Fatalf("NewAddressSpace %d: %v", i, err)
+		}
+	}
+	for _, as := range ases {
+		as.Release()
+	}
+	globalPool.mu.Lock()
+	pooled := len(globalPool.available)
+	globalPool.mu.Unlock()
+	if pooled < len(ases) {
+		t.Fatalf("pooled %d subprocesses, want %d at least", pooled, len(ases))
+	}
+	stubs, _ := children(t)
+	if !s.ReleaseCaches() {
+		t.Fatalf("ReleaseCaches reports no subprocess kept, with %d pooled", pooled)
+	}
+	globalPool.mu.Lock()
+	left := len(globalPool.available)
+	globalPool.mu.Unlock()
+	if left != 0 {
+		t.Errorf("the pool keeps %d subprocesses after ReleaseCaches", left)
+	}
+	var running, zombies int
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if running, zombies = children(t); running <= stubs-pooled && zombies == 0 {
+			break
+		}
+	}
+	if running > stubs-pooled || zombies != 0 {
+		t.Errorf("%d children, %d of them zombies, after destroying the %d pooled of %d stubs", running, zombies, pooled, stubs)
+	}
+	if s.ReleaseCaches() {
+		t.Error("ReleaseCaches reports subprocesses kept, with none pooled")
+	}
+}

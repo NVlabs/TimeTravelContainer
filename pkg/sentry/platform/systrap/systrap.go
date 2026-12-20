@@ -533,6 +533,12 @@ func (*Systrap) AddressSpaceHostBytes() uint64 {
 	return stubHostBytes
 }
 
+// ReleaseCaches implements platform.CacheReleaser.ReleaseCaches: it destroys
+// the subprocesses that the pool keeps for reuse.
+func (*Systrap) ReleaseCaches() bool {
+	return globalPool.release() > 0
+}
+
 // NewAddressSpace returns a new subprocess.
 func (p *Systrap) NewAddressSpace() (platform.AddressSpace, error) {
 	s, err := newSubprocess(globalPool.source.createStub, p.memoryFile, true)

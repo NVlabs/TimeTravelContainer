@@ -959,10 +959,12 @@ func (l *memoryLimiter) outOfMemory() chan struct{} {
 // frees first, as Linux frees its page cache before it kills; over a limit of
 // the family's own, once its processes keep no pages that they discarded and
 // that nothing holds, which such a limit counts and Linux does not (see
-// mm.MemoryManager.ReleaseDiscarded); and once the Sentry has returned its
-// free heap memory to the host since reclaim last killed, having first ended
-// the TIME-WAIT state of the family's TCP connections, which Linux keeps in
-// far less memory (see memoryReclaim.freeHeap).
+// mm.MemoryManager.ReleaseDiscarded); once the platform keeps nothing for
+// reuse, such as systrap's stub processes (see releasePlatformCaches); and
+// once the Sentry has returned its free heap memory to the host since
+// reclaim last killed, having first ended the TIME-WAIT state of the family's
+// TCP connections, which Linux keeps in far less memory (see
+// memoryReclaim.freeHeap).
 //
 // A rehydration restores a branch's memory in units that the family keeps
 // for its later restores of the same image, and a write copies its page out
@@ -996,7 +998,7 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		now := time.Now()
 		// What the units free is released as waste, which stalled waits
 		// for.
-		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.freeHeap(now, l.endTimeWaits) {
+		if r.stalled(now, c.used, allExited(victims), l.mf.HasWaste()) && l.mf.ReclaimUnusedSparseChunks() == 0 && (c.shared || l.releaseDiscarded() == 0) && !r.releaseCaches(now, l.releasePlatformCaches) && !r.freeHeap(now, l.endTimeWaits) {
 			// The processes killed last may wait to exit for a lock that a
 			// task whose I/O waits for memory holds, taken by its system
 			// call before the I/O; Linux would not wait for another
@@ -1047,6 +1049,18 @@ func (l *memoryLimiter) reclaim(done chan struct{}) {
 		}
 		time.Sleep(memoryKillPollInterval)
 	}
+}
+
+// releasePlatformCaches has the family's platform release what it keeps for
+// reuse (see platform.CacheReleaser), as Linux frees its caches before it
+// kills a process, and returns true if it kept anything.
+func (l *memoryLimiter) releasePlatformCaches() bool {
+	for _, k := range l.kernelList() {
+		if c, ok := k.Platform.(platform.CacheReleaser); ok {
+			return c.ReleaseCaches()
+		}
+	}
+	return false
 }
 
 // kernelList returns the family's Kernels.
@@ -1134,6 +1148,10 @@ type memoryReclaim struct {
 	// settledAt, unless zero, is when nothing freed memory any more.
 	settledAt time.Time
 
+	// cachesReleasedAt, unless zero, is when the platform last released
+	// what it kept for reuse; see releaseCaches.
+	cachesReleasedAt time.Time
+
 	// heapFreed is true once reclaim has returned the Sentry's free heap
 	// memory to the host since it last killed; see freeHeap.
 	heapFreed bool
@@ -1142,6 +1160,20 @@ type memoryReclaim struct {
 	// memory allocate past the limit since it last killed; see
 	// releaseIOWaiters.
 	ioReleased bool
+}
+
+// releaseCaches has the family's platform release what it keeps for reuse,
+// with release, and returns true if it kept anything, or if it last did less
+// than memoryKillGrace ago: the host frees that memory as the platform's
+// processes exit, which reclaim waits for before it kills, as it waits for
+// its victims' memory (see stalled). systrap kills the stubs it kept, and
+// then reaps them one at a time.
+func (r *memoryReclaim) releaseCaches(now time.Time, release func() bool) bool {
+	if release() {
+		r.cachesReleasedAt = now
+		return true
+	}
+	return !r.cachesReleasedAt.IsZero() && now.Sub(r.cachesReleasedAt) < memoryKillGrace
 }
 
 // freeHeap returns the Sentry's free heap memory to the host, with what a

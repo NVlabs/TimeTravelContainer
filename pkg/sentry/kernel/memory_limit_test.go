@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -1287,6 +1288,125 @@ func TestMemoryLimiterFreesTheSentryHeapBeforeKilling(t *testing.T) {
 			}
 			if tg.oomKilled.Load() != wasKilled || gaveUp() {
 				t.Error("the family killed, or left its limit to the host, rather than return the heap")
+			}
+		})
+	}
+}
+
+// cacheTestPlatform is a platform that keeps memory for reuse, which release
+// releases.
+type cacheTestPlatform struct {
+	platform.Platform
+	release func() bool
+}
+
+// ReleaseCaches implements platform.CacheReleaser.ReleaseCaches.
+func (p *cacheTestPlatform) ReleaseCaches() bool {
+	return p.release()
+}
+
+// A family over its limit has its platform release what it keeps for reuse,
+// as systrap keeps stub processes, before it kills a process, as Linux frees
+// its caches before it kills, and kills none if that brings it within its
+// limit as the host frees it, a moment later. Otherwise, or once the platform
+// keeps nothing, it kills.
+func TestMemoryLimiterReleasesPlatformCachesBeforeKilling(t *testing.T) {
+	const mib = 1 << 20
+	for _, tc := range []struct {
+		name string
+		// kept is whether the platform keeps anything for reuse, and
+		// enough whether freeing it brings the family within its limit.
+		kept, enough bool
+	}{
+		{"the caches hold what is over the limit", true, true},
+		{"the caches hold less than is over the limit", true, false},
+		{"the platform keeps nothing", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mf := newMemfdMemoryFile(t)
+			current, stat := cgroupFile(t), cgroupFile(t)
+			setCgroupFile(t, current, fmt.Sprintf("%d\n", 250*mib))
+			setCgroupFile(t, stat, "anon 0\nactive_file 0\ninactive_file 0\nslab_reclaimable 0\n")
+			l := newTestLimiter(mf, 32*mib, &MemoryLimit{Total: 256 * mib, Memory: 256 * mib, Current: current, Stat: stat})
+			k, tg := newKillTestKernel(t, 0)
+			var (
+				mu sync.Mutex
+				// killed records, for each release, whether the family
+				// had killed its process before it.
+				killed []bool
+				// releasedAt is when the platform released what it kept.
+				releasedAt time.Time
+			)
+			kept := tc.kept
+			k.Platform = &cacheTestPlatform{release: func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				killed = append(killed, tg.oomKilled.Load())
+				if !kept {
+					return false
+				}
+				kept = false
+				releasedAt = time.Now()
+				if tc.enough {
+					// The host frees it as the processes that held it
+					// exit. The file is rewritten in place, as long as
+					// it was, so that no check reads it empty.
+					time.AfterFunc(memoryKillGrace/2, func() {
+						if _, err := current.WriteAt([]byte(fmt.Sprintf("%d\n", 100*mib)), 0); err != nil {
+							t.Errorf("WriteAt: %v", err)
+						}
+					})
+				}
+				return true
+			}}
+			l.mu.Lock()
+			l.kernels[k] = struct{}{}
+			l.mu.Unlock()
+			// The Sentry's heap holds nothing to free.
+			old := freeSentryHeap
+			freeSentryHeap = func() {}
+			t.Cleanup(func() { freeSentryHeap = old })
+			sentryHeapFrees.mu.Lock()
+			sentryHeapFrees.last = time.Time{}
+			sentryHeapFrees.mu.Unlock()
+			done := l.outOfMemory()
+			if !tc.enough {
+				for deadline := time.Now().Add(10 * time.Second); !tg.oomKilled.Load(); time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the family killed no process in 10 s, over its limit")
+					}
+				}
+				// What the platform released is freed as its processes
+				// exit, which the family waits for before it kills.
+				mu.Lock()
+				held := time.Since(releasedAt)
+				mu.Unlock()
+				if tc.kept && held < memoryKillGrace/2 {
+					t.Errorf("the family killed a process %v after its platform released what it kept; want %v at least, for the host to free it", held, memoryKillGrace/2)
+				}
+				// The process exits, and its memory is freed.
+				k.tasks.mu.Lock()
+				tg.liveTasks = 0
+				k.tasks.mu.Unlock()
+				if _, err := current.WriteAt([]byte(fmt.Sprintf("%d\n", 100*mib)), 0); err != nil {
+					t.Fatalf("WriteAt: %v", err)
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the family is still over its limit after 10 s")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if len(killed) == 0 {
+				t.Fatal("the family never had its platform release what it keeps")
+			}
+			if killed[0] {
+				t.Error("the family killed a process before its platform released what it keeps")
+			}
+			if tc.enough && tg.oomKilled.Load() {
+				t.Error("the family killed a process, though what its platform released brought it within its limit")
 			}
 		})
 	}
