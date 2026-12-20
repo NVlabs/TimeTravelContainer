@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
 // MemoryLimit is a limit on the memory of the Sentry and its application
@@ -565,6 +566,50 @@ func (t *Task) OverMemoryLimit() bool {
 // pgalloc.MemoryFile.CountKernelObjects.
 func (t *Task) CountKernelObjects(n int64) {
 	t.k.mf.CountKernelObjects(n)
+}
+
+const (
+	// taskBirthBytes is what a task counts against its family's memory
+	// limit as clone(2) makes it (see Task.CountKernelObjects): more than
+	// the 19 KiB by which the cgroup holding the Sentry grew for each of a
+	// thousand threads that a process made, under systrap and KVM.
+	taskBirthBytes = 32 << 10
+
+	// addressSpaceBirthBytes is what a new address space counts against its
+	// family's memory limit beside its task's, as fork(2) makes it, or as a
+	// process that vfork(2) made execs into it, with what the platform's
+	// AddressSpace holds of the host's memory (see
+	// platform.AddressSpaceHostMemory): more than the 66 KiB by which the
+	// Sentry's memory grew for each of a thousand processes that a process
+	// made, beside their tasks'.
+	//
+	// The Sentry's memory for tasks, and the host's for their address
+	// spaces, counted against a family's limit only as its checks of the
+	// cgroup saw it, every 100 ms: under KVM, a process making processes as
+	// fast as it could, 3,600 a second, each holding 85 KiB, took a family
+	// past its cgroup's limit of 256 MiB, and the host killed the Sentry.
+	addressSpaceBirthBytes = 128 << 10
+)
+
+// countBirth counts a task that clone(2) made against t's family's memory
+// limit, with a new address space unless it shares t's (see
+// taskBirthBytes).
+func (t *Task) countBirth(shareAddressSpace bool) {
+	n := int64(taskBirthBytes)
+	if !shareAddressSpace {
+		n += t.k.addressSpaceBirth()
+	}
+	t.CountKernelObjects(n)
+}
+
+// addressSpaceBirth returns what a new address space counts against its
+// family's memory limit; see addressSpaceBirthBytes.
+func (k *Kernel) addressSpaceBirth() int64 {
+	n := int64(addressSpaceBirthBytes)
+	if h, ok := k.Platform.(platform.AddressSpaceHostMemory); ok {
+		n += int64(h.AddressSpaceHostBytes())
+	}
+	return n
 }
 
 // used returns what the cgroup of d's limit holds that counts against it: its

@@ -521,6 +521,18 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
 	return hostarch.Addr(maxStubUserAddress)
 }
 
+// stubHostBytes is what a stub process holds of the host's memory, at least:
+// more than its page tables, the kernel stacks of its two threads and its
+// other kernel objects, 155 KiB, by which the Sentry's cgroup grew for each
+// of a thousand processes that an application made.
+const stubHostBytes = 256 << 10
+
+// AddressSpaceHostBytes implements
+// platform.AddressSpaceHostMemory.AddressSpaceHostBytes.
+func (*Systrap) AddressSpaceHostBytes() uint64 {
+	return stubHostBytes
+}
+
 // NewAddressSpace returns a new subprocess.
 func (p *Systrap) NewAddressSpace() (platform.AddressSpace, error) {
 	s, err := newSubprocess(globalPool.source.createStub, p.memoryFile, true)

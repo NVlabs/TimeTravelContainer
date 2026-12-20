@@ -158,6 +158,16 @@ type MemoryLimiter interface {
 	SetMemoryLimit(uint64) error
 }
 
+// AddressSpaceHostMemory is optionally implemented by platforms whose
+// AddressSpaces hold memory of the host's outside the Sentry, as systrap's
+// stub processes do, which Linux charges to the Sentry's memory cgroup as it
+// makes them.
+type AddressSpaceHostMemory interface {
+	// AddressSpaceHostBytes returns at least how many bytes of the host's
+	// memory a new AddressSpace holds.
+	AddressSpaceHostBytes() uint64
+}
+
 // MemoryCompaction reports the physical effect of one platform memory
 // compaction. Logical pages and their contents remain unchanged.
 type MemoryCompaction struct {

@@ -397,6 +397,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		}
 		return 0, nil, err
 	}
+	t.countBirth(args.Flags&linux.CLONE_VM != 0)
 
 	// "A child process created via fork(2) inherits a copy of its parent's
 	// alternate signal stack settings" - sigaltstack(2).

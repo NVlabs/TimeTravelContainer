@@ -582,3 +582,18 @@ func TestPoolDestroysExcessSubprocesses(t *testing.T) {
 		t.Errorf("%d children, %d of them zombies, after destroying %d of %d stubs", left, zombies, excess, stubs)
 	}
 }
+
+// Each address space's stub process counts against its family's memory limit
+// as more of the host's memory than the 155 KiB that a stub held, with its
+// page tables, the kernel stacks of its two threads and its other kernel
+// objects (see stubHostBytes).
+func TestAddressSpacesCountTheirStubs(t *testing.T) {
+	var p platform.Platform = &Systrap{}
+	h, ok := p.(platform.AddressSpaceHostMemory)
+	if !ok {
+		t.Fatal("Systrap does not count the host's memory that its address spaces hold")
+	}
+	if got := h.AddressSpaceHostBytes(); got < 192<<10 {
+		t.Errorf("AddressSpaceHostBytes() = %d, want 192 KiB at least, more than a stub's 155 KiB", got)
+	}
+}

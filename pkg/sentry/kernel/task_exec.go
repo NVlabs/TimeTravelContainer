@@ -410,6 +410,13 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// violation.
 	oldImage.release(t)
 
+	// A process that vfork(2) made shared its parent's address space until
+	// now: the one it execs into is new, and counts against its family's
+	// memory limit as fork(2)'s does (see addressSpaceBirthBytes). Another
+	// process frees its old one as it execs.
+	if t.vforkParent.Load() != nil {
+		t.CountKernelObjects(t.k.addressSpaceBirth())
+	}
 	t.unstopVforkParent()
 	t.p.FullStateChanged()
 

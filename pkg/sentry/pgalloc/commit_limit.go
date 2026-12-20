@@ -82,8 +82,8 @@ func (f *MemoryFile) ReleaseKernelBytes(n int64) {
 	f.kernelHeld.Add(-n)
 }
 
-// CountKernelObjects counts n bytes that kernel objects the Sentry made for
-// f's applications hold, such as sockets and files, against f's commit limit
+// CountKernelObjects counts n bytes that kernel objects the Sentry made for f's
+// applications hold, such as sockets, files and tasks, against f's commit limit
 // until it is next set, from a check of the cgroup, which saw them there; n
 // need only be at least what they hold. Nothing releases them: a check counts
 // what is left of them.

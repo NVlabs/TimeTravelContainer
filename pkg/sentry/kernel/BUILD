@@ -603,6 +603,25 @@ go_test(
 )
 
 go_test(
+    name = "birth_limit_test",
+    size = "small",
+    srcs = ["birth_limit_test.go"],
+    deps = [
+        ":kernel",
+        "//pkg/abi/linux",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/sched",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/platform",
+        "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
     name = "external_signal_test",
     size = "small",
     srcs = ["external_signal_test.go"],
