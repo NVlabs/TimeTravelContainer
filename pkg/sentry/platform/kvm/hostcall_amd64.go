@@ -29,6 +29,22 @@ import (
 // Sentry. The Sentry makes a call in host mode as before when a waiter wants
 // the vCPU or the limit is reached: it does not ask then, and the handler
 // declines a call when either happened after it asked.
+//
+// A host call saves the halt's signal frames, but each pays an I/O exit and
+// an entry, which cost most of a halt: after a halt, the calls that follow
+// run in host mode, at host speed. So of the host-callable calls that the
+// Sentry makes in guest mode in a stint, from one entry to user mode to the
+// next, only the first is a host call; the second halts the vCPU, and the
+// rest run in host mode. And where the last stint that made its first call a
+// host call made a second one, the first call of a stint halts the vCPU at
+// once: but for one stint in hostCallProbe, whose first call is a host call
+// again, to learn whether the calls still come in a row. sendfile(2) of a
+// rootfs file reads it a pipe's size at a time, four reads for stress-ng's
+// 4 MiB: with a host call for each, the sendfile stressor lost 15%.
+
+// hostCallProbe is how often a vCPU that expects host-callable calls in a row
+// makes the first of a stint's a host call all the same (see vCPU.hostCall).
+const hostCallProbe = 16
 
 // hostCallPort is the I/O port that requests a host call. Nothing else in the
 // guest does port I/O, and gVisor creates no in-kernel device that would
@@ -74,14 +90,25 @@ func hostCallable(regs *arch.Registers) bool {
 	return false
 }
 
-// hostCall asks the bluepill handler to make the system call that sysenter
-// saved the registers of, and returns true if it did, with its result in the
-// saved RAX.
+// hostCall asks the bluepill handler to make the host-callable system call
+// that sysenter saved the registers of, and returns true if it did, with its
+// result in the saved RAX. It does not ask for the second call of a stint, nor
+// for the first if the vCPU expects calls in a row, but in a probe.
 //
 // +checkescape:all
 //
 //go:nosplit
 func (c *vCPU) hostCall() bool {
+	c.hostCallStint++
+	if c.hostCallStint > 1 {
+		return false
+	}
+	if c.hostCallRow {
+		c.hostCallRowProbes++
+		if c.hostCallRowProbes%hostCallProbe != 0 {
+			return false
+		}
+	}
 	// Ask only if the handler would make the call: an I/O exit costs as
 	// much when the handler declines the call as when it makes it, and the
 	// thread then leaves guest mode to make the call all the same.
@@ -93,7 +120,21 @@ func (c *vCPU) hostCall() bool {
 	hostCallExit()
 	served := c.hostCallState == hostCallServed
 	c.hostCallState = hostCallNone
+	c.hostCallStintServed = served
 	return served
+}
+
+// newHostCallStint ends the vCPU's stint of host-callable calls, as the vCPU
+// enters user mode: a stint whose first call was a host call tells whether
+// the Sentry makes them in a row.
+//
+//go:nosplit
+func (c *vCPU) newHostCallStint() {
+	if c.hostCallStintServed {
+		c.hostCallRow = c.hostCallStint > 1
+	}
+	c.hostCallStint = 0
+	c.hostCallStintServed = false
 }
 
 // bluepillHostCall handles an I/O exit, and returns false if it does not

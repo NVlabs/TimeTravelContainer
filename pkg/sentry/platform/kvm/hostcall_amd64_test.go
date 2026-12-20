@@ -16,6 +16,12 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/ring0"
+	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
 )
 
 // hostCallFile returns an open file of 8 KiB of known data.
@@ -48,13 +54,20 @@ type hostCallResults struct {
 	served   uint64
 }
 
-// hostCallSequence makes each kind of host call once, and one that fails.
+// hostCallSequence makes each kind of host call once, and one that fails, each
+// in a stint of its own, as the Sentry makes each for an application's system
+// call of its own (see vCPU.newHostCallStint).
 func hostCallSequence(c *vCPU, fd, pipeFD int, r *hostCallResults) {
 	before := c.hostCallsServed.Load()
+	c.newHostCallStint()
 	r.readN, r.readErr = unix.Pread(fd, r.readBuf[:], 4000)
+	c.newHostCallStint()
 	r.writeN, r.writeErr = unix.Pwrite(fd, []byte("XYZ"), 10)
+	c.newHostCallStint()
 	r.seekOff, r.seekErr = unix.Seek(fd, 0, unix.SEEK_END)
+	c.newHostCallStint()
 	r.statErr = unix.Fstat(fd, &r.stat)
+	c.newHostCallStint()
 	_, r.pipeErr = unix.Pread(pipeFD, r.readBuf[:1], 0)
 	r.served = c.hostCallsServed.Load() - before
 }
@@ -214,6 +227,7 @@ func TestHostCallsBounce(t *testing.T) {
 			started.Store(&l)
 			var buf [64]byte
 			for {
+				c.newHostCallStint()
 				unix.Pread(fd, buf[:], 0)
 				select {
 				case <-done:
@@ -234,11 +248,95 @@ func TestHostCallsBounce(t *testing.T) {
 	}
 }
 
+// TestHostCallsInARow checks that of the reads that a thread in guest mode
+// makes in a stint, only the first is a host call, and all return the file's
+// data; that the first read of the next stint halts the vCPU at once, as the
+// reads came in a row; and that the first read of one stint in hostCallProbe
+// is a host call again, after which a stint of one read shows the reads no
+// longer come in a row, and the next stint's read is a host call.
+func TestHostCallsInARow(t *testing.T) {
+	f, data := hostCallFile(t)
+	fd := int(f.Fd())
+	// As TestHostCalls: the Go runtime may take the thread out of guest
+	// mode before a call that the handler would serve.
+	for attempt := 1; ; attempt++ {
+		var (
+			row     uint64
+			stints  [hostCallProbe + 1]uint64
+			badRead bool
+		)
+		bluepillTest(t, func(c *vCPU) {
+			// stint makes n reads in a stint of their own, as the
+			// Sentry makes them for one system call, and returns how
+			// many of them the handler served.
+			stint := func(n int) uint64 {
+				bluepill(c)
+				c.newHostCallStint()
+				c.unlock()
+				before := c.hostCallsServed.Load()
+				var buf [100]byte
+				for i := 0; i < n; i++ {
+					if got, err := unix.Pread(fd, buf[:], 4000); err != nil || got != len(buf) || !bytes.Equal(buf[:], data[4000:4100]) {
+						badRead = true
+					}
+				}
+				served := c.hostCallsServed.Load() - before
+				c.lock()
+				return served
+			}
+			c.hostCallRowProbes = 0
+			row = stint(3)
+			for i := range stints {
+				stints[i] = stint(1)
+			}
+		})
+		if badRead {
+			t.Fatalf("a read returned other than the file's data")
+		}
+		var want [hostCallProbe + 1]uint64
+		want[hostCallProbe-1], want[hostCallProbe] = 1, 1
+		if row == 1 && stints == want {
+			return
+		}
+		if attempt == 3 {
+			t.Fatalf("host calls served: %d of 3 reads in a row, then %v of a read a stint; want 1, then %v", row, stints, want)
+		}
+		t.Logf("attempt %d: host calls served: %d of 3 reads in a row, then %v of a read a stint", attempt, row, stints)
+	}
+}
+
+// TestSwitchToUserStartsHostCallStint checks that a vCPU starts a stint of
+// host calls as it enters user mode, after it learns from the stint that
+// ends.
+func TestSwitchToUserStartsHostCallStint(t *testing.T) {
+	applicationTest(t, true, testutil.AddrOfSyscallLoop(), func(c *vCPU, regs *arch.Registers, pt *pagetables.PageTables) bool {
+		// A stint that made a host call and a second host-callable
+		// call.
+		c.hostCallStint, c.hostCallStintServed, c.hostCallRow = 2, true, false
+		var si linux.SignalInfo
+		if _, err := c.SwitchToUser(ring0.SwitchOpts{
+			Registers:          regs,
+			FloatingPointState: &dummyFPState,
+			PageTables:         pt,
+			FullRestore:        true,
+		}, &si); err == platform.ErrContextInterrupt {
+			return true // Retry.
+		} else if err != nil {
+			t.Errorf("application syscall failed: %v", err)
+		}
+		if c.hostCallStint != 0 || c.hostCallStintServed || !c.hostCallRow {
+			t.Errorf("after SwitchToUser: stint %d, served %t, row %t; want 0, false, true", c.hostCallStint, c.hostCallStintServed, c.hostCallRow)
+		}
+		return false
+	})
+}
+
 // benchmarkHostCalls measures an fstat made by a thread in guest mode, which
-// enters guest mode before each with the vCPU held and leaves the vCPU as
-// the Sentry does while it serves a system call (see TestHostCalls), and
-// reports how many of the calls the handler served. If declined, the most
-// host calls run, and the handler declines each.
+// enters guest mode before each with the vCPU held, starts a stint of host
+// calls as SwitchToUser does, and leaves the vCPU as the Sentry does while it
+// serves a system call (see TestHostCalls), and reports how many of the calls
+// the handler served. If declined, the most host calls run, and the handler
+// declines each.
 func benchmarkHostCalls(b *testing.B, declined bool) {
 	f, _ := hostCallFile(b)
 	fd := int(f.Fd())
@@ -255,6 +353,7 @@ func benchmarkHostCalls(b *testing.B, declined bool) {
 		for i := 0; i < b.N; i++ {
 			c.lock()
 			bluepill(c)
+			c.newHostCallStint()
 			c.unlock()
 			unix.Fstat(fd, &st)
 		}

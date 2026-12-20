@@ -272,6 +272,19 @@ type vCPU struct {
 	// handler made for the vCPU (informational, and for tests).
 	hostCallsServed atomicbitops.Uint64
 
+	// hostCallStint counts the host-callable system calls that the Sentry
+	// made in guest mode since the vCPU last entered user mode, and
+	// hostCallStintServed is whether the first of them was a host call
+	// (see vCPU.hostCall).
+	hostCallStint       uint32
+	hostCallStintServed bool
+
+	// hostCallRow is whether the last stint whose first host-callable
+	// call was a host call made a second one, and hostCallRowProbes counts
+	// the stints that began as it was set.
+	hostCallRow       bool
+	hostCallRowProbes uint32
+
 	// runData for this vCPU.
 	runData *runData
 
