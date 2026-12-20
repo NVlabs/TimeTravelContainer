@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "context.go",
         "limits.go",
+        "limits_state.go",
         "linux.go",
     ],
     visibility = ["//:sandbox"],
@@ -28,5 +29,8 @@ go_test(
         "limits_test.go",
     ],
     embed = [":limits"],
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
+    deps = [
+        "//pkg/state",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

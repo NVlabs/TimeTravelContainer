@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package limits provides resource limits.
 package limits
 
@@ -41,6 +44,9 @@ const (
 	Nice
 	RealTimePriority
 	Rttime
+
+	// numLimitTypes is the number of LimitTypes.
+	numLimitTypes = iota
 )
 
 // AllLimitTypes contains all types in the order how they are presented in
@@ -159,28 +165,50 @@ type Limit struct {
 //
 // +stateify savable
 type LimitSet struct {
-	mu   sync.Mutex `state:"nosave"`
-	data map[LimitType]Limit
+	mu sync.Mutex `state:"nosave"`
+
+	// data holds the limit of each type that has one: those whose bit is
+	// set in isSet. The others are zero. Every process has its own
+	// LimitSet, and an array of the 16 limits takes a fifth of what a map
+	// of them does; it is saved as the map it used to be.
+	data [numLimitTypes]Limit `state:".(map[LimitType]Limit)"`
+
+	// Bit t of isSet is set iff a limit of type t is set. It is rebuilt
+	// from data when data is loaded.
+	isSet uint32 `state:"nosave"`
 }
+
+// isSet must hold a bit for each LimitType.
+var _ = uint32(1 << (numLimitTypes - 1))
 
 // NewLimitSet creates a new, empty LimitSet.
 func NewLimitSet() *LimitSet {
-	return &LimitSet{
-		data: make(map[LimitType]Limit),
-	}
+	return &LimitSet{}
 }
 
 // GetCopy returns a clone of the LimitSet.
 func (l *LimitSet) GetCopy() *LimitSet {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	copyData := make(map[LimitType]Limit)
-	for k, v := range l.data {
-		copyData[k] = v
-	}
 	return &LimitSet{
-		data: copyData,
+		data:  l.data,
+		isSet: l.isSet,
 	}
+}
+
+// hasLocked returns whether a limit of type t is set.
+//
+// Preconditions: l.mu is locked.
+func (l *LimitSet) hasLocked(t LimitType) bool {
+	return l.isSet&(1<<t) != 0
+}
+
+// setLocked sets the limit of type t to v.
+//
+// Preconditions: l.mu is locked.
+func (l *LimitSet) setLocked(t LimitType, v Limit) {
+	l.data[t] = v
+	l.isSet |= 1 << t
 }
 
 // Get returns the resource limit associated with LimitType t.
@@ -188,11 +216,10 @@ func (l *LimitSet) GetCopy() *LimitSet {
 func (l *LimitSet) Get(t LimitType) Limit {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s, ok := l.data[t]
-	if !ok {
+	if !l.hasLocked(t) {
 		return Limit{Cur: Infinity, Max: Infinity}
 	}
-	return s
+	return l.data[t]
 }
 
 // GetCapped returns the current value for the limit, capped as specified.
@@ -208,7 +235,7 @@ func (l *LimitSet) GetCapped(t LimitType, max uint64) uint64 {
 func (l *LimitSet) SetUnchecked(t LimitType, v Limit) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.data[t] = v
+	l.setLocked(t, v)
 }
 
 // Set assigns value v to resource of LimitType t and returns the old value.
@@ -220,7 +247,7 @@ func (l *LimitSet) Set(t LimitType, v Limit, privileged bool) (Limit, error) {
 
 	// If a limit is already set, make sure the new limit doesn't
 	// exceed the previous max limit.
-	if _, ok := l.data[t]; ok {
+	if l.hasLocked(t) {
 		// Unprivileged users can only lower their hard limits.
 		if l.data[t].Max < v.Max && !privileged {
 			return Limit{}, unix.EPERM
@@ -230,6 +257,6 @@ func (l *LimitSet) Set(t LimitType, v Limit, privileged bool) (Limit, error) {
 		}
 	}
 	old := l.data[t]
-	l.data[t] = v
+	l.setLocked(t, v)
 	return old, nil
 }
