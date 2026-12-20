@@ -21,6 +21,7 @@
 package futex
 
 import (
+	"reflect"
 	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -507,11 +508,39 @@ func bucketIndexForAddr(addr hostarch.Addr) uintptr {
 
 // LINT.ThenChange(../../platform/systrap/sysmsg/sysmsg_lib.c)
 
+// sharedBuckets hold the waiters of the KindSharedMappable futexes of every
+// Manager, as Linux hashes the futexes of shared mappings into one table: such
+// a futex is a word of a memory-mapped object that the processes of any
+// Managers may share. A futex waits in the bucket of its object and offset
+// (see sharedBucketIndex), so that different futexes, as the semaphores in the
+// shared memory of a database's processes, mostly take different mutexes and
+// wake without scanning each other's waiters.
+var sharedBuckets [bucketCount]bucket
+
+// sharedBucketIndex returns the index into sharedBuckets for k.
+//
+// Preconditions: k.Kind == KindSharedMappable.
+func sharedBucketIndex(k *Key) uintptr {
+	// Keys that match have equal Mappables, and so the same mappableID.
+	id := uint64(mappableID(k.Mappable)) * 0x9e3779b97f4a7c15
+	return bucketIndexForAddr(hostarch.Addr(k.Offset)) ^ uintptr(id>>(64-bucketCountBits))
+}
+
+// mappableID returns the address that m points to if its dynamic type is a
+// pointer, and otherwise 0, so that Mappables that compare equal have equal
+// IDs.
+func mappableID(m memmap.Mappable) uintptr {
+	if v := reflect.ValueOf(m); v.Kind() == reflect.Pointer {
+		return v.Pointer()
+	}
+	return 0
+}
+
 // Manager holds futex state for a single virtual address space.
 //
 // Callers of operations that acquire bucket locks must not already hold any
-// potentially acquired bucket's mutex. checklocks can name sharedBucket.mu,
-// but cannot express guards indexed by runtime-selected private bucket IDs.
+// potentially acquired bucket's mutex. checklocks cannot express guards of
+// buckets that keys select at run time.
 //
 // +stateify savable
 type Manager struct {
@@ -523,9 +552,9 @@ type Manager struct {
 	// again when it needs them.
 	privateBuckets atomic.Pointer[[bucketCount]bucket] `state:"nosave"`
 
-	// sharedBucket is the bucket for KindSharedMappable futexes. sharedBucket
-	// may be shared by multiple Managers. The sharedBucket pointer is
-	// immutable.
+	// sharedBucket was the one bucket of KindSharedMappable futexes, which
+	// wait in sharedBuckets now. A Manager keeps it, shared with its forks,
+	// so that saved Managers do not change.
 	sharedBucket *bucket
 }
 
@@ -553,16 +582,23 @@ func (m *Manager) private() *[bucketCount]bucket {
 	return m.privateBuckets.Load()
 }
 
+// bucketOf returns the bucket for the given key, and the bucket's place in the
+// order of lockBuckets: m's private buckets by index, then the shared buckets
+// by index.
+func (m *Manager) bucketOf(k *Key) (*bucket, uintptr) {
+	if k.Kind == KindSharedMappable {
+		i := sharedBucketIndex(k)
+		return &sharedBuckets[i], bucketCount + i
+	}
+	i := bucketIndexForAddr(k.addr())
+	return &m.private()[i], i
+}
+
 // lockBucket returns a locked bucket for the given key.
 //
 // +checklocksacquire:b.mu
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) lockBucket(k *Key) (b *bucket) {
-	if k.Kind == KindSharedMappable {
-		b = m.sharedBucket
-	} else {
-		b = &m.private()[bucketIndexForAddr(k.addr())]
-	}
+	b, _ = m.bucketOf(k)
 	b.mu.Lock()
 	return b
 }
@@ -579,49 +615,26 @@ func (m *Manager) lockBucket(k *Key) (b *bucket) {
 //
 // +checklocksacquire:lockedFirst.mu
 // +checklocksacquire:lockedSecond.mu
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) lockBuckets(k1, k2 *Key) (b1, b2, lockedFirst, lockedSecond *bucket) {
 	// Buckets must be consistently ordered to avoid circular lock
-	// dependencies. We order m's private buckets by index (lowest index
-	// first), and all of them precede m.sharedBucket.
-
-	// Handle the common case first:
-	if k1.Kind != KindSharedMappable && k2.Kind != KindSharedMappable {
-		i1 := bucketIndexForAddr(k1.addr())
-		i2 := bucketIndexForAddr(k2.addr())
-		private := m.private()
-		b1 = &private[i1]
-		b2 = &private[i2]
-		switch {
-		case i1 < i2:
-			b1.mu.Lock()
-			b2.mu.NestedLock(futexBucketLockB)
-			return b1, b2, b1, b2
-		case i2 < i1:
-			b2.mu.Lock()
-			b1.mu.NestedLock(futexBucketLockB)
-			return b1, b2, b2, b1
-		default:
-			b1.mu.Lock()
-			return b1, b2, b1, nil // +checklocksforce
-		}
-	}
-
-	// At least one of b1 or b2 should be m.sharedBucket.
-	b1 = m.sharedBucket
-	b2 = m.sharedBucket
-	if k1.Kind != KindSharedMappable {
-		b1 = m.lockBucket(k1)
+	// dependencies: in the order of bucketOf. A goroutine locks the private
+	// buckets of one Manager only, and those of any Manager precede the
+	// shared buckets, which all Managers order alike.
+	b1, o1 := m.bucketOf(k1)
+	b2, o2 := m.bucketOf(k2)
+	switch {
+	case o1 < o2:
+		b1.mu.Lock()
 		b2.mu.NestedLock(futexBucketLockB)
 		return b1, b2, b1, b2
-	}
-	if k2.Kind != KindSharedMappable {
-		b2 = m.lockBucket(k2)
+	case o2 < o1:
+		b2.mu.Lock()
 		b1.mu.NestedLock(futexBucketLockB)
 		return b1, b2, b2, b1
+	default:
+		b1.mu.Lock()
+		return b1, b2, b1, nil // +checklocksforce
 	}
-	b1.mu.Lock()
-	return b1, b2, b1, nil // +checklocksforce
 }
 
 // unlockBuckets releases the locks acquired by lockBuckets in reverse order.
@@ -641,8 +654,6 @@ func (m *Manager) unlockBuckets(lockedFirst, lockedSecond *bucket) {
 
 // Wake wakes up to n waiters matching the bitmask on the given addr.
 // The number of waiters woken is returned.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint32, n int) (int, error) {
 	// This function is very hot; avoid defer.
 	k, err := getKey(t, addr, private)
@@ -667,7 +678,6 @@ func (m *Manager) Wake(t Target, addr hostarch.Addr, private bool, bitmask uint3
 	return r, nil
 }
 
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, checkval bool, val uint32, nwake int, nreq int) (int, error) {
 	k1, err := getKey(t, addr, private)
 	if err != nil {
@@ -703,8 +713,6 @@ func (m *Manager) doRequeue(t Target, addr, naddr hostarch.Addr, private bool, c
 
 // Requeue wakes up to nwake waiters on the given addr, and unconditionally
 // requeues up to nreq waiters on naddr.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) Requeue(t Target, addr, naddr hostarch.Addr, private bool, nwake int, nreq int) (int, error) {
 	return m.doRequeue(t, addr, naddr, private, false, 0, nwake, nreq)
 }
@@ -712,8 +720,6 @@ func (m *Manager) Requeue(t Target, addr, naddr hostarch.Addr, private bool, nwa
 // RequeueCmp atomically checks that the addr contains val (via the Target),
 // wakes up to nwake waiters on addr and then unconditionally requeues nreq
 // waiters on naddr.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) RequeueCmp(t Target, addr, naddr hostarch.Addr, private bool, val uint32, nwake int, nreq int) (int, error) {
 	return m.doRequeue(t, addr, naddr, private, true, val, nwake, nreq)
 }
@@ -722,8 +728,6 @@ func (m *Manager) RequeueCmp(t Target, addr, naddr hostarch.Addr, private bool, 
 // waiters unconditionally from addr1, and, based on the original value at addr2
 // and a comparison encoded in op, wakes up to nwake2 waiters from addr2.
 // It returns the total number of waiters woken.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwake1 int, nwake2 int, op uint32) (int, error) {
 	k1, err := getKey(t, addr1, private)
 	if err != nil {
@@ -764,8 +768,6 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 // enqueues w to be woken by a send to w.C. If WaitPrepare returns nil, the
 // Waiter must be subsequently removed by calling WaitComplete, whether or not
 // a wakeup is received on w.C.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) WaitPrepare(w *Waiter, t Target, addr hostarch.Addr, private bool, val uint32, bitmask uint32) error {
 	k, err := getKey(t, addr, private)
 	if err != nil {
@@ -857,8 +859,6 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 // FUTEX_OWNER_DIED is only set by the Linux when robust lists are in use (see
 // exit_robust_list()). Given we don't support robust lists, although handled
 // below, it's never set.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) LockPI(w *Waiter, t Target, addr hostarch.Addr, tid uint32, private, try bool) (bool, error) {
 	k, err := getKey(t, addr, private)
 	if err != nil {
@@ -952,8 +952,6 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 // The address provided must contain the caller's TID. If there are waiters,
 // TID of the next waiter (FIFO) is set to the given address, and the waiter
 // woken up. If there are no waiters, 0 is set to the address.
-//
-// +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private bool) error {
 	k, err := getKey(t, addr, private)
 	if err != nil {

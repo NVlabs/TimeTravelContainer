@@ -73,6 +73,7 @@ go_test(
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/sentry/memmap",
         "//pkg/sync",
     ],
 )

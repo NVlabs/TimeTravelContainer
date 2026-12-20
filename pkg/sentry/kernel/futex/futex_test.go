@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -108,6 +109,9 @@ type testData struct {
 	// sharedKind is the Kind of the keys that GetSharedKey returns:
 	// KindSharedMappable, unless set.
 	sharedKind KeyKind
+
+	// sharedKey, if set, returns the keys that GetSharedKey returns instead.
+	sharedKey func(addr hostarch.Addr) Key
 }
 
 const sizeofInt32 = 4
@@ -137,6 +141,9 @@ func (t testData) LoadUint32(addr hostarch.Addr) (uint32, error) {
 }
 
 func (t testData) GetSharedKey(addr hostarch.Addr) (Key, error) {
+	if t.sharedKey != nil {
+		return t.sharedKey(addr), nil
+	}
 	return Key{
 		Kind:   t.sharedKind,
 		Offset: uint64(addr),
@@ -827,4 +834,192 @@ func TestWaiterBitsWakeStress(t *testing.T) {
 		}
 	}
 	checkWaiterBits(t, d)
+}
+
+// testMappable is a memmap.Mappable for keys: its methods are not called.
+type testMappable struct {
+	memmap.Mappable
+	id int
+}
+
+// sharedKeyOf returns a testData whose shared keys are of mappable m, at
+// offset off whatever the address.
+func (t testData) sharedKeyOf(m memmap.Mappable, off uint64) testData {
+	t.sharedKey = func(hostarch.Addr) Key {
+		return Key{Kind: KindSharedMappable, Mappable: m, Offset: off}
+	}
+	return t
+}
+
+// The futexes of shared mappings spread over the shared buckets by object and
+// by offset, and keys that match share a bucket.
+func TestSharedBucketIndex(t *testing.T) {
+	key := func(m memmap.Mappable, off uint64) *Key {
+		return &Key{Kind: KindSharedMappable, Mappable: m, Offset: off}
+	}
+	buckets := func(keys []*Key) int {
+		seen := make(map[uintptr]bool)
+		for _, k := range keys {
+			seen[sharedBucketIndex(k)] = true
+		}
+		return len(seen)
+	}
+
+	obj := &testMappable{id: 1}
+	var words []*Key
+	for off := uint64(0); off < 256*sizeofInt32; off += sizeofInt32 {
+		words = append(words, key(obj, off))
+	}
+	if n := buckets(words); n != len(words) {
+		t.Errorf("%d words of one object take %d buckets; want %d", len(words), n, len(words))
+	}
+
+	var objs []*Key
+	for i := 0; i < 256; i++ {
+		objs = append(objs, key(&testMappable{id: i}, 0))
+	}
+	if n := buckets(objs); n < len(objs)/2 {
+		t.Errorf("the first words of %d objects take %d buckets; want at least %d", len(objs), n, len(objs)/2)
+	}
+
+	// Objects that are not pointers match if they are equal.
+	a, b := key(testMappable{id: 2}, 8), key(testMappable{id: 2}, 8)
+	if !a.matches(b) {
+		t.Fatalf("keys of equal objects do not match")
+	}
+	if ia, ib := sharedBucketIndex(a), sharedBucketIndex(b); ia != ib {
+		t.Errorf("keys of equal objects take buckets %d and %d", ia, ib)
+	}
+}
+
+// A futex of a shared mapping is woken by a wake on its object and offset from
+// any Manager, and by no other.
+func TestSharedFutexWake(t *testing.T) {
+	obj, other := &testMappable{id: 1}, &testMappable{id: 2}
+	d := newTestData(sizeofInt32)
+	m := NewManager()
+	for _, c := range []struct {
+		name  string
+		waker *Manager
+	}{
+		{"same", m},
+		{"fork", m.Fork()},
+		{"unrelated", NewManager()},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newPreparedTestWaiter(t, m, d.sharedKeyOf(obj, 8), 0, false, 0, ^uint32(0))
+			defer m.WaitComplete(w, d)
+			for _, o := range []testData{
+				d.sharedKeyOf(other, 8),
+				d.sharedKeyOf(obj, 12),
+				d.sharedKeyOf(testMappable{id: 1}, 8),
+			} {
+				if n, err := c.waker.Wake(o, 0, false, ^uint32(0), 1); err != nil || n != 0 || w.woken() {
+					t.Errorf("Wake of another futex: got (%d, %v), woken %t; want (0, nil), false", n, err, w.woken())
+				}
+			}
+			if n, err := c.waker.Wake(d.sharedKeyOf(obj, 8), 0, false, ^uint32(0), 1); err != nil || n != 1 || !w.woken() {
+				t.Errorf("Wake: got (%d, %v), woken %t; want (1, nil), true", n, err, w.woken())
+			}
+		})
+	}
+
+	// Objects that are not pointers are the same object if they are equal.
+	w := newPreparedTestWaiter(t, m, d.sharedKeyOf(testMappable{id: 3}, 16), 0, false, 0, ^uint32(0))
+	defer m.WaitComplete(w, d)
+	if n, err := m.Fork().Wake(d.sharedKeyOf(testMappable{id: 3}, 16), 0, false, ^uint32(0), 1); err != nil || n != 1 || !w.woken() {
+		t.Errorf("Wake by an equal object: got (%d, %v), woken %t; want (1, nil), true", n, err, w.woken())
+	}
+}
+
+// Waiters requeued and woken back and forth between futexes of different
+// buckets, private and shared, by many goroutines at once, take the buckets
+// in one order: in any other, two would deadlock.
+func TestFutexRequeueAcrossBuckets(t *testing.T) {
+	m := NewManager()
+	obj := &testMappable{id: 1}
+	d := newTestData(2 * hostarch.PageSize)
+	// The futexes from sharedBase on are words of a shared mapping, those
+	// below of private memory.
+	const sharedBase = hostarch.PageSize
+	d.sharedKey = func(addr hostarch.Addr) Key {
+		if addr >= sharedBase {
+			return Key{Kind: KindSharedMappable, Mappable: obj, Offset: uint64(addr - sharedBase)}
+		}
+		return Key{Kind: KindSharedPrivate, Offset: uint64(addr)}
+	}
+	s0, s1 := hostarch.Addr(sharedBase), hostarch.Addr(sharedBase+sizeofInt32)
+	k0, k1 := d.sharedKey(s0), d.sharedKey(s1)
+	if sharedBucketIndex(&k0) == sharedBucketIndex(&k1) {
+		t.Fatalf("two words of a shared mapping share a bucket")
+	}
+	// Each private futex's bucket has the index of a shared one's.
+	p0 := hostarch.Addr(sizeofInt32 * sharedBucketIndex(&k0))
+	p1 := hostarch.Addr(sizeofInt32 * sharedBucketIndex(&k1))
+	addrs := []hostarch.Addr{s0, s1, p0, p1}
+	setZero := encodeWakeOp(linux.FUTEX_OP_SET, 0, linux.FUTEX_OP_CMP_EQ, 0)
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, a := range addrs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				w := NewWaiter()
+				if err := m.WaitPrepare(w, d, a, false, 0, ^uint32(0)); err != nil {
+					continue
+				}
+				select {
+				case <-w.C:
+				case <-time.After(time.Millisecond):
+				}
+				m.WaitComplete(w, d)
+			}
+		}()
+		for _, b := range addrs {
+			if a == b {
+				continue
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					m.Requeue(d, a, b, false, 0, 1)
+					m.WakeOp(d, a, b, false, 1, 1, setZero)
+				}
+			}()
+		}
+	}
+	time.Sleep(time.Second)
+	close(stop)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("futex operations deadlocked")
+	}
+	for _, a := range addrs {
+		k := d.sharedKey(a)
+		b := m.lockBucket(&k)
+		empty := b.waiters.Empty()
+		b.mu.Unlock()
+		if !empty {
+			t.Errorf("futex %#x's bucket has waiters left", a)
+		}
+	}
 }
