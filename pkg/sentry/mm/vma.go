@@ -580,9 +580,7 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 	atomic.StoreUintptr(&vma.writeRunEnd, 0)
 	atomic.StoreUintptr(&vma.writeRunPages, 0)
-	atomic.StoreUintptr(&vma.allocRunStart, 0)
-	atomic.StoreUintptr(&vma.allocRunEnd, 0)
-	atomic.StoreUintptr(&vma.allocRunPages, 0)
+	vma.runCeiling = 0
 }
 
 func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
@@ -618,6 +616,10 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 	if vma1.lastFault == 0 {
 		vma1.lastFault = vma2.lastFault
 	}
+
+	// Memory allocated for vma2 is no run for faults in vma1's range (see
+	// anonAllocRange).
+	vma1.runCeiling = ar1.End
 
 	return vma1, true
 }

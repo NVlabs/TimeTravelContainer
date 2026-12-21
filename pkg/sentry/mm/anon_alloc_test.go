@@ -163,102 +163,313 @@ func TestAnonFaultAllocatesItsRun(t *testing.T) {
 					}
 				}
 			})
+			t.Run("runs in turn", func(t *testing.T) {
+				ctx, memMgr := hugeTestMemoryManager(t, homes)
+				// 8 MiB from 0x123000 into a 2 MiB, as above, which threads
+				// touch at once, each its own part, faulting in turn: one
+				// runs up through the base pages before the first huge
+				// page, one down from the top through those after the last,
+				// and others fault the huge pages between. Each run doubles
+				// as if it were alone.
+				mapping := mapPrivateAt(ctx, t, memMgr, 0x10123000, 8<<20)
+				headEnd, _ := mapping.Start.HugeRoundUp()
+				tailStart := mapping.End.HugeRoundDown()
+				up := (mapping.Start + unit) &^ (unit - 1)
+				upWant := uint64(unit)
+				down := mapping.End
+				downWant := uint64(mapping.End - (mapping.End-1)&^(unit-1))
+				huge := headEnd
+				for up < headEnd || down > tailStart {
+					if up < headEnd {
+						want := min(upWant, uint64(headEnd-up))
+						if got := writeAllocates(ctx, t, memMgr, mapping, up); got != want {
+							t.Errorf("the write to %#x allocated %d bytes, want %d", up, got, want)
+						}
+						up += hostarch.Addr(want)
+						upWant *= 2
+					}
+					if down > tailStart {
+						page := down - hostarch.PageSize
+						want := min(downWant, uint64(down-tailStart))
+						if got := writeAllocates(ctx, t, memMgr, mapping, page); got != want {
+							t.Errorf("the write to %#x allocated %d bytes, want %d", page, got, want)
+						}
+						down -= hostarch.Addr(want)
+						downWant = 2 * max(downWant, unit)
+					}
+					if huge < tailStart {
+						page := huge + 7*hostarch.PageSize
+						if got := writeAllocates(ctx, t, memMgr, mapping, page); got != hostarch.HugePageSize {
+							t.Errorf("the write to %#x allocated %d bytes, want a huge page", page, got)
+						}
+						huge += hostarch.HugePageSize
+					}
+				}
+			})
+			t.Run("runs end with their vma", func(t *testing.T) {
+				ctx, memMgr := hugeTestMemoryManager(t, homes)
+				write := func(mapping hostarch.AddrRange, page hostarch.Addr, want uint64) {
+					t.Helper()
+					if got := writeAllocates(ctx, t, memMgr, mapping, page); got != want {
+						t.Errorf("the write to %#x allocated %d bytes, want %d", page, got, want)
+					}
+				}
+				// Mappings of 512 KiB, in 2 MiBs that hold no huge page of
+				// them. One whose bottom and top are allocated, made
+				// read-only, a vma of its own, and then others mapped just
+				// below and above it: writes next to its memory continue no
+				// run.
+				middle := mapPrivateAt(ctx, t, memMgr, 0x10280000, 512<<10)
+				write(middle, middle.Start, unit)
+				write(middle, middle.End-hostarch.PageSize, unit)
+				if err := memMgr.MProtect(middle.Start, uint64(middle.Length()), hostarch.Read, false /* growsDown */); err != nil {
+					t.Fatalf("MProtect: %v", err)
+				}
+				lower := mapPrivateAt(ctx, t, memMgr, middle.Start-512<<10, 512<<10)
+				upper := mapPrivateAt(ctx, t, memMgr, middle.End, 512<<10)
+				write(lower, lower.End-hostarch.PageSize, unit)
+				write(upper, upper.Start, unit)
+				// Two with a hole between them, whose gap spans it: the
+				// memory of one, past the hole, continues no run of the
+				// other.
+				low := mapPrivateAt(ctx, t, memMgr, 0x10600000, 512<<10)
+				high := mapPrivateAt(ctx, t, memMgr, 0x10700000, 512<<10)
+				write(high, high.Start, unit)
+				write(low, low.End-hostarch.PageSize, unit)
+				write(high, high.Start+unit, 2*unit)
+				low2 := mapPrivateAt(ctx, t, memMgr, 0x10a00000, 512<<10)
+				high2 := mapPrivateAt(ctx, t, memMgr, 0x10b00000, 512<<10)
+				write(low2, low2.End-hostarch.PageSize, unit)
+				write(high2, high2.Start, unit)
+				// Mappings of 64 KiB, in another 2 MiB, whose units hold
+				// memory of others across a hole of a page: one starting 12
+				// KiB into a unit, above one ending 8 KiB into it, whose top
+				// is allocated, and one ending 4 KiB into a unit, below one
+				// starting 8 KiB into it, whose bottom is.
+				w1 := mapPrivateAt(ctx, t, memMgr, 0x11682000-64<<10, 64<<10)
+				write(w1, w1.End-hostarch.PageSize, 2*hostarch.PageSize)
+				v1 := mapPrivateAt(ctx, t, memMgr, 0x11683000, 64<<10)
+				write(v1, v1.Start, hostarch.PageSize)
+				w2 := mapPrivateAt(ctx, t, memMgr, 0x116c2000, 64<<10)
+				write(w2, w2.Start, 2*hostarch.PageSize)
+				v2 := mapPrivateAt(ctx, t, memMgr, 0x116c1000-64<<10, 64<<10)
+				write(v2, v2.End-hostarch.PageSize, hostarch.PageSize)
+				// One split by madvise, which leaves its pmas whole: the run
+				// is what lies in the faulting vma.
+				split := mapPrivateAt(ctx, t, memMgr, 0x10e80000, 512<<10)
+				write(split, split.Start, unit)
+				write(split, split.Start+unit, 2*unit)
+				if err := memMgr.SetDontFork(split.Start+10*hostarch.PageSize, uint64(split.Length()-10*hostarch.PageSize), true); err != nil {
+					t.Fatalf("SetDontFork: %v", err)
+				}
+				// 8 KiB of the run lie in the upper vma, which allows 24
+				// KiB, ending on a unit boundary.
+				write(split, split.Start+3*unit, 2*unit)
+				// And a run down, split 8 KiB below its second allocation.
+				split = mapPrivateAt(ctx, t, memMgr, 0x11280000, 512<<10)
+				write(split, split.End-hostarch.PageSize, unit)
+				write(split, split.End-unit-hostarch.PageSize, 2*unit)
+				if err := memMgr.SetDontFork(split.Start, uint64(split.Length()-10*hostarch.PageSize), true); err != nil {
+					t.Fatalf("SetDontFork: %v", err)
+				}
+				write(split, split.End-3*unit-hostarch.PageSize, 2*unit)
+			})
+			t.Run("holes end runs", func(t *testing.T) {
+				ctx, memMgr := hugeTestMemoryManager(t, homes)
+				// 512 KiB in a 2 MiB that holds no huge page of it, with
+				// memory allocated at each end, and runs starting a unit
+				// away from it, up from the bottom and down from the top.
+				mapping := mapPrivateAt(ctx, t, memMgr, 0x10280000, 512<<10)
+				write := func(page hostarch.Addr, want uint64) {
+					t.Helper()
+					if got := writeAllocates(ctx, t, memMgr, mapping, page); got != want {
+						t.Errorf("the write to %#x allocated %d bytes, want %d", page, got, want)
+					}
+				}
+				write(mapping.Start, unit)
+				write(mapping.End-hostarch.PageSize, unit)
+				up := mapping.Start + 2*unit
+				write(up, unit)
+				write(up+unit, 2*unit)
+				down := mapping.End - 2*unit
+				write(down-hostarch.PageSize, unit)
+				write(down-unit-hostarch.PageSize, 2*unit)
+			})
+			t.Run("joins", func(t *testing.T) {
+				ctx, memMgr := hugeTestMemoryManager(t, homes)
+				write := func(mapping hostarch.AddrRange, page hostarch.Addr, want uint64) {
+					t.Helper()
+					if got := writeAllocates(ctx, t, memMgr, mapping, page); got != want {
+						t.Errorf("the write to %#x allocated %d bytes, want %d", page, got, want)
+					}
+				}
+				merged := func(low, high hostarch.AddrRange) {
+					t.Helper()
+					memMgr.mappingMu.RLock()
+					defer memMgr.mappingMu.RUnlock()
+					if vseg := memMgr.vmas.FindSegment(low.Start); !vseg.Ok() || !vseg.Range().IsSupersetOf(hostarch.AddrRange{Start: low.Start, End: high.End}) {
+						t.Fatalf("%v and %v are not one vma", low, high)
+					}
+				}
+				// python's 16 KiB chunk for a thread's frames, which it
+				// uses from the bottom, and the next thread's stack, which
+				// musl maps right below it, and which merges with it: the
+				// write to the stack's top allocates its unit, clipped at
+				// the top, and those down from there twice as much each,
+				// as on a stack of its own.
+				chunk := mapPrivateAt(ctx, t, memMgr, 0x102e3000, 16<<10)
+				write(chunk, chunk.Start, hostarch.PageSize)
+				stack := mapPrivateAt(ctx, t, memMgr, chunk.Start-1<<20, 1<<20)
+				merged(stack, chunk)
+				// A fork's child too.
+				child, err := memMgr.Fork(ctx)
+				if err != nil {
+					t.Fatalf("Fork: %v", err)
+				}
+				if got, want := writeAllocates(ctx, t, child, stack, stack.End-hostarch.PageSize), uint64(3*hostarch.PageSize); got != want {
+					t.Errorf("the child's write to %#x allocated %d bytes, want %d", stack.End-hostarch.PageSize, got, want)
+				}
+				child.DecUsers(ctx)
+				write(stack, stack.End-hostarch.PageSize, 3*hostarch.PageSize)
+				low := (stack.End - 1) &^ (unit - 1)
+				for _, want := range []uint64{2 * unit, 4 * unit} {
+					write(stack, low-hostarch.PageSize, want)
+					low -= hostarch.Addr(want)
+				}
+				// A heap that grows by mappings merged from above, as brk's
+				// does: its run up goes on into them.
+				heap := mapPrivateAt(ctx, t, memMgr, 0x10600000, 64<<10)
+				write(heap, heap.Start, unit)
+				write(heap, heap.Start+unit, 2*unit)
+				write(heap, heap.Start+3*unit, unit)
+				grown := mapPrivateAt(ctx, t, memMgr, heap.End, 1<<20)
+				merged(heap, grown)
+				write(grown, grown.Start, 5*unit)
+				// Above a join, a run down goes on as in any vma.
+				write(grown, grown.End-hostarch.PageSize, unit)
+				write(grown, grown.End-unit-hostarch.PageSize, 2*unit)
+			})
 		})
 	}
 }
 
-// anonAllocRange starts from the unit around ar, continues a run up or down
-// with twice its pages, up to a huge page, and leaves a window that would
-// overflow as it is.
-func TestAnonAllocRange(t *testing.T) {
-	const unitPages = anonAllocUnit / hostarch.PageSize
-	const hugePages = hostarch.HugePageSize / hostarch.PageSize
+// anonAllocWindow takes the unit around ar, or, where that unit reaches a
+// run of memory allocated next to the gap, below or above it, from the gap's
+// edge as much as the run plus a unit, up to a huge page, ending on a unit
+// boundary, and leaves a window that would pass the top or zero as it is.
+func TestAnonAllocWindow(t *testing.T) {
 	page := func(addr hostarch.Addr) hostarch.AddrRange {
 		return hostarch.AddrRange{Start: addr, End: addr + hostarch.PageSize}
 	}
 	for _, tc := range []struct {
-		name             string
-		runStart, runEnd hostarch.Addr
-		runPages         uintptr
-		ar               hostarch.AddrRange
-		want             hostarch.AddrRange
-		wantPages        uintptr
+		name         string
+		ar, gap      hostarch.AddrRange
+		below, above hostarch.Addr
+		want         hostarch.AddrRange
 	}{
 		{
-			name:      "no run",
-			ar:        page(0x12345000),
-			want:      hostarch.AddrRange{Start: 0x12344000, End: 0x12348000},
-			wantPages: unitPages,
+			name: "no run",
+			ar:   page(0x12345000),
+			gap:  hostarch.AddrRange{Start: 0x12300000, End: 0x12400000},
+			want: hostarch.AddrRange{Start: 0x12344000, End: 0x12348000},
 		},
 		{
-			name:      "up",
-			runStart:  0x12340000,
-			runEnd:    0x12348000,
-			runPages:  8,
-			ar:        page(0x12348000),
-			want:      hostarch.AddrRange{Start: 0x12348000, End: 0x12358000},
-			wantPages: 16,
+			name:  "up",
+			ar:    page(0x12348000),
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x12400000},
+			below: 0x8000,
+			want:  hostarch.AddrRange{Start: 0x12348000, End: 0x12354000},
 		},
 		{
-			name:      "down",
-			runStart:  0x12340000,
-			runEnd:    0x12348000,
-			runPages:  8,
-			ar:        page(0x1233f000),
-			want:      hostarch.AddrRange{Start: 0x12330000, End: 0x12340000},
-			wantPages: 16,
+			name:  "up from a run not on a unit",
+			ar:    page(0x12348000),
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x12400000},
+			below: 0x3000,
+			want:  hostarch.AddrRange{Start: 0x12348000, End: 0x12350000},
 		},
 		{
-			name:      "up to a huge page",
-			runStart:  0x12000000,
-			runEnd:    0x12200000,
-			runPages:  hugePages,
-			ar:        page(0x12200000),
-			want:      hostarch.AddrRange{Start: 0x12200000, End: 0x12400000},
-			wantPages: hugePages,
+			name:  "up within the unit",
+			ar:    page(0x1234a000),
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x12400000},
+			below: 0x4000,
+			want:  hostarch.AddrRange{Start: 0x12348000, End: 0x12350000},
 		},
 		{
-			name:      "ar longer than the run allows",
-			runStart:  0x12340000,
-			runEnd:    0x12348000,
-			runPages:  1,
-			ar:        hostarch.AddrRange{Start: 0x12348000, End: 0x12350000},
-			want:      hostarch.AddrRange{Start: 0x12348000, End: 0x12350000},
-			wantPages: 2,
+			name:  "down",
+			ar:    page(0x1233f000),
+			gap:   hostarch.AddrRange{Start: 0x12300000, End: 0x12340000},
+			above: 0x8000,
+			want:  hostarch.AddrRange{Start: 0x12334000, End: 0x12340000},
 		},
 		{
-			name:      "elsewhere",
-			runStart:  0x12340000,
-			runEnd:    0x12348000,
-			runPages:  64,
-			ar:        page(0x12350000),
-			want:      hostarch.AddrRange{Start: 0x12350000, End: 0x12354000},
-			wantPages: unitPages,
+			name:  "down within the unit",
+			ar:    page(0x1233d000),
+			gap:   hostarch.AddrRange{Start: 0x12300000, End: 0x12340000},
+			above: 0x4000,
+			want:  hostarch.AddrRange{Start: 0x12338000, End: 0x12340000},
 		},
 		{
-			name:      "up past the top",
-			runStart:  ^hostarch.Addr(0) - 0x2ffff,
-			runEnd:    ^hostarch.Addr(0) - 0x1fff,
-			runPages:  16,
-			ar:        hostarch.AddrRange{Start: ^hostarch.Addr(0) - 0x1fff, End: ^hostarch.Addr(0) - 0xfff},
-			want:      hostarch.AddrRange{Start: ^hostarch.Addr(0) - 0x1fff, End: ^hostarch.Addr(0) - 0xfff},
-			wantPages: 32,
+			name:  "down from a run not on a unit",
+			ar:    page(0x1233f000),
+			gap:   hostarch.AddrRange{Start: 0x12300000, End: 0x12340000},
+			above: 0x3000,
+			want:  hostarch.AddrRange{Start: 0x12338000, End: 0x12340000},
 		},
 		{
-			name:      "down past zero",
-			runStart:  0x2000,
-			runEnd:    0x10000,
-			runPages:  16,
-			ar:        page(0x1000),
-			want:      page(0x1000),
-			wantPages: 32,
+			name:  "up to a huge page",
+			ar:    page(0x12200000),
+			gap:   hostarch.AddrRange{Start: 0x12200000, End: 0x12600000},
+			below: 0x200000,
+			want:  hostarch.AddrRange{Start: 0x12200000, End: 0x12400000},
+		},
+		{
+			name:  "down to a huge page",
+			ar:    page(0x123ff000),
+			gap:   hostarch.AddrRange{Start: 0x12000000, End: 0x12400000},
+			above: 0x1fd000,
+			want:  hostarch.AddrRange{Start: 0x12200000, End: 0x12400000},
+		},
+		{
+			name:  "ar longer than the window",
+			ar:    hostarch.AddrRange{Start: 0x12348000, End: 0x12360000},
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x12400000},
+			below: 0x1000,
+			want:  hostarch.AddrRange{Start: 0x12348000, End: 0x12360000},
+		},
+		{
+			name:  "a run out of reach",
+			ar:    page(0x12350000),
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x12400000},
+			below: 0x40000,
+			above: 0x40000,
+			want:  hostarch.AddrRange{Start: 0x12350000, End: 0x12354000},
+		},
+		{
+			name:  "runs on both sides",
+			ar:    page(0x12349000),
+			gap:   hostarch.AddrRange{Start: 0x12348000, End: 0x1234c000},
+			below: 0x4000,
+			above: 0x8000,
+			want:  hostarch.AddrRange{Start: 0x12348000, End: 0x12350000},
+		},
+		{
+			name:  "up past the top",
+			ar:    hostarch.AddrRange{Start: ^hostarch.Addr(0) - 0x1fff, End: ^hostarch.Addr(0) - 0xfff},
+			gap:   hostarch.AddrRange{Start: ^hostarch.Addr(0) - 0x1fff, End: ^hostarch.Addr(0)},
+			below: 0x8000,
+			want:  hostarch.AddrRange{Start: ^hostarch.Addr(0) - 0x1fff, End: ^hostarch.Addr(0) - 0xfff},
+		},
+		{
+			name:  "down past zero",
+			ar:    page(0x1000),
+			gap:   hostarch.AddrRange{Start: 0, End: 0x2000},
+			above: 0x8000,
+			want:  page(0x1000),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := vma{allocRunStart: uintptr(tc.runStart), allocRunEnd: uintptr(tc.runEnd), allocRunPages: tc.runPages}
-			got, gotPages := anonAllocRange(&v, tc.ar)
-			if got != tc.want || gotPages != tc.wantPages {
-				t.Errorf("anonAllocRange(%#v) = %#v, %d; want %#v, %d", tc.ar, got, gotPages, tc.want, tc.wantPages)
+			if got := anonAllocWindow(tc.ar, tc.gap, tc.below, tc.above); got != tc.want {
+				t.Errorf("anonAllocWindow(%#v, %#v, %#x, %#x) = %#v, want %#v", tc.ar, tc.gap, tc.below, tc.above, got, tc.want)
 			}
 		})
 	}

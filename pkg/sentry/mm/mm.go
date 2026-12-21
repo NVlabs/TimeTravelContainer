@@ -439,16 +439,13 @@ type vma struct {
 	writeRunEnd   uintptr `state:"nosave"`
 	writeRunPages uintptr `state:"nosave"`
 
-	// allocRunStart, allocRunEnd and allocRunPages describe the last
-	// allocation of private anonymous memory that this vma got pages by:
-	// the range it allocated, and how many pages it could have. One that
-	// continues the range, beginning at its end or ending at its start, may
-	// have twice as many. See anonAllocRange.
+	// runCeiling is where the last vma merged into this one from above
+	// joined it, or zero: memory allocated above it is no run for a fault
+	// below it (see anonAllocRange).
 	//
-	// Heuristic state with the same locking as lastFault, and not saved.
-	allocRunStart uintptr `state:"nosave"`
-	allocRunEnd   uintptr `state:"nosave"`
-	allocRunPages uintptr `state:"nosave"`
+	// Heuristic state, written only while mappingMu is locked for writing,
+	// and not saved.
+	runCeiling hostarch.Addr `state:"nosave"`
 }
 
 func (v *vma) copy() vma {
@@ -474,9 +471,7 @@ func (v *vma) copy() vma {
 		lastFault:      atomic.LoadUintptr(&v.lastFault),
 		writeRunEnd:    atomic.LoadUintptr(&v.writeRunEnd),
 		writeRunPages:  atomic.LoadUintptr(&v.writeRunPages),
-		allocRunStart:  atomic.LoadUintptr(&v.allocRunStart),
-		allocRunEnd:    atomic.LoadUintptr(&v.allocRunEnd),
-		allocRunPages:  atomic.LoadUintptr(&v.allocRunPages),
+		runCeiling:     v.runCeiling,
 	}
 }
 

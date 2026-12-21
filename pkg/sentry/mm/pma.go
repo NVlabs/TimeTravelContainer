@@ -523,16 +523,10 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					// Base pages in memory that can hold huge pages are
 					// allocated around the pages needed only as far as the
-					// vma's run of allocations reaches; see anonAllocRange.
-					var runPages uintptr
-					if mayHuge {
-						if huge {
-							runPages = hostarch.HugePageSize / hostarch.PageSize
-						} else {
-							var window hostarch.AddrRange
-							window, runPages = anonAllocRange(vma, ar)
-							allocAR = allocAR.Intersect(window)
-						}
+					// run of memory allocated next to them reaches; see
+					// anonAllocRange.
+					if mayHuge && !huge {
+						allocAR = allocAR.Intersect(anonAllocRange(vseg.Range(), vma.runCeiling, pgap, ar))
 					}
 					allocOpts := pgalloc.AllocOpts{
 						Kind:             usage.Anonymous,
@@ -565,11 +559,6 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						if !fr.WellFormed() || fr.Length() != uint64(allocAR.Length()) {
 							panic(fmt.Sprintf("Allocate(%v) returned invalid FileRange %v", allocAR.Length(), fr))
 						}
-					}
-					if runPages != 0 {
-						atomic.StoreUintptr(&vma.allocRunStart, uintptr(allocAR.Start))
-						atomic.StoreUintptr(&vma.allocRunEnd, uintptr(allocAR.End))
-						atomic.StoreUintptr(&vma.allocRunPages, runPages)
 					}
 					mm.addRSSLocked(allocAR)
 					remap.noteInserted(allocAR)
@@ -1423,17 +1412,24 @@ func unitAligned(ar hostarch.AddrRange, unit hostarch.Addr) hostarch.AddrRange {
 	return aligned
 }
 
-// anonAllocUnit is what a vma's first allocation of base pages of private
-// anonymous memory that can hold huge pages takes: the aligned unit holding
-// the pages needed. See anonAllocRange.
+// anonAllocUnit is what an allocation of base pages of private anonymous
+// memory that can hold huge pages takes where no memory allocated before lies
+// next to the pages needed: the aligned unit holding them. See
+// anonAllocRange.
 const anonAllocUnit = 16 << 10
 
-// anonAllocRange returns the most of vma, private anonymous memory that can
-// hold huge pages (no stack), that an allocation of base pages for ar takes,
-// a superset of ar, and the pages it allows. It allows the anonAllocUnit
-// around ar, or, if ar continues the vma's last allocation, beginning at its
-// end or ending at its start, twice the pages that one allowed, up to a huge
-// page; the caller keeps it within the huge pages around ar.
+// anonRunSegments is the most pmas anonAllocRange looks at for a run.
+const anonRunSegments = 16
+
+// anonAllocRange returns the most that an allocation of base pages for ar in
+// pgap, a gap in the pmas of a vma spanning vr whose private anonymous memory
+// can hold huge pages (no stack), takes; it holds what ar needs of the gap.
+// That is the anonAllocUnit around ar, or, where that unit reaches memory of
+// the vma allocated next to the gap, below or above it, the run of memory
+// allocated there without a hole plus a unit more, up to a huge page, from
+// the gap's edge on. A run of faults touching memory in order, up or down,
+// thus allocates twice the pages each time; the caller keeps the window
+// within the gap and the huge pages around ar.
 //
 // gVisor allocated the whole 2 MiB around every fault, clipped to the vma,
 // so that one fault would map pages the application might use next. Each of
@@ -1444,33 +1440,94 @@ const anonAllocUnit = 16 << 10
 // threads, whose stacks of about 1 MiB lie between guard pages in mappings
 // of their own, each touched a few KiB of it and allocated most of it: a
 // family limited to 256 MiB killed a python process before its 300th thread,
-// with 52 MiB in its cgroup, where Linux holds 5,300. A run of faults
-// touching memory in order, up or down, still allocates whole huge pages'
-// worth of base pages by its eighth fault.
+// with 52 MiB in its cgroup, where Linux holds 5,300.
+//
+// The run is the memory the vma has, not a record of its last allocation:
+// threads touching their parts of one mapping at once, as OpenMP's do, fault
+// in turn, and a run recorded per vma began again from the unit at nearly
+// every fault, where each thread's own run continues.
+//
+// A run above ar ends at runCeiling, the vma's join with the last vma merged
+// into it from above, where ar lies below that: memory mapped below memory in
+// use begins its own runs. musl maps each python thread's stack right below
+// the 16 KiB chunk of the thread before that holds its frames, and the two
+// merge; taken for a run, the chunk made the first fault at the top of every
+// stack allocate a unit or two more. A run below ar goes on past a join, as a
+// heap that brk grows by mappings merged from above keeps its run.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked.
 //   - mm.activeMu must be locked for writing.
-func anonAllocRange(vma *vma, ar hostarch.AddrRange) (hostarch.AddrRange, uintptr) {
-	if prev := atomic.LoadUintptr(&vma.allocRunPages); prev != 0 {
-		pages := min(2*prev, uintptr(hostarch.HugePageSize/hostarch.PageSize))
-		length := hostarch.Addr(pages * hostarch.PageSize)
-		switch {
-		case uintptr(ar.Start) == atomic.LoadUintptr(&vma.allocRunEnd):
-			window := ar
-			if end := ar.Start + length; end > window.End {
-				window.End = end
-			}
-			return window, pages
-		case uintptr(ar.End) == atomic.LoadUintptr(&vma.allocRunStart):
-			window := ar
-			if start := ar.End - length; start < window.Start {
-				window.Start = start
-			}
-			return window, pages
-		}
+func anonAllocRange(vr hostarch.AddrRange, runCeiling hostarch.Addr, pgap pmaGapIterator, ar hostarch.AddrRange) hostarch.AddrRange {
+	gap := pgap.Range()
+	unit := unitAligned(ar, anonAllocUnit)
+	var below, above hostarch.Addr
+	if unit.Start <= gap.Start {
+		below = allocatedBelow(pgap, vr.Start)
 	}
-	return unitAligned(ar, anonAllocUnit), anonAllocUnit / hostarch.PageSize
+	if below == 0 && unit.End >= gap.End {
+		ceiling := vr.End
+		if ar.Start < runCeiling && runCeiling < ceiling {
+			ceiling = runCeiling
+		}
+		above = allocatedAbove(pgap, ceiling)
+	}
+	return anonAllocWindow(ar, gap, below, above)
+}
+
+// anonAllocWindow returns what anonAllocRange takes for ar in gap, given
+// the runs of memory allocated without a hole that end where gap starts,
+// below bytes long, and that begin where it ends, above bytes long. It leaves
+// a window that would pass the top of the address space or zero as it is.
+func anonAllocWindow(ar, gap hostarch.AddrRange, below, above hostarch.Addr) hostarch.AddrRange {
+	unit := unitAligned(ar, anonAllocUnit)
+	if below != 0 && unit.Start <= gap.Start {
+		window := hostarch.AddrRange{Start: gap.Start, End: ar.End}
+		length := min(below+anonAllocUnit, hostarch.HugePageSize)
+		if end := unitAligned(hostarch.AddrRange{Start: gap.Start, End: gap.Start + length}, anonAllocUnit).End; end > window.End {
+			window.End = end
+		}
+		return window
+	}
+	if above != 0 && unit.End >= gap.End {
+		window := hostarch.AddrRange{Start: ar.Start, End: gap.End}
+		length := min(above+anonAllocUnit, hostarch.HugePageSize)
+		if start := (gap.End - length) &^ (anonAllocUnit - 1); start < window.Start {
+			window.Start = start
+		}
+		return window
+	}
+	return unit
+}
+
+// allocatedBelow returns how much memory of the vma starting at floor pmas map
+// without a hole up to the start of pgap, looking at pmas until they span a
+// huge page, and at most anonRunSegments of them.
+func allocatedBelow(pgap pmaGapIterator, floor hostarch.Addr) hostarch.Addr {
+	end := pgap.Start()
+	if end <= floor {
+		return 0
+	}
+	start := end
+	for pseg, i := pgap.PrevSegment(), 0; i < anonRunSegments && pseg.Ok() && pseg.End() == start && end-start < hostarch.HugePageSize; pseg, i = pseg.PrevSegment(), i+1 {
+		start = pseg.Start()
+	}
+	return end - max(start, floor)
+}
+
+// allocatedAbove returns how much memory of the vma ending at ceiling pmas
+// map without a hole from the end of pgap on, looking at pmas until they span
+// a huge page, and at most anonRunSegments of them.
+func allocatedAbove(pgap pmaGapIterator, ceiling hostarch.Addr) hostarch.Addr {
+	start := pgap.End()
+	if start >= ceiling {
+		return 0
+	}
+	end := start
+	for pseg, i := pgap.NextSegment(), 0; i < anonRunSegments && pseg.Ok() && pseg.Start() == end && end-start < hostarch.HugePageSize; pseg, i = pseg.NextSegment(), i+1 {
+		end = pseg.End()
+	}
+	return min(end, ceiling) - start
 }
 
 // isPMACopyOnWriteLocked returns true if the contents of the pma represented
