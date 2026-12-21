@@ -1029,6 +1029,133 @@ func TestLiveForkCopyOnWriteRunsArePerThread(t *testing.T) {
 	copied(7, 8)
 }
 
+// guestPageTablesPlatform is a platform that writes its guests' page tables
+// itself, a MapUnit at a time, as KVM does.
+type guestPageTablesPlatform struct {
+	platform.Platform
+}
+
+// MapUnit implements platform.Platform.MapUnit.
+func (guestPageTablesPlatform) MapUnit() uint64 {
+	return hostarch.HugePageSize
+}
+
+// A write fault that copies pages to break copy-on-write maps the copy
+// committed where the host keeps the application's page tables, while no
+// other thread of the address space faults: the copy wrote its pages, so the
+// host holds them, and the application touches them, as it wrote one and a
+// copy ahead is for a sweep. Mapped uncommitted, each page took a fault of the
+// host's in the application, and one thread rewriting memory after a fork
+// took up to 2.4 times as long. Threads that fault at once fill their own page
+// tables, at once, where the stub thread that maps for them all would fill
+// them in turn; threads that share the address space without faulting change
+// nothing. A platform that writes its guests' page tables commits only the
+// Sentry's mappings of the pages, which the copy populated, and maps the copy
+// uncommitted. A fault on fresh memory maps it uncommitted in every case.
+//
+// +checklocksignore: the test inspects MemoryManagers that nothing else uses.
+func TestLiveForkCopyOnWriteMapsCopiesCommitted(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		guest    bool
+		shared   bool
+		faulting bool
+		commit   bool
+	}{
+		{name: "host page tables", commit: true},
+		{name: "host page tables, another thread", shared: true, commit: true},
+		{name: "host page tables, another thread faulting", shared: true, faulting: true, commit: false},
+		{name: "guest page tables", guest: true, commit: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			parent := testMemoryManager(ctx, t)
+			defer parent.DecUsers(ctx)
+			addr := populatedPrivateMapping(ctx, t, parent, 2*hostarch.HugePageSize)
+			child, err := cloneMemoryManagerMetadata(ctx, parent)
+			if err != nil {
+				t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+			}
+			defer child.DecUsers(ctx)
+			if test.shared {
+				// Another thread's.
+				if !child.IncUsers() {
+					t.Fatal("IncUsers failed")
+				}
+				defer child.DecUsers(ctx)
+			}
+			if test.faulting {
+				// In HandleThreadUserFault, as another thread's fault.
+				child.faulting.Add(1)
+				defer child.faulting.Add(-1)
+			}
+			if test.guest {
+				child.p = guestPageTablesPlatform{child.p}
+			}
+			as := &mapRecordingAddressSpace{AddressSpace: child.as, mapped: map[hostarch.Addr]bool{}}
+			child.as = as
+			defer func() { child.as = as.AddressSpace }()
+			base := addr.HugeRoundDown() + hostarch.HugePageSize
+			page := func(n int) hostarch.Addr { return base + hostarch.Addr(n)*hostarch.PageSize }
+
+			// A sweep: pages 0, 1 and 2, then 3 to 6.
+			var run WriteRun
+			for _, n := range []int{0, 1, 3} {
+				if err := child.HandleThreadUserFault(ctx, page(n), hostarch.Write, 0, &run); err != nil {
+					t.Fatalf("write fault on page %d: %v", n, err)
+				}
+			}
+			// And a scattered write.
+			if err := child.HandleThreadUserFault(ctx, page(100), hostarch.Write, 0, &run); err != nil {
+				t.Fatalf("write fault on page 100: %v", err)
+			}
+			for _, copied := range []hostarch.AddrRange{
+				{Start: page(0), End: page(1)},
+				{Start: page(1), End: page(3)},
+				{Start: page(3), End: page(7)},
+				{Start: page(100), End: page(101)},
+			} {
+				found := false
+				for _, m := range as.maps {
+					if m.ar.IsSupersetOf(copied) {
+						found = true
+						if m.precommit != test.commit {
+							t.Errorf("the copy %v was mapped (%v) committed %v, want %v", copied, m.ar, m.precommit, test.commit)
+						}
+					}
+				}
+				if !found {
+					t.Errorf("the copy %v was not mapped; mappings %v", copied, as.maps)
+				}
+			}
+
+			// More than the 2 MiB that mmap populates as it maps anonymous
+			// memory.
+			fresh, err := child.MMap(ctx, memmap.MMapOpts{
+				Length:   2 * hostarch.HugePageSize,
+				Private:  true,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap: %v", err)
+			}
+			maps := len(as.maps)
+			if err := child.HandleUserFault(ctx, fresh, hostarch.Write, 0); err != nil {
+				t.Fatalf("write fault on fresh memory: %v", err)
+			}
+			if len(as.maps) == maps {
+				t.Fatal("a fault on fresh memory mapped nothing")
+			}
+			for _, m := range as.maps[maps:] {
+				if m.precommit {
+					t.Errorf("a fault on fresh memory mapped %v committed", m.ar)
+				}
+			}
+		})
+	}
+}
+
 // hugePageParent returns a MemoryManager, in a MemoryFile whose huge memory is
 // 2 MiB pages, that maps a 2 MiB page at the returned address, page n of which
 // holds n.
@@ -1201,14 +1328,15 @@ type mapRecordingAddressSpace struct {
 
 // recordedMapping is a mapping that a mapRecordingAddressSpace was asked for.
 type recordedMapping struct {
-	ar hostarch.AddrRange
-	at hostarch.AccessType
+	ar        hostarch.AddrRange
+	at        hostarch.AccessType
+	precommit bool
 }
 
 // MapFile implements platform.AddressSpace.MapFile.
 func (as *mapRecordingAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
 	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(fr.Length())}
-	as.maps = append(as.maps, recordedMapping{ar: ar, at: at})
+	as.maps = append(as.maps, recordedMapping{ar: ar, at: at, precommit: precommit})
 	for page := ar.Start; page < ar.End; page += hostarch.PageSize {
 		as.mapped[page] = true
 	}

@@ -61,6 +61,8 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) HandleThreadUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr, run *WriteRun) error {
+	mm.faulting.Add(1)
+	defer mm.faulting.Add(-1)
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
@@ -115,7 +117,11 @@ func (mm *MemoryManager) HandleThreadUserFault(ctx context.Context, addr hostarc
 		window = hostarch.AddrRange{Start: min(inserted.Start, ar.Start), End: max(inserted.End, ar.End)}
 	}
 	effect := memmap.PlatformEffectDefault
-	if window.Length() != 0 && remap.recycled*2 >= uint64(window.Length()) {
+	held := remap.recycled
+	if mm.hostKeepsPageTables() && mm.faulting.Load() == 1 {
+		held += remap.copied
+	}
+	if window.Length() != 0 && held*2 >= uint64(window.Length()) {
 		// Most of the window recycles pages that the application freed
 		// after it touched them, which the host holds still (see
 		// pgalloc.AllocOpts.Recycled): it touches them again, likely, each
@@ -123,6 +129,21 @@ func (mm *MemoryManager) HandleThreadUserFault(ctx context.Context, addr hostarc
 		// once, which costs far less. Allocators that free memory and take
 		// it back soon, as glibc's and OpenMP runtimes' do, faulted twice
 		// as long per page.
+		//
+		// Or most of it copies pages to break copy-on-write, which the
+		// host holds as the copy wrote them, and which the application
+		// touches: it wrote one, and a copy ahead is for a sweep. One
+		// thread rewriting memory after a fork took 1.3 to 2.4 times as
+		// long a page with them uncommitted, where the host keeps the
+		// application's page tables. They count only there, and only
+		// while no other thread of the address space faults: the stub
+		// thread that maps for all of a process's threads fills their
+		// page tables in turn as it commits, holding up their faults,
+		// where each fills its own at once otherwise, and 4 threads
+		// rewriting memory after a fork took 10 to 35% longer a page. A
+		// platform that writes its guests' page tables (KVM) commits only
+		// the Sentry's mappings of the pages, which the copy populated:
+		// committing the copies cost it 3 to 7% a page.
 		effect = memmap.PlatformEffectCommit
 		pseg, ar = mm.pmas.LowerBoundSegment(window.Start), window
 	}

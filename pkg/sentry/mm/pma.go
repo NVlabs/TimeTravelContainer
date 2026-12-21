@@ -147,6 +147,11 @@ type faultRemap struct {
 	// recycle waste that the host holds; see HandleUserFault.
 	recycled uint64
 
+	// copied is how many bytes of the pages that the fault inserted are
+	// copies that broke copy-on-write, which the host holds as the copy
+	// wrote them; see HandleUserFault.
+	copied uint64
+
 	// userFault is true if the pmas are for an application's page fault,
 	// whose allocations are limited (see pgalloc.AllocOpts.Limited): they
 	// fail with pgalloc.ErrOverCommitLimit where they would take the
@@ -203,6 +208,16 @@ func (remap *faultRemap) noteInserted(ar hostarch.AddrRange) {
 	}
 	remap.inserted.Start = min(remap.inserted.Start, ar.Start)
 	remap.inserted.End = max(remap.inserted.End, ar.End)
+}
+
+// noteCopied is noteInserted for ar, the copy of pages that broke
+// copy-on-write.
+func (remap *faultRemap) noteCopied(ar hostarch.AddrRange) {
+	if remap == nil {
+		return
+	}
+	remap.noteInserted(ar)
+	remap.copied += uint64(ar.Length())
 }
 
 // release drops the references remap held.
@@ -827,7 +842,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						pfdrs = appendPendingCOWFileDecRef(pfdrs, seg.ValuePtr().file, seg.fileRangeOf(seg.Range().Intersect(copyAR)))
 					}
 					// Insert merges the copy with its neighbors if it can.
-					remap.noteInserted(copyAR)
+					remap.noteCopied(copyAR)
 					pseg = mm.pmas.Insert(mm.pmas.RemoveRange(copyAR), copyAR, pma{
 						file:           mm.mf,
 						off:            fr.Start,

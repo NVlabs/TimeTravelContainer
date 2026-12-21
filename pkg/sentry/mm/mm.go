@@ -106,6 +106,12 @@ type MemoryManager struct {
 	// +checkatomic
 	users atomicbitops.Int32
 
+	// faulting is the number of the application's threads in
+	// HandleThreadUserFault now.
+	//
+	// +checkatomic
+	faulting atomicbitops.Int32 `state:"nosave"`
+
 	// mappingMu is analogous to Linux's struct mm_struct::mmap_sem.
 	mappingMu mappingRWMutex `state:"nosave"`
 

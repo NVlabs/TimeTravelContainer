@@ -78,6 +78,16 @@ func (mm *MemoryManager) mapASExactLocked(ctx context.Context, pseg pmaIterator,
 	return mm.mapASWindowLocked(ctx, pseg, ar, platformEffect, window)
 }
 
+// hostKeepsPageTables returns whether the host kernel keeps the page tables of
+// mm's AddressSpace, as under systrap and ptrace, whose mappings of any size
+// cost the same (MapUnit 0): committing a mapping fills its entries there. A
+// platform of virtual machines (KVM) writes its guests' page tables itself as
+// it maps, a MapUnit at a time, and committing a mapping populates only the
+// Sentry's own mappings of its pages.
+func (mm *MemoryManager) hostKeepsPageTables() bool {
+	return mm.p.MapUnit() == 0
+}
+
 // mapASWindowLocked is mapASLocked, but maps nothing outside window, unless
 // window is empty; an address space with homes maps nothing outside the 2 MiB
 // around ar then.
