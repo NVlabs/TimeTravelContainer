@@ -892,6 +892,116 @@ func TestStubThreadLingerAdapts(t *testing.T) {
 	})
 }
 
+// TestHandoffOpensBeforeTheSentrySees checks that the stub thread of a
+// context opens its handoff before the Sentry can see the context's system
+// call. A Sentry that polls for the context handles a short call in less time
+// than the thread takes to reach its spin: one that found the handoff closed
+// left the context to the queue, for any thread to take, and the contexts of
+// a process's threads went round its stub threads, at twice the CPU time a
+// call.
+func TestHandoffOpensBeforeTheSentrySees(t *testing.T) {
+	if runtime.NumCPU() < 3 {
+		t.Skip("the Sentry, the stub thread and the test's sampler each need a CPU")
+	}
+	const (
+		calls = 2000
+		tries = 3
+	)
+	violated := 0
+	for try := 1; try <= tries; try++ {
+		lt := newLingerTest(t)
+		open, closed, err := sampleHandoffs(lt, calls)
+		// The context counts as awake until it is released (see tryLinger).
+		lt.pctx.Release()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("try %d of %d: the handoff was open for %d and closed for %d of %d system calls that the Sentry had yet to give back", try, tries, open, closed, open+closed)
+		if closed != 0 {
+			// A thread that another active thread left spare closes the
+			// handoff at once.
+			violated++
+			continue
+		}
+		if open >= calls/10 {
+			return
+		}
+	}
+	if violated == 0 {
+		t.Skipf("the sampler caught fewer than %d of %d system calls before the Sentry gave them back in all %d tries: the host kept it from its CPU", calls/10, calls, tries)
+	}
+	t.Errorf("the handoff was closed for system calls that the Sentry had yet to give back in %d of %d tries; want none", violated, tries)
+}
+
+// sampleHandoffs makes calls system calls of lt's context, which the Sentry
+// takes at once, while a sampler reads the handoff of the thread that ran the
+// context once a call, before the Sentry gives the context back; and returns
+// how many times it found the handoff open, and closed.
+func sampleHandoffs(lt *lingerTest, calls int) (uint64, uint64, error) {
+	sc := lt.pctx.sharedContext.Load()
+	var stop atomic.Bool
+	var open, closed atomic.Uint64
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for !stop.Load() {
+			// The Sentry resets the time once it took the call, as it
+			// measures the round trip.
+			changed := atomic.LoadUint64(&sc.shared.StateChangedTime)
+			if changed == stateChangedReset {
+				continue
+			}
+			// The thread opens the handoff only with the fast path on.
+			if sc.shared.State.Get() == sysmsg.ContextStateNone || !lt.sp.contextQueue.fastPathEnabled() {
+				continue
+			}
+			tid := atomic.LoadUint32(&sc.shared.LastThreadID)
+			if tid >= uint32(len(lt.sp.stubThreads)) {
+				continue
+			}
+			th := lt.sp.stubThreads[tid].Load()
+			if th == nil {
+				continue
+			}
+			h := atomic.LoadUint32(&th.msg.Handoff)
+			age := uint64(cputicks()) - changed
+			if sc.shared.State.Get() == sysmsg.ContextStateNone || atomic.LoadUint64(&sc.shared.StateChangedTime) != changed {
+				continue // The Sentry gave the context back meanwhile.
+			}
+			// A thread that the Sentry kept waiting for as long as it spins
+			// closed the handoff, as where the host keeps the Sentry from
+			// its CPU.
+			if age > deepSleepTimeout {
+				continue
+			}
+			if h == sysmsg.HandoffClosed {
+				closed.Add(1)
+			} else {
+				open.Add(1)
+			}
+			for !stop.Load() && atomic.LoadUint64(&sc.shared.StateChangedTime) == changed {
+			}
+		}
+	}()
+	var err error
+	for i := 0; i < calls && err == nil; i++ {
+		// The context stays awake: its thread is not spare, and spins for
+		// it with the handoff open until the Sentry hands it back.
+		fastpath.stubFastPathEnabled.Store(true)
+		fastpath.sentryFastPathEnabled.Store(true)
+		sc.roundTrip = int64(selfPollTimeout / 2)
+		if err = switchApp(pkgcontext.Background(), lt.pctx, lt.mm, lt.ac); err != nil {
+			err = fmt.Errorf("Switch failed after %d system calls: %w", i, err)
+		} else if sysno := lt.ac.SyscallNo(); sysno != unix.SYS_GETPID {
+			err = fmt.Errorf("unexpected syscall %d after %d system calls", sysno, i)
+		}
+		lt.ac.SetReturn(0)
+	}
+	stop.Store(true)
+	<-sampled
+	return open.Load(), closed.Load(), err
+}
+
 func TestSpinningQueueLayout(t *testing.T) {
 	newSystrapTest(t)
 	queueStart := stubContextQueueRegion + stubContextQueueRegionLen

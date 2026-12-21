@@ -87,12 +87,14 @@ struct sysmsg {
   void *frame;
   void *frame_siginfo;
   uint32_t frame_scrubbed;
-  // handoff is HANDOFF_OPEN while the thread spins for a context after it
-  // gave its last one to the Sentry. The Sentry then hands it the context it
-  // last ran (HANDOFF_CONTEXT plus the context's ID) without the context
-  // queue, so that the context keeps its host thread, and with it the host
-  // CPU the host's scheduler placed the thread on. It is HANDOFF_CLOSED
-  // otherwise.
+  // handoff is HANDOFF_OPEN from just before the thread gives its last
+  // context to the Sentry, if it spins for one next, until it takes one or
+  // stops spinning (see switch_context). The Sentry then hands it the
+  // context it last ran (HANDOFF_CONTEXT plus the context's ID) without the
+  // context queue, so that the context keeps its host thread, and with it
+  // the host CPU the host's scheduler placed the thread on. It is
+  // HANDOFF_CLOSED otherwise: always while the thread runs a context or
+  // sleeps.
   uint32_t handoff;
   // wake_seq is the futex the thread sleeps on for a context: the Sentry
   // increments it as it wakes the thread (see stub_thread_sleep).

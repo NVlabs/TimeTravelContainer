@@ -176,10 +176,11 @@ type Msg struct {
 	Frame         uint64
 	FrameSigInfo  uint64
 	FrameScrubbed uint32
-	// Handoff is HandoffOpen while the thread spins for a context after it
-	// gave its last one to the Sentry, which can then hand it the context it
-	// last ran (HandoffContext plus the context's ID) without the context
-	// queue; HandoffClosed otherwise. See sysmsg.h.
+	// Handoff is HandoffOpen from just before the thread gives its last
+	// context to the Sentry, if it spins for one next, until it takes one
+	// or stops spinning. The Sentry can then hand it the context it last ran
+	// (HandoffContext plus the context's ID) without the context queue. It
+	// is HandoffClosed otherwise. See sysmsg.h.
 	Handoff uint32
 	// WakeSeq is the futex the thread sleeps on for a context, which the
 	// Sentry increments as it wakes the thread; see

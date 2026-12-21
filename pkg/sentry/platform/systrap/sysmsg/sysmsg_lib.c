@@ -541,8 +541,10 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
   atomic_store(&queue->used_fast_path, 1);
 
   // The Sentry may hand this thread a context while it spins; it closes the
-  // handoff before it takes a context of the queue or stops spinning.
-  atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+  // handoff before it takes a context of the queue or stops spinning. The
+  // handoff may be open since switch_context, and hold a context already.
+  uint32_t closed = HANDOFF_CLOSED;
+  atomic_compare_exchange(&sysmsg->handoff, &closed, HANDOFF_OPEN);
   uint64_t spin_start = rdtsc();
   while (1) {
     ctx = take_handoff(sysmsg);
@@ -686,9 +688,22 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
 
     // Change sysmsg thread state just to indicate thread is not asleep.
     atomic_store(&sysmsg->state, THREAD_STATE_PREP);
-    ctx = queue_get_context(sysmsg, fast_path_enabled_hint(queue));
+    // switch_context opened the handoff, and the Sentry may have handed the
+    // context back already. The thread closes the handoff before it takes a
+    // context of the queue.
+    ctx = take_handoff(sysmsg);
     if (ctx) {
       goto exit;
+    }
+    if (!is_empty(queue)) {
+      if (!close_handoff(sysmsg)) {
+        ctx = take_handoff(sysmsg);
+        goto exit;
+      }
+      ctx = queue_get_context(sysmsg, fast_path_enabled_hint(queue));
+      if (ctx) {
+        goto exit;
+      }
     }
 
     bool fast_path_enabled = atomic_load(&queue->fast_path_disabled) == 0;
@@ -700,6 +715,13 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     if (fast_path_enabled) {
       ctx = get_context_fast(sysmsg, queue, &nr_active_threads, &spare_since);
       if (ctx) goto exit;
+    }
+    // A thread closes the handoff before it sleeps. get_context_fast closes
+    // it before it deactivates the thread; a thread that did not spin, as
+    // the fast path went off, may have it open since switch_context.
+    if (!close_handoff(sysmsg)) {
+      ctx = take_handoff(sysmsg);
+      goto exit;
     }
     if (nr_active_threads == NR_IF_THREAD_IS_ACTIVE) {
       nr_active_threads = atomic_sub(&queue->num_active_threads, 1);
@@ -760,6 +782,15 @@ struct thread_context* switch_context(struct sysmsg* sysmsg,
     }
     atomic_sub(&queue->num_active_contexts, 1);
     atomic_store(&ctx->last_thread_id, sysmsg->thread_id);
+    // The thread spins for a context next, if the fast path is on, and the
+    // Sentry hands it this one back if it finds the handoff open. The handoff
+    // opens before the Sentry can see the context: a Sentry that polls for
+    // it handles a short system call in less time than the thread takes to
+    // reach its spin, and found the handoff closed, and left the context to
+    // the queue, for any thread to take.
+    if (fast_path_enabled_hint(queue)) {
+      atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+    }
     atomic_store(&ctx->state_changed_time, rdtsc());
     atomic_store(&ctx->state, new_context_state);
     atomic_store(&ctx->thread_id, INVALID_THREAD_ID);
