@@ -820,6 +820,7 @@ func (t *Task) afterLoad(gocontext.Context) {
 	t.futexWaiter = futex.NewWaiter()
 	t.p = t.k.Platform.NewContext(t.AsyncContext())
 	t.numaPolicyNow.Store(int32(t.numaPolicy)) // +checklocksforce: nothing else uses t while it is loaded.
+	t.updateIDsLocked()                        // +checklocksforce: as above.
 	t.numaNodeMaskNow.Store(t.numaNodeMask)
 }
 

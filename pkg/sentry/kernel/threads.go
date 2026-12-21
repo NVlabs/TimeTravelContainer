@@ -720,6 +720,17 @@ type taskNode struct {
 	// children is protected by the TaskSet mutex.
 	children map[*Task]struct{}
 
+	// tidInNS is the task's thread ID in its own PID namespace, as
+	// tg.pidns.tids holds it, or 0 once the task is reaped; and ppidInNS
+	// is the TGID of parent in the task's PID namespace, or 0 if parent
+	// is nil or not visible there. They are copies that ThreadID and
+	// ParentID read without the TaskSet mutex, which every gettid and
+	// getppid would otherwise lock: they are written only while it is
+	// locked for writing, where what they copy changes, and rebuilt
+	// after a load.
+	tidInNS  atomicbitops.Int32 `state:"nosave"`
+	ppidInNS atomicbitops.Int32 `state:"nosave"`
+
 	// If childPIDNamespace is not nil, all new tasks created by this task will
 	// be members of childPIDNamespace rather than this one. (As a corollary,
 	// this task becomes unable to create sibling tasks in the same thread
@@ -773,7 +784,29 @@ func (t *Task) ParentLocked() *Task {
 // ThreadID returns t's thread ID in its own PID namespace. If the task is
 // dead, ThreadID returns 0.
 func (t *Task) ThreadID() ThreadID {
-	return t.tg.pidns.IDOfTask(t)
+	return ThreadID(t.tidInNS.Load())
+}
+
+// ParentID returns the TGID of t's parent in t's PID namespace, as
+// getppid(2) does: 0 if t has no parent or its parent is not visible in
+// t's PID namespace.
+func (t *Task) ParentID() ThreadID {
+	return ThreadID(t.ppidInNS.Load())
+}
+
+// updateIDsLocked updates t's copies of its thread ID and its parent's
+// TGID in its PID namespace (taskNode.tidInNS, ppidInNS) after either
+// changed.
+//
+// +checklocks:t.tg.pidns.owner.mu
+func (t *Task) updateIDsLocked() {
+	ns := t.tg.pidns
+	t.tidInNS.Store(int32(ns.tids[t]))
+	var ppid ThreadID
+	if t.parent != nil {
+		ppid = ns.tgids[t.parent.tg]
+	}
+	t.ppidInNS.Store(int32(ppid))
 }
 
 // TGIDInRoot returns t's TGID in the root PID namespace.

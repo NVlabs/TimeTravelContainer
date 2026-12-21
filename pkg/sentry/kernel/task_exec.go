@@ -447,6 +447,10 @@ func (t *Task) promoteLocked() {
 		// Neither the ThreadGroup nor TGID change, so no need to
 		// update ns.tgids.
 	}
+	t.updateIDsLocked()
+	// oldLeader is in t's thread group, so in t's locked TaskSet;
+	// checklocks cannot infer that.
+	oldLeader.updateIDsLocked() // +checklocksignore
 
 	// Inherit the old leader's start time.
 	oldStartTime := oldLeader.StartTime()

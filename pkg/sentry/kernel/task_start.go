@@ -463,6 +463,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	if t.parent != nil {
 		t.parent.children[t] = struct{}{}
 	}
+	t.updateIDsLocked() // +checklocksforce: ts.mu is t.tg.pidns.owner.mu.
 
 	// If InitialCgroups is not nil, the new task will be placed in the
 	// specified cgroups. Otherwise, if srcT is not nil, the new task will

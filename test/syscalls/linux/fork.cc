@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -21,6 +26,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -582,6 +588,52 @@ TEST(CloneTest, CloneParentOrThreadWithExitSignalFails) {
   ca.flags = CLONE_THREAD;
   ca.exit_signal = SIGCHLD;
   EXPECT_THAT(clone3(&ca, sizeof(ca)), SyscallFailsWithErrno(EINVAL));
+}
+
+// getppid returns the new parent's PID after a reparent: here to a
+// subreaper, once the parent exits.
+TEST(GetppidTest, AfterReparent) {
+  // S, a child of the test process (so that the test process does not become
+  // a subreaper), is a subreaper; B is S's child, and C is B's. B exits at
+  // once, and C is reparented to S.
+  pid_t s_pid = fork();
+  if (s_pid == 0) {
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    pid_t s = getpid();
+    pid_t b_pid = fork();
+    if (b_pid == 0) {
+      pid_t b = getpid();
+      pid_t c_pid = fork();
+      if (c_pid == 0) {
+        if (getppid() != b && getppid() != s) {
+          _exit(2);
+        }
+        // Wait for B to exit.
+        for (int i = 0; getppid() == b; i++) {
+          if (i == 10000) {
+            _exit(3);
+          }
+          absl::SleepFor(absl::Milliseconds(1));
+        }
+        _exit(getppid() == s ? 0 : 4);
+      }
+      _exit(c_pid > 0 ? 0 : 5);
+    }
+    TEST_PCHECK(b_pid > 0);
+    int status;
+    TEST_PCHECK(waitpid(b_pid, &status, 0) == b_pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    // C, reparented to S.
+    pid_t c_pid = waitpid(-1, &status, 0);
+    TEST_PCHECK(c_pid > 0);
+    TEST_CHECK(c_pid != b_pid);
+    _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 6);
+  }
+  ASSERT_THAT(s_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(s_pid, &status, 0), SyscallSucceedsWithValue(s_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
 }
 
 TEST(CloneTest, CloneParentInitProcessFails) {

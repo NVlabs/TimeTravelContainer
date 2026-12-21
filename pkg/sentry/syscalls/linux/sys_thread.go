@@ -48,11 +48,7 @@ var (
 
 // Getppid implements linux syscall getppid(2).
 func Getppid(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	parent := t.Parent()
-	if parent == nil {
-		return 0, nil, nil
-	}
-	return uintptr(t.PIDNamespace().IDOfThreadGroup(parent.ThreadGroup())), nil, nil
+	return uintptr(t.ParentID()), nil, nil
 }
 
 // Getpid implements linux syscall getpid(2).

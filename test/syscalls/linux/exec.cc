@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include "test/syscalls/linux/exec.h"
 
 #include <errno.h>
@@ -105,6 +110,8 @@ constexpr char kPriorityWorkload[] = "test/syscalls/linux/priority_execve";
 constexpr char kExit42[] = "--exec_exit_42";
 constexpr char kExecWithThread[] = "--exec_exec_with_thread";
 constexpr char kExecFromThread[] = "--exec_exec_from_thread";
+constexpr char kExecFromThreadIDs[] = "--exec_exec_from_thread_ids";
+constexpr char kExit42IfIDs[] = "--exec_exit_42_if_ids";
 constexpr char kExecInParent[] = "--exec_exec_in_parent";
 constexpr char kWriteAndWaitForPid[] = "--exec_write_and_wait_for_pid";
 
@@ -425,6 +432,14 @@ TEST(ExecTest, WithSiblingThread) {
 // process.
 TEST(ExecTest, FromSiblingThread) {
   CheckExec("/proc/self/exe", {"/proc/self/exe", kExecFromThread}, {},
+            W_EXITCODE(42, 0), "");
+}
+
+// A thread other than the leader that calls execve takes the leader's
+// thread ID, and keeps the process's parent.
+TEST(ExecTest, FromSiblingThreadTakesLeaderIDs) {
+  CheckExec("/proc/self/exe",
+            {"/proc/self/exe", kExecFromThreadIDs, absl::StrCat(getpid())}, {},
             W_EXITCODE(42, 0), "");
 }
 
@@ -1748,6 +1763,22 @@ void ExecFromThread() {
   }
 }
 
+// ExecFromThreadIDs is ExecFromThread, but the new image exits 42 only if
+// its thread ID is its PID and its parent's PID is ppid.
+void ExecFromThreadIDs(const std::string& ppid) {
+  ScopedThread t([&] {
+    const ExecveArray argv = {"/proc/self/exe", kExit42IfIDs, ppid};
+    const ExecveArray envv;
+
+    execve("/proc/self/exe", argv.get(), envv.get());
+    _exit(errno);
+  });
+
+  while (true) {
+    pause();
+  }
+}
+
 bool ValidateProcCmdlineVsArgv(const int argc, const char* const* argv) {
   auto contents_or = GetContents("/proc/self/cmdline");
   if (!contents_or.ok()) {
@@ -1850,6 +1881,20 @@ int main(int argc, char** argv) {
     if (arg == gvisor::testing::kExecFromThread) {
       gvisor::testing::ExecFromThread();
       return 1;
+    }
+    if (arg == gvisor::testing::kExecFromThreadIDs && i + 1 < argc) {
+      gvisor::testing::ExecFromThreadIDs(argv[i + 1]);
+      return 1;
+    }
+    if (arg == gvisor::testing::kExit42IfIDs && i + 1 < argc) {
+      int ppid;
+      if (!absl::SimpleAtoi(argv[i + 1], &ppid)) {
+        return 1;
+      }
+      if (syscall(SYS_gettid) != getpid()) {
+        return 2;
+      }
+      return getppid() == ppid ? 42 : 3;
     }
     if (arg == gvisor::testing::kExecInParent) {
       gvisor::testing::execInParent();

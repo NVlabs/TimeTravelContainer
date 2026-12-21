@@ -554,6 +554,7 @@ func (tg *ThreadGroup) HasNonExitingTasks() bool {
 func (t *Task) reparentLocked(parent *Task) {
 	oldParent := t.parent
 	t.parent = parent
+	t.updateIDsLocked()
 	if oldParent != nil {
 		delete(oldParent.children, t)
 	}
@@ -829,6 +830,7 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 		for ns := t.tg.pidns; ns != nil; ns = ns.parent {
 			ns.deleteTask(t)
 		}
+		t.updateIDsLocked()
 		t.userCounters.decRLimitNProc()
 		t.tg.signalHandlers.mu.Lock()
 		t.tg.tasks.Remove(t)
