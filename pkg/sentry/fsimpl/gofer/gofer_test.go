@@ -251,6 +251,116 @@ func TestAGoferOutOfDescriptorsHasTheCacheGivenBack(t *testing.T) {
 	}
 }
 
+// newCachingTestFilesystem returns a filesystem on cache with a directory
+// whose n idle children cache has taken.
+func newCachingTestFilesystem(t *testing.T, cache *dentryCache, n int) *filesystem {
+	t.Helper()
+	ctx := contexttest.Context(t)
+	fs := &filesystem{
+		mf:          pgalloc.MemoryFileFromContext(ctx),
+		inoByKey:    make(map[inoKey]uint64),
+		inodeByKey:  make(map[inoKey]*inode),
+		clock:       ktime.RealtimeClockFromContext(ctx),
+		dentryCache: cache,
+		client:      &lisafs.Client{},
+	}
+	parent, err := fs.newLisafsDentry(ctx, &lisafs.Inode{
+		ControlFD: 1,
+		Stat: lisafs.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE,
+			Mode: linux.S_IFDIR | 0666,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		child, err := fs.newLisafsDentry(ctx, &lisafs.Inode{
+			ControlFD: lisafs.FDID(i + 2),
+			Stat: lisafs.Statx{
+				Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_SIZE,
+				Mode: linux.S_IFREG | 0666,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent.opMu.Lock()
+		parent.childrenMu.Lock()
+		parent.cacheNewChildLocked(child, fmt.Sprintf("child%d", i))
+		parent.childrenMu.Unlock()
+		parent.opMu.Unlock()
+		fs.renameMu.Lock()
+		child.checkCachingLocked(ctx, true /* renameMuWriteLocked */)
+		fs.renameMu.Unlock()
+	}
+	return fs
+}
+
+// cachedOf returns how many of cache's dentries are fs's.
+func cachedOf(cache *dentryCache, fs *filesystem) int {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	n := 0
+	for e := cache.dentries.Front(); e != nil; e = e.Next() {
+		if e.d.inode.fs == fs {
+			n++
+		}
+	}
+	return n
+}
+
+// Saving or releasing one filesystem empties the cache of its own dentries
+// only. The cache is shared by every gofer filesystem of a sandbox, those of
+// its other branches among them, which go on running meanwhile: evicting
+// theirs emptied every branch's cache whenever one was forked.
+func TestEvictAllLeavesOtherFilesystemsDentries(t *testing.T) {
+	ctx := contexttest.Context(t)
+	shared := &dentryCache{maxCachedDentries: 100}
+	saved := newCachingTestFilesystem(t, shared, 4)
+	running := newCachingTestFilesystem(t, shared, 3)
+	if cachedOf(shared, saved) == 0 || cachedOf(shared, running) == 0 {
+		t.Fatalf("cached %d and %d dentries, so there is nothing this test can be about", cachedOf(shared, saved), cachedOf(shared, running))
+	}
+	before := cachedOf(shared, running)
+
+	saved.renameMu.Lock()
+	saved.evictAllCachedDentriesLocked(ctx)
+	saved.renameMu.Unlock()
+
+	if got := cachedOf(shared, saved); got != 0 {
+		t.Errorf("%d of the evicted filesystem's dentries are still cached", got)
+	}
+	if got := cachedOf(shared, running); got != before {
+		t.Errorf("the other filesystem's cached dentries went from %d to %d", before, got)
+	}
+}
+
+// A restored filesystem uses this process's global cache when there is one,
+// as a new one does, rather than the copy of its source's that its image
+// holds: a live fork's branches must share one, since they share their gofers'
+// descriptors.
+func TestRestoredFilesystemUsesGlobalCache(t *testing.T) {
+	ctx := contexttest.Context(t)
+	old := globalDentryCache
+	defer func() { globalDentryCache = old }()
+
+	globalDentryCache = nil
+	own := &dentryCache{maxCachedDentries: 5}
+	fs := &filesystem{dentryCache: own}
+	fs.afterLoad(ctx)
+	if fs.dentryCache != own {
+		t.Errorf("with no global cache, a restored filesystem lost its own")
+	}
+
+	globalDentryCache = &dentryCache{maxCachedDentries: 9}
+	fs = &filesystem{dentryCache: &dentryCache{maxCachedDentries: 5}}
+	fs.afterLoad(ctx)
+	if fs.dentryCache != globalDentryCache {
+		t.Errorf("a restored filesystem kept its image's cache rather than the global one")
+	}
+}
+
 func TestStringFixedCache(t *testing.T) {
 	names := []string{"a", "b", "c"}
 	cache := stringFixedCache{}

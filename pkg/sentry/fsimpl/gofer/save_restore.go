@@ -308,6 +308,16 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 // afterLoad is invoked by stateify.
 func (fs *filesystem) afterLoad(ctx goContext.Context) {
 	fs.mf = pgalloc.MemoryFileFromContext(ctx)
+	// A configured global cache stands for the descriptors of this host's
+	// gofers, which every branch of a sandbox shares (a live fork borrows its
+	// source's connections): a restored filesystem uses it, as a new one does
+	// (see GetFilesystem), rather than the copy its image holds of the one its
+	// source had. Branches with a cache each could together hold more than
+	// their gofer has, and one refused a descriptor could not take back what
+	// another's idle cache holds.
+	if globalDentryCache != nil {
+		fs.dentryCache = globalDentryCache
+	}
 }
 
 // afterLoad is invoked by stateify.

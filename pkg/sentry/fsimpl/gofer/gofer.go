@@ -2020,12 +2020,38 @@ func (d *dentry) removeFromCacheLocked() {
 	}
 }
 
+// evictAllCachedDentriesLocked evicts fs's cached dentries.
+//
+// Other filesystems' dentries in a shared cache are left alone: the cache may
+// be shared by every gofer filesystem of the sandbox, those of its other
+// branches among them, which go on running while this one is saved or
+// released. Evicting theirs would empty every branch's cache whenever one was
+// forked, and waiting for the shared count to reach zero could wait for as
+// long as another branch went on looking names up.
+//
 // Precondition: fs.renameMu must be locked for writing; it may be temporarily
 // unlocked.
 // +checklocks:fs.renameMu
 func (fs *filesystem) evictAllCachedDentriesLocked(ctx context.Context) {
-	for fs.dentryCache.dentriesLen != 0 {
-		fs.evictCachedDentryLocked(ctx)
+	var victims []*dentry
+	for {
+		victims = victims[:0]
+		fs.dentryCache.mu.Lock()
+		for e := fs.dentryCache.dentries.Front(); e != nil; e = e.Next() {
+			if e.d.inode.fs == fs {
+				victims = append(victims, e.d)
+			}
+		}
+		fs.dentryCache.mu.Unlock()
+		if len(victims) == 0 {
+			return
+		}
+		// A cached dentry has no references, so none of these is another's
+		// ancestor; evicting one may cache its parent, which the next pass
+		// finds. evictLocked rechecks each under its own locks.
+		for _, d := range victims {
+			d.evictLocked(ctx) // +checklocksforce: d.inode.fs == fs.
+		}
 	}
 }
 

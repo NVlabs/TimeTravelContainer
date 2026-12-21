@@ -643,8 +643,7 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, spec *specs
 		// Options field). So assume root is always on top of overlayfs.
 		data = append(data, "overlayfs_stale_read")
 
-		// Configure the gofer dentry cache size.
-		gofer.SetDentryCacheSize(conf.DCache)
+		// The gofer dentry cache was configured with the Loader (see New).
 
 		opts = &vfs.MountOptions{
 			ReadOnly: c.root.Readonly,
