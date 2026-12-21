@@ -789,6 +789,19 @@ func (fs *filesystem) persistDiskMetadata(inode *inode) error {
 	return nil
 }
 
+// flushDiskInodeMetadataLocked publishes the metadata that setStat or a change
+// of the inode's times left for the volume's next flush (markDiskInodeDirty),
+// if there is any: what fsync(2) promises of a file besides its data and its
+// names.
+//
+// Preconditions: node.mu is locked.
+func (fs *filesystem) flushDiskInodeMetadataLocked(node *inode) error {
+	if fs.diskVolume == nil || node.diskMetadataGeneration.Load() == 0 {
+		return nil
+	}
+	return fs.persistDiskMetadata(node)
+}
+
 func (fs *filesystem) persistDiskWriteMetadata(inode *inode) error {
 	return diskVolumeError("publish written inode metadata", fs.persistDiskWriteMetadataRaw(inode))
 }

@@ -1539,6 +1539,13 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	if err := f.flushDiskMetadataLocked(); err != nil {
 		return err
 	}
+	// What a chmod(2), chown(2) or utimes(2) set, unless the file's write
+	// metadata above carried it; fdatasync(2) promises none of it.
+	if !opts.DataOnly {
+		if err := f.inode.fs.flushDiskInodeMetadataLocked(&f.inode); err != nil {
+			return err
+		}
+	}
 	// This file's metadata and names, not the repository's every dirty
 	// object: fsync(2) promises this file, and sync(2) is the call that
 	// promises everything. They may be durable already.

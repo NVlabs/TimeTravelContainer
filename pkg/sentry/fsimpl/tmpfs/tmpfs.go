@@ -1347,9 +1347,13 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 		i.ctime.Store(now)
 	}
 
-	if i.fs.diskVolume != nil {
-		return i.fs.persistDiskMetadata(i)
-	}
+	// On a volume, the mode, owners and times wait for the volume's next
+	// flush, as those that writes and changes of names set do: fsync(2) of
+	// the file, sync(2), the periodic metadata writeback, a live fork or a
+	// checkpoint. A truncation has published the size already (see
+	// truncateNoTimeUpdateLocked). Each took a repository operation of its
+	// own, which shares the repository's lock with every other process.
+	i.markDiskMetadataDirty()
 	return nil
 }
 
@@ -1702,8 +1706,15 @@ func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error
 			return diskVolumeError("sync inode data", fs.diskVolume.Repository.SyncData(fs.diskVolume.Branch, fd.inode().ino))
 		}
 		// A directory's fsync promises its entries, which are this branch's
-		// published namespace; no file's data rides along. They may be
-		// durable already.
+		// published namespace, and its own metadata; no file's data rides
+		// along. They may be durable already.
+		node := fd.inode()
+		node.mu.Lock()
+		err := fs.flushDiskInodeMetadataLocked(node)
+		node.mu.Unlock()
+		if err != nil {
+			return err
+		}
 		return diskVolumeError("sync inode metadata", waitOutHandoff(ctx, func() error {
 			return fs.diskVolume.Repository.SyncInodeMetadata(fs.diskVolume.Branch, fd.inode().ino)
 		}))

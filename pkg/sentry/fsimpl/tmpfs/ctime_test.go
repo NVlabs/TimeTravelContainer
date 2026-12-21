@@ -187,3 +187,128 @@ func TestOpenTruncTimesWaitForTheClose(t *testing.T) {
 		t.Errorf("after the close the volume has size %d, mtime %d, ctime %d; want 0, %d, %d", closed.Size, closed.MtimeNsec, closed.CtimeNsec, mtime, ctime)
 	}
 }
+
+// TestSetStatWaitsForAFlush: chmod(2), chown(2) and utimes(2) of a file or a
+// directory on a volume change the inode at once, and the volume at its next
+// flush: an fsync(2) of the file or of the directory, or a sync(2), but not
+// an fdatasync(2). Each took a repository operation of its own, as the
+// volume's lock serializes with every other process's.
+func TestSetStatWaitsForAFlush(t *testing.T) {
+	ctx := contexttest.RootContext(t)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	repository, err := manager.Create("setstat-test")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer repository.Close()
+	opts := vfs.GetFilesystemOptions{InternalData: FilesystemOpts{DiskVolume: &DiskVolumeOptions{Repository: repository, Branch: ttcvolume.MainBranch}}}
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: opts}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+	pop := func(path string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+	}
+	open := func(path string, flags uint32) *vfs.FileDescription {
+		fd, err := vfsObj.OpenAt(ctx, creds, pop(path), &vfs.OpenOptions{Flags: flags, Mode: 0644})
+		if err != nil {
+			t.Fatalf("open %q: %v", path, err)
+		}
+		return fd
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, pop("d"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	file := open("f", linux.O_CREAT|linux.O_WRONLY)
+	defer file.DecRef(ctx)
+	open("g", linux.O_CREAT|linux.O_WRONLY).DecRef(ctx)
+
+	const (
+		mode  = 0600
+		owner = 1000
+		mtime = 1000*1e9 + 123
+	)
+	set := func(path string) {
+		if err := vfsObj.SetStatAt(ctx, creds, pop(path), &vfs.SetStatOptions{Stat: linux.Statx{
+			Mask:  linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_MTIME,
+			Mode:  mode,
+			UID:   owner,
+			GID:   owner,
+			Mtime: linux.StatxTimestamp{Sec: 1000, Nsec: 123},
+		}}); err != nil {
+			t.Fatalf("setattr %q: %v", path, err)
+		}
+	}
+	// published reports whether the volume has what set gave path.
+	published := func(path string) bool {
+		stat, err := vfsObj.StatAt(ctx, creds, pop(path), &vfs.StatOptions{Mask: linux.STATX_INO | linux.STATX_MODE | linux.STATX_UID | linux.STATX_MTIME})
+		if err != nil {
+			t.Fatalf("stat %q: %v", path, err)
+		}
+		if stat.Mode&07777 != mode || stat.UID != owner || stat.Mtime.ToNsec() != mtime {
+			t.Fatalf("after the setattr %q has mode %#o, uid %d, mtime %d; want %#o, %d, %d", path, stat.Mode&07777, stat.UID, stat.Mtime.ToNsec(), mode, owner, int64(mtime))
+		}
+		meta, err := repository.Inode(ttcvolume.MainBranch, stat.Ino)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all := meta.Mode == mode && meta.UID == owner && meta.GID == owner && meta.MtimeNsec == mtime
+		if !all && (meta.Mode == mode || meta.UID == owner || meta.MtimeNsec == mtime) {
+			t.Fatalf("the volume has part of %q's setattr: mode %#o, uid %d, gid %d, mtime %d", path, meta.Mode, meta.UID, meta.GID, meta.MtimeNsec)
+		}
+		return all
+	}
+	for _, path := range []string{"f", "d", "g"} {
+		set(path)
+		if published(path) {
+			t.Errorf("the setattr of %q reached the volume before a flush", path)
+		}
+	}
+
+	// fdatasync(2) publishes what reading the data back needs, and the size
+	// of a file whose layout changed, as f's did when it was created.
+	if err := file.SyncData(ctx); err != nil {
+		t.Fatalf("fdatasync f: %v", err)
+	}
+	if published("f") {
+		t.Errorf("fdatasync of f published its setattr")
+	}
+	if err := file.Sync(ctx); err != nil {
+		t.Fatalf("fsync f: %v", err)
+	}
+	if !published("f") {
+		t.Errorf("fsync of f left its setattr out of the volume")
+	}
+	if published("d") || published("g") {
+		t.Errorf("fsync of f published the setattr of another file")
+	}
+	dir := open("d", linux.O_RDONLY|linux.O_DIRECTORY)
+	defer dir.DecRef(ctx)
+	if err := dir.Sync(ctx); err != nil {
+		t.Fatalf("fsync d: %v", err)
+	}
+	if !published("d") {
+		t.Errorf("fsync of d left its setattr out of the volume")
+	}
+	if published("g") {
+		t.Errorf("fsync of d published the setattr of g")
+	}
+	if err := vfsObj.SyncAllFilesystems(ctx); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if !published("g") {
+		t.Errorf("sync left the setattr of g out of the volume")
+	}
+}
