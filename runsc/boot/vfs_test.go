@@ -115,6 +115,59 @@ func TestGetMountAccessType(t *testing.T) {
 	}
 }
 
+// TestTTCInternalMountAccessType checks that TTC's own read-only mounts (its
+// /etc/hosts and /etc/resolv.conf) are cached exclusively, and that nothing
+// else changes.
+func TestTTCInternalMountAccessType(t *testing.T) {
+	const source = "/ttc/network/hosts"
+	spec := &specs.Spec{Annotations: map[string]string{
+		specutils.AnnotationTTCInternalMounts: `["/etc/hosts","/etc/resolv.conf/"]`,
+	}}
+	internal, err := specutils.TTCInternalMounts(spec)
+	if err != nil {
+		t.Fatalf("TTCInternalMounts: %v", err)
+	}
+	hinted, err := sentryapi.NewPodMountHints(&specs.Spec{Annotations: map[string]string{
+		sentryapi.MountPrefix + "mount1.source": source,
+		sentryapi.MountPrefix + "mount1.type":   "bind",
+		sentryapi.MountPrefix + "mount1.share":  "shared",
+	}})
+	if err != nil {
+		t.Fatalf("NewPodMountHints: %v", err)
+	}
+	for _, tc := range []struct {
+		name        string
+		destination string
+		options     []string
+		hint        *sentryapi.MountHint
+		want        config.FileAccessType
+	}{
+		{name: "internal read-only", destination: "/etc/hosts", options: []string{"rbind", "ro"}, want: config.FileAccessExclusive},
+		{name: "internal listed with a slash", destination: "/etc/resolv.conf", options: []string{"ro"}, want: config.FileAccessExclusive},
+		{name: "internal writable", destination: "/etc/hosts", options: []string{"rbind", "rw"}, want: config.FileAccessShared},
+		{name: "user read-only", destination: "/data", options: []string{"rbind", "ro"}, want: config.FileAccessShared},
+		{name: "internal with a hint", destination: "/etc/hosts", options: []string{"ro"}, hint: hinted.FindMount(source), want: config.FileAccessShared},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mountInfo{
+				mount:       &specs.Mount{Destination: tc.destination, Source: source, Type: "bind", Options: tc.options},
+				hint:        tc.hint,
+				ttcInternal: internal[tc.destination],
+			}
+			conf := &config.Config{FileAccessMounts: config.FileAccessShared}
+			if got := m.fileAccessType(conf); got != tc.want {
+				t.Errorf("fileAccessType() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if _, err := specutils.TTCInternalMounts(&specs.Spec{Annotations: map[string]string{specutils.AnnotationTTCInternalMounts: "{"}}); err == nil {
+		t.Errorf("TTCInternalMounts accepted invalid JSON")
+	}
+	if got, err := specutils.TTCInternalMounts(&specs.Spec{}); err != nil || got != nil {
+		t.Errorf("TTCInternalMounts(no annotation) = %v, %v; want nil, nil", got, err)
+	}
+}
+
 func TestGoferMountDataDirectFS(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

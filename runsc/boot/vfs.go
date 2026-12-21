@@ -526,10 +526,20 @@ type containerMounter struct {
 	// rootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
+
+	// ttcInternalMounts holds the destinations of TTC's own read-only mounts
+	// (specutils.TTCInternalMounts).
+	ttcInternalMounts map[string]bool
 }
 
 // +checklocks:l.mu
 func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
+	internal, err := specutils.TTCInternalMounts(info.spec)
+	if err != nil {
+		// Their gofer mounts then revalidate every lookup, which is always
+		// correct.
+		log.Warningf("Ignoring TTC internal mounts: %v", err)
+	}
 	return &containerMounter{
 		l:                 l,
 		root:              info.spec.Root,
@@ -542,6 +552,7 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 		containerID:       info.cid,
 		containerName:     info.containerName,
 		rootfsUpperTarFD:  info.rootfsUpperTarFD,
+		ttcInternalMounts: internal,
 	}
 }
 
@@ -980,6 +991,20 @@ type mountInfo struct {
 	goferMountConf      specutils.GoferMountConf
 	filestoreFD         *fd.FD
 	ttcVolumeRepository *ttcVolumeRepository
+	// ttcInternal is set for one of TTC's own read-only mounts.
+	ttcInternal bool
+}
+
+// fileAccessType is getMountAccessType of m's hint, except that TTC's own
+// read-only mounts are exclusive when no hint says otherwise: nothing
+// changes their files (specutils.TTCInternalMounts), and revalidating them
+// costs a gofer round trip on every stat and open, two or three of which
+// each name lookup makes (of /etc/resolv.conf and /etc/hosts).
+func (m *mountInfo) fileAccessType(conf *config.Config) config.FileAccessType {
+	if m.ttcInternal && m.hint == nil && specutils.IsReadonlyMount(m.mount.Options) {
+		return config.FileAccessExclusive
+	}
+	return getMountAccessType(conf, m.hint)
 }
 
 func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
@@ -996,8 +1021,9 @@ func (c *containerMounter) prepareMounts() ([]mountInfo, error) {
 	goferMntIdx := 1 // First index is for rootfs.
 	for i := range c.mounts {
 		info := mountInfo{
-			mount: &c.mounts[i],
-			hint:  c.l.mountHints.FindMount(c.mounts[i].Source),
+			mount:       &c.mounts[i],
+			hint:        c.l.mountHints.FindMount(c.mounts[i].Source),
+			ttcInternal: c.ttcInternalMounts[filepath.Clean(c.mounts[i].Destination)],
 		}
 		specutils.MaybeConvertToBindMount(info.mount)
 		if info.mount.Type == tmpfs.DiskVolumeName {
@@ -1208,7 +1234,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		if err != nil {
 			return "", nil, err
 		}
-		data = append(data, goferMountData(m.goferFD.Release(), getMountAccessType(conf, m.hint), conf, m.hint != nil && m.hint.SuppressDirectFS)...)
+		data = append(data, goferMountData(m.goferFD.Release(), m.fileAccessType(conf), conf, m.hint != nil && m.hint.SuppressDirectFS)...)
 		if forcePageCache {
 			data = append(data, "force_page_cache")
 		}

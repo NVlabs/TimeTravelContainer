@@ -1069,6 +1069,28 @@ type TTCVolumeRepository struct {
 	RestoreID string `json:"restore_id,omitempty"`
 }
 
+// TTCInternalMounts returns the destinations of the spec's bind mounts that
+// AnnotationTTCInternalMounts lists: read-only files that TTC writes when it
+// creates the container (its /etc/hosts, /etc/hostname and
+// /etc/resolv.conf) or binds from its own installation and the host's
+// drivers. TTC never changes them afterwards, and a migration copies them
+// byte for byte.
+func TTCInternalMounts(spec *specs.Spec) (map[string]bool, error) {
+	encoded := spec.Annotations[AnnotationTTCInternalMounts]
+	if encoded == "" {
+		return nil, nil
+	}
+	var destinations []string
+	if err := json.Unmarshal([]byte(encoded), &destinations); err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", AnnotationTTCInternalMounts, err)
+	}
+	internal := make(map[string]bool, len(destinations))
+	for _, destination := range destinations {
+		internal[filepath.Clean(destination)] = true
+	}
+	return internal, nil
+}
+
 // TTCDirectHostMounts returns the destinations of the spec's bind mounts that
 // AnnotationTTCDirectHostMounts lists.
 func TTCDirectHostMounts(spec *specs.Spec) (map[string]bool, error) {
