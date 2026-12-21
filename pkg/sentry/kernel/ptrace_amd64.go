@@ -62,6 +62,13 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 		return err
 
 	case linux.PTRACE_POKEUSR: // aka PTRACE_POKEUSER
+		// A write of the GS base needs what PTRACE_SETREGS does: without it,
+		// systrap went on running the tracee with its own GS.
+		if target.Arch().PtracePokeUserChangesGSBase(uintptr(addr), uintptr(data)) {
+			if err := platform.PrepareGuestGSBase(target, target.Kernel().Platform, target.MemoryManager()); err != nil {
+				return err
+			}
+		}
 		return target.Arch().PtracePokeUser(uintptr(addr), uintptr(data))
 
 	case linux.PTRACE_GETREGS:

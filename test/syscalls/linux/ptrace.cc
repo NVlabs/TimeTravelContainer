@@ -1731,6 +1731,68 @@ TEST(PtraceTest, ChangeRegSetInOptSyscall) {
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
 }
+
+// What a tracee's GS base points to once its tracer sets it.
+uint64_t tracee_gs_value = 0x1122334455667788;
+
+// A tracer that sets its tracee's GS base, with PTRACE_POKEUSER or
+// PTRACE_SETREGS, sets what the tracee's %gs reads, also once the tracee has
+// made system calls that Systrap patches.
+TEST(PtraceTest, SetGSBase) {
+  for (const bool poke : {true, false}) {
+    SCOPED_TRACE(poke ? "PTRACE_POKEUSER" : "PTRACE_SETREGS");
+    pid_t const child_pid = fork();
+    if (child_pid == 0) {
+      // Systrap patches "mov $sysno, %eax; syscall" when it traps again.
+      for (int i = 0; i < 10; i++) {
+        long ret;
+        asm volatile("mov %1, %%eax\n\tsyscall"
+                     : "=a"(ret)
+                     : "i"(SYS_getpid)
+                     : "rcx", "r11", "memory");
+      }
+      TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+      MaybeSave();
+      RaiseSignal(SIGSTOP);
+      uint64_t value;
+      asm volatile("movq %%gs:0, %0" : "=r"(value));
+      _exit(value == tracee_gs_value ? 0 : 1);
+    }
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+
+    int status;
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+        << " status " << status;
+
+    const uint64_t base = reinterpret_cast<uint64_t>(&tracee_gs_value);
+    if (poke) {
+      ASSERT_THAT(ptrace(PTRACE_POKEUSER, child_pid,
+                         offsetof(struct user_regs_struct, gs_base), base),
+                  SyscallSucceeds());
+    } else {
+      struct user_regs_struct regs = {};
+      ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                  SyscallSucceeds());
+      regs.gs_base = base;
+      ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
+                  SyscallSucceeds());
+    }
+    errno = 0;
+    EXPECT_EQ(static_cast<uint64_t>(
+                  ptrace(PTRACE_PEEKUSER, child_pid,
+                         offsetof(struct user_regs_struct, gs_base), 0)),
+              base);
+    EXPECT_EQ(errno, 0);
+
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << " status " << status;
+  }
+}
 #endif
 
 TEST(PtraceTest, AttachingConvertsGroupStopToPtraceStop) {

@@ -370,3 +370,18 @@ func (c *Context64) PtracePokeUser(addr, data uintptr) error {
 	// Note: x86 debug registers are missing.
 	return nil
 }
+
+// PtracePokeUserChangesGSBase returns whether PtracePokeUser(addr, data) would
+// change the GS base: whether addr is where struct user holds it, and data
+// is another base.
+func (c *Context64) PtracePokeUserChangesGSBase(addr, data uintptr) bool {
+	if addr&7 != 0 || addr >= uintptr(ptraceRegistersSize) {
+		return false
+	}
+	regs := c.ptraceGetRegs()
+	buf := make([]byte, regs.SizeBytes())
+	regs.MarshalUnsafe(buf)
+	hostarch.ByteOrder.PutUint64(buf[addr:], uint64(data))
+	regs.UnmarshalUnsafe(buf)
+	return regs.Gs_base != c.Regs.Gs_base
+}
