@@ -533,6 +533,14 @@ const (
 	// thread, asleep, for the context while another thread looks for one:
 	// see subprocess.handOff.
 	placeRunNS = uint64(50000)
+
+	// peakContexts is the most awake contexts a subprocess may have for the
+	// peak of its contexts' round trips to set how long their goroutines
+	// poll: see subprocess.pollBudget. On a 64-CPU host whose L3 caches
+	// each serve 8 cores, threads of one process calling getppid made 1.4
+	// to 1.8 times as many calls with the peak at 4 and 6 threads, and 1.3
+	// to 1.7 times as many without it at 8, 16 and 32 threads.
+	peakContexts = 6
 )
 
 // deepSleepTimeout and handshakeTimeout are the deepSleepTimeoutNS and

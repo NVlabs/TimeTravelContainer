@@ -1320,9 +1320,8 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 }
 
 // pollState polls the state of ctx until the stub gives the context back, for
-// at most twice as long as the stub took at most of late (roundTripPeak), if
-// it took less than selfPollTimeout the last time, and at most for
-// selfPollTimeout; the dispatcher waits for it after that.
+// at most pollBudget, if the stub took less than selfPollTimeout the last
+// time; the dispatcher waits for it after that.
 //
 // The dispatcher polls the state of every context a goroutine waits for, and
 // wakes the goroutine of each it finds changed on the processor the
@@ -1349,13 +1348,6 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 // wait for its context ends without the dispatcher, or in a dispatcher that it
 // ran alone and left to no other goroutine, or once its task sleeps: whoever
 // wakes the task decides where its goroutine runs.
-//
-// The peak of round trips, rather than the last one, sets how long it polls:
-// a process that takes turns with another, as through signals, has its stub
-// take round trips of different lengths in turn, as a signal handler's after
-// a short one; and a poll that misses has the goroutine wait through the
-// dispatcher, where the goroutines that wait together take turns on one
-// processor.
 func (s *subprocess) pollState(ctx *sharedContext) {
 	rt := ctx.roundTrip
 	if rt <= 0 || uint64(rt) > selfPollTimeout || !fastpath.sentryFastPath() || !ctx.mayPoll() ||
@@ -1365,7 +1357,7 @@ func (s *subprocess) pollState(ctx *sharedContext) {
 		ctx.polledSince = 0
 		return
 	}
-	budget := min(2*uint64(max(rt, ctx.roundTripPeak)), selfPollTimeout)
+	budget := s.pollBudget(ctx, rt)
 	spun := false
 	now := cputicks()
 	for ctx.state() == sysmsg.ContextStateNone {
@@ -1400,6 +1392,35 @@ func (s *subprocess) pollState(ctx *sharedContext) {
 		ctx.polledSince = now
 		yield()
 	}
+}
+
+// pollBudget returns how long, in cputicks, the goroutine of ctx polls the
+// state of ctx in pollState, the stub having taken rt the last time: twice
+// as long as the stub took at most of late (roundTripPeak), or, if the
+// subprocess has more than peakContexts awake contexts, twice rt; and at
+// most selfPollTimeout.
+//
+// The peak of round trips, rather than the last one, sets how long it polls:
+// a process that takes turns with another, as through signals, has its stub
+// take round trips of different lengths in turn, as a signal handler's after
+// a short one; and a poll that misses has the goroutine wait through the
+// dispatcher, where the goroutines that wait together take turns on one
+// processor.
+//
+// But not in a subprocess with many awake contexts: there a poll that lasts
+// keeps a stub thread spinning for each context and the goroutine of each
+// polling for it, over more CPUs, and more L3 caches, than the contexts' own
+// threads need, where fewer stub threads that take turns running the
+// contexts, while their goroutines wait through the dispatcher, make more
+// system calls. See peakContexts. The count of awake contexts is in memory
+// the stub threads can write: a process that changes it changes only how
+// long its own goroutines poll, at most selfPollTimeout as ever.
+func (s *subprocess) pollBudget(ctx *sharedContext, rt int64) uint64 {
+	peak := ctx.roundTripPeak
+	if atomic.LoadUint32(&s.contextQueue.numAwakeContexts) > peakContexts {
+		peak = 0
+	}
+	return min(2*uint64(max(rt, peak)), selfPollTimeout)
 }
 
 // canKickSysmsgThread returns true if a new thread can be kicked.

@@ -622,6 +622,40 @@ func TestPollState(t *testing.T) {
 	}
 }
 
+// TestPollBudget checks how long the goroutine of a context polls its state
+// after a round trip: twice the peak of round trips, if its subprocess has at
+// most peakContexts awake contexts, else twice the round trip; and at most
+// selfPollTimeout.
+func TestPollBudget(t *testing.T) {
+	initSleepTimeouts()
+	sc := newChildSharedContext(os.Getpid())
+	s := sc.subprocess
+	defer atomic.StoreUint32(&s.contextQueue.numAwakeContexts, atomic.LoadUint32(&s.contextQueue.numAwakeContexts))
+	// Even, so that twice half of it is itself.
+	rt := int64(selfPollTimeout/8) &^ 1
+	for _, c := range []struct {
+		name   string
+		awake  uint32
+		rt     int64
+		peak   int64
+		budget uint64
+	}{
+		{"one context, no peak", 1, rt, 0, uint64(2 * rt)},
+		{"one context, a peak", 1, rt / 2, rt, uint64(2 * rt)},
+		{"as many contexts as peakContexts, a peak", peakContexts, rt / 2, rt, uint64(2 * rt)},
+		{"more contexts than peakContexts, a peak", peakContexts + 1, rt / 2, rt, uint64(rt)},
+		{"more contexts than peakContexts, no peak", peakContexts + 1, rt, 0, uint64(2 * rt)},
+		{"one context, a long peak", 1, rt, int64(selfPollTimeout), selfPollTimeout},
+		{"one context, a long round trip", 1, int64(selfPollTimeout), 0, selfPollTimeout},
+	} {
+		atomic.StoreUint32(&s.contextQueue.numAwakeContexts, c.awake)
+		sc.roundTripPeak = c.peak
+		if got := s.pollBudget(sc, c.rt); got != c.budget {
+			t.Errorf("%s: pollBudget = %d after a round trip of %d with a peak of %d, want %d", c.name, got, c.rt, c.peak, c.budget)
+		}
+	}
+}
+
 // dispatcherWaiters returns how many contexts wait in the dispatcher.
 func dispatcherWaiters() int {
 	dispatcher.mu.Lock()
