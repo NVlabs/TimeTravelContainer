@@ -57,6 +57,11 @@ type TaskImage struct {
 	// NotDumpable is true if the task must be made non-dumpable, see
 	// fs/exec.c:would_dump().
 	NotDumpable bool
+
+	// writeRun is the task's run of write faults that break copy-on-write
+	// in MemoryManager (see mm.WriteRun). Heuristic state, used only on the
+	// task goroutine, and not saved.
+	writeRun mm.WriteRun `state:"nosave"`
 }
 
 // release releases all resources held by the TaskImage. release is called by

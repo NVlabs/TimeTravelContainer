@@ -979,6 +979,56 @@ func TestLiveForkCopyOnWriteWidensOnlyForSequentialRuns(t *testing.T) {
 	}
 }
 
+// Threads that each sweep their own part of one mapping after a fork, their
+// faults interleaved, each keep their run, which doubles at each of their
+// faults; a thread's run does not continue another's.
+//
+// Each fault used to replace the vma's record of the others' runs, so threads
+// sweeping at once copied a page per fault: 4 threads rewriting 64 MiB after a
+// fork took 7 times as long as one.
+func TestLiveForkCopyOnWriteRunsArePerThread(t *testing.T) {
+	ctx := contexttest.Context(t)
+	parent := testMemoryManager(ctx, t)
+	defer parent.DecUsers(ctx)
+	addr := populatedPrivateMapping(ctx, t, parent, 2*hostarch.HugePageSize)
+	child, err := cloneMemoryManagerMetadata(ctx, parent)
+	if err != nil {
+		t.Fatalf("cloneMemoryManagerMetadata: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	base := addr.HugeRoundDown() + hostarch.HugePageSize
+	page := func(n int) hostarch.Addr { return base + hostarch.Addr(n)*hostarch.PageSize }
+	var a, b, c WriteRun
+	write := func(run *WriteRun, n int) {
+		t.Helper()
+		if err := child.HandleThreadUserFault(ctx, page(n), hostarch.Write, 0, run); err != nil {
+			t.Fatalf("write fault on page %d: %v", n, err)
+		}
+	}
+	copied := func(from, to int) {
+		t.Helper()
+		for n := from; n < to; n++ {
+			if sharesPage(t, child, parent, page(n)) {
+				t.Errorf("page %d was not copied", n)
+			}
+		}
+		if !sharesPage(t, child, parent, page(to)) {
+			t.Errorf("page %d was copied", to)
+		}
+	}
+	// Thread a sweeps up from page 0 and thread b from page 256, in turn:
+	// 1, 2 and 4 pages each.
+	for _, n := range []int{0, 1, 3} {
+		write(&a, n)
+		write(&b, 256+n)
+	}
+	copied(0, 7)
+	copied(256, 263)
+	// Thread c, writing where thread a's run ends, begins a run of its own.
+	write(&c, 7)
+	copied(7, 8)
+}
+
 // hugePageParent returns a MemoryManager, in a MemoryFile whose huge memory is
 // 2 MiB pages, that maps a 2 MiB page at the returned address, page n of which
 // holds n.

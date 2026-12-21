@@ -49,6 +49,18 @@ import (
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
+	return mm.HandleThreadUserFault(ctx, addr, at, sp, nil)
+}
+
+// HandleThreadUserFault is HandleUserFault for an application thread that
+// keeps its own run of write faults that break copy-on-write in run (see
+// WriteRun).
+//
+// Preconditions: mm.as != nil. The caller is the thread's task goroutine.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) HandleThreadUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr, run *WriteRun) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
@@ -72,7 +84,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.activeMu.Lock()
 	faulted := ar
 	if at.Write {
-		ar = mm.writeFaultRangeLocked(vseg, ar)
+		ar = mm.writeFaultRangeLocked(vseg, ar, run)
 	}
 	remap := faultRemap{ar: ar, userFault: true}
 	defer remap.release()

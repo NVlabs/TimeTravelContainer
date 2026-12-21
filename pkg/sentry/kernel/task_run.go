@@ -377,7 +377,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			err := t.MemoryManager().HandleThreadUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()), &t.image.writeRun)
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.

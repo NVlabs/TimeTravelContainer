@@ -945,10 +945,18 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 // Copying one page per fault is exact but not free. Each fault is a round
 // trip to the platform, which the huge-page copy amortized: a program
 // rewriting a buffer front to back after a fork took thirteen times as long.
-// So a write fault that begins where the previous one in this vma ended asks
-// for twice as many pages as that one did, up to a huge page and never past
-// the next huge-page boundary. Scattered writes copy one page each; a sweep
-// asks for a whole huge page by its tenth fault and then one per fault.
+// So a write fault that begins where the previous one in this vma ended, or
+// where the previous one of the thread that faults ended (run, if not nil),
+// asks for twice as many pages as that one did, up to a huge page and never
+// past the next huge-page boundary. Scattered writes copy one page each; a
+// sweep asks for a whole huge page by its tenth fault and then one per fault.
+//
+// Threads that sweep their own parts of one mapping at once fault in turn,
+// and each fault replaces the vma's record of the others' runs: alone, it
+// had 4 threads rewriting 64 MiB after a fork copy a page per fault, 7 times
+// as slow as one thread. A thread's own run goes on whatever other threads
+// fault meanwhile; the vma's keeps the runs of a thread that writes two
+// mappings in turn.
 //
 // The range spans pmas, because page-sized copies split pmas finely: a sweep
 // over memory that scattered writes copied earlier would otherwise fault once
@@ -963,7 +971,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.AddrRange) hostarch.AddrRange {
+func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.AddrRange, run *WriteRun) hostarch.AddrRange {
 	vma := vseg.ValuePtr()
 	if !vma.private || vma.effectivePerms.Execute || vma.growsDown || vma.isStack {
 		// Shared mappings never copy; executable and stack mappings copy by
@@ -972,8 +980,12 @@ func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.Add
 	}
 	pages := uintptr(1)
 	if uintptr(ar.Start) == atomic.LoadUintptr(&vma.writeRunEnd) {
-		pages = min(2*atomic.LoadUintptr(&vma.writeRunPages), uintptr(hostarch.HugePageSize/hostarch.PageSize))
+		pages = 2 * atomic.LoadUintptr(&vma.writeRunPages)
 	}
+	if run != nil && ar.Start == run.end {
+		pages = max(pages, 2*run.pages)
+	}
+	pages = min(pages, uintptr(hostarch.HugePageSize/hostarch.PageSize))
 	end := ar.End
 	if pages > 1 {
 		limit := vseg.End()
@@ -991,7 +1003,24 @@ func (mm *MemoryManager) writeFaultRangeLocked(vseg vmaIterator, ar hostarch.Add
 	}
 	atomic.StoreUintptr(&vma.writeRunEnd, uintptr(end))
 	atomic.StoreUintptr(&vma.writeRunPages, pages)
+	if run != nil {
+		run.end = end
+		run.pages = pages
+	}
 	return hostarch.AddrRange{Start: ar.Start, End: end}
+}
+
+// A WriteRun is one thread's run of write faults that break copy-on-write:
+// where the range that its last such fault made usable ended, and how many
+// pages that fault asked for (see writeFaultRangeLocked). The zero value is
+// no run.
+//
+// Only the thread's own faults use it, on its task goroutine. It belongs
+// with the thread's MemoryManager: a thread that takes another, by execve,
+// begins with no run.
+type WriteRun struct {
+	end   hostarch.Addr
+	pages uintptr
 }
 
 // adoptCOWIdentitiesLocked gives the pages of fr, a copy of the pmas in ar
