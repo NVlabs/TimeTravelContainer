@@ -386,8 +386,9 @@ bool OnSystrap() {
 }
 
 // PatchesSyscalls returns whether Systrap patches system calls in this
-// process, as it patches "mov $sysno, %eax; syscall" at its first system call:
-// not with --systrap-disable-syscall-patching, nor once the process set GS.
+// process, as it patches "mov $sysno, %eax; syscall" when it traps a second
+// time: not with --systrap-disable-syscall-patching, nor once the process set
+// GS.
 bool PatchesSyscalls() {
   if (!OnSystrap()) {
     return false;
@@ -400,7 +401,9 @@ bool PatchesSyscalls() {
   TEST_PCHECK(code != MAP_FAILED);
   memcpy(code, getpid_code, sizeof(getpid_code));
   TEST_PCHECK(mprotect(code, kPageSize, PROT_READ | PROT_EXEC) == 0);
-  TEST_CHECK(reinterpret_cast<pid_t (*)()>(code)() == getpid());
+  for (int i = 0; i < 2; i++) {
+    TEST_CHECK(reinterpret_cast<pid_t (*)()>(code)() == getpid());
+  }
   const bool patched = static_cast<uint8_t>(code[0]) == 0xff;
   TEST_PCHECK(munmap(code, kPageSize) == 0);
   return patched;
@@ -474,7 +477,7 @@ TEST(SyscallPatchTest, Sequences) {
       EXPECT_TRUE(r.mov_ok) << kName[kind];
     }
     if (PatchesSyscalls()) {
-      // Systrap patches a sequence at its first system call.
+      // Systrap patches a sequence at its second system call.
       EXPECT_EQ(*static_cast<uint8_t*>(Linked(kind)), 0xff) << kName[kind];
     }
   }

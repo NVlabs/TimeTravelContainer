@@ -636,9 +636,21 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
         bool xor_cmp = !need_trap && siginfo->si_syscall == 0 &&
                        ctx->ptregs.rax == 0 &&
                        *(uint32_t*)(syscall_code + 4) == 0x050fc031;
-        bool go_syscall = !need_trap && (uint64_t)rip + 6 <= 0x7fffffffUL &&
-                          *(syscall_code + 3) == 0x48 &&
-                          *(uint32_t*)(syscall_code + 4) == 0x050fdf89;
+        bool go_syscall = false;
+        if (!need_trap && !xor_cmp && (uint64_t)rip + 6 <= 0x7fffffffUL) {
+          // Go's mov is 3 bytes: the load at rip - 7 reads 2 bytes before it,
+          // and leaves zeros where the mov starts a mapping whose preceding
+          // page this process has not mapped. A load at rip - 5 reads the mov
+          // and the first byte of the syscall, and nothing before them.
+          uint32_t mov = 0;
+          atomic_store(&sysmsg->fault_jump, 2);
+          asm volatile("movl (%1), %0\n"
+                       : "+a"(mov)
+                       : "b"(rip - 5)
+                       : "cc", "memory");
+          atomic_store(&sysmsg->fault_jump, 0);
+          go_syscall = mov == 0x0fdf8948 && *(syscall_code + 7) == 0x05;
+        }
         if (xor_cmp || go_syscall) {
           uint32_t head = 0, tail = 0;
           atomic_store(&sysmsg->fault_jump, 2);

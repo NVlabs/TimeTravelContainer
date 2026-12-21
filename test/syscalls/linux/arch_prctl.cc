@@ -1133,10 +1133,12 @@ TEST(ArchPrctlTest, SigillAtRevertedPatchSiteIsDelivered) {
   uint8_t* code = static_cast<uint8_t*>(code_page);
   auto stub = reinterpret_cast<pid_t (*)()>(code);
 
-  // Systrap patches the stub the first time it runs.
+  // Systrap patches the stub when it traps a second time.
   memcpy(code, kSyscallStub, sizeof(kSyscallStub));
   const pid_t pid = getpid();
-  ASSERT_EQ(stub(), pid);
+  for (int i = 0; i < 2; i++) {
+    ASSERT_EQ(stub(), pid);
+  }
   if (code[0] != kJmpOpcode) {
     GTEST_SKIP() << "Syscall patching is disabled";
   }
