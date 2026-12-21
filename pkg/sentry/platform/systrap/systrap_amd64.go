@@ -19,9 +19,12 @@ package systrap
 
 import (
 	"fmt"
+	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -71,15 +74,92 @@ func stackPointer(r *arch.Registers) uintptr {
 	return uintptr(r.Rsp)
 }
 
-// nominalTSCFreq is the assumed frequency in Hz of the x86 TSC read by
-// cputicks(). The TSC is invariant (it ticks at a fixed reference rate
-// independent of the core clock), but its exact frequency is not cheaply
-// discoverable, so cputicksFreq() assumes this nominal ~2GHz.
+// nominalTSCFreq is the frequency in Hz that cputicksFreq() assumes of the x86
+// TSC read by cputicks() where it cannot measure it.
 const nominalTSCFreq = 2 * 1000 * 1000 * 1000
 
-// cputicksFreq returns the frequency in Hz of the counter read by cputicks().
+const (
+	// tscFreqWindow is how long, by the monotonic clock, measureTSCFreq
+	// counts TSC ticks for at least.
+	tscFreqWindow = 200 * time.Microsecond
+
+	// minTSCFreq and maxTSCFreq bound the frequencies measureTSCFreq takes
+	// for the TSC's.
+	minTSCFreq = 100 * 1000 * 1000
+	maxTSCFreq = 10 * 1000 * 1000 * 1000
+)
+
+var (
+	// tscBase is when the package was initialized, by the monotonic clock:
+	// tscAt counts times from it.
+	tscBase = time.Now()
+
+	// tscStartTime and tscStartTicks are a reading of the TSC from when the
+	// package was initialized. measureTSCFreq counts the ticks since, which
+	// takes it no wait once the process has run for tscFreqWindow, as the
+	// Sentry has by the time it sets up the platform.
+	tscStartTime, tscStartTicks = tscAt(tscBase)
+
+	// tscFreq is the frequency in Hz of the TSC, measured once.
+	tscFreq = sync.OnceValue(measureTSCFreq)
+)
+
+// cputicksFreq returns the frequency in Hz of the counter read by cputicks():
+// the TSC's. The TSC is invariant, it ticks at a fixed reference rate
+// independent of the core clock; but the rate is the CPU's own, from about 1
+// to 4 GHz: 3.59 GHz on a Threadripper PRO 5975WX, 2.4 GHz on a Xeon Platinum
+// 8488C. It is measured once, so that the durations of systrap's timeouts
+// hold on every host: a nominal rate made them shorter or longer in
+// proportion.
 func cputicksFreq() uint64 {
-	return nominalTSCFreq
+	return tscFreq()
+}
+
+// measureTSCFreq returns the frequency in Hz of the TSC, from the ticks it
+// counted since the package was initialized, or nominalTSCFreq if that is not
+// between minTSCFreq and maxTSCFreq.
+func measureTSCFreq() uint64 {
+	return tscFreqSince(tscStartTime, tscStartTicks)
+}
+
+// tscFreqSince returns the frequency in Hz of the TSC, from the ticks it
+// counts from the reading of c0 ticks at t0 (from tscAt), over tscFreqWindow
+// of the monotonic clock at least, or nominalTSCFreq if that is not between
+// minTSCFreq and maxTSCFreq.
+func tscFreqSince(t0, c0 int64) uint64 {
+	for time.Since(tscBase) < time.Duration(t0)+tscFreqWindow {
+	}
+	t1, c1 := tscAt(tscBase)
+	if t1 <= t0 || c1 <= c0 {
+		log.Warningf("systrap: cannot measure the TSC's frequency (%d ticks in %d ns); assuming %d Hz", c1-c0, t1-t0, uint64(nominalTSCFreq))
+		return nominalTSCFreq
+	}
+	freq := uint64(float64(c1-c0) * float64(time.Second) / float64(t1-t0))
+	if freq < minTSCFreq || freq > maxTSCFreq {
+		log.Warningf("systrap: the TSC's frequency measured %d Hz (%d ticks in %d ns); assuming %d Hz", freq, c1-c0, t1-t0, uint64(nominalTSCFreq))
+		return nominalTSCFreq
+	}
+	log.Infof("systrap: the TSC ticks at %d Hz", freq)
+	return freq
+}
+
+// tscAt returns a time, in nanoseconds since base by the monotonic clock, and
+// the TSC at that time. It reads the TSC between two reads of the clock, a few
+// times, and keeps the reading that they bracket tightest: the thread may be
+// preempted between them.
+func tscAt(base time.Time) (int64, int64) {
+	var t, c int64
+	span := int64(-1)
+	for i := 0; i < 5; i++ {
+		before := time.Since(base)
+		ticks := cputicks()
+		after := time.Since(base)
+		if s := int64(after - before); span < 0 || s < span {
+			span = s
+			t, c = int64(before)+s/2, ticks
+		}
+	}
+	return t, c
 }
 
 // x86 use the fs_base register to store the TLS pointer which can be
