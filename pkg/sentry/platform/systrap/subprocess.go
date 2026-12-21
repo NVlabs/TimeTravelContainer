@@ -1267,8 +1267,10 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 	ctx.dispatcherWoke = false
 	for curState := ctx.state(); curState == sysmsg.ContextStateNone; curState = ctx.state() {
 		if !slowPath {
-			ctx.dispatcherWoke = true
-			events := dispatcher.waitFor(ctx)
+			events, shared := dispatcher.waitFor(ctx)
+			if shared {
+				ctx.dispatcherWoke = true
+			}
 			if events&sharedContextKicked != 0 {
 				if ctx.kicked {
 					continue
@@ -1302,6 +1304,11 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 
 	ctx.recordLatency()
 	ctx.roundTrip = ctx.stubRoundTrip()
+	if ctx.roundTrip >= ctx.roundTripPeak {
+		ctx.roundTripPeak = ctx.roundTrip
+	} else {
+		ctx.roundTripPeak -= (ctx.roundTripPeak - ctx.roundTrip) / 8
+	}
 	ctx.ran = ctx.stubRan()
 	ctx.resetLatencyMeasures()
 	ctx.enableSentryFastPath()
@@ -1310,8 +1317,9 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 }
 
 // pollState polls the state of ctx until the stub gives the context back, for
-// at most twice as long as the stub took the last time, if that was shorter
-// than selfPollTimeout; the dispatcher waits for it after that.
+// at most twice as long as the stub took at most of late (roundTripPeak), if
+// it took less than selfPollTimeout the last time, and at most for
+// selfPollTimeout; the dispatcher waits for it after that.
 //
 // The dispatcher polls the state of every context a goroutine waits for, and
 // wakes the goroutine of each it finds changed on the processor the
@@ -1327,14 +1335,24 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 // goroutine would. And it does so only if its context mayPoll, which spares
 // host CPUs for the contexts' own threads.
 //
-// But where the stub took longer than selfPollAlone, a goroutine the
-// dispatcher woke does not poll: it runs on the dispatcher's processor, where
-// the dispatcher's next round waits to run behind it as long as it polls,
-// and the goroutines of the contexts that come back meanwhile wait for that
-// round; a shorter poll delays them little, and spares its context a wait
-// through the dispatcher. The goroutine is free to poll again once a wait
-// for its context ends without the dispatcher, or once its task sleeps:
-// whoever wakes the task decides where its goroutine runs.
+// But where the stub took longer than selfPollAlone, a goroutine that shares
+// its processor with the dispatcher does not poll: one that another
+// goroutine's round of the dispatcher woke runs on that processor, where the
+// dispatcher's next round waits to run behind it as long as it polls, and the
+// goroutines of the contexts that come back meanwhile wait for that round; and
+// one that ran the dispatcher and handed it on has the goroutine it handed it
+// to wait behind it. A shorter poll delays them little, and spares its context
+// a wait through the dispatcher. The goroutine is free to poll again once a
+// wait for its context ends without the dispatcher, or in a dispatcher that it
+// ran alone and left to no other goroutine, or once its task sleeps: whoever
+// wakes the task decides where its goroutine runs.
+//
+// The peak of round trips, rather than the last one, sets how long it polls:
+// a process that takes turns with another, as through signals, has its stub
+// take round trips of different lengths in turn, as a signal handler's after
+// a short one; and a poll that misses has the goroutine wait through the
+// dispatcher, where the goroutines that wait together take turns on one
+// processor.
 func (s *subprocess) pollState(ctx *sharedContext) {
 	rt := ctx.roundTrip
 	if rt <= 0 || uint64(rt) > selfPollTimeout || !fastpath.sentryFastPath() || !ctx.mayPoll() ||
@@ -1344,7 +1362,7 @@ func (s *subprocess) pollState(ctx *sharedContext) {
 		ctx.polledSince = 0
 		return
 	}
-	budget := min(2*uint64(rt), selfPollTimeout)
+	budget := min(2*uint64(max(rt, ctx.roundTripPeak)), selfPollTimeout)
 	spun := false
 	now := cputicks()
 	for ctx.state() == sysmsg.ContextStateNone {

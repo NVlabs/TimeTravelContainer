@@ -73,6 +73,13 @@ type sharedContext struct {
 	// back the last time, from startWaitingTS to its state change; 0 if
 	// unknown.
 	roundTrip int64
+	// roundTripPeak is how long, in cputicks, the stub took to give the
+	// context back at most of late: it rises to a longer round trip at once,
+	// and falls an eighth of the way to a shorter one. A process whose
+	// system calls take turns, as one that sends a signal, waits for one,
+	// and returns from its handler does, has round trips of different
+	// lengths in turn: the last one alone tells little of the next.
+	roundTripPeak int64
 	// ran is how long, in cputicks, the context last ran in the stub thread
 	// that took it, from the thread's ack to its state change, or 0 if
 	// unknown: see subprocess.handOff.
@@ -83,8 +90,11 @@ type sharedContext struct {
 	// goroutines run on its processor, if it has polled the state of the
 	// context itself since, or 0.
 	polledSince int64
-	// dispatcherWoke is whether the dispatcher woke the goroutine of the
-	// context the last time it waited for the stub: see
+	// dispatcherWoke is whether the goroutine of the context, the last time
+	// it waited for the stub, came to share its processor with the
+	// dispatcher: if a round of the dispatcher that another goroutine ran
+	// woke it, or if it ran the dispatcher and handed it on to a goroutine
+	// that waits, which runs next on its processor. See
 	// subprocess.pollState.
 	dispatcherWoke bool
 	// pollSlot, in [0, 1<<16), places the context among awake contexts
@@ -573,8 +583,10 @@ func initSleepTimeouts() {
 // loop is processing contexts in the queue. Only one instance of it can be
 // running, because it has exclusive access to the list.
 //
-// target is the context associated with the current go-routine.
-func (q *fastPathDispatcher) loop(target *sharedContext) {
+// target is the context associated with the current go-routine. loop returns
+// whether it handed the dispatcher on to the goroutine of another context
+// that waits, which runs next on the processor of the current goroutine.
+func (q *fastPathDispatcher) loop(target *sharedContext) bool {
 	done := false
 	processed := 0
 	firstTimeout := false
@@ -599,8 +611,9 @@ func (q *fastPathDispatcher) loop(target *sharedContext) {
 			if ctx != nil {
 				// Wake up the next go-routine to run the loop.
 				ctx.sync.Receiver().Notify(sharedContextDispatch)
+				return true
 			}
-			break
+			return false
 		}
 
 		slowPath = !fastpath.sentryFastPath() || slowPath
@@ -648,27 +661,39 @@ func (q *fastPathDispatcher) loop(target *sharedContext) {
 	}
 }
 
-func (q *fastPathDispatcher) waitFor(ctx *sharedContext) syncevent.Set {
+// waitFor waits for an event of ctx through the dispatcher, which the
+// goroutine runs itself if no other context waits. It returns the events,
+// and whether the goroutine now shares its processor with the dispatcher: a
+// goroutine that another goroutine's round of the dispatcher woke runs on
+// that goroutine's processor, as does the goroutine that ctx's goroutine
+// hands the dispatcher on to as it leaves.
+func (q *fastPathDispatcher) waitFor(ctx *sharedContext) (syncevent.Set, bool) {
 	events := syncevent.NoEvents
 
 	q.mu.Lock()
 	q.entrants.PushBack(ctx)
 	q.nr++
-	if q.nr == 1 {
+	alone := q.nr == 1
+	if alone {
 		q.waiting.Store(true)
 		events = sharedContextDispatch
 	}
 	q.mu.Unlock()
 
+	shared := !alone
 	for {
 		if events&sharedContextDispatch != 0 {
 			ctx.sync.Ack(sharedContextDispatch)
-			q.loop(ctx)
+			if q.loop(ctx) {
+				shared = true
+			}
 		}
 		events = ctx.sync.WaitAndAckAll()
 		if events&sharedContextDispatch == 0 {
 			break
 		}
+		// Another goroutine's round of the dispatcher handed it on.
+		shared = true
 	}
-	return events
+	return events, shared
 }

@@ -545,6 +545,16 @@ func TestPollState(t *testing.T) {
 		t.Errorf("polledSince = %d after the goroutine went on to wait through the dispatcher, want 0", sc.polledSince)
 	}
 
+	// The stub took longer a few round trips before: the goroutine polls for
+	// twice as long as that.
+	queue(rt / 4)
+	sc.roundTripPeak = rt
+	s.pollState(sc)
+	if waited := cputicks() - sc.startWaitingTS; waited < 2*rt {
+		t.Errorf("pollState returned after %d ticks with a peak round trip of %d, want at least %d", waited, rt, 2*rt)
+	}
+	sc.roundTripPeak = 0
+
 	// The stub gives it back while the goroutine polls.
 	queue(rt)
 	sc.setState(sysmsg.ContextStateSyscall)
@@ -612,51 +622,142 @@ func TestPollState(t *testing.T) {
 	}
 }
 
-// TestWaitOnStateRemembersDispatcherWake checks that waitOnState remembers
-// whether the dispatcher woke the goroutine of the context: pollState keeps a
-// goroutine the dispatcher woke from polling for a slow stub.
-func TestWaitOnStateRemembersDispatcherWake(t *testing.T) {
+// dispatcherWaiters returns how many contexts wait in the dispatcher.
+func dispatcherWaiters() int {
+	dispatcher.mu.Lock()
+	defer dispatcher.mu.Unlock()
+	return dispatcher.nr
+}
+
+// TestWaitOnStateRemembersDispatcherShare checks that waitOnState remembers
+// whether the goroutine of the context came to share its processor with the
+// dispatcher: pollState keeps such a goroutine from polling for a slow stub.
+func TestWaitOnStateRemembersDispatcherShare(t *testing.T) {
 	initSleepTimeouts()
 	defer fastpath.sentryFastPathEnabled.Store(fastpath.sentryFastPathEnabled.Load())
 	fastpath.sentryFastPathEnabled.Store(true)
-	// The dispatcher does not leave the context to the slow path while the
-	// test waits to give it back.
+	// The dispatcher does not leave the contexts to the slow path while the
+	// test waits to give them back.
 	defer func(timeout uint64) { deepSleepTimeout = timeout }(deepSleepTimeout)
 	deepSleepTimeout = 1 << 62
-	sc := newTestSharedContext(t)
-	// The dispatcher notifies the goroutine through sync.
-	sc.sync.Init()
-	s := sc.subprocess
-
-	// The stub gives the context back while the goroutine waits through the
-	// dispatcher. The context is acked: no stub thread is kicked for it.
-	sc.setState(sysmsg.ContextStateNone)
-	done := make(chan error)
-	go func() {
-		done <- s.waitOnState(sc, invalidThreadID, false)
-	}()
-	for !dispatcher.waiting.Load() {
-		select {
-		case err := <-done:
-			t.Fatalf("waitOnState returned before the stub gave the context back: %v", err)
-		default:
+	// The contexts are acked: no stub thread is kicked for them. The
+	// dispatcher notifies their goroutines through sync.
+	a, b := newTestSharedContext(t), newTestSharedContext(t)
+	a.sync.Init()
+	b.sync.Init()
+	// wait has the goroutine of sc wait for the stub to give sc back, which
+	// it has not yet, through the dispatcher: the stub never took sc.
+	wait := func(sc *sharedContext) chan error {
+		sc.setState(sysmsg.ContextStateNone)
+		done := make(chan error, 1)
+		go func() {
+			done <- sc.subprocess.waitOnState(sc, invalidThreadID, false)
+		}()
+		return done
+	}
+	// waiters waits until n contexts wait in the dispatcher.
+	waiters := func(n int, dones ...chan error) {
+		t.Helper()
+		for dispatcherWaiters() != n {
+			for _, done := range dones {
+				select {
+				case err := <-done:
+					t.Fatalf("waitOnState returned before the stub gave the context back: %v", err)
+				default:
+				}
+			}
+			time.Sleep(time.Microsecond)
 		}
-		time.Sleep(time.Microsecond)
 	}
-	sc.setState(sysmsg.ContextStateSyscall)
-	if err := <-done; err != nil {
-		t.Fatalf("waitOnState: %v", err)
+	// back has the stub give sc back, and waits for its goroutine.
+	back := func(sc *sharedContext, done chan error) {
+		t.Helper()
+		sc.setState(sysmsg.ContextStateSyscall)
+		if err := <-done; err != nil {
+			t.Fatalf("waitOnState: %v", err)
+		}
 	}
-	if !sc.dispatcherWoke {
-		t.Errorf("dispatcherWoke = false after the dispatcher woke the goroutine")
+
+	// Alone in the dispatcher, the goroutine runs it itself, on its own
+	// processor, and leaves it to no other.
+	da := wait(a)
+	waiters(1, da)
+	back(a, da)
+	if a.dispatcherWoke {
+		t.Errorf("dispatcherWoke = true after the goroutine ran the dispatcher alone")
+	}
+
+	// The goroutine of b runs the dispatcher, whose round wakes a's.
+	db := wait(b)
+	waiters(1, db)
+	da = wait(a)
+	waiters(2, da, db)
+	back(a, da)
+	if !a.dispatcherWoke {
+		t.Errorf("dispatcherWoke = false after another goroutine's round of the dispatcher woke the goroutine")
+	}
+	back(b, db)
+	if b.dispatcherWoke {
+		t.Errorf("dispatcherWoke = true after the goroutine ran the dispatcher, which it left to no other")
+	}
+
+	// The goroutine of a runs the dispatcher, and hands it on to b's.
+	da = wait(a)
+	waiters(1, da)
+	db = wait(b)
+	waiters(2, da, db)
+	back(a, da)
+	if !a.dispatcherWoke {
+		t.Errorf("dispatcherWoke = false after the goroutine handed the dispatcher on")
+	}
+	back(b, db)
+	if !b.dispatcherWoke {
+		t.Errorf("dispatcherWoke = false after the dispatcher was handed on to the goroutine")
 	}
 
 	// The stub gave the context back already.
-	if err := s.waitOnState(sc, invalidThreadID, false); err != nil {
+	if err := a.subprocess.waitOnState(a, invalidThreadID, false); err != nil {
 		t.Fatalf("waitOnState: %v", err)
 	}
-	if sc.dispatcherWoke {
+	if a.dispatcherWoke {
 		t.Errorf("dispatcherWoke = true after a wait that ended without the dispatcher")
+	}
+}
+
+// TestRoundTripPeak checks that waitOnState keeps the peak of the round trips
+// of a context: it rises to a longer round trip at once, and falls an eighth
+// of the way to a shorter one.
+func TestRoundTripPeak(t *testing.T) {
+	initSleepTimeouts()
+	sc := newTestSharedContext(t)
+	s := sc.subprocess
+	// trip has the stub give the context back rt ticks after the Sentry
+	// queued it.
+	trip := func(rt int64) {
+		t.Helper()
+		sc.startWaitingTS = cputicks() - rt
+		atomic.StoreUint64(&sc.shared.StateChangedTime, uint64(sc.startWaitingTS+rt))
+		sc.setState(sysmsg.ContextStateSyscall)
+		if err := s.waitOnState(sc, invalidThreadID, false); err != nil {
+			t.Fatalf("waitOnState: %v", err)
+		}
+		if sc.roundTrip != rt {
+			t.Fatalf("roundTrip = %d, want %d", sc.roundTrip, rt)
+		}
+	}
+	for _, c := range []struct {
+		rt, peak int64
+	}{
+		{800, 800},
+		{80, 800 - (800-80)/8},
+		{80, 710 - (710-80)/8},
+		{1000, 1000},
+		{1000, 1000},
+	} {
+		trip(c.rt)
+		if sc.roundTripPeak != c.peak {
+			t.Errorf("roundTripPeak = %d after a round trip of %d, want %d", sc.roundTripPeak, c.rt, c.peak)
+		}
 	}
 }
 
