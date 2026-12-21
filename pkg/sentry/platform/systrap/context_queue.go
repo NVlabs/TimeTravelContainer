@@ -85,14 +85,11 @@ type contextQueue struct {
 	// numActiveThreads indicates to the sentry how many stubs are running.
 	// It is changed only by stub threads.
 	numActiveThreads uint32
-	// numSpinningThreads indicates to the sentry how many stubs are waiting
-	// to receive a context from the queue, and are not doing useful work.
-	numSpinningThreads uint32
 	// numStubSleepers is how many stub threads sleep for their contexts
 	// (see platform.StubSyscalls.Nanosleep), at most maxStubThreads -
 	// maxSysmsgThreads (see stubInit).
 	numStubSleepers uint32
-	_               [hostarch.CacheLineSize - 12]byte
+	_               [hostarch.CacheLineSize - 8]byte
 
 	// numThreadsToWakeup is the number of threads requested by Sentry to wake up.
 	// The Sentry increments it and stub threads decrements.
@@ -108,7 +105,8 @@ type contextQueue struct {
 	// numActiveContext is a number of running and waiting contexts.
 	numActiveContexts uint32
 	// usedFastPath is set by stub threads when they take the fast path and
-	// swapped to zero by the Sentry in `add`.
+	// swapped to zero by the Sentry in `add` and `handOff`, at most once a
+	// recording period (see takeUsedFastPath).
 	usedFastPath uint32
 	_            [hostarch.CacheLineSize - 8]byte
 
@@ -167,7 +165,6 @@ func (q *contextQueue) init() {
 	atomic.StoreUint32(&q.start, idx)
 	atomic.StoreUint32(&q.end, idx)
 	atomic.StoreUint32(&q.numActiveThreads, 0)
-	atomic.StoreUint32(&q.numSpinningThreads, 0)
 	atomic.StoreUint32(&q.numThreadsToWakeup, 0)
 	atomic.StoreUint32(&q.numActiveContexts, 0)
 	atomic.StoreUint32(&q.numAwakeContexts, 0)
@@ -238,13 +235,27 @@ func (q *contextQueue) add(ctx *sharedContext) *platform.ContextError {
 	v := (uint64(idx) << contextQueueIndexShift) + uint64(contextID)
 	atomic.StoreUint64(&q.ringbuffer[next], v)
 
-	// Check before swapping: usedFastPath is usually zero, and the swap's
-	// write would invalidate the cache line for stub threads even when it
-	// does not change the value.
-	if atomic.LoadUint32(&q.usedFastPath) != 0 && atomic.SwapUint32(&q.usedFastPath, 0) != 0 && !fastpath.usedStubFastPath.Load() {
+	q.takeUsedFastPath()
+	return nil
+}
+
+// takeUsedFastPath records whether stub threads of the subprocess took the
+// fast path, which they say in q.usedFastPath, in fastpath.usedStubFastPath,
+// and resets q.usedFastPath: once a recording period, which resets
+// fastpath.usedStubFastPath.
+//
+// The stub threads write the word when they find it zero, and so only once
+// a period too: it shares a cache line with numActiveContexts, which both
+// sides write at every switch, and a write of each on each side would take
+// the line twice more. The word may say a thread took the fast path in the
+// previous period, as it did before the Sentry took it there.
+func (q *contextQueue) takeUsedFastPath() {
+	if fastpath.usedStubFastPath.Load() || atomic.LoadUint32(&q.usedFastPath) == 0 {
+		return
+	}
+	if atomic.SwapUint32(&q.usedFastPath, 0) != 0 {
 		fastpath.usedStubFastPath.Store(true)
 	}
-	return nil
 }
 
 // setFastPathDisabled makes stub threads sleep (disabled=true) or spin

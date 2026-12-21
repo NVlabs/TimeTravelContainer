@@ -18,6 +18,7 @@
 package systrap
 
 import (
+	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -38,8 +39,7 @@ func TestContextQueueLayout(t *testing.T) {
 		{"fastPathDisabled", unsafe.Offsetof(q.fastPathDisabled), 2 * line},
 		{"numAwakeContexts", unsafe.Offsetof(q.numAwakeContexts), 2*line + 4},
 		{"numActiveThreads", unsafe.Offsetof(q.numActiveThreads), 3 * line},
-		{"numSpinningThreads", unsafe.Offsetof(q.numSpinningThreads), 3*line + 4},
-		{"numStubSleepers", unsafe.Offsetof(q.numStubSleepers), 3*line + 8},
+		{"numStubSleepers", unsafe.Offsetof(q.numStubSleepers), 3*line + 4},
 		{"numThreadsToWakeup", unsafe.Offsetof(q.numThreadsToWakeup), 4 * line},
 		{"numActiveContexts", unsafe.Offsetof(q.numActiveContexts), 5 * line},
 		{"usedFastPath", unsafe.Offsetof(q.usedFastPath), 5*line + 4},
@@ -60,5 +60,41 @@ func TestContextQueueLayout(t *testing.T) {
 	// Go's sync/atomic requires 64-bit words to be 8-byte aligned.
 	if off := unsafe.Offsetof(q.ringbuffer); off%8 != 0 {
 		t.Errorf("ringbuffer offset %d is not 8-byte aligned", off)
+	}
+}
+
+// TestTakeUsedFastPath checks that the Sentry takes the word in which stub
+// threads say they took the fast path once a recording period: it records
+// that they did and zeroes the word, and leaves the word, unwritten, for the
+// rest of the period.
+func TestTakeUsedFastPath(t *testing.T) {
+	saved := fastpath.usedStubFastPath.Load()
+	t.Cleanup(func() { fastpath.usedStubFastPath.Store(saved) })
+	var q contextQueue
+
+	fastpath.usedStubFastPath.Store(false)
+	q.takeUsedFastPath()
+	if fastpath.usedStubFastPath.Load() {
+		t.Errorf("recorded that stub threads took the fast path with their word zero")
+	}
+
+	atomic.StoreUint32(&q.usedFastPath, 1)
+	q.takeUsedFastPath()
+	if got := atomic.LoadUint32(&q.usedFastPath); got != 0 {
+		t.Errorf("the word is %d after the period's first take; want 0", got)
+	}
+
+	// The fast path monitor resets the record at the end of each recording
+	// period, which may fall just before the take: the take then starts a
+	// period of its own.
+	untouched := false
+	for try := 0; try < 3 && !untouched; try++ {
+		fastpath.usedStubFastPath.Store(true)
+		atomic.StoreUint32(&q.usedFastPath, 1)
+		q.takeUsedFastPath()
+		untouched = atomic.LoadUint32(&q.usedFastPath) == 1
+	}
+	if !untouched {
+		t.Errorf("a take zeroed the word in a period that recorded the fast path already, three tries in three; want it untouched")
 	}
 }

@@ -1230,9 +1230,7 @@ func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
 		s.contextQueue.setFastPathDisabled(!fastpath.stubFastPath())
 		atomic.AddUint32(&s.contextQueue.numActiveContexts, 1)
 		if atomic.CompareAndSwapUint32(&t.msg.Handoff, sysmsg.HandoffOpen, sysmsg.HandoffContext+ctx.contextID) {
-			if atomic.LoadUint32(&s.contextQueue.usedFastPath) != 0 && atomic.SwapUint32(&s.contextQueue.usedFastPath, 0) != 0 && !fastpath.usedStubFastPath.Load() {
-				fastpath.usedStubFastPath.Store(true)
-			}
+			s.contextQueue.takeUsedFastPath()
 			return true, invalidThreadID
 		}
 		atomic.AddUint32(&s.contextQueue.numActiveContexts, ^uint32(0))

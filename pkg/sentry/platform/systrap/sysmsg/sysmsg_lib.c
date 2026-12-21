@@ -73,9 +73,8 @@ struct context_queue {
   uint32_t num_awake_contexts;
   uint8_t _pad_sentry_written[CACHE_LINE_SIZE - 8];
   uint32_t num_active_threads;
-  uint32_t num_spinning_threads;
   uint32_t num_stub_sleepers;
-  uint8_t _pad_stub_written[CACHE_LINE_SIZE - 12];
+  uint8_t _pad_stub_written[CACHE_LINE_SIZE - 8];
   uint32_t num_threads_to_wakeup;
   uint8_t _pad_futex[CACHE_LINE_SIZE - 4];
   uint32_t num_active_contexts;
@@ -536,9 +535,21 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
   uint64_t spin_timeout = linger_for / 2 > __export_deep_sleep_timeout
                               ? linger_for / 2
                               : __export_deep_sleep_timeout;
+  // The thread joins the spinning queue once it has spun for a quarter of
+  // its timeout: most contexts come back sooner, from a short system call,
+  // and the queue's words, and the context queue's, are written by every
+  // thread of the subprocess, and read by every one that spins. A thread
+  // that writes them at each switch takes their cache lines from the others
+  // as often, which at a few threads of one process costs more than the
+  // system calls do.
+  uint64_t join_after = spin_timeout / 4;
+  bool queued = false;
 
-  if (!spinning_queue_push(0)) return NULL;
-  atomic_store(&queue->used_fast_path, 1);
+  // The Sentry swaps the word back to zero once a recording period, and
+  // the thread writes it only then.
+  if (atomic_load(&queue->used_fast_path) == 0) {
+    atomic_store(&queue->used_fast_path, 1);
+  }
 
   // The Sentry may hand this thread a context while it spins; it closes the
   // handoff before it takes a context of the queue or stops spinning. The
@@ -548,25 +559,17 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
   uint64_t spin_start = rdtsc();
   while (1) {
     ctx = take_handoff(sysmsg);
-    if (ctx) {
-      spinning_queue_pop();
-      goto found;
-    }
+    if (ctx) goto found;
 
     if (!is_empty(queue)) {
       if (!close_handoff(sysmsg)) continue;
       ctx = queue_get_context(sysmsg, rdtsc() - spin_start < PICKY_TICKS);
-      if (ctx) {
-        spinning_queue_pop();
-        goto found;
-      }
+      if (ctx) goto found;
       atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
     }
 
     if (atomic_load(&queue->fast_path_disabled) != 0) {
       if (!close_handoff(sysmsg)) continue;
-      if (!spinning_queue_remove_first(0))
-        panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
       break;
     }
 
@@ -584,8 +587,6 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
                                     &nr_active_threads,
                                     nr_active_threads - 1)) {
           nr_active_threads -= 1;
-          if (!spinning_queue_remove_first(0))
-            panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
           *nr_active_threads_p = nr_active_threads;
           *spare_since_p = linger_start;
           if (linger > 0) linger_ended(sysmsg, false);
@@ -595,7 +596,17 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
       }
     }
 
-    if (spinning_queue_remove_first(spin_timeout)) {
+    // A thread that cannot join the queue, or that the queue times out,
+    // stops spinning.
+    bool stop = false;
+    if (queued) {
+      stop = spinning_queue_remove_first(spin_timeout);
+      queued = !stop;
+    } else if (rdtsc() - spin_start >= join_after) {
+      queued = spinning_queue_push(0);
+      stop = !queued;
+    }
+    if (stop) {
       // This thread no longer counts as spinning; a context handed to it
       // in the meantime is still its to run.
       if (!close_handoff(sysmsg)) {
@@ -608,9 +619,13 @@ static struct thread_context* get_context_fast(struct sysmsg* sysmsg,
     }
     spinloop();
   }
+  if (queued && !spinning_queue_remove_first(0)) {
+    panic(STUB_ERROR_SPINNING_QUEUE_DECREF, 0);
+  }
   return NULL;
 
 found:
+  if (queued) spinning_queue_pop();
   if (linger > 0) linger_ended(sysmsg, true);
   return ctx;
 }
@@ -684,26 +699,17 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
 
   struct thread_context* ctx;
   for (;;) {
-    atomic_add(&queue->num_spinning_threads, 1);
-
     // Change sysmsg thread state just to indicate thread is not asleep.
     atomic_store(&sysmsg->state, THREAD_STATE_PREP);
     // switch_context opened the handoff, and the Sentry may have handed the
     // context back already. The thread closes the handoff before it takes a
     // context of the queue.
     ctx = take_handoff(sysmsg);
-    if (ctx) {
-      goto exit;
-    }
+    if (ctx) return ctx;
     if (!is_empty(queue)) {
-      if (!close_handoff(sysmsg)) {
-        ctx = take_handoff(sysmsg);
-        goto exit;
-      }
+      if (!close_handoff(sysmsg)) return take_handoff(sysmsg);
       ctx = queue_get_context(sysmsg, fast_path_enabled_hint(queue));
-      if (ctx) {
-        goto exit;
-      }
+      if (ctx) return ctx;
     }
 
     bool fast_path_enabled = atomic_load(&queue->fast_path_disabled) == 0;
@@ -714,20 +720,16 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
     uint64_t spare_since = 0;
     if (fast_path_enabled) {
       ctx = get_context_fast(sysmsg, queue, &nr_active_threads, &spare_since);
-      if (ctx) goto exit;
+      if (ctx) return ctx;
     }
     // A thread closes the handoff before it sleeps. get_context_fast closes
     // it before it deactivates the thread; a thread that did not spin, as
     // the fast path went off, may have it open since switch_context.
-    if (!close_handoff(sysmsg)) {
-      ctx = take_handoff(sysmsg);
-      goto exit;
-    }
+    if (!close_handoff(sysmsg)) return take_handoff(sysmsg);
     if (nr_active_threads == NR_IF_THREAD_IS_ACTIVE) {
       nr_active_threads = atomic_sub(&queue->num_active_threads, 1);
     }
 
-    atomic_sub(&queue->num_spinning_threads, 1);
     // A thread scrubs its stacks before it says it sleeps.
     scrub_stacks(sysmsg);
     atomic_store(&sysmsg->state, THREAD_STATE_ASLEEP);
@@ -764,9 +766,6 @@ struct thread_context* get_context(struct sysmsg* sysmsg) {
       }
     }
   }
-exit:
-  atomic_sub(&queue->num_spinning_threads, 1);
-  return ctx;
 }
 
 // switch_context signals the sentry that the old context is ready to be worked
@@ -843,10 +842,8 @@ void verify_offsets() {
                2 * CACHE_LINE_SIZE + 4);
   BUILD_BUG_ON(offsetof(struct context_queue, num_active_threads) !=
                3 * CACHE_LINE_SIZE);
-  BUILD_BUG_ON(offsetof(struct context_queue, num_spinning_threads) !=
-               3 * CACHE_LINE_SIZE + 4);
   BUILD_BUG_ON(offsetof(struct context_queue, num_stub_sleepers) !=
-               3 * CACHE_LINE_SIZE + 8);
+               3 * CACHE_LINE_SIZE + 4);
   BUILD_BUG_ON(offsetof(struct context_queue, num_threads_to_wakeup) !=
                4 * CACHE_LINE_SIZE);
   BUILD_BUG_ON(offsetof(struct context_queue, num_active_contexts) !=

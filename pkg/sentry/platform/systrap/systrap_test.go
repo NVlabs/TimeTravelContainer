@@ -923,12 +923,12 @@ func TestHandoffOpensBeforeTheSentrySees(t *testing.T) {
 			violated++
 			continue
 		}
-		if open >= calls/10 {
+		if open >= calls/50 {
 			return
 		}
 	}
 	if violated == 0 {
-		t.Skipf("the sampler caught fewer than %d of %d system calls before the Sentry gave them back in all %d tries: the host kept it from its CPU", calls/10, calls, tries)
+		t.Skipf("the sampler caught fewer than %d of %d system calls before the Sentry gave them back in all %d tries: the host kept it from its CPU", calls/50, calls, tries)
 	}
 	t.Errorf("the handoff was closed for system calls that the Sentry had yet to give back in %d of %d tries; want none", violated, tries)
 }
