@@ -1222,18 +1222,23 @@ func (s *subprocess) handOff(ctx *sharedContext) (bool, uint32) {
 	if t == nil {
 		return false, invalidThreadID
 	}
-	if atomic.LoadUint32(&t.msg.Handoff) == sysmsg.HandoffOpen {
+	if h := atomic.LoadUint32(&t.msg.Handoff); h == sysmsg.HandoffOpen || h == sysmsg.HandoffHeld {
 		// As contextQueue.add accounts a context it queues, and tells the
-		// stub threads whether to spin.
+		// stub threads whether to spin. A held handoff keeps the count of
+		// the context the thread gave back last, which ctx takes over.
 		ctx.startWaitingTS = cputicks()
 		fastpath.recordActivity()
 		s.contextQueue.setFastPathDisabled(!fastpath.stubFastPath())
-		atomic.AddUint32(&s.contextQueue.numActiveContexts, 1)
-		if atomic.CompareAndSwapUint32(&t.msg.Handoff, sysmsg.HandoffOpen, sysmsg.HandoffContext+ctx.contextID) {
+		if h == sysmsg.HandoffOpen {
+			atomic.AddUint32(&s.contextQueue.numActiveContexts, 1)
+		}
+		if atomic.CompareAndSwapUint32(&t.msg.Handoff, h, sysmsg.HandoffContext+ctx.contextID) {
 			s.contextQueue.takeUsedFastPath()
 			return true, invalidThreadID
 		}
-		atomic.AddUint32(&s.contextQueue.numActiveContexts, ^uint32(0))
+		if h == sysmsg.HandoffOpen {
+			atomic.AddUint32(&s.contextQueue.numActiveContexts, ^uint32(0))
+		}
 	}
 	if one {
 		return false, invalidThreadID

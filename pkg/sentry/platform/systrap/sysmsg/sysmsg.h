@@ -87,14 +87,21 @@ struct sysmsg {
   void *frame;
   void *frame_siginfo;
   uint32_t frame_scrubbed;
-  // handoff is HANDOFF_OPEN from just before the thread gives its last
+  // handoff is HANDOFF_HELD from just before the thread gives its last
   // context to the Sentry, if it spins for one next, until it takes one or
-  // stops spinning (see switch_context). The Sentry then hands it the
-  // context it last ran (HANDOFF_CONTEXT plus the context's ID) without the
-  // context queue, so that the context keeps its host thread, and with it
-  // the host CPU the host's scheduler placed the thread on. It is
-  // HANDOFF_CLOSED otherwise: always while the thread runs a context or
-  // sleeps.
+  // stops spinning (see switch_context); or HANDOFF_OPEN where the thread
+  // opens it again as it spins. The Sentry then hands it the context it
+  // last ran (HANDOFF_CONTEXT plus the context's ID) without the context
+  // queue, so that the context keeps its host thread, and with it the host
+  // CPU the host's scheduler placed the thread on. It is HANDOFF_CLOSED
+  // otherwise: always while the thread runs a context or sleeps.
+  //
+  // A held handoff keeps the count, in context_queue.num_active_contexts,
+  // of the context the thread gave the Sentry: a context handed to the
+  // thread takes it over, and the thread drops it as it closes the
+  // handoff. The context that a thread gives back and gets back makes no
+  // write to the counter, which every thread of the subprocess and the
+  // Sentry share.
   uint32_t handoff;
   // wake_seq is the futex the thread sleeps on for a context: the Sentry
   // increments it as it wakes the thread (see stub_thread_sleep).
@@ -113,7 +120,8 @@ struct sysmsg {
 
 #define HANDOFF_CLOSED 0
 #define HANDOFF_OPEN 1
-#define HANDOFF_CONTEXT 2
+#define HANDOFF_HELD 2
+#define HANDOFF_CONTEXT 3
 
 enum context_state {
   CONTEXT_STATE_NONE,

@@ -176,11 +176,14 @@ type Msg struct {
 	Frame         uint64
 	FrameSigInfo  uint64
 	FrameScrubbed uint32
-	// Handoff is HandoffOpen from just before the thread gives its last
+	// Handoff is HandoffHeld from just before the thread gives its last
 	// context to the Sentry, if it spins for one next, until it takes one
-	// or stops spinning. The Sentry can then hand it the context it last ran
+	// or stops spinning, or HandoffOpen where the thread opens it again as
+	// it spins. The Sentry can then hand it the context it last ran
 	// (HandoffContext plus the context's ID) without the context queue. It
-	// is HandoffClosed otherwise. See sysmsg.h.
+	// is HandoffClosed otherwise. A held handoff keeps the count of the
+	// context the thread gave back among the queue's active contexts, which
+	// a context handed to the thread takes over. See sysmsg.h.
 	Handoff uint32
 	// WakeSeq is the futex the thread sleeps on for a context, which the
 	// Sentry increments as it wakes the thread; see
@@ -201,7 +204,8 @@ type Msg struct {
 const (
 	HandoffClosed  = 0
 	HandoffOpen    = 1
-	HandoffContext = 2
+	HandoffHeld    = 2
+	HandoffContext = 3
 )
 
 // ContextState defines the reason the context has exited back to the sentry,

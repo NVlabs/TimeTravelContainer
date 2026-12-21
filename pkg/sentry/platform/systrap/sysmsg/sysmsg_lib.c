@@ -434,12 +434,19 @@ static struct thread_context* take_handoff(struct sysmsg* sysmsg) {
   return ctx;
 }
 
-// close_handoff stops the Sentry from handing the thread a context. It
-// returns false if the Sentry handed it one first, which take_handoff takes.
+// close_handoff stops the Sentry from handing the thread a context, and drops
+// the count of active contexts that a held handoff keeps. It returns false if
+// the Sentry handed it one first, which take_handoff takes.
 static bool close_handoff(struct sysmsg* sysmsg) {
-  uint32_t h = HANDOFF_OPEN;
-  if (atomic_compare_exchange(&sysmsg->handoff, &h, HANDOFF_CLOSED)) {
-    return true;
+  uint32_t h = atomic_load(&sysmsg->handoff);
+  while (h == HANDOFF_OPEN || h == HANDOFF_HELD) {
+    uint32_t was = h;
+    if (atomic_compare_exchange(&sysmsg->handoff, &h, HANDOFF_CLOSED)) {
+      if (was == HANDOFF_HELD) {
+        atomic_sub(&__export_context_queue_addr->num_active_contexts, 1);
+      }
+      return true;
+    }
   }
   return h < HANDOFF_CONTEXT;
 }
@@ -779,16 +786,20 @@ struct thread_context* switch_context(struct sysmsg* sysmsg,
     if (atomic_load(&ctx->placement_id) != 0) {
       atomic_store(&ctx->host_cpu, read_host_cpu());
     }
-    atomic_sub(&queue->num_active_contexts, 1);
-    atomic_store(&ctx->last_thread_id, sysmsg->thread_id);
     // The thread spins for a context next, if the fast path is on, and the
     // Sentry hands it this one back if it finds the handoff open. The handoff
     // opens before the Sentry can see the context: a Sentry that polls for
     // it handles a short system call in less time than the thread takes to
     // reach its spin, and found the handoff closed, and left the context to
-    // the queue, for any thread to take.
-    if (fast_path_enabled_hint(queue)) {
-      atomic_store(&sysmsg->handoff, HANDOFF_OPEN);
+    // the queue, for any thread to take. It opens held, keeping the
+    // context's count of active contexts for the context handed back.
+    bool hold = fast_path_enabled_hint(queue);
+    if (!hold) {
+      atomic_sub(&queue->num_active_contexts, 1);
+    }
+    atomic_store(&ctx->last_thread_id, sysmsg->thread_id);
+    if (hold) {
+      atomic_store(&sysmsg->handoff, HANDOFF_HELD);
     }
     atomic_store(&ctx->state_changed_time, rdtsc());
     atomic_store(&ctx->state, new_context_state);

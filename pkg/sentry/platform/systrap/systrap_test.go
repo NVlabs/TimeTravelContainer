@@ -933,6 +933,46 @@ func TestHandoffOpensBeforeTheSentrySees(t *testing.T) {
 	t.Errorf("the handoff was closed for system calls that the Sentry had yet to give back in %d of %d tries; want none", violated, tries)
 }
 
+// TestHeldHandoffKeepsTheCount checks that a stub thread that gives its
+// context back with its handoff held keeps the context's count of active
+// contexts, which the context handed back to it takes over, and drops it as it
+// stops spinning: no round trip leaves the count off by one.
+func TestHeldHandoffKeepsTheCount(t *testing.T) {
+	const calls = 2000
+	lt := newLingerTest(t)
+	q := lt.sp.contextQueue
+	held := 0
+	for i := 0; i < calls; i++ {
+		lt.call(0)
+		// The Sentry has the context, and its thread spins for it.
+		th := lt.thread()
+		before := atomic.LoadUint32(&th.msg.Handoff)
+		n := atomic.LoadUint32(&q.numActiveContexts)
+		after := atomic.LoadUint32(&th.msg.Handoff)
+		if before != sysmsg.HandoffHeld || after != sysmsg.HandoffHeld {
+			continue
+		}
+		held++
+		if n != 1 {
+			t.Fatalf("call %d: %d active contexts while the stub thread holds its handoff for the only context; want 1", i, n)
+		}
+	}
+	t.Logf("the handoff was held after %d of %d calls", held, calls)
+	// The context, released, is not handed back: its thread stops spinning
+	// for it, and drops its count.
+	lt.pctx.Release()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		n := atomic.LoadUint32(&q.numActiveContexts)
+		if n == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d active contexts 5s after the only context was released; want 0", n)
+		}
+		runtime.Gosched()
+	}
+}
+
 // sampleHandoffs makes calls system calls of lt's context, which the Sentry
 // takes at once, while a sampler reads the handoff of the thread that ran the
 // context once a call, before the Sentry gives the context back; and returns
