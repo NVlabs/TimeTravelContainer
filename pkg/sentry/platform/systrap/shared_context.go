@@ -469,7 +469,45 @@ type fastPathDispatcher struct {
 	entrants contextList
 }
 
-var dispatcher fastPathDispatcher
+// dispatchers are the dispatchers that the goroutines of contexts wait
+// through: those of a subprocess's contexts through the one that the
+// subprocess took when it was made (subprocess.dispatcher), as subprocesses
+// take them in turn. A dispatcher wakes the goroutines of the contexts it
+// finds given back on its own processor, and so handles their system calls
+// as on one CPU: one for a whole sandbox held 64 processes calling getppid
+// in pairs on a host of 64 CPUs to 0.61M pairs a second, where one for each
+// 8 CPUs let them make 3.3M. The threads of one process share their
+// process's, as before.
+//
+// There is one for each dispatcherCPUs CPUs that the sandbox may use, and
+// one at least; initDispatchers makes them before any subprocess is made.
+var dispatchers = make([]paddedDispatcher, 1)
+
+// dispatcherCPUs is how many of the CPUs that a sandbox may use a dispatcher
+// serves.
+const dispatcherCPUs = 8
+
+// dispatcherSeq counts the subprocesses made, for the dispatchers they take.
+var dispatcherSeq atomic.Uint32
+
+// paddedDispatcher is a fastPathDispatcher alone on its cache lines.
+type paddedDispatcher struct {
+	fastPathDispatcher
+	_ [hostarch.CacheLineSize]byte
+}
+
+// initDispatchers makes a dispatcher for each dispatcherCPUs of cpus, the
+// CPUs that the sandbox may use, and one at least. It must be called before
+// any subprocess is made.
+func initDispatchers(cpus uint32) {
+	dispatchers = make([]paddedDispatcher, max(1, cpus/dispatcherCPUs))
+}
+
+// nextDispatcher returns the dispatcher that a subprocess made now takes:
+// each in turn.
+func nextDispatcher() *fastPathDispatcher {
+	return &dispatchers[(dispatcherSeq.Add(1)-1)%uint32(len(dispatchers))].fastPathDispatcher
+}
 
 var (
 	// contextSeq counts the contexts made.

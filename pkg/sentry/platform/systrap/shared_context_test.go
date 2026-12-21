@@ -71,6 +71,7 @@ func newChildSharedContext(pid int) *sharedContext {
 	atomic.AddUint32(&queue.end, 1)
 	s := &subprocess{
 		contextQueue: queue,
+		dispatcher:   &dispatchers[0].fastPathDispatcher,
 		syscallThread: &syscallThread{
 			thread: child,
 		},
@@ -528,9 +529,9 @@ func TestPollState(t *testing.T) {
 		sc.roundTrip = roundTrip
 	}
 
-	// Another context waits in the dispatcher.
-	defer dispatcher.waiting.Store(dispatcher.waiting.Load())
-	dispatcher.waiting.Store(true)
+	// Another context waits in the subprocess's dispatcher.
+	defer s.dispatcher.waiting.Store(s.dispatcher.waiting.Load())
+	s.dispatcher.waiting.Store(true)
 
 	// The stub gave the context back fast the last time: the goroutine
 	// polls for twice as long before it waits through the dispatcher.
@@ -578,7 +579,7 @@ func TestPollState(t *testing.T) {
 	// it.
 	sc.dispatcherWoke = true
 	for _, waiting := range []bool{false, true} {
-		dispatcher.waiting.Store(waiting)
+		s.dispatcher.waiting.Store(waiting)
 		queue(int64(selfPollAlone / 2))
 		sc.setState(sysmsg.ContextStateSyscall)
 		sc.polledSince = 0
@@ -611,7 +612,7 @@ func TestPollState(t *testing.T) {
 		fastpath.sentryFastPathEnabled.Store(c.fastPath)
 		fastpath.nrMaxAwakeStubThreads.Store(c.awake)
 		sc.dispatcherWoke = c.dispatcherWoke
-		dispatcher.waiting.Store(c.waiting)
+		s.dispatcher.waiting.Store(c.waiting)
 		queue(c.roundTrip)
 		sc.setState(sysmsg.ContextStateSyscall)
 		sc.polledSince = 1
@@ -619,6 +620,130 @@ func TestPollState(t *testing.T) {
 		if sc.polledSince != 0 {
 			t.Errorf("%s: polledSince = %d, want 0: the goroutine waits through the dispatcher", c.name, sc.polledSince)
 		}
+	}
+}
+
+// TestPollStateOwnDispatcher checks that the goroutine of a context whose stub
+// took longer than selfPollAlone polls only if other contexts wait in its
+// subprocess's dispatcher: contexts of other subprocesses, which wait in
+// other dispatchers, do not count.
+func TestPollStateOwnDispatcher(t *testing.T) {
+	initSleepTimeouts()
+	defer fastpath.sentryFastPathEnabled.Store(fastpath.sentryFastPathEnabled.Load())
+	fastpath.sentryFastPathEnabled.Store(true)
+	defer fastpath.nrMaxAwakeStubThreads.Store(fastpath.nrMaxAwakeStubThreads.Load())
+	fastpath.nrMaxAwakeStubThreads.Store(1)
+	defer func(cpus uint32) { selfPollCPUs = cpus }(selfPollCPUs)
+	selfPollCPUs = 4
+	defer func(d []paddedDispatcher) { dispatchers = d }(dispatchers)
+	initDispatchers(16)
+	sc := newChildSharedContext(os.Getpid())
+	s := sc.subprocess
+	s.dispatcher = &dispatchers[1].fastPathDispatcher
+	rt := int64(selfPollTimeout / 4)
+	for _, c := range []struct {
+		name  string
+		own   bool
+		other bool
+		polls bool
+	}{
+		{name: "contexts wait in another subprocess's dispatcher", own: false, other: true, polls: false},
+		{name: "contexts wait in the subprocess's dispatcher", own: true, other: false, polls: true},
+	} {
+		dispatchers[1].waiting.Store(c.own)
+		dispatchers[0].waiting.Store(c.other)
+		sc.setState(sysmsg.ContextStateSyscall)
+		sc.startWaitingTS = cputicks()
+		sc.roundTrip = rt
+		sc.dispatcherWoke = false
+		sc.polledSince = 0
+		s.pollState(sc)
+		if polled := sc.polledSince != 0; polled != c.polls {
+			t.Errorf("%s: the goroutine polled: %t, want %t", c.name, polled, c.polls)
+		}
+	}
+}
+
+// TestDispatchers checks how many dispatchers a sandbox has, one for each 8
+// CPUs that it may use and one at least, and that subprocesses take them in
+// turn.
+func TestDispatchers(t *testing.T) {
+	defer func(d []paddedDispatcher) { dispatchers = d }(dispatchers)
+	for _, c := range []struct {
+		cpus uint32
+		want int
+	}{
+		{cpus: 1, want: 1},
+		{cpus: 8, want: 1},
+		{cpus: 15, want: 1},
+		{cpus: 16, want: 2},
+		{cpus: 64, want: 8},
+	} {
+		initDispatchers(c.cpus)
+		if len(dispatchers) != c.want {
+			t.Errorf("initDispatchers(%d) made %d dispatchers, want %d", c.cpus, len(dispatchers), c.want)
+		}
+	}
+
+	initDispatchers(32)
+	taken := make(map[*fastPathDispatcher]int)
+	for i := 0; i < 2*len(dispatchers); i++ {
+		taken[nextDispatcher()]++
+	}
+	for i := range dispatchers {
+		if n := taken[&dispatchers[i].fastPathDispatcher]; n != 2 {
+			t.Errorf("%d subprocesses took dispatcher %d %d times, want 2", 2*len(dispatchers), i, n)
+		}
+	}
+}
+
+// TestWaitOnStateUsesSubprocessDispatcher checks that the goroutine of a
+// context waits through its subprocess's dispatcher.
+func TestWaitOnStateUsesSubprocessDispatcher(t *testing.T) {
+	initSleepTimeouts()
+	defer func(d []paddedDispatcher) { dispatchers = d }(dispatchers)
+	initDispatchers(16)
+	sc := newChildSharedContext(os.Getpid())
+	sc.sync.Init()
+	s := sc.subprocess
+	own := &dispatchers[1].fastPathDispatcher
+	s.dispatcher = own
+	// Another context waits in the subprocess's dispatcher, whose goroutine
+	// runs it: the context's goroutine waits there to be woken.
+	own.mu.Lock()
+	own.nr = 1
+	own.waiting.Store(true)
+	own.mu.Unlock()
+	sc.setState(sysmsg.ContextStateNone)
+	done := make(chan error, 1)
+	go func() {
+		done <- s.waitOnState(sc, invalidThreadID, true /* handedOff */)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		own.mu.Lock()
+		joined := own.nr == 2
+		if joined {
+			// As the round of the dispatcher that finds the context
+			// given back.
+			own.entrants.Remove(sc)
+			own.nr = 0
+			own.waiting.Store(false)
+		}
+		own.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the goroutine of the context did not wait through its subprocess's dispatcher")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sc.setState(sysmsg.ContextStateSyscall)
+	sc.sync.Receiver().Notify(sharedContextReady)
+	if err := <-done; err != nil {
+		t.Errorf("waitOnState: %v", err)
 	}
 }
 
@@ -656,11 +781,13 @@ func TestPollBudget(t *testing.T) {
 	}
 }
 
-// dispatcherWaiters returns how many contexts wait in the dispatcher.
+// dispatcherWaiters returns how many contexts wait in the first dispatcher,
+// which test subprocesses take.
 func dispatcherWaiters() int {
-	dispatcher.mu.Lock()
-	defer dispatcher.mu.Unlock()
-	return dispatcher.nr
+	d := &dispatchers[0].fastPathDispatcher
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.nr
 }
 
 // TestWaitOnStateRemembersDispatcherShare checks that waitOnState remembers

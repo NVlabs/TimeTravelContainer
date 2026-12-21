@@ -460,6 +460,7 @@ func New(opts platform.Options) (*Systrap, error) {
 		if opts.CPULimit > 0 {
 			selfPollCPUs = min(selfPollCPUs, uint32(opts.CPULimit))
 		}
+		initDispatchers(selfPollCPUs)
 
 		// Convert the spin/deep-sleep timeouts into cputicks() units for
 		// the current architecture. Must happen before stubInit(), which

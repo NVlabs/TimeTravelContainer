@@ -153,6 +153,11 @@ type subprocess struct {
 	// requests is used to signal creation of new threads.
 	requests chan any
 
+	// dispatcher is the dispatcher that the goroutines of the subprocess's
+	// contexts wait through (see dispatchers). It is set when the
+	// subprocess is made, and kept as the pool hands the subprocess on.
+	dispatcher *fastPathDispatcher
+
 	// sysmsgInitRegs is used to reset sysemu regs.
 	sysmsgInitRegs arch.Registers
 
@@ -496,6 +501,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 	// Ready.
 	sp := &subprocess{
 		requests:          requests,
+		dispatcher:        nextDispatcher(),
 		faultedContexts:   make(map[*platformContext]struct{}),
 		sysmsgStackPool:   pool.Pool{Start: 0, Limit: uint64(maxChildThreads)},
 		threadContextPool: pool.Pool{Start: 0, Limit: maxGuestContexts},
@@ -1270,7 +1276,7 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 	ctx.dispatcherWoke = false
 	for curState := ctx.state(); curState == sysmsg.ContextStateNone; curState = ctx.state() {
 		if !slowPath {
-			events, shared := dispatcher.waitFor(ctx)
+			events, shared := s.dispatcher.waitFor(ctx)
 			if shared {
 				ctx.dispatcherWoke = true
 			}
@@ -1321,16 +1327,17 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 
 // pollState polls the state of ctx until the stub gives the context back, for
 // at most pollBudget, if the stub took less than selfPollTimeout the last
-// time; the dispatcher waits for it after that.
+// time; s's dispatcher waits for it after that.
 //
 // The dispatcher polls the state of every context a goroutine waits for, and
 // wakes the goroutine of each it finds changed on the processor the
 // dispatcher runs on, to run there next: the goroutines of contexts that
 // stub threads give back fast take turns on that processor, and the Sentry
-// handles the system calls of the whole sandbox as on one CPU. A goroutine
-// that polls itself keeps its processor.
+// handles the system calls of the subprocesses that share the dispatcher as
+// on one CPU (see dispatchers). A goroutine that polls itself keeps its
+// processor.
 //
-// It does so only if other contexts wait in the dispatcher already, or if
+// It does so only if other contexts wait in s's dispatcher already, or if
 // the stub took less than selfPollAlone, when the dispatcher's own work
 // would be a good part of the wait: the goroutine of a context alone in the
 // dispatcher runs the dispatcher, which polls the context much as the
@@ -1351,7 +1358,7 @@ func (s *subprocess) waitOnState(ctx *sharedContext, wake uint32, handedOff bool
 func (s *subprocess) pollState(ctx *sharedContext) {
 	rt := ctx.roundTrip
 	if rt <= 0 || uint64(rt) > selfPollTimeout || !fastpath.sentryFastPath() || !ctx.mayPoll() ||
-		(uint64(rt) > selfPollAlone && (ctx.dispatcherWoke || !dispatcher.waiting.Load())) {
+		(uint64(rt) > selfPollAlone && (ctx.dispatcherWoke || !s.dispatcher.waiting.Load())) {
 		// The goroutine waits through the dispatcher, which lets other
 		// goroutines run on its processor.
 		ctx.polledSince = 0
