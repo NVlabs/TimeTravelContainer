@@ -109,6 +109,7 @@ go_library(
     name = "overlay",
     srcs = [
         "ancestry_rwmutex.go",
+        "cache.go",
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
@@ -166,6 +167,7 @@ go_test(
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
+        "//pkg/refs",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",

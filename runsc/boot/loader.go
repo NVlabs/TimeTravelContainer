@@ -61,6 +61,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/devpts"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
@@ -798,6 +799,9 @@ func New(args Args) (*Loader, error) {
 	// that restores and live forks load included (see
 	// gofer.filesystem.afterLoad), not only those its containers mount.
 	gofer.SetDentryCacheSize(args.Conf.DCache)
+	// The overlays' cache, which every overlay shares, holds gofer dentries
+	// beyond that one: it gets a share of the same budget.
+	overlay.SetDentryCacheSize(args.Conf.DCache)
 
 	if specutils.NVProxyEnabled(args.Spec, args.Conf) {
 		nvproxy.Init()

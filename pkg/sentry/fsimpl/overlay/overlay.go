@@ -151,24 +151,26 @@ type filesystem struct {
 	// MaxFilenameLen is the maximum filename length allowed by the overlayfs.
 	maxFilenameLen uint64
 
-	// cachedDentries lists, most recently released first, the dentries that
-	// have no references but that path walks may still find, which the
-	// filesystem keeps (see dentry.checkDropLocked); cachedDentriesLen is how
-	// many it lists. Path walks that found no dentry rebuilt it from every
-	// layer, as they did each parent no other dentry held. A dentry that a
-	// walk takes a reference on stays listed, until eviction passes it over
-	// or its release moves it to the front. released is set once the
-	// filesystem is released, which destroys them and caches no more. These
+	// The filesystem keeps dentries that have no references but that path
+	// walks may still find, in the cache that every overlay of the process
+	// shares (see sharedDentryCache and dentry.checkDropLocked).
+	//
+	// restoredCache lists the dentries that the filesystem kept when it was
+	// saved, which it settles at its next release of a dentry (see
+	// filesystem.settleRestoredLocked): other filesystems evict from the
+	// shared cache, and must not find a dentry that is still being restored.
+	// caching records whether the filesystem keeps dentries (see
+	// filesystem.cachesDentries). trimming is set while the cache is trimmed
+	// with renameMu locked, so that what destroying a dentry releases does
+	// not trim it again. released is set once the filesystem is released,
+	// which destroys the dentries that it kept, and keeps no more. These
 	// fields are protected by renameMu, and written with it locked for
 	// writing.
-	cachedDentries    dentryList `state:"nosave"`
-	cachedDentriesLen uint64     `state:"nosave"`
-	released          bool       `state:"nosave"`
+	restoredCache dentryList `state:"nosave"`
+	caching       uint8      `state:"nosave"`
+	trimming      bool       `state:"nosave"`
+	released      bool       `state:"nosave"`
 }
-
-// maxCachedDentries is the most dentries with no references that an overlay
-// keeps (see filesystem.cachedDentries).
-const maxCachedDentries = 1000
 
 // +stateify savable
 type layerDevNumber struct {
@@ -653,11 +655,17 @@ type dentry struct {
 	children map[string]*dentry
 	dirents  []vfs.Dirent
 
-	// cacheEntry links the dentry into filesystem.cachedDentries while cached
-	// is set (see dentry.checkDropLocked). They are protected by
-	// filesystem.renameMu, and written with it locked for writing.
-	cacheEntry dentryListElem `state:"nosave"`
-	cached     bool           `state:"nosave"`
+	// cacheEntry links the dentry into sharedDentryCache.dentries while
+	// cached is set, or into filesystem.restoredCache while restored is (see
+	// dentry.checkDropLocked). cached and restored are protected by
+	// filesystem.renameMu, and written with it locked for writing, and cached
+	// with sharedDentryCache.mu locked too. cacheReferenced is set when the
+	// dentry is released again while it is cached, which gives it a second
+	// chance at eviction.
+	cacheEntry      dentryListElem    `state:"nosave"`
+	cached          bool              `state:"nosave"`
+	restored        bool              `state:"nosave"`
+	cacheReferenced atomicbitops.Bool `state:"nosave"`
 
 	// upperVD and lowerVDs are the files from the overlay filesystem's layers
 	// that comprise the file on the overlay filesystem.
@@ -735,7 +743,8 @@ type dentry struct {
 	dirInoHash layerDevNoAndIno
 }
 
-// dentryListElem is a dentry's link in filesystem.cachedDentries.
+// dentryListElem is a dentry's link in sharedDentryCache.dentries or
+// filesystem.restoredCache.
 type dentryListElem struct {
 	// d is the dentry that this elem represents.
 	d *dentry
@@ -818,6 +827,10 @@ func (d *dentry) decRefLocked(ctx context.Context) {
 //
 // Preconditions: d.fs.renameMu must be locked for writing.
 func (d *dentry) checkDropLocked(ctx context.Context) {
+	// Settle first the dentries that the filesystem kept when it was saved,
+	// which d may be one of.
+	d.fs.settleRestoredLocked(ctx)
+
 	// Dentries with a positive reference count must be retained. (The only way
 	// to obtain a reference on a dentry with zero references is via path
 	// resolution, which requires renameMu, so if d.refs is zero then it will
@@ -838,70 +851,12 @@ func (d *dentry) checkDropLocked(ctx context.Context) {
 
 	// Keep a dentry that path walks can still find, but the filesystem's
 	// root, which the mount holds while it is mounted.
-	if !d.vfsd.IsDead() && d.parent.Load() != nil && !d.fs.released {
-		d.cacheLocked(ctx)
+	if !d.vfsd.IsDead() && d.parent.Load() != nil && !d.fs.released && d.fs.cachesDentries() && d.cacheLocked(ctx) {
 		return
 	}
 
 	// Refs is still zero; destroy it.
 	d.destroyLocked(ctx)
-}
-
-// cacheLocked lists d first among the filesystem's cached dentries, and
-// destroys those that it then lists beyond maxCachedDentries.
-//
-// Preconditions:
-//   - d.fs.renameMu must be locked for writing.
-//   - d.refs == 0.
-func (d *dentry) cacheLocked(ctx context.Context) {
-	fs := d.fs
-	if d.cached {
-		fs.cachedDentries.Remove(&d.cacheEntry)
-	} else {
-		d.cached = true
-		fs.cachedDentriesLen++
-	}
-	fs.cachedDentries.PushFront(&d.cacheEntry)
-	for fs.cachedDentriesLen > maxCachedDentries {
-		victim := fs.cachedDentries.Back().d
-		victim.removeFromCacheLocked()
-		// A dentry that a walk took a reference on comes back to the cache
-		// when its last reference goes; one with watches stays as long as
-		// they do (see above).
-		if victim.refs.Load() == 0 && victim.watches.Size() == 0 {
-			// This may cache the victim's parent, which only the victim
-			// held.
-			victim.destroyLocked(ctx)
-		}
-	}
-}
-
-// evictCachedDentriesLocked destroys the dentries that only the cache keeps,
-// and their parents that only they held.
-//
-// Preconditions: fs.renameMu must be locked for writing.
-func (fs *filesystem) evictCachedDentriesLocked(ctx context.Context) {
-	for !fs.cachedDentries.Empty() {
-		d := fs.cachedDentries.Front().d
-		d.removeFromCacheLocked()
-		if d.refs.Load() == 0 {
-			// This may cache d's parent, which only d held, and the loop
-			// destroys it next.
-			d.destroyLocked(ctx)
-		}
-	}
-}
-
-// removeFromCacheLocked removes d from the filesystem's cached dentries, if
-// it is there.
-//
-// Preconditions: d.fs.renameMu must be locked for writing.
-func (d *dentry) removeFromCacheLocked() {
-	if d.cached {
-		d.fs.cachedDentries.Remove(&d.cacheEntry)
-		d.cached = false
-		d.fs.cachedDentriesLen--
-	}
 }
 
 // destroyLocked destroys the dentry.
