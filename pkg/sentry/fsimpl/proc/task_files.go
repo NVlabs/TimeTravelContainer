@@ -597,6 +597,11 @@ func (fd *memFD) Seek(ctx context.Context, offset int64, whence int32) (int64, e
 	return offset, nil
 }
 
+// memRWChunk is the most that a read or write of /proc/[pid]/mem buffers at
+// once. Linux buffers a page at a time (fs/proc/base.c:mem_rw()); a larger
+// chunk takes mm's locks less often.
+const memRWChunk = 1 << 20
+
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
 	if src.NumBytes() == 0 {
@@ -607,21 +612,28 @@ func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 		return 0, nil
 	}
 	defer m.DecUsers(ctx)
-	// Buffer the write data because of MM locks
-	buf := make([]byte, src.NumBytes())
-	n, readErr := src.CopyIn(ctx, buf)
-	if n > 0 {
-		if n, err := m.CopyOut(ctx, hostarch.Addr(offset), buf[:n], usermem.IOOpts{IgnorePermissions: true}); err != nil {
+	// Buffer the write data because of MM locks, a chunk at a time, as
+	// Linux's mem_rw() does, so that a large write does not hold all of its
+	// data in the sentry at once. As there, a write stops where the memory
+	// cannot be written, and fails with EIO if that is where it starts.
+	buf := make([]byte, min(src.NumBytes(), memRWChunk))
+	var done int64
+	for src.NumBytes() != 0 {
+		chunk := buf[:min(src.NumBytes(), int64(len(buf)))]
+		if _, err := src.CopyIn(ctx, chunk); err != nil {
 			return 0, linuxerr.EFAULT
-		} else {
-			return int64(n), nil
 		}
+		n, _ := m.CopyOut(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true})
+		done += int64(n)
+		if n < len(chunk) {
+			break
+		}
+		src = src.DropFirst(n)
 	}
-	if readErr != nil {
+	if done == 0 {
 		return 0, linuxerr.EIO
 	}
-	return 0, nil
-
+	return done, nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
@@ -634,19 +646,26 @@ func (fd *memFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 		return 0, nil
 	}
 	defer m.DecUsers(ctx)
-	// Buffer the read data because of MM locks
-	buf := make([]byte, dst.NumBytes())
-	n, readErr := m.CopyIn(ctx, hostarch.Addr(offset), buf, usermem.IOOpts{IgnorePermissions: true, ZeroUnallocated: true})
-	if n > 0 {
-		if _, err := dst.CopyOut(ctx, buf[:n]); err != nil {
+	// Buffer the read data because of MM locks, a chunk at a time, as PWrite
+	// does.
+	buf := make([]byte, min(dst.NumBytes(), memRWChunk))
+	var done int64
+	for dst.NumBytes() != 0 {
+		chunk := buf[:min(dst.NumBytes(), int64(len(buf)))]
+		n, _ := m.CopyIn(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true, ZeroUnallocated: true})
+		if _, err := dst.CopyOut(ctx, chunk[:n]); err != nil {
 			return 0, linuxerr.EFAULT
 		}
-		return int64(n), nil
+		done += int64(n)
+		if n < len(chunk) {
+			break
+		}
+		dst = dst.DropFirst(n)
 	}
-	if readErr != nil {
+	if done == 0 {
 		return 0, linuxerr.EIO
 	}
-	return 0, nil
+	return done, nil
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.

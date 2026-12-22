@@ -871,6 +871,65 @@ TEST(ProcPidMem, PartialRead) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+// A read or write of /proc/[pid]/mem larger than the sentry buffers at once
+// (1 MiB) stops where memory is no longer mapped, after the bytes before it,
+// as one smaller than that does. Where nothing is mapped, both fail with EIO.
+TEST(ProcPidMem, LargeReadAndWriteStopAtUnmappedMemory) {
+  constexpr size_t kSize = 3 << 20;
+  Mapping const mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const p = reinterpret_cast<char*>(mapping.ptr());
+  for (size_t i = 0; i < kSize; i++) {
+    p[i] = static_cast<char>(i % 251);
+  }
+  std::vector<char> data(kSize);
+  for (size_t i = 0; i < kSize; i++) {
+    data[i] = static_cast<char>(i % 253);
+  }
+  std::vector<char> got(kSize);
+
+  const auto rest = [&] {
+    int memfd = open("/proc/self/mem", O_RDWR);
+    TEST_PCHECK_MSG(memfd >= 0, "open failed");
+    // Unmap the last page.
+    TEST_PCHECK_MSG(MunmapSafe(p + kSize - kPageSize, kPageSize) == 0,
+                    "munmap failed");
+    off_t const start = reinterpret_cast<off_t>(p);
+    TEST_PCHECK_MSG(pread(memfd, got.data(), kSize, start) ==
+                        static_cast<ssize_t>(kSize - kPageSize),
+                    "pread did not stop at the unmapped page");
+    for (size_t i = 0; i < kSize - kPageSize; i++) {
+      TEST_CHECK(got[i] == static_cast<char>(i % 251));
+    }
+    TEST_PCHECK_MSG(pwrite(memfd, data.data(), kSize, start) ==
+                        static_cast<ssize_t>(kSize - kPageSize),
+                    "pwrite did not stop at the unmapped page");
+    for (size_t i = 0; i < kSize - kPageSize; i++) {
+      TEST_CHECK(p[i] == static_cast<char>(i % 253));
+    }
+    off_t const unmapped = start + kSize - kPageSize;
+    TEST_CHECK(pread(memfd, got.data(), kSize, unmapped) == -1);
+    TEST_PCHECK_MSG(errno == EIO, "pread of unmapped memory: wrong errno");
+    TEST_CHECK(pwrite(memfd, data.data(), kSize, unmapped) == -1);
+    TEST_PCHECK_MSG(errno == EIO, "pwrite to unmapped memory: wrong errno");
+  };
+
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// A write to /proc/[pid]/mem from memory that the writer cannot read fails
+// with EFAULT.
+TEST(ProcPidMem, WriteFromUnreadableBufferFailsWithEFAULT) {
+  auto memfd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDWR));
+  Mapping const target = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  Mapping const unreadable =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  EXPECT_THAT(pwrite(memfd.get(), unreadable.ptr(), 8,
+                     reinterpret_cast<off_t>(target.ptr())),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 // One read of /proc/[pid]/mem across memory that a process used and memory
 // that it never used reads what the process wrote and zeros.
 TEST(ProcPidMem, ReadAcrossUsedAndUnusedMemory) {
