@@ -116,18 +116,37 @@ func (mt MonotonicTime) After(u MonotonicTime) bool {
 	return mt.nanoseconds > u.nanoseconds
 }
 
-// Add returns the monotonic clock reading mt+d.
+// Add returns the monotonic clock reading mt+d. If the result exceeds the
+// maximum (or minimum) reading, the maximum (or minimum) reading is returned.
 func (mt MonotonicTime) Add(d time.Duration) MonotonicTime {
-	return MonotonicTime{
-		nanoseconds: time.Unix(0, mt.nanoseconds).Add(d).Sub(time.Unix(0, 0)).Nanoseconds(),
+	// The sum overflows only if mt and d have one sign and the sum the
+	// other. Saturating integer arithmetic gives what time.Time's did,
+	// without making two times: the Sentry's clock adds a reading to zero
+	// for every reading that TCP takes, several a segment.
+	sum := mt.nanoseconds + int64(d)
+	if (mt.nanoseconds >= 0) == (d >= 0) && (sum >= 0) != (mt.nanoseconds >= 0) {
+		if d >= 0 {
+			return MonotonicTimeInfinite()
+		}
+		return MonotonicTime{nanoseconds: math.MinInt64}
 	}
+	return MonotonicTime{nanoseconds: sum}
 }
 
 // Sub returns the duration mt-u. If the result exceeds the maximum (or minimum)
 // value that can be stored in a Duration, the maximum (or minimum) duration
 // will be returned. To compute t-d for a duration d, use t.Add(-d).
 func (mt MonotonicTime) Sub(u MonotonicTime) time.Duration {
-	return time.Unix(0, mt.nanoseconds).Sub(time.Unix(0, u.nanoseconds))
+	// The difference overflows only if mt and u have different signs and
+	// the difference has u's.
+	diff := mt.nanoseconds - u.nanoseconds
+	if (mt.nanoseconds >= 0) != (u.nanoseconds >= 0) && (diff >= 0) != (mt.nanoseconds >= 0) {
+		if mt.nanoseconds >= 0 {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(math.MinInt64)
+	}
+	return time.Duration(diff)
 }
 
 // Milliseconds returns the time in milliseconds.

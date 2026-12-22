@@ -127,6 +127,7 @@ go_test(
     size = "small",
     srcs = [
         "errors_test.go",
+        "monotonic_test.go",
         "tcpip_test.go",
     ],
     embed = [":tcpip"],
