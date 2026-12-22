@@ -2601,6 +2601,90 @@ TEST(PtraceTest, SingleStep) {
 }
 #endif /* __x86_64__ || __aarch64__ */
 
+#ifdef __x86_64__
+// PtraceReadLoop(fd, buf, len) reads len bytes of fd into buf over and over,
+// through one "mov $SYS_read, %eax; syscall" sequence, which Systrap patches
+// once the loop has run it a few times. ptrace_read_loop_next is the
+// instruction after it, a one-byte nop.
+extern "C" void PtraceReadLoop(int fd, void* buf, size_t len);
+extern "C" char ptrace_read_loop_next[];
+asm(".text\n"
+    ".globl PtraceReadLoop\n"
+    ".type PtraceReadLoop, @function\n"
+    "PtraceReadLoop:\n"
+    "  mov $0, %eax\n"
+    "  syscall\n"
+    ".globl ptrace_read_loop_next\n"
+    "ptrace_read_loop_next:\n"
+    "  nop\n"
+    "  jmp PtraceReadLoop\n");
+
+// A tracee stopped as a system call returns, one that Systrap patched and
+// that returned through the stub's fast handler, single-steps the instruction
+// after the system call.
+TEST(PtraceTest, SingleStepAfterPatchedSyscall) {
+  constexpr size_t kLen = 4 << 20;
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    int fd = open("/dev/zero", O_RDONLY);
+    TEST_PCHECK(fd >= 0);
+    void* buf = mmap(nullptr, kLen, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+    TEST_PCHECK(buf != MAP_FAILED);
+    PtraceReadLoop(fd, buf, kLen);
+    _exit(1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+  });
+
+  // Systrap patches no system call of a traced task: the child reads a while
+  // before the tracer seizes it.
+  absl::SleepFor(absl::Milliseconds(200));
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+
+  // SIGUSR1 stops the child, most often as a read returns. From each stop
+  // past a read, one step runs the nop.
+  const uintptr_t next = reinterpret_cast<uintptr_t>(ptrace_read_loop_next);
+  int steps = 0;
+  for (int i = 0; i < 1000 && steps < 20; i++) {
+    // Let the child go on before it is stopped again.
+    absl::SleepFor(absl::Milliseconds(1));
+    ASSERT_THAT(kill(child_pid, SIGUSR1), SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status)) << " status " << status;
+    struct user_regs_struct regs = {};
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    if (WSTOPSIG(status) != SIGUSR1 || regs.rip != next) {
+      ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+      continue;
+    }
+    steps++;
+    ASSERT_THAT(ptrace(PTRACE_SINGLESTEP, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+        << " status " << status;
+    siginfo_t siginfo = {};
+    ASSERT_THAT(ptrace(PTRACE_GETSIGINFO, child_pid, 0, &siginfo),
+                SyscallSucceeds());
+    EXPECT_EQ(TRAP_TRACE, siginfo.si_code);
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_EQ(regs.rip, next + 1) << " step " << steps;
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  }
+  EXPECT_GT(steps, 0);
+}
+#endif  // __x86_64__
+
 TEST(PtraceTest, SeizeSetOptions) {
   pid_t const child_pid = fork();
   if (child_pid == 0) {
