@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <linux/capability.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -139,6 +144,20 @@ TEST(MlockTest, RlimitMemlockInsufficient) {
   EXPECT_FALSE(IsPageMlocked(mapping.addr()));
   ASSERT_THAT(mlock(mapping.ptr(), mapping.len()),
               SyscallFailsWithErrno(ENOMEM));
+}
+
+// An application can lock all that RLIMIT_MEMLOCK allows: memory that the
+// sandbox maps into the address space for itself does not count against it.
+TEST(MlockTest, RlimitMemlockWhole) {
+  AutoCapability cap(CAP_IPC_LOCK, false);
+  constexpr int kPages = 8;
+  Cleanup reset_rlimit = ASSERT_NO_ERRNO_AND_VALUE(
+      ScopedSetSoftRlimit(RLIMIT_MEMLOCK, kPages * kPageSize));
+  auto const mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPages * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  ASSERT_THAT(mlock(mapping.ptr(), mapping.len()), SyscallSucceeds());
+  EXPECT_TRUE(IsPageMlocked(mapping.addr()));
+  EXPECT_THAT(munlock(mapping.ptr(), mapping.len()), SyscallSucceeds());
 }
 
 TEST(MunlockTest, Basic) {

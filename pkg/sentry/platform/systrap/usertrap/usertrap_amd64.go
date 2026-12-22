@@ -392,15 +392,21 @@ const (
 func loadUsertrap(ctx context.Context, mm memoryManager, addr hostarch.Addr) error {
 	size, _ := hostarch.Addr(trapTableSize).RoundUp()
 	// Force is true because Addr is below MinUserAddress.
+	//
+	// The table is not locked: a locked table counted against the
+	// application's RLIMIT_MEMLOCK, so an application could lock 20 KiB
+	// less than its limit, and one whose limit was below the table's size
+	// (ulimit -l 0, say) could not map the table at all, and ran every
+	// syscall through the slow path, 4x slower than patched. MMap
+	// populates a mapping this small anyway, as locking it did.
 	_, err := mm.MMap(ctx, memmap.MMapOpts{
-		Force:     true,
-		Unmap:     true,
-		Fixed:     true,
-		Addr:      addr,
-		Length:    uint64(size),
-		Private:   true,
-		Name:      tableVMAName,
-		MLockMode: memmap.MLockEager,
+		Force:   true,
+		Unmap:   true,
+		Fixed:   true,
+		Addr:    addr,
+		Length:  uint64(size),
+		Private: true,
+		Name:    tableVMAName,
 		// App threads may be in the middle of executing trampoline code
 		// when another thread patches a syscall, writing to the table.
 		// If the table is marked COW (i.e. due to fork()), the pages
