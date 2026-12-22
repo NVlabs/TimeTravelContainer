@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include "test/syscalls/linux/socket_stream_blocking.h"
 
 #include <stdio.h>
@@ -20,6 +25,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <vector>
@@ -170,6 +176,79 @@ TEST_P(BlockingStreamSocketPairTest, SendTimeout) {
       break;
     }
   }
+}
+
+// A write waits no longer than the send timeout (SO_SNDTIMEO) for room, and
+// then fails with EAGAIN, as on Linux.
+TEST_P(BlockingStreamSocketPairTest, WriteSendTimeout) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // A write that ignores the timeout gets room after five seconds, so that
+  // the test fails rather than hangs.
+  std::atomic<bool> done(false);
+  const ScopedThread reader([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    std::vector<char> buf(kPageSize);
+    while (!done.load() && recv(sockets->second_fd(), buf.data(), buf.size(),
+                                MSG_DONTWAIT) > 0) {
+    }
+  });
+
+  // Write until the buffers are full and a write waits out the timeout.
+  const DisableSave ds;
+  std::vector<char> buf(kPageSize);
+  for (;;) {
+    const absl::Time start = absl::Now();
+    const int ret = write(sockets->first_fd(), buf.data(), buf.size());
+    const int err = errno;
+    const absl::Duration waited = absl::Now() - start;
+    ASSERT_LT(waited, absl::Seconds(2));
+    if (ret < 0) {
+      EXPECT_EQ(err, EAGAIN);
+      // Linux counts the timeout in jiffies, and may wake one jiffy early.
+      EXPECT_GE(waited, absl::Milliseconds(150));
+      break;
+    }
+  }
+  done.store(true);
+}
+
+// A write waits for room past the receive timeout (SO_RCVTIMEO), which
+// bounds reads only.
+TEST_P(BlockingStreamSocketPairTest, WriteWaitsPastRecvTimeout) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(100));
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // Fill the buffers.
+  const DisableSave ds;
+  std::vector<char> buf(kPageSize);
+  int ret;
+  while ((ret = send(sockets->first_fd(), buf.data(), buf.size(),
+                     MSG_DONTWAIT)) > 0) {
+  }
+  ASSERT_THAT(ret, SyscallFailsWithErrno(EAGAIN));
+
+  // The peer reads after half a second.
+  const ScopedThread reader([&] {
+    absl::SleepFor(absl::Milliseconds(500));
+    std::vector<char> rbuf(kPageSize);
+    while (recv(sockets->second_fd(), rbuf.data(), rbuf.size(),
+                MSG_DONTWAIT) > 0) {
+    }
+  });
+  EXPECT_THAT(write(sockets->first_fd(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
 }
 
 }  // namespace testing
