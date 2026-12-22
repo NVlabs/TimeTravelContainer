@@ -2655,9 +2655,10 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		// The stack statistics were restored with the endpoint state. Avoid the
 		// normal transition accounting, which would count this connection twice.
 		e.state.Store(uint32(StateEstablished))
-		// Set the new auto tuned send buffer size after entering
-		// established state.
-		e.ops.SetSendBufferSize(e.computeTCPSendBufferSize(), false /* notify */)
+		// The send buffer keeps the size it was saved with. Auto-tuning
+		// it here, where a connection that runs on never does, would let
+		// a restore make room in a full buffer for a writer that would
+		// otherwise wait.
 		return &tcpip.ErrConnectStarted{}
 	}
 

@@ -1083,6 +1083,38 @@ TEST_P(TcpSocketTest, SendUnblocksOnSendBufferIncrease) {
   send_thread.Join();
 }
 
+// Tests that a full send buffer stays full while the peer reads nothing: no
+// send finds room, and the buffer's auto-tuned size does not grow, even if
+// the sandbox is saved and restored meanwhile.
+TEST_P(TcpSocketTest, FullSendBufferStaysFull) {
+  // Fill the buffers, twice: acknowledgments may make room.
+  std::vector<char> buf(kPageSize);
+  for (int i = 0; i < 2; i++) {
+    int ret;
+    while ((ret = send(connected_.get(), buf.data(), buf.size(),
+                       MSG_DONTWAIT)) > 0) {
+    }
+    ASSERT_THAT(ret, SyscallFailsWithErrno(EAGAIN));
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  int size = 0;
+  socklen_t optlen = sizeof(size);
+  ASSERT_THAT(
+      getsockopt(connected_.get(), SOL_SOCKET, SO_SNDBUF, &size, &optlen),
+      SyscallSucceeds());
+
+  for (int i = 0; i < 20; i++) {
+    absl::SleepFor(absl::Milliseconds(100));
+    ASSERT_THAT(send(connected_.get(), buf.data(), buf.size(), MSG_DONTWAIT),
+                SyscallFailsWithErrno(EAGAIN));
+    int now = 0;
+    ASSERT_THAT(
+        getsockopt(connected_.get(), SOL_SOCKET, SO_SNDBUF, &now, &optlen),
+        SyscallSucceeds());
+    ASSERT_EQ(now, size);
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
