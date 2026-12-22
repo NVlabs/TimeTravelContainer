@@ -353,9 +353,24 @@ func Vmsplice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "vmsplice", file)
 }
 
-var sendfileBufPool = sync.Pool{
+// fileCopyChunk is the most that sendfile(2) to a file that is not a pipe, and
+// copy_file_range(2), move through their buffer at once. Linux moves them
+// through an internal pipe of 16 pages. A larger chunk takes fewer trips
+// through the files, each a read and a write of the host's for a file of the
+// host's, which under KVM cost microseconds; a chunk below 1 MiB stays in the
+// CPU's cache from its write to its read, as the runtime's memmove moves 1 MiB
+// and more past it (see maxScratchBufferSize). 512 KiB weighs the two:
+// sendfile of 16 MiB between files in tmpfs took 1.5 ms on a Sapphire Rapids
+// VM (5.0 through 1 MiB, 1.65 through 128 KiB), and between files of the
+// host's under KVM on Zen 3 1.33-1.49 ms (1.28-1.30 through 1 MiB, 1.77
+// through 128 KiB).
+const fileCopyChunk = 512 << 10
+
+// fileCopyBufPool holds the buffers of sendfile(2) and copy_file_range(2), of
+// fileCopyChunk bytes.
+var fileCopyBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, pipe.MaximumPipeSize)
+		b := make([]byte, fileCopyChunk)
 		return &b
 	},
 }
@@ -476,12 +491,11 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		//
 		// The buffer size has to be limited to avoid large memory
 		// allocations and long delays. In Linux, the buffer size is
-		// limited by a size of an internl pipe. Here, we repeat this
-		// behavior.
-		bufPtr := sendfileBufPool.Get().(*[]byte)
-		defer sendfileBufPool.Put(bufPtr)
+		// limited by a size of an internal pipe; see fileCopyChunk.
+		bufPtr := fileCopyBufPool.Get().(*[]byte)
+		defer fileCopyBufPool.Put(bufPtr)
 		for {
-			bufLen := min(count-total, pipe.MaximumPipeSize)
+			bufLen := min(count-total, fileCopyChunk)
 			buf := (*bufPtr)[:bufLen]
 			var readN int64
 			if offset != -1 {
@@ -565,10 +579,6 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	// This is used only for debugging purposes.
 	return uintptr(total), nil, HandleIOError(t, total != 0, err, linuxerr.ERESTARTSYS, "sendfile", inFile)
 }
-
-// copyFileRangeBufSize is the size of the transient buffer used to move bytes
-// between the input and output files in copy_file_range(2).
-const copyFileRangeBufSize = 64 << 10 // 64 KB
 
 // copyFileRangeStat returns the stat of fd for copy_file_range, rejecting
 // directories with EISDIR and non-regular files with EINVAL.
@@ -718,7 +728,9 @@ func CopyFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 		total  int64
 		cprErr error
 	)
-	bufBacking := make([]byte, min(limit, copyFileRangeBufSize))
+	bufPtr := fileCopyBufPool.Get().(*[]byte)
+	defer fileCopyBufPool.Put(bufPtr)
+	bufBacking := *bufPtr
 	for total < limit {
 		buf := bufBacking[:min(limit-total, int64(len(bufBacking)))]
 
