@@ -407,10 +407,25 @@ func (to *SendReceiveTimeout) RecvTimeout() int64 {
 // AcceptDeadline returns the deadline of an accept that starts waiting now:
 // as on Linux (inet_csk_accept and unix_accept, through sock_rcvtimeo), an
 // accept waits no longer than the receive timeout (SO_RCVTIMEO), and then
-// fails with EAGAIN. A timeout of 0 is none. A negative one, which Linux
-// stores as a timeout of 0 ticks, lets the accept not wait at all.
+// fails with EAGAIN.
 func (to *SendReceiveTimeout) AcceptDeadline(t *kernel.Task) (haveDeadline bool, deadline ktime.Time) {
-	timeout := to.RecvTimeout()
+	return timeoutDeadline(t, to.RecvTimeout())
+}
+
+// ConnectDeadline returns the deadline of a connect that starts waiting now:
+// as on Linux (inet_stream_connect and unix_stream_connect, through
+// sock_sndtimeo), a connect waits no longer than the send timeout
+// (SO_SNDTIMEO), and then fails, with EINPROGRESS while a TCP handshake goes
+// on, or with EAGAIN while a unix listener's backlog stays full.
+func (to *SendReceiveTimeout) ConnectDeadline(t *kernel.Task) (haveDeadline bool, deadline ktime.Time) {
+	return timeoutDeadline(t, to.SendTimeout())
+}
+
+// timeoutDeadline returns the deadline of a wait that starts now with a
+// socket's timeout of SO_RCVTIMEO or SO_SNDTIMEO. A timeout of 0 is none. A
+// negative one, which Linux stores as a timeout of 0 ticks, lets the wait
+// not wait at all.
+func timeoutDeadline(t *kernel.Task, timeout int64) (haveDeadline bool, deadline ktime.Time) {
 	if timeout == 0 {
 		return false, ktime.Time{}
 	}

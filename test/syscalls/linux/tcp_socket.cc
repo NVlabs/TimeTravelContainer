@@ -1351,6 +1351,55 @@ TEST_P(SimpleTcpSocketTest, AcceptRcvTimeoutNegSec) {
                        absl::ZeroDuration());
 }
 
+// A connect waits no longer than the socket's send timeout (SO_SNDTIMEO), and
+// then fails with EINPROGRESS while the handshake goes on, as on Linux.
+TEST_P(SimpleTcpSocketTest, ConnectSendTimeout) {
+  const FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage addr =
+      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(GetParam()));
+  socklen_t addrlen = sizeof(addr);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  // A backlog of 0 queues one connection, and the listener then drops the
+  // SYNs of the next ones.
+  ASSERT_THAT(listen(listener.get(), 0), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &addrlen),
+              SyscallSucceeds());
+  const FileDescriptor queued =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(RetryEINTR(connect)(queued.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+
+  const FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(
+      setsockopt(client.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // A connect that ignores the timeout gets room after five seconds, so that
+  // the test fails rather than hangs.
+  std::atomic<bool> done(false);
+  const ScopedThread unblocker([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      const int fd = accept(listener.get(), nullptr, nullptr);
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(connect(client.get(), AsSockAddr(&addr), addrlen),
+              SyscallFailsWithErrno(EINPROGRESS));
+  // Linux counts the timeout in jiffies, and may wake one jiffy early.
+  EXPECT_GE(absl::Now() - start, absl::Milliseconds(150));
+  done.store(true);
+}
+
 TEST_P(SimpleTcpSocketTest, NonBlockingConnectRetry) {
   const FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));

@@ -902,8 +902,13 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	}
 
 	// It's pending, so we have to wait for a notification, and fetch the
-	// result once the wait completes.
-	if err := t.Block(ch); err != nil {
+	// result once the wait completes. As on Linux, the wait lasts no longer
+	// than the send timeout, after which the handshake goes on without it.
+	haveDeadline, deadline := s.ConnectDeadline(t)
+	if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+		if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+			return syserr.ErrInProgress
+		}
 		return syserr.FromError(err)
 	}
 

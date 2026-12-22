@@ -455,7 +455,13 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	s.eventRegisterTransient(&e)
 	defer s.eventUnregisterTransient(&e)
 	if s.Readiness(writableMask)&writableMask == 0 {
-		if err := t.Block(ch); err != nil {
+		// As on Linux, the wait lasts no longer than the send timeout,
+		// after which the handshake goes on without it.
+		haveDeadline, deadline := s.ConnectDeadline(t)
+		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				return syserr.ErrInProgress
+			}
 			return syserr.FromError(err)
 		}
 	}
