@@ -1743,7 +1743,7 @@ TEST(PtraceTest, SetGSBase) {
     SCOPED_TRACE(poke ? "PTRACE_POKEUSER" : "PTRACE_SETREGS");
     pid_t const child_pid = fork();
     if (child_pid == 0) {
-      // Systrap patches "mov $sysno, %eax; syscall" when it traps again.
+      // Systrap patches "mov $sysno, %eax; syscall" at its fourth trap.
       for (int i = 0; i < 10; i++) {
         long ret;
         asm volatile("mov %1, %%eax\n\tsyscall"

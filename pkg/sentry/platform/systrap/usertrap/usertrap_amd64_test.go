@@ -350,37 +350,52 @@ func (m *retireMM) FindVMAByName(_ hostarch.AddrRange, name string) (hostarch.Ad
 	return m.tableAddr, 0, nil
 }
 
-func TestPatchAtSecondTrap(t *testing.T) {
+func TestPatchAtTrap(t *testing.T) {
+	if patchAtTrap < 3 {
+		t.Fatalf("patchAtTrap = %d: the test interleaves two sites' first %d traps", patchAtTrap, patchAtTrap-1)
+	}
 	var s State
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	const a, b = hostarch.Addr(0x1000), hostarch.Addr(0x2000)
-	if s.trappedBeforeLocked(a) {
-		t.Errorf("first trap at %#x: patched", a)
+	// Each site counts its own traps: b traps patchAtTrap-2 times among a's.
+	for trap := 1; trap < patchAtTrap; trap++ {
+		if s.dueForPatchLocked(a) {
+			t.Errorf("trap %d at %#x: due for a patch", trap, a)
+		}
+		if trap < patchAtTrap-1 && s.dueForPatchLocked(b) {
+			t.Errorf("trap %d at %#x: due for a patch", trap, b)
+		}
 	}
-	if s.trappedBeforeLocked(b) {
-		t.Errorf("first trap at %#x: patched", b)
+	if !s.dueForPatchLocked(a) {
+		t.Errorf("trap %d at %#x: not due for a patch", patchAtTrap, a)
 	}
-	if !s.trappedBeforeLocked(a) {
-		t.Errorf("second trap at %#x: not patched", a)
+	// A site whose patch did not take counts its traps again.
+	for trap := 1; trap < patchAtTrap; trap++ {
+		if s.dueForPatchLocked(a) {
+			t.Errorf("trap %d at %#x after it was due: due for a patch", trap, a)
+		}
 	}
-	// A site whose patch did not take traps once more before the next try.
-	if s.trappedBeforeLocked(a) {
-		t.Errorf("third trap at %#x: patched", a)
+	if !s.dueForPatchLocked(a) {
+		t.Errorf("trap %d at %#x after it was due: not due for a patch", patchAtTrap, a)
 	}
-	// With maxTrappedOnce sites pending, a site is patched at its first trap.
-	for i := 0; len(s.trappedOnce) < maxTrappedOnce; i++ {
-		s.trappedBeforeLocked(hostarch.Addr(0x100000 + 8*i))
+	// With maxCountedSites sites counted, a site that is not counted is due
+	// at its first trap, and one that is counted is due as before.
+	for i := 0; len(s.traps) < maxCountedSites; i++ {
+		s.dueForPatchLocked(hostarch.Addr(0x100000 + 8*i))
 	}
 	const c = hostarch.Addr(0x3000)
-	if !s.trappedBeforeLocked(c) {
-		t.Errorf("first trap at %#x with %d sites pending: not patched", c, maxTrappedOnce)
+	if !s.dueForPatchLocked(c) {
+		t.Errorf("first trap at %#x with %d sites counted: not due for a patch", c, maxCountedSites)
 	}
-	if !s.trappedBeforeLocked(b) {
-		t.Errorf("second trap at %#x with %d sites pending: not patched", b, maxTrappedOnce)
+	if s.dueForPatchLocked(b) {
+		t.Errorf("trap %d at %#x with %d sites counted: due for a patch", patchAtTrap-1, b, maxCountedSites)
 	}
-	if len(s.trappedOnce) != maxTrappedOnce-1 {
-		t.Errorf("%d sites pending, want %d", len(s.trappedOnce), maxTrappedOnce-1)
+	if !s.dueForPatchLocked(b) {
+		t.Errorf("trap %d at %#x with %d sites counted: not due for a patch", patchAtTrap, b, maxCountedSites)
+	}
+	if len(s.traps) != maxCountedSites-1 {
+		t.Errorf("%d sites counted, want %d", len(s.traps), maxCountedSites-1)
 	}
 }
 

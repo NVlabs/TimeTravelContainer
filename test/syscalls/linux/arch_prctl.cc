@@ -1133,10 +1133,10 @@ TEST(ArchPrctlTest, SigillAtRevertedPatchSiteIsDelivered) {
   uint8_t* code = static_cast<uint8_t*>(code_page);
   auto stub = reinterpret_cast<pid_t (*)()>(code);
 
-  // Systrap patches the stub when it traps a second time.
+  // Systrap patches the stub at its fourth trap (usertrap's patchAtTrap).
   memcpy(code, kSyscallStub, sizeof(kSyscallStub));
   const pid_t pid = getpid();
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < 4; i++) {
     ASSERT_EQ(stub(), pid);
   }
   if (code[0] != kJmpOpcode) {

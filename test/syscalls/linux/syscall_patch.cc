@@ -345,11 +345,15 @@ Result CallSimple(Kind kind, void* code, char* sp) {
 
 long SimpleRet(Kind kind) { return kind == kXorCmp ? -EBADF : getppid(); }
 
+// Systrap patches a system call site at its fourth trap in an address space
+// (usertrap's patchAtTrap).
+constexpr int kTrapsToPatch = 4;
+
 // Patch makes system calls with the sequence of kind at code, after which
-// Systrap, which patches a sequence at its second system call, runs it
-// patched.
+// Systrap, which patches a sequence at its kTrapsToPatch-th system call, runs
+// it patched.
 void Patch(Kind kind, void* code, char* sp) {
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < kTrapsToPatch; i++) {
     CallSimple(kind, code, sp);
   }
 }
@@ -386,8 +390,8 @@ bool OnSystrap() {
 }
 
 // PatchesSyscalls returns whether Systrap patches system calls in this
-// process, as it patches "mov $sysno, %eax; syscall" when it traps a second
-// time: not with --systrap-disable-syscall-patching, nor once the process set
+// process, as it patches "mov $sysno, %eax; syscall" at its kTrapsToPatch-th
+// trap: not with --systrap-disable-syscall-patching, nor once the process set
 // GS.
 bool PatchesSyscalls() {
   if (!OnSystrap()) {
@@ -401,7 +405,7 @@ bool PatchesSyscalls() {
   TEST_PCHECK(code != MAP_FAILED);
   memcpy(code, getpid_code, sizeof(getpid_code));
   TEST_PCHECK(mprotect(code, kPageSize, PROT_READ | PROT_EXEC) == 0);
-  for (int i = 0; i < 2; i++) {
+  for (int i = 0; i < kTrapsToPatch; i++) {
     TEST_CHECK(reinterpret_cast<pid_t (*)()>(code)() == getpid());
   }
   const bool patched = static_cast<uint8_t>(code[0]) == 0xff;
@@ -477,7 +481,7 @@ TEST(SyscallPatchTest, Sequences) {
       EXPECT_TRUE(r.mov_ok) << kName[kind];
     }
     if (PatchesSyscalls()) {
-      // Systrap patches a sequence at its second system call.
+      // Systrap patches a sequence at its kTrapsToPatch-th system call.
       EXPECT_EQ(*static_cast<uint8_t*>(Linked(kind)), 0xff) << kName[kind];
     }
   }

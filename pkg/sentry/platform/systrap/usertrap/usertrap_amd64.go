@@ -85,9 +85,10 @@ type State struct {
 	// mode is one of the usertrapMode* values. It is reconstructed from the
 	// usertrap table header after address-space fork or restore.
 	mode uint32 `state:"nosave"`
-	// trappedOnce holds the patchable system call sites that have trapped
-	// once in this address space (see trappedBeforeLocked).
-	trappedOnce map[hostarch.Addr]struct{} `state:"nosave"`
+	// traps counts the traps of the system call sites that have trapped in
+	// this address space, fewer than patchAtTrap times since they were last
+	// due for a patch (see dueForPatchLocked).
+	traps map[hostarch.Addr]uint8 `state:"nosave"`
 	// spare holds traps below nextTrap that newTrapLocked passed over for a
 	// trap that guards a patch (trapGuard), for traps of patches that need
 	// none. The table's header counts only nextTrap: after fork and restore,
@@ -125,31 +126,37 @@ func (g trapGuard) guards(trapAddr hostarch.Addr) bool {
 	}
 }
 
-// maxTrappedOnce bounds State.trappedOnce: with as many sites pending, a site
-// is patched at its first trap.
-const maxTrappedOnce = 1024
+// patchAtTrap is the trap of a system call site, in an address space, at
+// which the site is patched (see dueForPatchLocked).
+const patchAtTrap = 4
 
-// trappedBeforeLocked returns whether the system call at site has trapped
-// before in this address space, and remembers that it has if not. A site is
-// patched only once it traps again: patching copies the page of code it is
-// in, and maps the trap table into the address space the first time, which a
-// site that a process runs once does not repay: the start-up of a process
-// and of its libraries, its exit, an execve. A site that runs often traps
-// once more than it would have.
+// maxCountedSites bounds State.traps: with as many sites counted, a site that
+// is not counted is patched at its first trap.
+const maxCountedSites = 1024
+
+// dueForPatchLocked returns whether the system call at site makes its
+// patchAtTrap-th trap in this address space since the site was last due, and
+// counts the trap if not. Patching a site copies the page of code it is in,
+// which the stub process then maps anew, and the first patch of an address
+// space maps the trap table into it, which a site that a process runs a few
+// times does not repay: the start-up of a process and of its libraries, its
+// exit, an execve; short commands run several of their sites two or three
+// times. A site that runs often traps patchAtTrap-1 times before its patch.
 //
 // Preconditions: s.mu must be locked.
-func (s *State) trappedBeforeLocked(site hostarch.Addr) bool {
-	if _, ok := s.trappedOnce[site]; ok {
-		delete(s.trappedOnce, site)
+func (s *State) dueForPatchLocked(site hostarch.Addr) bool {
+	n, ok := s.traps[site]
+	if !ok && len(s.traps) >= maxCountedSites {
 		return true
 	}
-	if len(s.trappedOnce) >= maxTrappedOnce {
+	if int(n)+1 >= patchAtTrap {
+		delete(s.traps, site)
 		return true
 	}
-	if s.trappedOnce == nil {
-		s.trappedOnce = make(map[hostarch.Addr]struct{})
+	if s.traps == nil {
+		s.traps = make(map[hostarch.Addr]uint8)
 	}
-	s.trappedOnce[site] = struct{}{}
+	s.traps[site] = n + 1
 	return false
 }
 
@@ -439,7 +446,7 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 
 	sysno := ac.SyscallNo()
 	patchAddr := ac.IP() - uintptr(len(jmpInst))
-	if !s.trappedBeforeLocked(hostarch.Addr(patchAddr)) {
+	if !s.dueForPatchLocked(hostarch.Addr(patchAddr)) {
 		return nil
 	}
 
