@@ -50,10 +50,14 @@ go_library(
 go_test(
     name = "loader_test",
     size = "small",
-    srcs = ["selfhash_test.go"],
+    srcs = [
+        "elf_header_test.go",
+        "selfhash_test.go",
+    ],
     embed = [":loader"],
     deps = [
         "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/usermem",
     ],
 )

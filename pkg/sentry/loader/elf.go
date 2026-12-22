@@ -91,6 +91,9 @@ type elfInfo struct {
 
 	// sharedObject is true if the ELF represents a shared object.
 	sharedObject bool
+
+	// sections locates the section headers.
+	sections elfSections
 }
 
 type fullReader interface {
@@ -104,18 +107,21 @@ type fullReader interface {
 // This is similar to elf.NewFile, except that it is more strict about what it
 // accepts from the ELF, and it doesn't parse unnecessary parts of the file.
 func parseHeader(ctx context.Context, f fullReader) (elfInfo, error) {
-	// Check ident first; it will tell us the endianness of the rest of the
-	// structs.
-	var ident [elf.EI_NIDENT]byte
-	_, err := f.ReadFull(ctx, usermem.BytesIOSequence(ident[:]), 0)
+	// Read the ident with the rest of the header, in one read: the ident,
+	// which tells the endianness of the rest, is checked before the rest is
+	// used. A file too short for the header is no ELF that loads (ENOEXEC),
+	// as when the ident and the header were read apart.
+	hdrBuf := make([]byte, header64Size)
+	_, err := f.ReadFull(ctx, usermem.BytesIOSequence(hdrBuf), 0)
 	if err != nil {
-		log.Infof("Error reading ELF ident: %v", err)
-		// The entire ident array always exists.
+		log.Infof("Error reading ELF header: %v", err)
+		// The entire header always exists.
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			err = linuxerr.ENOEXEC
 		}
 		return elfInfo{}, err
 	}
+	ident := hdrBuf[:elf.EI_NIDENT]
 
 	// Only some callers pre-check the ELF magic.
 	if !bytes.Equal(ident[:len(elfMagic)], []byte(elfMagic)) {
@@ -141,16 +147,6 @@ func parseHeader(ctx context.Context, f fullReader) (elfInfo, error) {
 	os := abi.Linux
 
 	var hdr linux.ElfHeader64
-	hdrBuf := make([]byte, header64Size)
-	_, err = f.ReadFull(ctx, usermem.BytesIOSequence(hdrBuf), 0)
-	if err != nil {
-		log.Infof("Error reading ELF header: %v", err)
-		// The entire header always exists.
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			err = linuxerr.ENOEXEC
-		}
-		return elfInfo{}, err
-	}
 	hdr.UnmarshalUnsafe(hdrBuf)
 
 	// We support amd64 and arm64.
@@ -230,6 +226,12 @@ func parseHeader(ctx context.Context, f fullReader) (elfInfo, error) {
 		phdrOff:      hdr.Phoff,
 		phdrSize:     prog64Size,
 		sharedObject: sharedObject,
+		sections: elfSections{
+			off:        hdr.Shoff,
+			entSize:    hdr.Shentsize,
+			num:        hdr.Shnum,
+			namesIndex: hdr.Shstrndx,
+		},
 	}, nil
 }
 
@@ -397,6 +399,9 @@ type loadedELF struct {
 	//	* AT_BASE
 	//	* AT_ENTRY
 	auxv arch.Auxv
+
+	// sections locates the section headers.
+	sections elfSections
 }
 
 // loadParsedELF loads f into mm.
@@ -569,6 +574,7 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		phdrAddr:    phdrAddr,
 		phdrSize:    info.phdrSize,
 		phdrNum:     len(info.phdrs),
+		sections:    info.sections,
 	}, nil
 }
 
@@ -656,7 +662,7 @@ func loadELF(ctx context.Context, args LoadArgs, wds *wouldDumpState) (loadedELF
 		ctx.Infof("Error loading binary: %v", err)
 		return loadedELF{}, nil, err
 	}
-	if args.SelfHashed != nil && hasSectionNamed(ctx, args.File, SelfHashSection) {
+	if args.SelfHashed != nil && hasSectionNamed(ctx, args.File, bin.sections, SelfHashSection) {
 		args.SelfHashed(args.Filename)
 	}
 

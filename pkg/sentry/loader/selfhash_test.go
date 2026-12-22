@@ -29,9 +29,9 @@ func (b bytesFile) ReadFull(ctx context.Context, dst usermem.IOSequence, offset 
 	return int64(n), err
 }
 
-// elfWithSections returns an ELF file of the given sections, with their names
-// in a last section of names. change, if not nil, alters the ELF header and
-// section headers before they are written.
+// elfWithSections returns an ELF file of a program header and the given
+// sections, with their names in a last section of names. change, if not nil,
+// alters the ELF header and section headers before they are written.
 func elfWithSections(t *testing.T, names []string, change func(*elf.Header64, []elf.Section64)) bytesFile {
 	t.Helper()
 	strtab := []byte{0}
@@ -40,14 +40,15 @@ func elfWithSections(t *testing.T, names []string, change func(*elf.Header64, []
 		sections = append(sections, elf.Section64{Name: uint32(len(strtab)), Type: uint32(elf.SHT_PROGBITS)})
 		strtab = append(append(strtab, name...), 0)
 	}
-	const headerSize, sectionSize = 64, 64
+	const headerSize, progSize, sectionSize = 64, 56, 64
 	strtabSection := &sections[len(sections)-1]
 	strtabSection.Type = uint32(elf.SHT_STRTAB)
-	strtabSection.Off = headerSize
+	strtabSection.Off = headerSize + progSize
 	strtabSection.Size = uint64(len(strtab))
 	hdr := elf.Header64{
 		Type: uint16(elf.ET_EXEC), Machine: uint16(elf.EM_X86_64), Version: uint32(elf.EV_CURRENT),
-		Shoff: headerSize + uint64(len(strtab)), Ehsize: headerSize, Shentsize: sectionSize,
+		Phoff: headerSize, Shoff: headerSize + progSize + uint64(len(strtab)), Ehsize: headerSize,
+		Phentsize: progSize, Phnum: 1, Shentsize: sectionSize,
 		Shnum: uint16(len(sections)), Shstrndx: uint16(len(sections) - 1),
 	}
 	copy(hdr.Ident[:], elf.ELFMAG)
@@ -61,6 +62,10 @@ func elfWithSections(t *testing.T, names []string, change func(*elf.Header64, []
 	if err := binary.Write(&file, binary.LittleEndian, &hdr); err != nil {
 		t.Fatal(err)
 	}
+	prog := elf.Prog64{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Align: 1 << 12}
+	if err := binary.Write(&file, binary.LittleEndian, &prog); err != nil {
+		t.Fatal(err)
+	}
 	file.Write(strtab)
 	if err := binary.Write(&file, binary.LittleEndian, sections); err != nil {
 		t.Fatal(err)
@@ -70,6 +75,7 @@ func elfWithSections(t *testing.T, names []string, change func(*elf.Header64, []
 
 func TestHasSectionNamed(t *testing.T) {
 	ctx := context.Background()
+	whole := elfWithSections(t, []string{SelfHashSection}, nil)
 	for _, test := range []struct {
 		name   string
 		file   bytesFile
@@ -100,9 +106,16 @@ func TestHasSectionNamed(t *testing.T) {
 		{"section headers of another size", elfWithSections(t, []string{SelfHashSection}, func(hdr *elf.Header64, _ []elf.Section64) {
 			hdr.Shentsize = 40
 		}), false},
-		{"truncated", elfWithSections(t, []string{SelfHashSection}, nil)[:32], false},
+		{"truncated in the names' section header", whole[:len(whole)-1], false},
 	} {
-		if got := hasSectionNamed(ctx, test.file, SelfHashSection); got != test.answer {
+		// Exec gives hasSectionNamed where parseHeader found the section
+		// headers.
+		info, err := parseHeader(ctx, test.file)
+		if err != nil {
+			t.Errorf("%s: parseHeader: %v", test.name, err)
+			continue
+		}
+		if got := hasSectionNamed(ctx, test.file, info.sections, SelfHashSection); got != test.answer {
 			t.Errorf("%s: hasSectionNamed = %t, want %t", test.name, got, test.answer)
 		}
 	}
