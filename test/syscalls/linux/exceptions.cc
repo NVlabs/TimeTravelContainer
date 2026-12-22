@@ -473,6 +473,11 @@ void SelfStepOverGetppid(int warmups) {
 // An application that single-steps itself over a system call stops as it
 // would natively.
 TEST(ExceptionTest, SelfStepOverSyscall) { SelfStepOverGetppid(0); }
+
+// The same, over a system call that the application made a few times before:
+// Systrap patches a system call by its fourth trap, and the steps go through
+// the code that the patch replaced, not the patch and its trap.
+TEST(ExceptionTest, SelfStepOverRepeatedSyscall) { SelfStepOverGetppid(8); }
 #endif
 
 }  // namespace testing

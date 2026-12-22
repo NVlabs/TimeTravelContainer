@@ -350,6 +350,26 @@ restart:
 
 	si := c.signalInfo
 
+	// An application that sets the trap flag itself (POPF) and at once runs
+	// a patched syscall steps the patch's jmp, unseen by the retirement
+	// above, and stops at the first instruction of its trap, the stub's
+	// code: natively it would have run the code that the patch replaced and
+	// stopped after that code's first instruction. That code is restored
+	// and runs instead, and the stop in the trap goes unreported. A stop
+	// that retirement leaves where it is, such as one in the trap of a
+	// patch that a tracer's breakpoint keeps, is reported as before.
+	if linux.Signal(si.Signo) == linux.SIGTRAP && si.Code == linux.TRAP_TRACE && !disableSyscallPatching && ac.SingleStep() {
+		ip := ac.IP()
+		if err := s.usertrap.RetireForStep(ctx, ac); err != nil {
+			ctx.Warningf("Retiring a syscall patch after a single step: %v", err)
+		} else if ac.IP() != ip {
+			if platform.ResumeAfterExit(ctx) {
+				goto restart
+			}
+			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+	}
+
 	// Report a context stopped early in a syscall trap as stopped in the
 	// code the trap replaced, except after a single step, which would then
 	// make no progress.
