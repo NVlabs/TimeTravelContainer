@@ -2686,8 +2686,8 @@ TEST(PtraceTest, SingleStepAfterPatchedSyscall) {
 
 // PtraceGetppidLoop calls getppid over and over, through one "mov
 // $SYS_getppid, %eax; syscall" sequence, which Systrap patches once the loop
-// has run it a few times, then a nop and a jmp back. ptrace_getppid_loop_end
-// follows the loop.
+// has run it a few times, then counts the calls in %r12 and jumps back.
+// ptrace_getppid_loop_end follows the loop.
 extern "C" void PtraceGetppidLoop();
 extern "C" char ptrace_getppid_loop_end[];
 asm(".text\n"
@@ -2696,7 +2696,7 @@ asm(".text\n"
     "PtraceGetppidLoop:\n"
     "  mov $110, %eax\n"
     "  syscall\n"
-    "  nop\n"
+    "  inc %r12\n"
     "  jmp PtraceGetppidLoop\n"
     ".globl ptrace_getppid_loop_end\n"
     "ptrace_getppid_loop_end:\n");
@@ -2749,6 +2749,93 @@ TEST(PtraceTest, SingleStepThroughPatchedSyscall) {
   }
   // The loop is four instructions: a quarter of the steps run the mov.
   EXPECT_GE(from_mov, 20);
+}
+
+// ptrace_step_scratch is code that a tracer overwrites: there the next test
+// steps a copy of an instruction, as GDB's displaced stepping does.
+extern "C" char ptrace_step_scratch[];
+asm(".text\n"
+    ".globl ptrace_step_scratch\n"
+    "ptrace_step_scratch:\n"
+    "  .fill 16, 1, 0x90\n");
+
+// A tracer that seizes a running process, puts a breakpoint (int3) on a
+// system call that Systrap patched before, and steps over the breakpoint as
+// GDB's displaced stepping does, stepping a copy of the instruction elsewhere,
+// then continues the process, which makes the system call and comes back to
+// the breakpoint, as natively.
+TEST(PtraceTest, DisplacedStepOverBreakpointAtPatchedSyscall) {
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    PtraceGetppidLoop();
+    _exit(1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+  });
+
+  // Systrap patches no system call of a traced task: the child runs its loop
+  // a while before the tracer seizes it.
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status)) << " status " << status;
+
+  const uintptr_t start = reinterpret_cast<uintptr_t>(PtraceGetppidLoop);
+  const uintptr_t scratch = reinterpret_cast<uintptr_t>(ptrace_step_scratch);
+  errno = 0;
+  const long code = ptrace(PTRACE_PEEKTEXT, child_pid, start, 0);
+  ASSERT_EQ(errno, 0);
+  // The first instruction of the loop is "mov $SYS_getppid, %eax", 5 bytes,
+  // or the 7-byte jmp of a patch that replaced it and the syscall.
+  const int len = (code & 0xff) == 0xb8 ? 5 : 7;
+  ASSERT_THAT(ptrace(PTRACE_POKETEXT, child_pid, scratch, code),
+              SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_POKETEXT, child_pid, start, (code & ~0xffL) | 0xcc),
+              SyscallSucceeds());
+  uint64_t calls = 0;
+  for (int i = 0; i < 20; i++) {
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+        << " status " << status << " round " << i;
+    struct user_regs_struct regs = {};
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_EQ(regs.rip, start + 1) << " round " << i;
+    // The loop ran once since the last breakpoint.
+    if (i > 0) {
+      ASSERT_EQ(regs.r12, calls + 1) << " round " << i;
+    }
+    calls = regs.r12;
+
+    // Step the copy of the instruction, which the breakpoint replaced.
+    regs.rip = scratch;
+    ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_SINGLESTEP, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+        << " status " << status << " round " << i;
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    if (regs.rip == scratch + len) {
+      // The mov: the process goes on after the original.
+      regs.rip = start + len;
+      ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
+                  SyscallSucceeds());
+    }
+    // Otherwise the patch's jmp went to its trap, where the process goes on.
+  }
 }
 #endif  // __x86_64__
 

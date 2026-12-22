@@ -684,6 +684,58 @@ func TestRetireForStep(t *testing.T) {
 	}
 }
 
+func TestUnwindTrapToRedo(t *testing.T) {
+	const tableAddr = hostarch.Addr(0x60000)
+	trapAt := func(trap uint32) hostarch.Addr {
+		return tableAddr + hostarch.Addr(trap*trapSize)
+	}
+	jmpTo := func(trap uint32) []byte {
+		code := jmpInst
+		binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAt(trap)))
+		return code[:]
+	}
+	mov := []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}
+	const sysnoSite, stackMovSite = hostarch.Addr(0x80010), hostarch.Addr(0x80100)
+	sysnoOriginal := []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}
+	stackMovOriginal := append(append([]byte(nil), mov...), 0x0f, 0x05)
+	breakpoint := func(code []byte) []byte {
+		return append([]byte{0xcc}, code[1:]...)
+	}
+	for _, tc := range []struct {
+		name string
+		ip   hostarch.Addr
+		// sysno and stackMov are the sites' code.
+		sysno, stackMov []byte
+		wantIP          hostarch.Addr
+	}{
+		{name: "patch", ip: trapAt(1) + 8, sysno: jmpTo(1), stackMov: jmpTo(2), wantIP: sysnoSite},
+		{name: "original", ip: trapAt(1) + 8, sysno: sysnoOriginal, stackMov: jmpTo(2), wantIP: sysnoSite},
+		{name: "breakpoint in the patch", ip: trapAt(1) + 8, sysno: breakpoint(jmpTo(1)), stackMov: jmpTo(2), wantIP: trapAt(1) + 8},
+		{name: "changed", ip: trapAt(1) + 8, sysno: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05}, stackMov: jmpTo(2), wantIP: trapAt(1) + 8},
+		{name: "stack mov patch, past the mov", ip: trapAt(2) + stackMovTrapResume, sysno: jmpTo(1), stackMov: jmpTo(2), wantIP: stackMovSite + stackMovLen},
+		{name: "stack mov original, past the mov", ip: trapAt(2) + stackMovTrapResume, sysno: jmpTo(1), stackMov: stackMovOriginal, wantIP: stackMovSite + stackMovLen},
+		{name: "breakpoint in the stack mov patch, past the mov", ip: trapAt(2) + stackMovTrapResume, sysno: jmpTo(1), stackMov: breakpoint(jmpTo(2)), wantIP: trapAt(2) + stackMovTrapResume},
+		{name: "deeper in a trap", ip: trapAt(1) + 20, sysno: breakpoint(jmpTo(1)), stackMov: jmpTo(2), wantIP: trapAt(1) + 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
+			hdr := header{nextTrap: 3}
+			hdr.MarshalBytes(m.Bytes[tableAddr:])
+			copy(m.Bytes[trapAt(1):], sysnoTrapCode(uint64(trapAt(1)), uint64(sysnoSite)+7, 202))
+			copy(m.Bytes[trapAt(2):], stackMovTrapCode(uint64(trapAt(2)), uint64(stackMovSite)+7, mov))
+			copy(m.Bytes[sysnoSite:], tc.sysno)
+			copy(m.Bytes[stackMovSite:], tc.stackMov)
+			ac := &arch.Context64{}
+			ac.SetIP(uintptr(tc.ip))
+			cc := &usermem.IOCopyContext{Ctx: context.Background(), IO: m, Opts: usermem.IOOpts{IgnorePermissions: true}}
+			unwindTrapToRedo(cc, ac)
+			if got := hostarch.Addr(ac.IP()); got != tc.wantIP {
+				t.Errorf("the context at %#x moved to %#x, want %#x", tc.ip, got, tc.wantIP)
+			}
+		})
+	}
+}
+
 func TestTrapAllocation(t *testing.T) {
 	tableEnd := trapTableAddrRange.Start + trapTableSize
 	s := State{tableAddr: trapTableAddrRange.Start, nextTrap: 1}

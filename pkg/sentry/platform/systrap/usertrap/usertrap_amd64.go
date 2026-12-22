@@ -1400,6 +1400,9 @@ func jmpTarget(code []byte) (hostarch.Addr, bool) {
 // at once only if it interrupted __syscall_cancel_arch, so one that stopped a
 // thread in the trap would leave the thread to block in its syscall. And
 // trap code never runs with an application GS after Disable.
+//
+// While the table is enabled, a context goes back only to code that redoes
+// what it did (unwindTrapToRedo).
 func (s *State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
 	if !trapTableAddrRange.Contains(hostarch.Addr(ac.IP())) {
 		return
@@ -1408,7 +1411,34 @@ func (s *State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
 	if task == nil {
 		return
 	}
-	unwindTrap(task, ac)
+	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
+		unwindTrap(task, ac)
+		return
+	}
+	unwindTrapToRedo(task, ac)
+}
+
+// unwindTrapToRedo is unwindTrap for a context whose trap may run, as the
+// table is enabled: it moves the context only if the patch that jumps to the
+// trap, or the code that the patch replaced, is there, which redo what the
+// context did. Other code there, such as a tracer's breakpoint, would undo
+// it. GDB's displaced stepping steps over a breakpoint in a patch by stepping
+// a copy of the patch elsewhere, which stops at the first instruction of the
+// trap; the context's next run came back at once on an interrupt there (the
+// stub thread's SIGCHLD), and the context went back to the breakpoint, at each
+// continue. The trap goes on where the context stopped.
+func unwindTrapToRedo(cc marshal.CopyContext, ac *arch.Context64) {
+	trapAddr, info, to, ok := trapUnwind(cc, hostarch.Addr(ac.IP()))
+	if !ok {
+		return
+	}
+	patch := info.patch(trapAddr)
+	code := make([]byte, max(len(patch), len(info.original)))
+	if _, err := primitive.CopyUint8SliceIn(cc, hostarch.Addr(info.patchAddr), code); err == nil &&
+		!bytes.Equal(code[:len(patch)], patch) && !bytes.Equal(code[:len(info.original)], info.original) {
+		return
+	}
+	ac.SetIP(to)
 }
 
 // unwindTrap is UnwindTrap, reading the traps through cc.
