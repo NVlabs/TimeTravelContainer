@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package buffer provides the implementation of a non-contiguous buffer that
 // is reference counted, pooled, and copy-on-write. It allows O(1) append,
 // and prepend operations.
@@ -513,10 +516,13 @@ func (b *Buffer) WriteFromReaderAndLimitedReader(r io.Reader, count int64, lr *i
 		if vsize > MaxChunkSize {
 			vsize = MaxChunkSize
 		}
-		v := NewView(int(vsize))
+		v := newUnclearedView(int(vsize))
 		lr.R = r
 		lr.N = vsize
 		n, err := io.Copy(v, lr)
+		// What the copy did not fill keeps the chunk's last user's bytes,
+		// which a Grow of the view would show.
+		clear(v.availableSlice())
 		b.Append(v)
 		done += n
 		if err == io.EOF {

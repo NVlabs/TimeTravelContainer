@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package buffer
 
 import (
@@ -58,6 +61,16 @@ type View struct {
 // analogous to make([]byte, 0, cap).
 func NewView(cap int) *View {
 	c := newChunk(cap)
+	v := viewPool.Get().(*View)
+	*v = View{chunk: c}
+	return v
+}
+
+// newUnclearedView is NewView for a caller that fills the view and clears
+// what it leaves of the view's capacity (availableSlice) before anything
+// else can see the view: its chunk keeps the bytes of its last user.
+func newUnclearedView(cap int) *View {
+	c := newUnclearedChunk(cap)
 	v := viewPool.Get().(*View)
 	*v = View{chunk: c}
 	return v

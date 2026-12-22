@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package buffer
 
 import (
@@ -79,6 +82,18 @@ type chunk struct {
 }
 
 func newChunk(size int) *chunk {
+	c := newUnclearedChunk(size)
+	if size <= MaxChunkSize {
+		clear(c.data)
+	}
+	return c
+}
+
+// newUnclearedChunk is newChunk for a caller that overwrites every byte of
+// the chunk that anything may read: a pooled chunk keeps its last user's
+// bytes, which newChunk clears. A view that streams a socket's sends spent
+// as long clearing its chunks as filling them.
+func newUnclearedChunk(size int) *chunk {
 	var c *chunk
 	if size > MaxChunkSize {
 		c = &chunk{
@@ -87,7 +102,6 @@ func newChunk(size int) *chunk {
 	} else {
 		pool := getChunkPool(size)
 		c = pool.Get().(*chunk)
-		clear(c.data)
 	}
 	c.InitRefs()
 	return c
@@ -107,7 +121,10 @@ func (c *chunk) DecRef() {
 }
 
 func (c *chunk) Clone() *chunk {
-	cpy := newChunk(len(c.data))
-	copy(cpy.data, c.data)
+	// A pool's chunks all have one length, so the copy fills cpy; the clear
+	// guards only against a shorter c.
+	cpy := newUnclearedChunk(len(c.data))
+	n := copy(cpy.data, c.data)
+	clear(cpy.data[n:])
 	return cpy
 }

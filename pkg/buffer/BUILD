@@ -58,6 +58,7 @@ go_test(
     name = "buffer_test",
     srcs = [
         "buffer_test.go",
+        "pooled_test.go",
         "view_test.go",
     ],
     embed = [":buffer"],
