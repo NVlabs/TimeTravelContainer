@@ -69,7 +69,13 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 				return err
 			}
 		}
-		return target.Arch().PtracePokeUser(uintptr(addr), uintptr(data))
+		if err := target.Arch().PtracePokeUser(uintptr(addr), uintptr(data)); err != nil {
+			return err
+		}
+		if uintptr(addr) < uintptr((*linux.PtraceRegs)(nil).SizeBytes()) {
+			target.ptraceRegsWritten()
+		}
+		return nil
 
 	case linux.PTRACE_GETREGS:
 		// "Copy the tracee's general-purpose ... registers ... to the address
@@ -102,6 +108,7 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 		})
 		if err == nil {
 			target.p.FullStateChanged()
+			target.ptraceRegsWritten()
 		}
 		return err
 
@@ -119,6 +126,23 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 
 	default:
 		return linuxerr.EIO
+	}
+}
+
+// ptraceRegsWritten is called after t's tracer wrote t's general registers,
+// with t in a frozen ptrace-stop. Linux decides whether to restart an
+// interrupted system call from the registers as get_signal() returns
+// (arch_do_signal_or_restart() and handle_signal() in
+// arch/x86/kernel/signal.c), so the registers that a tracer writes in a stop
+// entered there decide it, whatever t did before the stop: a debugger that
+// called a function in a task it stopped in a system call (gdb's "call",
+// vgdb's call of its gdbserver) puts back the registers it saved, and the
+// system call restarts. t checks its registers for a restart as it resumes.
+func (t *Task) ptraceRegsWritten() {
+	t.tg.signalHandlers.mu.Lock()
+	defer t.tg.signalHandlers.mu.Unlock()
+	if s, ok := t.stop.(*ptraceStop); ok && s.getSignal {
+		t.haveSyscallReturn = true
 	}
 }
 

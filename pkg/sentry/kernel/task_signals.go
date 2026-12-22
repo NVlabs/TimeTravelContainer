@@ -237,7 +237,7 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 	}
 
 	if t.haveSyscallReturn {
-		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok {
+		if sre, ok := t.syscallRestartError(); ok {
 			// Signals that are ignored, cause a thread group stop, or
 			// terminate the thread group do not interact with interrupted
 			// syscalls; in Linux terms, they are never returned to the signal
@@ -1417,7 +1417,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 				t.ptraceCode = int32(sig)
 				t.ptraceSiginfo = nil
 			}
-			if t.beginPtraceStopLocked() {
+			if t.beginPtraceStopLocked(true /* getSignal */) {
 				tracer.signalStop(t, linux.CLD_STOPPED, int32(sig))
 				// For consistency with Linux, if the parent and tracer are in the
 				// same thread group, deduplicate notification signals.

@@ -97,3 +97,11 @@ func (c *Context64) RestartSyscallWithRestartBlock() {
 func (c *Context64) ReenterRestartedSyscall() {
 	c.Regs.Pc += SyscallWidth
 }
+
+// SyscallRestartable implements Context.SyscallRestartable. The registers of
+// arm64 have no orig_rax a debugger could clear: Linux decides a restart
+// before a signal stops the task (arch/arm64/kernel/signal.c do_signal()),
+// and drops it if a debugger moved the PC, which the Sentry does not model.
+func (c *Context64) SyscallRestartable() bool {
+	return true
+}

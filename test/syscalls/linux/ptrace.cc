@@ -2602,6 +2602,13 @@ TEST(PtraceTest, SingleStep) {
 #endif /* __x86_64__ || __aarch64__ */
 
 #ifdef __x86_64__
+// Errors that a system call that a signal interrupts returns within the
+// kernel, to be restarted (include/linux/errno.h); a tracer that stops the
+// task sees them in %rax.
+constexpr int kERestartSys = 512;
+constexpr int kERestartNoHand = 514;
+constexpr int kERestartRestartBlock = 516;
+
 // PtraceReadLoop(fd, buf, len) reads len bytes of fd into buf over and over,
 // through one "mov $SYS_read, %eax; syscall" sequence, which Systrap patches
 // once the loop has run it a few times. ptrace_read_loop_next is the
@@ -2958,12 +2965,16 @@ TEST(PtraceTest, SysemuSingleStepOverSyscall) {
     }
     ASSERT_EQ(regs.rip, syscall_insn) << " round " << round;
 
-    // The system call stops as it enters, and the tracer emulates it.
+    // The system call stops as it enters, and the tracer emulates it. In the
+    // last round it returns ERESTARTNOHAND, which only a signal pending as
+    // the system call returns would make a restart; none is.
     ASSERT_NO_FATAL_FAILURE(step(SIGTRAP | 0x80));
     EXPECT_EQ(regs.rip, syscall_insn + 2) << " round " << round;
     EXPECT_EQ(regs.orig_rax, static_cast<uint64_t>(SYS_getppid))
         << " round " << round;
-    regs.rax = round;
+    const uint64_t ret =
+        round < 2 ? round : static_cast<uint64_t>(-kERestartNoHand);
+    regs.rax = ret;
     ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
                 SyscallSucceeds());
 
@@ -2971,9 +2982,244 @@ TEST(PtraceTest, SysemuSingleStepOverSyscall) {
     const uint64_t calls = regs.r12;
     ASSERT_NO_FATAL_FAILURE(step(SIGTRAP));
     EXPECT_EQ(regs.rip, syscall_insn + 5) << " round " << round;
-    EXPECT_EQ(regs.rax, static_cast<uint64_t>(round)) << " round " << round;
+    EXPECT_EQ(regs.rax, ret) << " round " << round;
     EXPECT_EQ(regs.r12, calls + 1) << " round " << round;
   }
+}
+
+// PtraceExitWith42 exits with status 42, PtraceTrapAfterUd2 stops with
+// SIGTRAP past its int3, and PtraceSpinAfterUd2 loops. Each follows a ud2,
+// so that a task that its tracer moved to one, and that the restart of the
+// system call it was stopped in backs up as if it had stayed there, dies of
+// SIGILL.
+extern "C" void PtraceExitWith42();
+extern "C" void PtraceTrapAfterUd2();
+extern "C" void PtraceSpinAfterUd2();
+asm(".text\n"
+    "  ud2\n"
+    ".globl PtraceExitWith42\n"
+    ".type PtraceExitWith42, @function\n"
+    "PtraceExitWith42:\n"
+    "  mov $60, %eax\n"
+    "  mov $42, %edi\n"
+    "  syscall\n"
+    "  ud2\n"
+    ".globl PtraceTrapAfterUd2\n"
+    ".type PtraceTrapAfterUd2, @function\n"
+    "PtraceTrapAfterUd2:\n"
+    "  int3\n"
+    "  ud2\n"
+    ".globl PtraceSpinAfterUd2\n"
+    ".type PtraceSpinAfterUd2, @function\n"
+    "PtraceSpinAfterUd2:\n"
+    "  jmp PtraceSpinAfterUd2\n");
+
+// MonotonicNanos returns the time of CLOCK_MONOTONIC in nanoseconds.
+int64_t MonotonicNanos() {
+  struct timespec ts;
+  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// Attaches to child_pid with PTRACE_ATTACH or, if seize, PTRACE_SEIZE and
+// PTRACE_INTERRUPT, waits for its stop, and returns its registers in regs.
+void StopTracee(pid_t child_pid, bool seize, struct user_regs_struct* regs) {
+  if (seize) {
+    ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  } else {
+    ASSERT_THAT(ptrace(PTRACE_ATTACH, child_pid, 0, 0), SyscallSucceeds());
+  }
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  if (seize) {
+    ASSERT_TRUE(WIFSTOPPED(status) &&
+                status >> 8 == (SIGTRAP | (PTRACE_EVENT_STOP << 8)))
+        << " status " << status;
+  } else {
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+        << " status " << status;
+  }
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, regs), SyscallSucceeds());
+}
+
+// A tracer that moves a task it stopped in an interrupted system call,
+// setting orig_rax to -1 as gdb and vgdb do, has the task run where it moved
+// it: no restart of the system call backs up the new instruction pointer,
+// whether the task resumes as it was or to handle a signal (with SA_RESTART,
+// which restarts the system calls it interrupts).
+TEST(PtraceTest, TaskMovedFromInterruptedSyscallRunsWhereMoved) {
+  for (const bool handle : {false, true}) {
+    SCOPED_TRACE(handle ? "handled signal" : "no signal");
+    int fds[2];
+    ASSERT_THAT(pipe(fds), SyscallSucceeds());
+    pid_t const child_pid = fork();
+    if (child_pid == 0) {
+      // In child process.
+      TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+      struct sigaction sa = {};
+      sa.sa_handler = +[](int) {};
+      sa.sa_flags = SA_RESTART;
+      TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+      char c;
+      syscall(SYS_read, fds[0], &c, 1);
+      _exit(1);
+    }
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+    auto cleanup = Cleanup([child_pid, fds] {
+      kill(child_pid, SIGKILL);
+      RetryEINTR(waitpid)(child_pid, nullptr, 0);
+      close(fds[0]);
+      close(fds[1]);
+    });
+
+    // The child blocks in its read, which the stop interrupts: it returns
+    // ERESTARTSYS, to be restarted.
+    absl::SleepFor(absl::Milliseconds(100));
+    struct user_regs_struct regs = {};
+    ASSERT_NO_FATAL_FAILURE(StopTracee(child_pid, false, &regs));
+    EXPECT_EQ(regs.orig_rax, static_cast<uint64_t>(SYS_read));
+    EXPECT_EQ(regs.rax, static_cast<uint64_t>(-kERestartSys));
+
+    regs.rip = reinterpret_cast<uint64_t>(PtraceExitWith42);
+    regs.orig_rax = -1;
+    ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, handle ? SIGUSR1 : 0),
+                SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 42)
+        << " status " << status;
+  }
+}
+
+// A tracer that calls a function in a task it stopped in an interrupted
+// read, moving it there with orig_rax -1 as gdb's "call" does, and that puts
+// back the registers it saved at the SIGTRAP stop that ends the function,
+// has the read restart as the task resumes, as on Linux.
+TEST(PtraceTest, ReadRestartsWithRegistersPutBack) {
+  int fds[2], results[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  ASSERT_THAT(pipe(results), SyscallSucceeds());
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    char c = 0;
+    long rc = syscall(SYS_read, fds[0], &c, 1);
+    long result[2] = {rc < 0 ? -errno : rc, c};
+    TEST_PCHECK(write(results[1], result, sizeof(result)) == sizeof(result));
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid, fds, results] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+    for (int fd : {fds[0], fds[1], results[0], results[1]}) {
+      close(fd);
+    }
+  });
+
+  absl::SleepFor(absl::Milliseconds(100));
+  struct user_regs_struct saved = {};
+  ASSERT_NO_FATAL_FAILURE(StopTracee(child_pid, false, &saved));
+  EXPECT_EQ(saved.orig_rax, static_cast<uint64_t>(SYS_read));
+  EXPECT_EQ(saved.rax, static_cast<uint64_t>(-kERestartSys));
+
+  struct user_regs_struct regs = saved;
+  regs.rip = reinterpret_cast<uint64_t>(PtraceTrapAfterUd2);
+  regs.orig_rax = -1;
+  ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+      << " status " << status;
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  EXPECT_EQ(regs.rip, reinterpret_cast<uint64_t>(PtraceTrapAfterUd2) + 1);
+
+  ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &saved), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(WriteFd(fds[1], "x", 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+  long result[2] = {};
+  ASSERT_THAT(ReadFd(results[0], result, sizeof(result)),
+              SyscallSucceedsWithValue(sizeof(result)));
+  EXPECT_EQ(result[0], 1);
+  EXPECT_EQ(result[1], 'x');
+}
+
+// A tracer that moves a task it stopped in an interrupted nanosleep, then
+// stops it again with PTRACE_INTERRUPT and puts back the registers it saved,
+// has the sleep restart for the time left, as on Linux.
+TEST(PtraceTest, SleepRestartsWithRegistersPutBack) {
+  int results[2];
+  ASSERT_THAT(pipe(results), SyscallSucceeds());
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    struct timespec ts = {1, 0};
+    const int64_t start = MonotonicNanos();
+    long rc = syscall(SYS_nanosleep, &ts, nullptr);
+    int64_t result[3] = {rc < 0 ? -errno : rc, start, 0};
+    result[2] = MonotonicNanos();
+    TEST_PCHECK(write(results[1], result, sizeof(result)) == sizeof(result));
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid, results] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+    close(results[0]);
+    close(results[1]);
+  });
+
+  // The child's nanosleep returns ERESTART_RESTARTBLOCK at the stop.
+  absl::SleepFor(absl::Milliseconds(100));
+  struct user_regs_struct saved = {};
+  ASSERT_NO_FATAL_FAILURE(StopTracee(child_pid, true, &saved));
+  EXPECT_EQ(saved.orig_rax, static_cast<uint64_t>(SYS_nanosleep));
+  EXPECT_EQ(saved.rax, static_cast<uint64_t>(-kERestartRestartBlock));
+
+  struct user_regs_struct regs = saved;
+  regs.rip = reinterpret_cast<uint64_t>(PtraceSpinAfterUd2);
+  regs.orig_rax = -1;
+  ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  absl::SleepFor(absl::Milliseconds(800));
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) &&
+              status >> 8 == (SIGTRAP | (PTRACE_EVENT_STOP << 8)))
+      << " status " << status;
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  EXPECT_EQ(regs.rip, reinterpret_cast<uint64_t>(PtraceSpinAfterUd2));
+
+  ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &saved), SyscallSucceeds());
+  const int64_t restarted = MonotonicNanos();
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+  int64_t result[3] = {};
+  ASSERT_THAT(ReadFd(results[0], result, sizeof(result)),
+              SyscallSucceedsWithValue(sizeof(result)));
+  EXPECT_EQ(result[0], 0);
+  // The sleep ends 1 s after it began, not 1 s after it restarted.
+  constexpr int64_t kSecond = 1000000000;
+  EXPECT_GE(result[2] - result[1], kSecond - kSecond / 100);
+  EXPECT_LT(result[2], restarted + kSecond);
 }
 #endif  // __x86_64__
 

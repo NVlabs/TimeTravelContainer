@@ -451,6 +451,13 @@ type ptraceStop struct {
 	// If listen is true, the stopped task's tracer invoked PTRACE_LISTEN, so
 	// ptraceFreeze should fail.
 	listen bool
+
+	// If getSignal is true, the stop is one that Linux enters in get_signal():
+	// a signal-delivery-stop, a group-stop or a PTRACE_EVENT_STOP. Linux
+	// decides whether to restart an interrupted system call from the
+	// registers as get_signal() returns, so registers that the tracer writes
+	// in such a stop decide it (Task.ptraceRegsWritten).
+	getSignal bool
 }
 
 // Killable implements TaskStop.Killable.
@@ -458,8 +465,9 @@ func (s *ptraceStop) Killable() bool {
 	return !s.frozen
 }
 
-// beginPtraceStopLocked initiates an unfrozen ptrace-stop on t. If t has been
-// killed, the stop is skipped, and beginPtraceStopLocked returns false.
+// beginPtraceStopLocked initiates an unfrozen ptrace-stop on t, one that Linux
+// enters in get_signal() if getSignal is true (ptraceStop.getSignal). If t has
+// been killed, the stop is skipped, and beginPtraceStopLocked returns false.
 //
 // beginPtraceStopLocked does not signal t's tracer or wake it if it is
 // waiting.
@@ -467,7 +475,7 @@ func (s *ptraceStop) Killable() bool {
 // Preconditions:
 //   - The TaskSet mutex must be locked.
 //   - The caller must be running on the task goroutine.
-func (t *Task) beginPtraceStopLocked() bool {
+func (t *Task) beginPtraceStopLocked(getSignal bool) bool {
 	t.tg.signalHandlers.mu.Lock()
 	defer t.tg.signalHandlers.mu.Unlock()
 	// This is analogous to Linux's kernel/signal.c:ptrace_stop() => ... =>
@@ -483,7 +491,7 @@ func (t *Task) beginPtraceStopLocked() bool {
 	if t.killedLocked() {
 		return false
 	}
-	t.beginInternalStopLocked(&ptraceStop{})
+	t.beginInternalStopLocked(&ptraceStop{getSignal: getSignal})
 	return true
 }
 
@@ -500,7 +508,7 @@ func (t *Task) ptraceTrapLocked(code int32) {
 	}
 	t.ptraceSiginfo.SetPID(int32(t.tg.pidns.tids[t]))
 	t.ptraceSiginfo.SetUID(int32(t.Credentials().RealKUID.In(t.UserNamespace()).OrOverflow()))
-	if t.beginPtraceStopLocked() {
+	if t.beginPtraceStopLocked(false /* getSignal */) {
 		tracer := t.Tracer()
 		tracer.signalStop(t, linux.CLD_TRAPPED, int32(linux.SIGTRAP))
 		tracer.tg.eventQueue.Notify(EventTraceeStop)
@@ -806,7 +814,7 @@ func (t *Task) ptraceSignalLocked(info *linux.SignalInfo) bool {
 	t.ptraceCode = info.Signo
 	t.ptraceSiginfo = info
 	t.Debugf("Entering signal-delivery-stop for signal %d", info.Signo)
-	if t.beginPtraceStopLocked() {
+	if t.beginPtraceStopLocked(true /* getSignal */) {
 		tracer.signalStop(t, linux.CLD_TRAPPED, info.Signo)
 		tracer.tg.eventQueue.Notify(EventTraceeStop)
 	}
@@ -1404,6 +1412,9 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 			return err
 		}
 		target.p.FullStateChanged()
+		if uintptr(addr) == linux.NT_PRSTATUS {
+			target.ptraceRegsWritten()
+		}
 		ar.End -= hostarch.Addr(n)
 		return t.CopyOutIovecs(data, hostarch.AddrRangeSeqOf(ar))
 

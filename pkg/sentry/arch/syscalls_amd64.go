@@ -78,3 +78,13 @@ func (c *Context64) ReenterRestartedSyscall() {
 	c.Regs.Rip += SyscallWidth
 	c.Regs.Orig_rax = c.Regs.Rax
 }
+
+// SyscallRestartable implements Context.SyscallRestartable. Linux restarts a
+// system call only if syscall_get_nr() is not -1 (arch/x86/kernel/signal.c),
+// a test of the low 32 bits of orig_rax. A debugger that moves the
+// instruction pointer of a task stopped in an interrupted system call sets
+// orig_rax to -1, so that no restart backs up the new instruction pointer:
+// gdb to call a function or jump, vgdb to call its gdbserver.
+func (c *Context64) SyscallRestartable() bool {
+	return int32(c.Regs.Orig_rax) != -1
+}

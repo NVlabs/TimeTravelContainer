@@ -102,9 +102,11 @@ type Task struct {
 	taskWork []TaskWorker
 
 	// haveSyscallReturn is true if image.Arch().Return() represents a value
-	// returned by a syscall (or set by ptrace after a syscall).
+	// returned by a syscall (or set by ptrace after a syscall, or in a
+	// ptrace-stop that Linux enters in get_signal(): see ptraceRegsWritten).
 	//
-	// haveSyscallReturn is exclusive to the task goroutine.
+	// haveSyscallReturn is exclusive to the task goroutine, except that the
+	// task's tracer sets it while the task is in a frozen ptrace-stop.
 	haveSyscallReturn bool
 
 	// bypassSeccompRestartSyscall causes the next restart_syscall to skip

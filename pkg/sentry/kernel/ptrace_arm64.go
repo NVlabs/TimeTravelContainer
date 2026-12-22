@@ -35,6 +35,14 @@ func (t *Task) ptracePrepareGuestGS(target *Task, data hostarch.Addr, length int
 	return nil
 }
 
+// ptraceRegsWritten is called after t's tracer wrote t's general registers,
+// with t in a frozen ptrace-stop. Linux on arm64 decides whether to restart an
+// interrupted system call before a signal stops the task, and drops the
+// restart if the tracer moved the PC (arch/arm64/kernel/signal.c
+// do_signal()); the Sentry decides from the registers that the system call
+// returned, as before the stop.
+func (t *Task) ptraceRegsWritten() {}
+
 // syscallExitStepInfo returns the signal that reports a single step that made
 // a system call as the system call returns, as Linux's generic
 // user_single_step_report() (include/linux/ptrace.h), which arm64 uses, sends

@@ -389,6 +389,16 @@ func (*runSyscallExit) execute(t *Task) taskRunState {
 	return (*runApp)(nil)
 }
 
+// syscallRestartError returns the restart error that t's registers hold as a
+// system call's return value, unless they rule out a restart
+// (arch.Context64.SyscallRestartable).
+func (t *Task) syscallRestartError() (*errors.Error, bool) {
+	if !t.Arch().SyscallRestartable() {
+		return nil, false
+	}
+	return linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return())
+}
+
 func (t *Task) doSyscallError(err error) taskRunState {
 	t.Arch().SetReturn(uintptr(-ExtractErrno(err, int(t.Arch().SyscallNo()))))
 	t.haveSyscallReturn = true

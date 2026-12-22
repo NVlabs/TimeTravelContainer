@@ -139,6 +139,11 @@ type contextInterface interface {
 	// sentry can restart the syscall without resuming the application.
 	ReenterRestartedSyscall()
 
+	// SyscallRestartable returns false if the registers rule out restarting
+	// the system call whose return value they hold, as a debugger may set
+	// them to.
+	SyscallRestartable() bool
+
 	// IP returns the current instruction pointer.
 	IP() uintptr
 

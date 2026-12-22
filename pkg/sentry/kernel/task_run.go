@@ -177,7 +177,7 @@ func (t *Task) armSeccompRestartSyscallBypass() {
 	if !t.haveSyscallReturn || t.seccomp.Load() == nil {
 		return
 	}
-	if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
+	if sre, ok := t.syscallRestartError(); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
 		t.bypassSeccompRestartSyscall = true
 	}
 }
@@ -245,7 +245,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 			return (*runExit)(nil)
 		}
 
-		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
+		if sre, ok := t.syscallRestartError(); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
 			t.Debugf("Restarting syscall %d with restart block: not interrupted by handled signal", t.Arch().SyscallNo())
 			t.Arch().RestartSyscallWithRestartBlock()
 			restarting = true

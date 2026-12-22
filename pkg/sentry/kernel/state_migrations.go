@@ -35,6 +35,15 @@ func init() {
 		Fields: []string{"si", "timer"},
 		Zero:   []string{"uc", "infoLost"},
 	})
+	// Older builds did not mark the ptrace-stops that Linux enters in
+	// get_signal(). At zero, registers that a tracer writes in a stop that
+	// such a build saved leave a restart of an interrupted system call to
+	// what the task did before the stop, as those builds did.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/kernel.ptraceStop",
+		Fields: []string{"frozen", "listen"},
+		Zero:   []string{"getSignal"},
+	})
 	// Older builds had no PID namespace without an init.
 	state.RegisterMigration(state.Migration{
 		Type:   "pkg/sentry/kernel.PIDNamespace",
