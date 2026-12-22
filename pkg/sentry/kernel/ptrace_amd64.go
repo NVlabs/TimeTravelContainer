@@ -121,3 +121,16 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 		return linuxerr.EIO
 	}
 }
+
+// syscallExitStepInfo returns the signal that reports a single step that made
+// a system call as the system call returns, as Linux's
+// user_single_step_report() (arch/x86/kernel/ptrace.c) sends it: a SIGTRAP of
+// code TRAP_BRKPT at the instruction past the system call.
+func (t *Task) syscallExitStepInfo() *linux.SignalInfo {
+	info := &linux.SignalInfo{
+		Signo: int32(linux.SIGTRAP),
+		Code:  linux.TRAP_BRKPT,
+	}
+	info.SetAddr(uint64(t.Arch().IP()))
+	return info
+}

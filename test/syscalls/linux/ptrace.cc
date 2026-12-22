@@ -2837,6 +2837,144 @@ TEST(PtraceTest, DisplacedStepOverBreakpointAtPatchedSyscall) {
     // Otherwise the patch's jmp went to its trap, where the process goes on.
   }
 }
+
+// A tracer that single-steps a process through a system call sees the step
+// end as the system call returns, before the instruction past it runs, with
+// the system call's result in %rax, as Linux reports it (TRAP_BRKPT, from
+// syscall_exit_work()), rather than past that instruction.
+TEST(PtraceTest, SingleStepOverSyscallStopsAtItsReturn) {
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    PtraceGetppidLoop();
+    _exit(1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+  });
+
+  // The child runs its loop a while, and Systrap patches its system call,
+  // before the tracer seizes it.
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status)) << " status " << status;
+  struct user_regs_struct regs = {};
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+
+  // The loop's instructions are "mov $SYS_getppid, %eax" (5 bytes), "syscall"
+  // (2 bytes), "inc %r12" (3 bytes) and the jmp back.
+  const uintptr_t syscall_insn =
+      reinterpret_cast<uintptr_t>(PtraceGetppidLoop) + 5;
+  siginfo_t siginfo = {};
+  auto step = [&] {
+    ASSERT_THAT(ptrace(PTRACE_SINGLESTEP, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+        << " status " << status;
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_GETSIGINFO, child_pid, 0, &siginfo),
+                SyscallSucceeds());
+  };
+  for (int round = 0; round < 3; round++) {
+    for (int i = 0; i < 4 && regs.rip != syscall_insn; i++) {
+      ASSERT_NO_FATAL_FAILURE(step());
+    }
+    ASSERT_EQ(regs.rip, syscall_insn) << " round " << round;
+
+    // The step that makes the system call.
+    ASSERT_NO_FATAL_FAILURE(step());
+    EXPECT_EQ(regs.rip, syscall_insn + 2) << " round " << round;
+    EXPECT_EQ(regs.rax, static_cast<uint64_t>(getpid())) << " round " << round;
+    EXPECT_EQ(siginfo.si_signo, SIGTRAP);
+    EXPECT_EQ(siginfo.si_code, TRAP_BRKPT) << " round " << round;
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(siginfo.si_addr), syscall_insn + 2);
+
+    // The next step runs the instruction past the system call.
+    const uint64_t calls = regs.r12;
+    ASSERT_NO_FATAL_FAILURE(step());
+    EXPECT_EQ(regs.rip, syscall_insn + 5) << " round " << round;
+    EXPECT_EQ(regs.r12, calls + 1) << " round " << round;
+    EXPECT_EQ(siginfo.si_code, TRAP_TRACE) << " round " << round;
+  }
+}
+
+// A tracer that steps a process with PTRACE_SYSEMU_SINGLESTEP stops it as it
+// enters a system call, which it then skips, and next past the instruction
+// after the system call: as on Linux, no step ends as the skipped system call
+// returns.
+TEST(PtraceTest, SysemuSingleStepOverSyscall) {
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    PtraceGetppidLoop();
+    _exit(1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+  });
+
+  // The child runs its loop a while, and Systrap patches its system call,
+  // before the tracer seizes it.
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, PTRACE_O_TRACESYSGOOD),
+              SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status)) << " status " << status;
+  struct user_regs_struct regs = {};
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+
+  // The loop's instructions are "mov $SYS_getppid, %eax" (5 bytes), "syscall"
+  // (2 bytes), "inc %r12" (3 bytes) and the jmp back.
+  const uintptr_t syscall_insn =
+      reinterpret_cast<uintptr_t>(PtraceGetppidLoop) + 5;
+  auto step = [&](int sig) {
+    ASSERT_THAT(ptrace(PTRACE_SYSEMU_SINGLESTEP, child_pid, 0, 0),
+                SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == sig)
+        << " status " << status;
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+  };
+  for (int round = 0; round < 3; round++) {
+    for (int i = 0; i < 4 && regs.rip != syscall_insn; i++) {
+      ASSERT_NO_FATAL_FAILURE(step(SIGTRAP));
+    }
+    ASSERT_EQ(regs.rip, syscall_insn) << " round " << round;
+
+    // The system call stops as it enters, and the tracer emulates it.
+    ASSERT_NO_FATAL_FAILURE(step(SIGTRAP | 0x80));
+    EXPECT_EQ(regs.rip, syscall_insn + 2) << " round " << round;
+    EXPECT_EQ(regs.orig_rax, static_cast<uint64_t>(SYS_getppid))
+        << " round " << round;
+    regs.rax = round;
+    ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+
+    // The next step runs the instruction past the system call.
+    const uint64_t calls = regs.r12;
+    ASSERT_NO_FATAL_FAILURE(step(SIGTRAP));
+    EXPECT_EQ(regs.rip, syscall_insn + 5) << " round " << round;
+    EXPECT_EQ(regs.rax, static_cast<uint64_t>(round)) << " round " << round;
+    EXPECT_EQ(regs.r12, calls + 1) << " round " << round;
+  }
+}
 #endif  // __x86_64__
 
 TEST(PtraceTest, SeizeSetOptions) {

@@ -854,18 +854,29 @@ func (t *Task) ptraceSyscallEnter() (taskRunState, bool) {
 }
 
 // ptraceSyscallExit is called immediately after leaving a syscall to check if
-// t should enter ptrace syscall-exit-stop.
+// t should enter ptrace syscall-exit-stop, or report a single step.
 func (t *Task) ptraceSyscallExit() {
 	if !t.hasTracer() {
 		return
 	}
 	t.tg.pidns.owner.mu.RLock()
 	defer t.tg.pidns.owner.mu.RUnlock()
-	if t.ptraceSyscallMode != ptraceSyscallIntercept {
-		return
+	switch {
+	case t.ptraceSyscallMode == ptraceSyscallIntercept:
+		t.Debugf("Entering syscall-exit-stop")
+		t.ptraceSyscallStopLocked()
+	case t.ptraceSinglestep && t.ptraceSyscallMode == ptraceSyscallNone:
+		// A single step that made a system call ends as the system call
+		// returns, before the instruction past it runs, as Linux's
+		// syscall_exit_work() reports it (single-stepping sets
+		// SYSCALL_WORK_SYSCALL_EXIT_TRAP), not past that instruction, where
+		// the trap flag would stop t. A system call that
+		// PTRACE_SYSEMU_SINGLESTEP emulated reports none.
+		t.tg.signalHandlers.mu.Lock()
+		t.forceSignalLocked(linux.SIGTRAP, false /* unconditional */)
+		t.sendSignalLocked(t.syscallExitStepInfo(), false /* group */)
+		t.tg.signalHandlers.mu.Unlock()
 	}
-	t.Debugf("Entering syscall-exit-stop")
-	t.ptraceSyscallStopLocked()
 }
 
 // +checklocksread:t.tg.pidns.owner.mu

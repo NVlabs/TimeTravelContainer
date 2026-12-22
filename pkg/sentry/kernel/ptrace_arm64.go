@@ -21,6 +21,7 @@
 package kernel
 
 import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 )
@@ -32,4 +33,15 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 
 func (t *Task) ptracePrepareGuestGS(target *Task, data hostarch.Addr, length int) error {
 	return nil
+}
+
+// syscallExitStepInfo returns the signal that reports a single step that made
+// a system call as the system call returns, as Linux's generic
+// user_single_step_report() (include/linux/ptrace.h), which arm64 uses, sends
+// it: a SIGTRAP of code SI_USER from no process.
+func (t *Task) syscallExitStepInfo() *linux.SignalInfo {
+	return &linux.SignalInfo{
+		Signo: int32(linux.SIGTRAP),
+		Code:  linux.SI_USER,
+	}
 }
