@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package linux
 
 import (
@@ -121,6 +124,7 @@ func processVMOp(t *kernel.Task, args arch.SyscallArguments, op processVMOpType)
 	}
 	remoteOps := processVMOps{
 		mm:     remoteMM,
+		ioOpts: usermem.IOOpts{ZeroUnallocated: true},
 		iovecs: remoteIovecs,
 	}
 

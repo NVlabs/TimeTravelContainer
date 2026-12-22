@@ -64,6 +64,7 @@
 #include "test/util/multiprocess_util.h"
 #include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
@@ -1304,6 +1305,57 @@ TEST(PtraceTest, AttachParent_PeekData_PokeData_SignalSuppression) {
   // Check that the child's PTRACE_POKEDATA was effective.
   EXPECT_EQ(kAfterPokeDataAnonValue, anon_word);
   EXPECT_EQ(kAfterPokeDataFileValue, *file_word_ptr);
+}
+
+// Peeking at memory that a tracee never used reads zeros and leaves the memory
+// unallocated, as Linux reads it through its zero page.
+TEST(PtraceTest, PeekOfUnusedMemoryLeavesItUnallocated) {
+  constexpr size_t kSize = 64 << 20;
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  // A word written before the fork reads as written.
+  char* const written = reinterpret_cast<char*>(m.ptr()) + kSize / 2;
+  constexpr long kWrittenValue = 0x1234;
+  *reinterpret_cast<volatile long*>(written) = kWrittenValue;
+
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    MaybeSave();
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    _exit(0);
+  }
+  // In parent process.
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  Cleanup const kill_child([child_pid] {
+    EXPECT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+    int status;
+    EXPECT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+  });
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+
+  auto const rss_kb = [&]() -> PosixErrorOr<size_t> {
+    ASSIGN_OR_RETURN_ERRNO(auto const smaps, ReadProcSmaps(child_pid));
+    ASSIGN_OR_RETURN_ERRNO(auto const entry,
+                           FindUniqueSmapsEntry(smaps, m.addr()));
+    return entry.rss_kb;
+  };
+  size_t const before_kb = ASSERT_NO_ERRNO_AND_VALUE(rss_kb());
+  for (size_t off = 0; off < kSize; off += kPageSize) {
+    char* const addr = reinterpret_cast<char*>(m.ptr()) + off;
+    errno = 0;
+    long const word = ptrace(PTRACE_PEEKDATA, child_pid, addr, 0);
+    ASSERT_EQ(errno, 0) << "at offset " << off;
+    ASSERT_EQ(word, addr == written ? kWrittenValue : 0) << "at offset " << off;
+  }
+  size_t const after_kb = ASSERT_NO_ERRNO_AND_VALUE(rss_kb());
+  EXPECT_LE(after_kb, before_kb + (4 << 10));
 }
 
 TEST(PtraceTest, GetSigMask) {

@@ -871,6 +871,32 @@ TEST(ProcPidMem, PartialRead) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+// One read of /proc/[pid]/mem across memory that a process used and memory
+// that it never used reads what the process wrote and zeros.
+TEST(ProcPidMem, ReadAcrossUsedAndUnusedMemory) {
+  constexpr size_t kSize = 64 << 20;
+  constexpr size_t kStride = 4 << 20;
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const p = reinterpret_cast<char*>(m.ptr());
+  for (size_t off = 0; off < kSize; off += kStride) {
+    p[off + 1] = static_cast<char>(off / kStride + 1);
+  }
+
+  FileDescriptor const memfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDONLY));
+  std::vector<char> buf(kSize, 1);
+  ASSERT_THAT(
+      pread(memfd.get(), buf.data(), kSize, static_cast<off_t>(m.addr())),
+      SyscallSucceedsWithValue(kSize));
+  for (size_t off = 0; off < kSize; off += kStride) {
+    EXPECT_EQ(buf[off + 1], static_cast<char>(off / kStride + 1))
+        << "at offset " << off + 1;
+  }
+  EXPECT_EQ(static_cast<size_t>(std::count(buf.begin(), buf.end(), 0)),
+            kSize - kSize / kStride);
+}
+
 // Perform read on /proc/[pid]/mem after exit.
 TEST(ProcPidMem, AfterExit) {
   int pfd1[2] = {};
@@ -2059,6 +2085,34 @@ TEST(ProcSelfStat, PopulateNoneRSS) {
   MapPopulateRSS(PROT_NONE, &before, &after);
 
   // Mapping not committed.
+  EXPECT_NEAR(before, after, kRSSTolerance);
+}
+
+// Reading memory that a process never used through /proc/[pid]/mem, as GDB's
+// gcore reads all of a process's memory, reads zeros and leaves the memory
+// unallocated, as Linux reads it through its zero page.
+TEST(ProcSelfStat, ProcPidMemReadOfUnusedMemoryRSS) {
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kMappingSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  uint64_t const before = ASSERT_NO_ERRNO_AND_VALUE(CurrentRSS());
+
+  // As in MapPopulateRSS, read on another thread.
+  ScopedThread t([&m] {
+    FileDescriptor const memfd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/mem", O_RDONLY));
+    std::vector<char> buf(1 << 20);
+    for (uint64_t off = 0; off < kMappingSize; off += buf.size()) {
+      std::fill(buf.begin(), buf.end(), 1);
+      ASSERT_THAT(pread(memfd.get(), buf.data(), buf.size(),
+                        static_cast<off_t>(m.addr() + off)),
+                  SyscallSucceedsWithValue(buf.size()));
+      ASSERT_EQ(static_cast<size_t>(std::count(buf.begin(), buf.end(), 0)),
+                buf.size());
+    }
+  });
+  t.Join();
+
+  uint64_t const after = ASSERT_NO_ERRNO_AND_VALUE(CurrentRSS());
   EXPECT_NEAR(before, after, kRSSTolerance);
 }
 

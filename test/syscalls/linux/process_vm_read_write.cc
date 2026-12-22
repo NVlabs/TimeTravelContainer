@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <asm-generic/errno-base.h>
 #include <bits/types/siginfo_t.h>
 #include <bits/types/struct_iovec.h>
@@ -48,6 +53,7 @@
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
@@ -522,6 +528,38 @@ TEST(ProcessVMTest, TestWritevNull) {
   EXPECT_THAT(process_vm_writev(getpid(), local.iovecs_.data(),
                                 local.iovecs_.size(), 0, 0, 0),
               SyscallSucceedsWithValue(0));
+}
+
+// Reading memory that a process never used reads zeros and leaves the memory
+// unallocated, as Linux reads it through its zero page.
+TEST(ProcessVMTest, ReadvOfUnusedMemoryLeavesItUnallocated) {
+  constexpr size_t kSize = 64 << 20;
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  // The buffer can share the mapping's smaps entry, merged with it.
+  std::vector<char> buf(1 << 20);
+  size_t const before_kb =
+      ASSERT_NO_ERRNO_AND_VALUE(
+          FindUniqueSmapsEntry(ASSERT_NO_ERRNO_AND_VALUE(ReadProcSelfSmaps()),
+                               m.addr()))
+          .rss_kb;
+
+  for (size_t off = 0; off < kSize; off += buf.size()) {
+    std::fill(buf.begin(), buf.end(), 1);
+    struct iovec local = {buf.data(), buf.size()};
+    struct iovec remote = {reinterpret_cast<char*>(m.ptr()) + off, buf.size()};
+    ASSERT_THAT(process_vm_readv(getpid(), &local, 1, &remote, 1, 0),
+                SyscallSucceedsWithValue(buf.size()));
+    ASSERT_EQ(static_cast<size_t>(std::count(buf.begin(), buf.end(), 0)),
+              buf.size());
+  }
+
+  size_t const after_kb =
+      ASSERT_NO_ERRNO_AND_VALUE(
+          FindUniqueSmapsEntry(ASSERT_NO_ERRNO_AND_VALUE(ReadProcSelfSmaps()),
+                               m.addr()))
+          .rss_kb;
+  EXPECT_LE(after_kb, before_kb + (4 << 10));
 }
 
 }  // namespace

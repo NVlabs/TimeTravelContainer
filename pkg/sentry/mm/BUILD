@@ -241,6 +241,7 @@ go_test(
         "fold_test.go",
         "home_test.go",
         "io_limit_test.go",
+        "io_zero_test.go",
         "limited_test.go",
         "mm_test.go",
         "stack_alloc_test.go",

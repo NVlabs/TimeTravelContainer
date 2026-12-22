@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package usermem governs access to user memory.
 package usermem
 
@@ -130,6 +133,15 @@ type IOOpts struct {
 	// by mmap(2) or mprotect(2) will be ignored. (Memory protections required
 	// by the target of the mapping are never ignored.)
 	IgnorePermissions bool
+
+	// If ZeroUnallocated is true, an IO that allocates memory when it is
+	// first used, as anonymous memory is, reads memory that it has not
+	// allocated as zeros, without allocating it, as Linux reads such memory
+	// through its zero page. Readers of another process's memory set it
+	// (ptrace(2)'s peeks, /proc/[pid]/mem, process_vm_readv(2)), so that a
+	// debugger that reads all of a process's memory, as GDB's gcore does,
+	// does not make the process allocate it.
+	ZeroUnallocated bool
 }
 
 // IOReadWriter is an io.ReadWriter that reads from / writes to addresses

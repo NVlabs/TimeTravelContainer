@@ -187,6 +187,10 @@ func (mm *MemoryManager) CopyIn(ctx context.Context, addr hostarch.Addr, dst []b
 		return 0, nil
 	}
 
+	if opts.ZeroUnallocated {
+		return mm.copyInZeroingUnallocated(ctx, ar, dst, opts)
+	}
+
 	// Do AddressSpace IO if applicable.
 	if mm.asioEnabled(opts) && len(dst) < copyMapMinBytes {
 		return mm.asCopyIn(ctx, ar, dst, opts)
@@ -199,6 +203,85 @@ func (mm *MemoryManager) CopyIn(ctx context.Context, addr hostarch.Addr, dst []b
 	// inlining mm.withInternalMappings() and passing dst subslices directly to
 	// memmap.File.BufferReadAt().
 	return mm.imCopyIn(ctx, ar, dst, opts)
+}
+
+// copyInZeroingUnallocated is CopyIn with opts.ZeroUnallocated. It reads the
+// runs of ar that are unallocated, as unallocatedRun defines them, as zeros,
+// and the rest as CopyIn does without the option. Nothing keeps a run from
+// changing while it reads: one that is allocated and written meanwhile reads
+// as the zeros that it held before.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) copyInZeroingUnallocated(ctx context.Context, ar hostarch.AddrRange, dst []byte, opts usermem.IOOpts) (int, error) {
+	opts.ZeroUnallocated = false
+	done := 0
+	for addr := ar.Start; addr < ar.End; {
+		end, unallocated := mm.unallocatedRun(addr, ar.End, opts.IgnorePermissions)
+		n := int(end - addr)
+		if unallocated {
+			clear(dst[done : done+n])
+		} else if c, err := mm.CopyIn(ctx, addr, dst[done:done+n], opts); c < n {
+			return done + c, err
+		}
+		done += n
+		addr = end
+	}
+	return done, nil
+}
+
+// unallocatedRun returns the end of the run of addresses that starts at addr
+// and ends at or before end in which memory is either all unallocated or all
+// not, and which of the two it is. Memory is unallocated if it is in a private
+// anonymous mapping that I/O may read (with ignorePermissions, as
+// getVMAsLocked checks) and has no pma. It holds zeros, since a fault there
+// allocates zeroed memory.
+//
+// Preconditions: addr < end.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) unallocatedRun(addr, end hostarch.Addr, ignorePermissions bool) (hostarch.Addr, bool) {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	unallocated, next := mm.unallocatedPieceLocked(addr, ignorePermissions)
+	for next < end {
+		u, n := mm.unallocatedPieceLocked(next, ignorePermissions)
+		if u != unallocated {
+			break
+		}
+		next = n
+	}
+	return min(next, end), unallocated
+}
+
+// unallocatedPieceLocked returns whether memory at addr is unallocated, as
+// unallocatedRun defines it, and the end of the vma, pma or gap that holds
+// addr, up to which the answer holds. Where no vma holds addr, the answer is
+// false, which leaves CopyIn to fail there.
+//
+// +checklocksread:mm.mappingMu
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) unallocatedPieceLocked(addr hostarch.Addr, ignorePermissions bool) (bool, hostarch.Addr) {
+	vseg, vgap := mm.vmas.Find(addr)
+	if !vseg.Ok() {
+		return false, vgap.End()
+	}
+	vma := vseg.ValuePtr()
+	perms := vma.effectivePerms
+	if ignorePermissions {
+		perms = vma.maxPerms
+	}
+	if vma.mappable != nil || !perms.Read {
+		return false, vseg.End()
+	}
+	pseg, pgap := mm.pmas.Find(addr)
+	if pseg.Ok() {
+		return false, min(pseg.End(), vseg.End())
+	}
+	return true, min(pgap.End(), vseg.End())
 }
 
 // +checklocksexclude:mm.mappingMu
