@@ -277,6 +277,14 @@ func (store *LocalDataStore) dropEmptyUnsyncedNamesLocked() {
 	}
 }
 
+// UnsyncedNames returns how many objects installed without a durability
+// barrier wait for a fence to make their names durable.
+func (store *LocalDataStore) UnsyncedNames() int {
+	store.namesMu.Lock()
+	defer store.namesMu.Unlock()
+	return len(store.unsyncedNames)
+}
+
 // SyncNewNames makes durable the directory entries of every object installed
 // without a durability barrier since the last call, and nothing else. It is
 // the part of a durability fence that a WAL naming those objects depends on;

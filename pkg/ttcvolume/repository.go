@@ -4038,12 +4038,26 @@ func (r *Repository) PublishMetadata() error {
 // every other object's data are left to the next full fence. It returns the
 // sequence number of the last metadata operation it published.
 func (r *Repository) publishBranchMetadataLocked(branchID string) (uint64, error) {
-	if err := r.flushMetadataBatchLocked(branchID); err != nil {
-		return 0, fmt.Errorf("publishing branch %q metadata batch: %w", branchID, err)
-	}
 	// Only the names of objects installed since the last fence: the names of
 	// objects that already existed are durable, and resyncing their directory
 	// chains would be most of what an fsync of an existing file costs.
+	//
+	// They are synced before the batch is written to the journal, and again
+	// after for any installed meanwhile. The write changes the journal's
+	// times, and the host's fsync of a directory commits everything its own
+	// journal holds: synced only after the write, a new file's name
+	// committed the journal's times, 2 of the 6.7 ms that fsync(2) of a new
+	// file took. Before the write, the sync of the file's data has left the
+	// host nothing to commit.
+	if err := r.data.SyncNewNames(); err != nil {
+		return 0, fmt.Errorf("syncing repository data object names: %w", err)
+	}
+	if beforeBranchBatchFlush != nil {
+		beforeBranchBatchFlush(r)
+	}
+	if err := r.flushMetadataBatchLocked(branchID); err != nil {
+		return 0, fmt.Errorf("publishing branch %q metadata batch: %w", branchID, err)
+	}
 	if err := r.data.SyncNewNames(); err != nil {
 		return 0, fmt.Errorf("syncing repository data object names: %w", err)
 	}
@@ -4067,6 +4081,10 @@ func (r *Repository) publishBranchMetadataLocked(branchID string) (uint64, error
 // duringBranchJournalSync, if not nil, runs as SyncBranchMetadata is about to
 // make the journal durable, without the repository lock. Tests set it.
 var duringBranchJournalSync func(*Repository)
+
+// beforeBranchBatchFlush, if not nil, runs as publishBranchMetadataLocked is
+// about to write the branch's batch to the journal. Tests set it.
+var beforeBranchBatchFlush func(*Repository)
 
 // afterNamesSynced, if not nil, runs as a full sync has synced the names it
 // found dirty: a test's stand-in for what a reader does meanwhile.

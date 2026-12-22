@@ -235,3 +235,53 @@ func TestSyncBranchMetadataLetsOperationsRunWhileTheJournalSyncs(t *testing.T) {
 		t.Errorf("a second fsync of the directory left %d operations unpublished", n)
 	}
 }
+
+// An fsync of a new file makes its object's name durable before it writes
+// the batch that names the object to the journal: written first, the batch
+// changed the journal's times, which the host's fsync of the object's
+// directory then committed.
+func TestSyncInodeMetadataSyncsNewNamesBeforeWritingTheJournal(t *testing.T) {
+	manager, err := OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := manager.Create("names-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	ino, err := repo.CreateRegular(MainBranch, RootInode, "journal", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := repo.data.UnsyncedNames(); n == 0 {
+		t.Fatal("creating a file left no new name for a fence")
+	}
+	flushed := false
+	beforeBranchBatchFlush = func(r *Repository) {
+		if r != repo {
+			return
+		}
+		flushed = true
+		if n := r.data.UnsyncedNames(); n != 0 {
+			t.Errorf("the batch was written to the journal before %d new names were durable", n)
+		}
+	}
+	defer func() { beforeBranchBatchFlush = nil }()
+	if err := repo.SyncInodeMetadata(MainBranch, ino); err != nil {
+		t.Fatalf("SyncInodeMetadata: %v", err)
+	}
+	beforeBranchBatchFlush = nil
+	if !flushed {
+		t.Fatal("the fsync of a new file wrote no batch")
+	}
+	if n := repo.data.UnsyncedNames(); n != 0 {
+		t.Errorf("the fsync of a new file left %d names for a fence", n)
+	}
+	if n := pendingOperations(repo, MainBranch); n != 0 {
+		t.Errorf("the fsync of a new file left %d operations unpublished", n)
+	}
+}
