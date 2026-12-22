@@ -551,6 +551,12 @@ type StubSyscalls struct {
 	// for that CPU, as it would for the application natively, where the
 	// Sentry's only lets other goroutines run.
 	SchedYield bool
+
+	// CPUIDTag, unless zero, is the tag of the task's answers to CPUID (see
+	// cpuid.FeatureSet.StubTag): the thread may answer a CPUID that faults
+	// itself, with what the Sentry answered a task of the same tag, where
+	// cpuid.FeatureSet.StubShareable allows.
+	CPUIDTag uint64
 }
 
 // StubSleeper is implemented by a Context whose application thread may sleep

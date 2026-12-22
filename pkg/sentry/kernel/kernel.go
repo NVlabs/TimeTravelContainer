@@ -257,6 +257,11 @@ type Kernel struct {
 	// hostTopology is the host topology k shows its tasks, or nil.
 	hostTopology *hostCPUTopology `state:"nosave"`
 
+	// cpuidTag is what cpuidStubTag returns, once it has computed it: 0
+	// before, and noCPUIDTag for a feature set of no tag. A restored kernel
+	// computes it again, after its topology.
+	cpuidTag atomicbitops.Uint64 `state:"nosave"`
+
 	// signalUnkillable controls protection of PID namespace init processes from
 	// signals under Linux SIGNAL_UNKILLABLE semantics (see SignalUnkillablePolicy).
 	signalUnkillable SignalUnkillablePolicy

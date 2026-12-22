@@ -32,6 +32,10 @@ import (
 // Sentry.
 const stubCompletesSyscalls = false
 
+// stubSIGSEGVFlags are the flags that the stub's SIGSEGV handler has beyond
+// those of its other handlers: none.
+const stubSIGSEGVFlags = 0
+
 // getCNTFRQ returns the frequency (in Hz) of the system counter read by
 // cputicks(), as reported by CNTFRQ_EL0.
 func getCNTFRQ() int64

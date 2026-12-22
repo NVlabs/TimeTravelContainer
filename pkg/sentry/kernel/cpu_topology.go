@@ -340,6 +340,31 @@ func (t *Task) CPUNode() (cpu, node int32) {
 	return cpu, node
 }
 
+// noCPUIDTag is Kernel.cpuidTag for a feature set of no tag.
+const noCPUIDTag = ^uint64(0)
+
+// cpuidStubTag returns the tag of the answers to CPUID that k's tasks get, as
+// cpuid.FeatureSet.StubTag gives it for k's feature set and the topology that
+// cpuTopologyView shows, or 0 if it has none.
+func (k *Kernel) cpuidStubTag() uint64 {
+	tag := k.cpuidTag.Load()
+	if tag == 0 {
+		host, numCPUs := false, uint32(k.applicationCores)
+		if ht := k.hostTopology; ht != nil {
+			host, numCPUs = true, uint32(len(ht.CPUs))
+		}
+		tag = k.featureSet.StubTag(host, numCPUs)
+		if tag == 0 {
+			tag = noCPUIDTag
+		}
+		k.cpuidTag.Store(tag)
+	}
+	if tag == noCPUIDTag {
+		return 0
+	}
+	return tag
+}
+
 // cpuTopologyView returns the CPU topology t sees, for CPUID.
 func (t *Task) cpuTopologyView() cpuid.CPUTopologyView {
 	if ht := t.k.hostTopology; ht != nil {

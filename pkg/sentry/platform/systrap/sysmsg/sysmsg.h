@@ -197,7 +197,10 @@ struct thread_context {
   // context's sched_yield(2) itself, by yielding its host CPU, rather than
   // the Sentry.
   uint32_t stub_sched_yield;
-  uint32_t unused;
+  // stub_cpuid is non-zero if the stub thread may answer the context's
+  // CPUID itself, from the Sentry's answers in the context queue (see
+  // stub_cpuid_answer), rather than the Sentry.
+  uint32_t stub_cpuid;
 };
 
 // STUB_GETRANDOM_MAX is the most bytes of a getrandom(2) that a stub thread
@@ -329,6 +332,14 @@ static __inline__ uint32_t read_host_cpu(void) { return 0; }
 // finds it clear, after a full barrier that orders the application's change
 // of the futex's value before, would wake no one.
 bool private_futex_waiters(uint64_t addr);
+
+// STUB_CPUID_ENTRIES is how many answers to CPUID the context queue holds.
+#define STUB_CPUID_ENTRIES 96
+
+// stub_cpuid_answer returns whether the context queue holds the Sentry's
+// answer to CPUID with leaf in EAX and subleaf in ECX, and stores it in out,
+// EAX to EDX, if so.
+bool stub_cpuid_answer(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
 
 // stub_sleeper_enter returns whether the calling stub thread may sleep for
 // its context, rather than give the context to the Sentry to sleep, and

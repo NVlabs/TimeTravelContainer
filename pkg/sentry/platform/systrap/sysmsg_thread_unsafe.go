@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package systrap
 
 import (
@@ -84,6 +87,10 @@ func sysmsgSigactions(stubSysmsgStart uintptr) unix.Errno {
 		unix.SIGTRAP,
 		unix.SIGSEGV,
 	} {
+		act.Flags = linux.SA_ONSTACK | linux.SA_RESTORER | linux.SA_SIGINFO
+		if s == unix.SIGSEGV {
+			act.Flags |= stubSIGSEGVFlags
+		}
 		errno := hostsyscall.RawSyscallErrno6(unix.SYS_RT_SIGACTION, uintptr(s), uintptr(unsafe.Pointer(&act)), 0, 8, 0, 0)
 		if errno != 0 {
 			return errno

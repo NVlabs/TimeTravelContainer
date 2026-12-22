@@ -224,6 +224,18 @@ type subprocess struct {
 	// user mode.
 	contextQueue *contextQueue
 
+	// cpuidMu serializes learnCPUID.
+	cpuidMu sync.Mutex
+	// cpuidTag is the tag (see platform.StubSyscalls.CPUIDTag) of the
+	// answers to CPUID in cpuidAnswers, or 0 if there are none.
+	cpuidTag atomicbitops.Uint64
+	// cpuidAnswers are the answers to CPUID that the Sentry wrote in
+	// contextQueue.cpuid, where the application can change them: the
+	// subprocess's next address space gets these (see restoreCPUIDAnswers).
+	//
+	// +checklocks:cpuidMu
+	cpuidAnswers []stubCPUIDEntry
+
 	// aliveMu synchronizes active subprocess operations with termination.
 	aliveMu sync.RWMutex
 
@@ -486,6 +498,8 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		sp.memoryFile.Decommit(sp.threadContextFR)
 		// Its old address space's application could set or clear any.
 		sp.contextQueue.clearFutexWaiters()
+		// And change any answer to CPUID.
+		sp.restoreCPUIDAnswers()
 		sp.resetSleepers()
 		sp.subprocessRefs.InitRefs()
 		sp.usertrap = usertrap.New()
@@ -666,6 +680,18 @@ func (s *subprocess) killForgedReply(op string, err error) {
 	if !s.waitStubExit(time.Second) {
 		log.Warningf("The stub %d did not exit within a second of its SIGKILL", s.syscallThread.thread.tid)
 	}
+}
+
+// restoreCPUIDAnswers writes the answers to CPUID that the Sentry gave the
+// stub threads of s in the context queue again, for the address space that
+// s serves next: the application of the previous one could change them.
+func (s *subprocess) restoreCPUIDAnswers() {
+	s.cpuidMu.Lock()
+	defer s.cpuidMu.Unlock()
+	q := s.contextQueue
+	n := copy(q.cpuid[:], s.cpuidAnswers)
+	clear(q.cpuid[n:])
+	atomic.StoreUint32(&q.cpuidCount, uint32(n))
 }
 
 // FutexWaiterBits implements

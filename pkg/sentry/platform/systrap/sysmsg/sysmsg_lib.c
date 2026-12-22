@@ -91,6 +91,17 @@ struct context_queue {
   // the Sentry to claim, clearing it, as it wakes the thread (see
   // stub_thread_sleep).
   uint32_t sleepers[MAX_STUB_SLEEPERS / 32];
+  // cpuid holds the Sentry's answers to CPUID for the address space's
+  // contexts, the first cpuid_count of them; the Sentry writes an answer
+  // before the count (see subprocess.learnCPUID).
+  uint32_t cpuid_count;
+  struct stub_cpuid_entry {
+    uint32_t leaf;
+    uint32_t subleaf;
+    // any_subleaf is non-zero if the answer is the same for every subleaf.
+    uint32_t any_subleaf;
+    uint32_t eax, ebx, ecx, edx;
+  } cpuid[STUB_CPUID_ENTRIES];
 } __attribute__((aligned(CACHE_LINE_SIZE)));
 
 struct context_queue* __export_context_queue_addr;
@@ -112,6 +123,26 @@ bool private_futex_waiters(uint64_t addr) {
   uint32_t word =
       atomic_load(&__export_context_queue_addr->futex_waiters[i / 32]);
   return (word >> (i % 32)) & 1;
+}
+
+bool stub_cpuid_answer(uint32_t leaf, uint32_t subleaf, uint32_t out[4]) {
+  struct context_queue *queue = __export_context_queue_addr;
+  uint32_t n = atomic_load(&queue->cpuid_count);
+  // The application can write the count, and the answers.
+  if (n > STUB_CPUID_ENTRIES) {
+    n = STUB_CPUID_ENTRIES;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    struct stub_cpuid_entry *e = &queue->cpuid[i];
+    if (e->leaf == leaf && (e->any_subleaf != 0 || e->subleaf == subleaf)) {
+      out[0] = e->eax;
+      out[1] = e->ebx;
+      out[2] = e->ecx;
+      out[3] = e->edx;
+      return true;
+    }
+  }
+  return false;
 }
 
 // __export_max_stub_sleepers is how many of a subprocess's stub threads may

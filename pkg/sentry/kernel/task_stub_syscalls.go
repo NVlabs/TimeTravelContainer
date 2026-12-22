@@ -25,6 +25,7 @@ func (t *Task) StubSyscalls() platform.StubSyscalls {
 	ss.ClockNanosleep = s.stubMayComplete(ts, s.clockNanosleepNo)
 	ss.Getrandom = s.stubMayComplete(ts, s.getrandomNo)
 	ss.SchedYield = s.stubMayComplete(ts, s.schedYieldNo)
+	ss.CPUIDTag = t.k.cpuidStubTag()
 	return ss
 }
 

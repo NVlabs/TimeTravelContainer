@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/log"
@@ -32,8 +33,17 @@ import (
 // stubCompletesSyscalls is true: stub threads complete private FUTEX_WAKEs
 // that would wake no one, from the futex waiter bits that the Sentry keeps in
 // the context queue, answer getcpu(2), sleep short sleeps, read short
-// getrandom(2)s, and yield for sched_yield(2) (see sighandler_amd64.c).
+// getrandom(2)s, and yield for sched_yield(2) (see sighandler_amd64.c); and
+// answer CPUID from the Sentry's answers in the context queue.
 const stubCompletesSyscalls = true
+
+// stubSIGSEGVFlags are the flags that the stub's SIGSEGV handler has beyond
+// those of its other handlers. A stub thread reads a CPUID instruction that
+// faulted, to answer it (see sighandler_amd64.c:stub_cpuid), in the handler
+// of that fault; the fault of the read, as when another thread unmapped the
+// code, must come to the handler again, which skips the read (see
+// sysmsg.fault_jump), rather than kill the stub process.
+const stubSIGSEGVFlags = linux.SA_NODEFER
 
 // SupportsGuestGSBase implements platform.GuestGSBaseSupport. Systrap starts
 // with its GS-dependent syscall fast path enabled and transitions each address

@@ -67,6 +67,8 @@ go_library(
         "context_list.go",
         "context_queue.go",
         "context_queue_unsafe.go",
+        "cpuid_amd64.go",
+        "cpuid_arm64.go",
         "filters.go",
         "filters_amd64.go",
         "filters_arm64.go",
@@ -149,6 +151,7 @@ go_test(
     size = "small",
     srcs = [
         "context_queue_test.go",
+        "cpuid_amd64_test.go",
         "cpuid_test.go",
         "host_mappings_test.go",
         "shared_context_test.go",

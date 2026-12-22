@@ -262,8 +262,11 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	// A stub thread completes the context's private FUTEX_WAKEs that would
 	// wake no one, answers its getcpu(2), sleeps its short sleeps, reads
 	// its short getrandom(2)s, and yields for its sched_yield(2)s, unless
-	// the task's system calls must all reach the Sentry.
-	futexWake, getcpu, sleep, getrandom, schedYield := uint32(0), uint32(0), uint32(0), uint32(0), uint32(0)
+	// the task's system calls must all reach the Sentry. It answers its
+	// CPUID with the answers the Sentry gave the tasks of the task's tag,
+	// if those are the subprocess's.
+	futexWake, getcpu, sleep, getrandom, schedYield, stubCPUID := uint32(0), uint32(0), uint32(0), uint32(0), uint32(0), uint32(0)
+	var cpuidTag uint64
 	if stubCompletesSyscalls {
 		if sc, ok := ctx.(platform.StubSyscallContext); ok {
 			ss := sc.StubSyscalls()
@@ -277,6 +280,10 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 			}
 			if ss.SchedYield {
 				schedYield = 1
+			}
+			cpuidTag = ss.CPUIDTag
+			if cpuidTag != 0 && cpuidTag == s.cpuidTag.Load() {
+				stubCPUID = 1
 			}
 		}
 	}
@@ -294,6 +301,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	}
 	if atomic.LoadUint32(&shared.StubSchedYield) != schedYield {
 		atomic.StoreUint32(&shared.StubSchedYield, schedYield)
+	}
+	if atomic.LoadUint32(&shared.StubCPUID) != stubCPUID {
+		atomic.StoreUint32(&shared.StubCPUID, stubCPUID)
 	}
 	// No stub thread sleeps for the context while the Sentry has it; one
 	// whose stub process died while it slept left the mark behind.
@@ -345,7 +355,7 @@ restart:
 	// page fault (SEGV_MAPERR, SEGV_ACCERR) is never one: reading its
 	// instruction would cost each fault a copy that waits for the address
 	// space's lock behind the faults of the process's other threads.
-	if linux.Signal(si.Signo) == linux.SIGSEGV && si.Code == linux.SI_KERNEL && platform.TryCPUIDEmulate(ctx, mm, ac) {
+	if linux.Signal(si.Signo) == linux.SIGSEGV && si.Code == linux.SI_KERNEL && s.emulateCPUID(ctx, c, mm, ac, cpuidTag) {
 		if platform.ResumeAfterExit(ctx) {
 			goto restart
 		}

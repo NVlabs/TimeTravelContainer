@@ -135,6 +135,25 @@ type contextQueue struct {
 	// a thread writes as it goes to sleep too: the bits of the first
 	// threads share their cache line.
 	sleepers [maxStubSleepers / 32]uint32
+
+	// cpuid holds the Sentry's answers to CPUID for the address space's
+	// contexts, the first cpuidCount of them. The Sentry writes an answer,
+	// then the count (see subprocess.learnCPUID); stub threads read them
+	// (see sysmsg_lib.c:stub_cpuid_answer).
+	cpuidCount uint32
+	cpuid      [stubCPUIDEntries]stubCPUIDEntry
+}
+
+// stubCPUIDEntries is the length of contextQueue.cpuid.
+const stubCPUIDEntries = 96
+
+// stubCPUIDEntry is an answer to CPUID with leaf in EAX and, unless
+// anySubleaf is non-zero, subleaf in ECX.
+type stubCPUIDEntry struct {
+	_                  structs.HostLayout
+	leaf, subleaf      uint32
+	anySubleaf         uint32
+	eax, ebx, ecx, edx uint32
 }
 
 // recentSleeperSlots is the length of contextQueue.recentSleepers.
@@ -174,6 +193,7 @@ func (q *contextQueue) init() {
 	for i := range q.sleepers {
 		atomic.StoreUint32(&q.sleepers[i], 0)
 	}
+	atomic.StoreUint32(&q.cpuidCount, 0)
 }
 
 // claimSleeper clears the bit of the stub thread tid in q.sleepers, and returns

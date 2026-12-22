@@ -343,6 +343,62 @@ static bool load_user_uint64(struct sysmsg *sysmsg, uint64_t addr,
   return loaded;
 }
 
+// load_user_uint16 loads the 2 bytes at addr, an address the application
+// gave, into *val, and returns false if the load faulted or addr is not the
+// application's. Its caller handles a SIGSEGV, whose handler therefore has
+// SA_NODEFER (see stubSIGSEGVFlags): the fault of a load, as when another
+// thread unmapped the code, comes to the handler again rather than kills
+// the process.
+static bool load_user_uint16(struct sysmsg *sysmsg, uint64_t addr,
+                             uint16_t *val) {
+  // See store_user_uint32.
+  if (addr > __export_stub_start - sizeof(*val)) {
+    return false;
+  }
+  uint32_t v = 0;
+  // fault_jump is set to the size of "movzwl (%rbx), %eax" which is 3 bytes.
+  // A fault clears it.
+  atomic_store(&sysmsg->fault_jump, 3);
+  asm volatile("movzwl (%1), %0\n" : "+a"(v) : "b"(addr) : "memory");
+  bool loaded = atomic_load(&sysmsg->fault_jump) != 0;
+  atomic_store(&sysmsg->fault_jump, 0);
+  *val = v;
+  return loaded;
+}
+
+// stub_cpuid returns whether the fault of ctx, a SIGSEGV from SI_KERNEL, is
+// a CPUID instruction that the stub thread answered, from the Sentry's
+// answers in the context queue, as platform.TryCPUIDEmulate would: CPUID
+// faulting makes CPUID raise #GP, which the host reports so. The Sentry
+// writes there the answers that are the same for every task of the
+// address space, and allows contexts whose tasks share them to use them
+// (see subprocess.learnCPUID). An answer it has not written leaves the
+// instruction to the Sentry.
+static bool stub_cpuid(struct sysmsg *sysmsg, struct thread_context *ctx,
+                       ucontext_t *ucontext) {
+  if (atomic_load(&ctx->stub_cpuid) == 0) {
+    return false;
+  }
+  uint64_t rip = ucontext->uc_mcontext.gregs[REG_RIP];
+  uint16_t insn;
+  // CPUID is 0f a2.
+  if (!load_user_uint16(sysmsg, rip, &insn) || insn != 0xa20f) {
+    return false;
+  }
+  uint32_t out[4];
+  if (!stub_cpuid_answer((uint32_t)ucontext->uc_mcontext.gregs[REG_RAX],
+                         (uint32_t)ucontext->uc_mcontext.gregs[REG_RCX],
+                         out)) {
+    return false;
+  }
+  ucontext->uc_mcontext.gregs[REG_RAX] = out[0];
+  ucontext->uc_mcontext.gregs[REG_RBX] = out[1];
+  ucontext->uc_mcontext.gregs[REG_RCX] = out[2];
+  ucontext->uc_mcontext.gregs[REG_RDX] = out[3];
+  ucontext->uc_mcontext.gregs[REG_RIP] = rip + 2;
+  return true;
+}
+
 // Linux's clock IDs and struct __kernel_timespec, which the headers that
 // declare them would declare again with glibc's.
 #define STUB_CLOCK_REALTIME 0
@@ -530,6 +586,12 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
   if ((signo == SIGSEGV || signo == SIGBUS) && sysmsg->fault_jump) {
     ucontext->uc_mcontext.gregs[REG_RIP] += sysmsg->fault_jump;
     sysmsg->fault_jump = 0;
+    return;
+  }
+  // A CPUID that the stub thread answers changes only the registers in the
+  // signal frame, and the application goes on at once.
+  if (signo == SIGSEGV && siginfo->si_code == SI_KERNEL &&
+      stub_cpuid(sysmsg, ctx, ucontext)) {
     return;
   }
   record_frame(sysmsg, ucontext, siginfo);

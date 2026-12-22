@@ -48,13 +48,15 @@ func TestContextQueueLayout(t *testing.T) {
 		{"recentSleeperIdx", unsafe.Offsetof(q.recentSleeperIdx), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4},
 		{"recentSleepers", unsafe.Offsetof(q.recentSleepers), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4 + 4},
 		{"sleepers", unsafe.Offsetof(q.sleepers), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4 + 4 + recentSleeperSlots*4},
+		{"cpuidCount", unsafe.Offsetof(q.cpuidCount), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4 + 4 + recentSleeperSlots*4 + maxStubSleepers/8},
+		{"cpuid", unsafe.Offsetof(q.cpuid), 6*line + uintptr(maxContextQueueEntries)*8 + futexWaiterWords*4 + 4 + recentSleeperSlots*4 + maxStubSleepers/8 + 4},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("unsafe.Offsetof(contextQueue.%s) = %d, want %d", tc.field, tc.got, tc.want)
 		}
 	}
 	// The size is rounded up to the alignment of the ring buffer's words.
-	if got, want := unsafe.Sizeof(q), (6*line+uintptr(maxContextQueueEntries)*8+futexWaiterWords*4+4+recentSleeperSlots*4+maxStubSleepers/8+7)&^7; got != want {
+	if got, want := unsafe.Sizeof(q), (6*line+uintptr(maxContextQueueEntries)*8+futexWaiterWords*4+4+recentSleeperSlots*4+maxStubSleepers/8+4+stubCPUIDEntries*7*4+7)&^7; got != want {
 		t.Errorf("unsafe.Sizeof(contextQueue{}) = %d, want %d", got, want)
 	}
 	// Go's sync/atomic requires 64-bit words to be 8-byte aligned.

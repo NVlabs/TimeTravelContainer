@@ -383,7 +383,10 @@ type ThreadContext struct {
 	// context's sched_yield(2) itself, by yielding its host CPU, rather than
 	// the Sentry (see platform.StubSyscalls).
 	StubSchedYield uint32
-	_              uint32
+	// StubCPUID is non-zero if the stub thread may answer the context's
+	// CPUID itself, from the Sentry's answers in the context queue, rather
+	// than the Sentry (see platform.StubSyscalls.CPUIDTag).
+	StubCPUID uint32
 }
 
 // StubGetrandomMax is the most bytes of a getrandom(2) that a stub thread
