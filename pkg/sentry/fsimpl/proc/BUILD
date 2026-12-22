@@ -147,10 +147,12 @@ go_test(
         "sys_net_conf_test.go",
         "tasks_sys_test.go",
         "tasks_test.go",
+        "yama_test.go",
     ],
     embed = [":proc"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",

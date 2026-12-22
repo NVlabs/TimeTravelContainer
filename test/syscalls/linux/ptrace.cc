@@ -3446,7 +3446,7 @@ TEST(PtraceTest, SeizeSetOptions) {
 TEST(PtraceTest, SetYAMAPtraceScope) {
   // Do not modify the ptrace scope on the host.
   SKIP_IF(GvisorPlatform() == Platform::kNative);
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
 
   const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
       Open(std::string(kYamaPtraceScopePath), O_RDWR));
@@ -3458,19 +3458,25 @@ TEST(PtraceTest, SetYAMAPtraceScope) {
   EXPECT_THAT(read(fd.get(), buf.data(), buf.size()), SyscallSucceeds());
   EXPECT_STREQ(buf.data(), "0\n");
 
-  // Test that a child can attach to its parent when ptrace_scope is 0.
-  AutoCapability cap(CAP_SYS_PTRACE, false);
-  pid_t const child_pid = fork();
-  if (child_pid == 0) {
-    TEST_PCHECK(CheckPtraceAttach(getppid()) == 0);
-    _exit(0);
-  }
-  ASSERT_THAT(child_pid, SyscallSucceeds());
+  {
+    // Test that a child can attach to its parent when ptrace_scope is 0.
+    AutoCapability cap(CAP_SYS_PTRACE, false);
+    pid_t const child_pid = fork();
+    if (child_pid == 0) {
+      TEST_PCHECK(CheckPtraceAttach(getppid()) == 0);
+      _exit(0);
+    }
+    ASSERT_THAT(child_pid, SyscallSucceeds());
 
-  int status;
-  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceeds());
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-      << " status " << status;
+    int status;
+    ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceeds());
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << " status " << status;
+
+    // Only CAP_SYS_PTRACE may change ptrace_scope.
+    ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
+    EXPECT_THAT(write(fd.get(), "1", 1), SyscallFailsWithErrno(EPERM));
+  }
 
   // Set ptrace_scope back to 1 (and try writing with a newline).
   ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
@@ -3479,6 +3485,71 @@ TEST(PtraceTest, SetYAMAPtraceScope) {
   ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceeds());
   EXPECT_THAT(read(fd.get(), buf.data(), buf.size()), SyscallSucceeds());
   EXPECT_STREQ(buf.data(), "1\n");
+}
+
+// At ptrace_scope 2, a tracer needs CAP_SYS_PTRACE to attach, even to its
+// child, and a child's PTRACE_TRACEME needs it in its parent.
+TEST(PtraceTest, YAMAPtraceScopeCapability) {
+  // Do not modify the ptrace scope on the host.
+  SKIP_IF(GvisorPlatform() == Platform::kNative);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+  const int scope = ASSERT_NO_ERRNO_AND_VALUE(YamaPtraceScope());
+  // Once 3, ptrace_scope stays 3.
+  SKIP_IF(scope == 3);
+
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(std::string(kYamaPtraceScopePath), O_RDWR));
+  ASSERT_THAT(write(fd.get(), "2", 1), SyscallSucceedsWithValue(1));
+  Cleanup restore([&] {
+    const std::string old = absl::StrCat(scope);
+    EXPECT_THAT(pwrite(fd.get(), old.data(), old.size(), 0),
+                SyscallSucceedsWithValue(old.size()));
+  });
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(YamaPtraceScope()), 2);
+
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    while (true) {
+      pause();
+    }
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  Cleanup kill_child([&] {
+    kill(child_pid, SIGKILL);
+    waitpid(child_pid, nullptr, 0);
+  });
+  {
+    AutoCapability cap(CAP_SYS_PTRACE, false);
+    EXPECT_THAT(ptrace(PTRACE_ATTACH, child_pid, 0, 0),
+                SyscallFailsWithErrno(EPERM));
+  }
+  ASSERT_THAT(ptrace(PTRACE_ATTACH, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+  ASSERT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallSucceeds());
+
+  for (const bool with_cap : {false, true}) {
+    SCOPED_TRACE(with_cap ? "with CAP_SYS_PTRACE" : "without CAP_SYS_PTRACE");
+    // The parent's capability counts when the child calls PTRACE_TRACEME, so
+    // the parent keeps it as it is until the child has exited.
+    AutoCapability cap(CAP_SYS_PTRACE, with_cap);
+    pid_t const pid = fork();
+    if (pid == 0) {
+      if (with_cap) {
+        TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+      } else {
+        TEST_CHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == -1 && errno == EPERM);
+      }
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << " status " << status;
+  }
 }
 
 // Launch a bunch of ptracers vying for the execveCredsMutex to stress the lock

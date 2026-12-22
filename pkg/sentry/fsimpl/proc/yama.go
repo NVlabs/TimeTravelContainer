@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package proc
 
 import (
@@ -54,8 +57,14 @@ func (s *yamaPtraceScope) Generate(ctx context.Context, buf *bytes.Buffer) error
 	return err
 }
 
-// Write implements vfs.WritableDynamicBytesSource.Write.
+// Write implements vfs.WritableDynamicBytesSource.Write. As Linux's
+// yama_dointvec_minmax(), it takes a level from YAMA_SCOPE_DISABLED to
+// YAMA_SCOPE_NO_ATTACH from a writer with CAP_SYS_PTRACE in the root user
+// namespace, and YAMA_SCOPE_NO_ATTACH, once written, stays.
 func (s *yamaPtraceScope) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if !auth.CredentialsFromContext(ctx).HasRootCapability(linux.CAP_SYS_PTRACE) {
+		return 0, linuxerr.EPERM
+	}
 	if offset != 0 {
 		// Ignore partial writes.
 		return 0, linuxerr.EINVAL
@@ -66,8 +75,10 @@ func (s *yamaPtraceScope) Write(ctx context.Context, _ *vfs.FileDescription, src
 		return 0, err
 	}
 
-	// We do not support YAMA levels > YAMA_SCOPE_RELATIONAL.
-	if buf[0] < linux.YAMA_SCOPE_DISABLED || buf[0] > linux.YAMA_SCOPE_RELATIONAL {
+	if buf[0] < linux.YAMA_SCOPE_DISABLED || buf[0] > linux.YAMA_SCOPE_NO_ATTACH {
+		return 0, linuxerr.EINVAL
+	}
+	if s.level.Load() == linux.YAMA_SCOPE_NO_ATTACH && buf[0] != linux.YAMA_SCOPE_NO_ATTACH {
 		return 0, linuxerr.EINVAL
 	}
 

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package linux
 
 // ptrace commands from include/uapi/linux/ptrace.h.
@@ -92,4 +95,6 @@ const (
 const (
 	YAMA_SCOPE_DISABLED   = 0
 	YAMA_SCOPE_RELATIONAL = 1
+	YAMA_SCOPE_CAPABILITY = 2
+	YAMA_SCOPE_NO_ATTACH  = 3
 )

@@ -149,10 +149,10 @@ func (t *Task) canTraceWithMM(target *Task, attach bool, targetMM *mm.MemoryMana
 		return false
 	}
 
-	if attach && t.k.YAMAPtraceScope.Load() == linux.YAMA_SCOPE_RELATIONAL {
+	if attach && t.k.YAMAPtraceScope.Load() != linux.YAMA_SCOPE_DISABLED {
 		t.tg.pidns.owner.mu.RLock()
 		defer t.tg.pidns.owner.mu.RUnlock()
-		if !t.canTraceYAMALocked(target) {
+		if !t.yamaPermitsAttachLocked(target) {
 			return false
 		}
 	}
@@ -200,10 +200,8 @@ func (t *Task) canTraceLocked(target *Task, attach bool) bool {
 		return false
 	}
 
-	if attach && t.k.YAMAPtraceScope.Load() == linux.YAMA_SCOPE_RELATIONAL {
-		if !t.canTraceYAMALocked(target) {
-			return false
-		}
+	if attach && !t.yamaPermitsAttachLocked(target) {
+		return false
 	}
 	return true
 }
@@ -337,6 +335,26 @@ func (t *Task) ptraceAccessVM(target *Task) bool {
 		panic("traced task has no tracer credential snapshot")
 	}
 	return tracerCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, mmUserNamespace(targetMM))
+}
+
+// yamaPermitsAttachLocked returns whether the YAMA LSM, at the kernel's
+// ptrace_scope, lets t attach to target: at YAMA_SCOPE_RELATIONAL as
+// canTraceYAMALocked says, at YAMA_SCOPE_CAPABILITY only with CAP_SYS_PTRACE,
+// and at YAMA_SCOPE_NO_ATTACH never (security/yama/yama_lsm.c:
+// yama_ptrace_access_check()).
+//
+// Precondition: the TaskSet mutex must be locked (for reading or writing).
+func (t *Task) yamaPermitsAttachLocked(target *Task) bool {
+	switch t.k.YAMAPtraceScope.Load() {
+	case linux.YAMA_SCOPE_DISABLED:
+		return true
+	case linux.YAMA_SCOPE_RELATIONAL:
+		return t.canTraceYAMALocked(target)
+	case linux.YAMA_SCOPE_CAPABILITY:
+		return t.HasCapabilityIn(linux.CAP_SYS_PTRACE, target.UserNamespace())
+	default:
+		return false
+	}
 }
 
 // canTraceYAMALocked performs ptrace access checks as defined by the YAMA LSM
@@ -596,6 +614,15 @@ func (t *Task) ptraceUnstop(mode ptraceSyscallMode, singlestep bool, sig linux.S
 func (t *Task) canTracemeLocked() bool {
 	parentCreds := t.parent.Credentials()
 	childCreds := t.Credentials()
+	// security/yama/yama_lsm.c:yama_ptrace_traceme().
+	switch t.k.YAMAPtraceScope.Load() {
+	case linux.YAMA_SCOPE_CAPABILITY:
+		if !parentCreds.HasCapabilityIn(linux.CAP_SYS_PTRACE, childCreds.UserNamespace) {
+			return false
+		}
+	case linux.YAMA_SCOPE_NO_ATTACH:
+		return false
+	}
 	if parentCreds.UserNamespace == childCreds.UserNamespace &&
 		childCreds.PermittedCaps&^parentCreds.PermittedCaps == 0 {
 		return true
