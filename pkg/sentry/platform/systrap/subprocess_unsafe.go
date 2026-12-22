@@ -145,6 +145,30 @@ func (s *subprocess) freeSentryMemory() {
 	}
 }
 
+// zeroInPlaceContexts is the most context slots that zeroUsedContexts zeroes
+// in place; it decommits more, whose memory a pooled subprocess then does
+// not keep.
+const zeroInPlaceContexts = 16
+
+// zeroUsedContexts zeroes the context slots that the contexts of s took since
+// it last did, for the address space that s serves next, which can read every
+// slot: those slots keep the registers of the address space it served before.
+// Zeroing only them, in the Sentry's mapping, spares the host freeing the
+// whole region, and the Sentry and the stub unmapping it and faulting its
+// pages in again.
+func (s *subprocess) zeroUsedContexts() {
+	s.mu.Lock()
+	n := s.contextsUsed
+	s.contextsUsed = 0
+	s.mu.Unlock()
+	size := n * uint64(sysmsg.AllocatedSizeofThreadContextStruct)
+	if n > zeroInPlaceContexts {
+		s.memoryFile.Decommit(memmap.FileRange{Start: s.threadContextFR.Start, End: s.threadContextFR.Start + size})
+		return
+	}
+	clear(unsafe.Slice((*byte)(unsafe.Pointer(s.threadContextRegion)), size))
+}
+
 func saveFPState(ctx *sharedContext, ac *arch.Context64) {
 	fpState := ac.FloatingPointData().BytePointer()
 	dst := unsafe.Slice(fpState, archState.FpLen())

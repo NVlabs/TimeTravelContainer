@@ -174,6 +174,13 @@ type subprocess struct {
 	// threadContextPool is a pool of available sysmsg.ThreadContext IDs.
 	threadContextPool pool.Pool
 
+	// contextsUsed is how many context slots, from the first, the contexts
+	// of the subprocess took since newSubprocess last zeroed them: no other
+	// slot holds registers of an address space that it served.
+	//
+	// +checklocks:mu
+	contextsUsed uint64
+
 	// threadContextRegion defines the ThreadContext memory region start
 	// within the sentry address space.
 	threadContextRegion uintptr
@@ -495,7 +502,7 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 			sp.destroy()
 			continue
 		}
-		sp.memoryFile.Decommit(sp.threadContextFR)
+		sp.zeroUsedContexts()
 		// Its old address space's application could set or clear any.
 		sp.contextQueue.clearFutexWaiters()
 		// And change any answer to CPUID.

@@ -130,6 +130,7 @@ func (s *subprocess) getSharedContext() (*sharedContext, error) {
 	if !ok {
 		return nil, fmt.Errorf("subprocess has too many active tasks (%d); failed to create a new one", maxGuestContexts)
 	}
+	s.contextsUsed = max(s.contextsUsed, id+1)
 	s.IncRef()
 	// Contexts of different subprocesses share IDs.
 	seq := contextSeq.Add(1)

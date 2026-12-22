@@ -151,6 +151,7 @@ go_test(
     size = "small",
     srcs = [
         "context_queue_test.go",
+        "context_zero_test.go",
         "cpuid_amd64_test.go",
         "cpuid_test.go",
         "host_mappings_test.go",
