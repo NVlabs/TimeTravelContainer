@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include "test/syscalls/linux/socket_ip_udp_generic.h"
 
 #include <errno.h>
@@ -220,6 +225,52 @@ TEST_P(UDPSocketPairTest, SetMulticastLoopChar) {
               SyscallSucceedsWithValue(0));
   EXPECT_EQ(get_len, sizeof(get));
   EXPECT_EQ(get, kSockOptOn);
+}
+
+// An int IPv4 option whose value fits in a byte comes back in one byte to a
+// buffer shorter than an int, as BSD's u_char IP_MULTICAST_TTL and
+// IP_MULTICAST_LOOP callers read it, and as nothing to an empty buffer.
+TEST_P(UDPSocketPairTest, IntOptionsShortBuffer) {
+  SKIP_IF(GetParam().domain != AF_INET);
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  constexpr unsigned char kTTL = 7;
+  ASSERT_THAT(setsockopt(sockets->first_fd(), IPPROTO_IP, IP_MULTICAST_TTL,
+                         &kTTL, sizeof(kTTL)),
+              SyscallSucceeds());
+  for (int opt : {IP_TTL, IP_MULTICAST_TTL, IP_MULTICAST_LOOP, IP_TOS,
+                  IP_RECVTOS, IP_PKTINFO, IP_RECVERR, IP_RECVORIGDSTADDR,
+                  IP_MTU_DISCOVER}) {
+    SCOPED_TRACE(opt);
+    int want = -1;
+    socklen_t len = sizeof(want);
+    ASSERT_THAT(
+        getsockopt(sockets->first_fd(), IPPROTO_IP, opt, &want, &len),
+        SyscallSucceeds());
+    ASSERT_EQ(len, sizeof(want));
+    ASSERT_GE(want, 0);
+    ASSERT_LE(want, 255);
+    if (opt == IP_MULTICAST_TTL) {
+      EXPECT_EQ(want, kTTL);
+    }
+    for (socklen_t size = 1; size < sizeof(int); size++) {
+      unsigned char get[sizeof(int)];
+      memset(get, 0xa5, sizeof(get));
+      len = size;
+      ASSERT_THAT(
+          getsockopt(sockets->first_fd(), IPPROTO_IP, opt, get, &len),
+          SyscallSucceeds());
+      EXPECT_EQ(len, 1);
+      EXPECT_EQ(get[0], want);
+      EXPECT_EQ(get[1], 0xa5);
+    }
+    unsigned char get = 0xa5;
+    len = 0;
+    ASSERT_THAT(getsockopt(sockets->first_fd(), IPPROTO_IP, opt, &get, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(len, 0);
+    EXPECT_EQ(get, 0xa5);
+  }
 }
 
 TEST_P(UDPSocketPairTest, ReuseAddrDefault) {
