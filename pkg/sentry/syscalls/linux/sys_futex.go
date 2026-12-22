@@ -29,7 +29,8 @@ import (
 )
 
 // futexWaitRestartBlock encapsulates the state required to restart futex(2)
-// via restart_syscall(2).
+// via restart_syscall(2), with the timeout that remained. Only images saved
+// before futexWaitDeadlineRestartBlock hold one.
 //
 // +stateify savable
 type futexWaitRestartBlock struct {
@@ -45,6 +46,30 @@ type futexWaitRestartBlock struct {
 // Restart implements kernel.SyscallRestartBlock.Restart.
 func (f *futexWaitRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
 	return futexWaitDuration(t, f.duration, false, hostarch.Addr(f.addr), f.private, f.val, f.mask)
+}
+
+// futexWaitDeadlineRestartBlock restarts a FUTEX_WAIT with a timeout via
+// restart_syscall(2), until the deadline of that timeout, as Linux's
+// futex_wait_restart() does.
+//
+// +stateify savable
+type futexWaitDeadlineRestartBlock struct {
+	deadline ktime.Time
+
+	// addr stored as uint64 since uintptr is not save-able.
+	addr    uint64
+	private bool
+	val     uint32
+	mask    uint32
+}
+
+// Restart implements kernel.SyscallRestartBlock.Restart.
+func (f *futexWaitDeadlineRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
+	w := t.FutexWaiter()
+	if err := t.Futex().WaitPrepare(w, t, hostarch.Addr(f.addr), f.private, f.val, f.mask); err != nil {
+		return 0, err
+	}
+	return futexWaitBlock(t, false, f.deadline, hostarch.Addr(f.addr), f.private, f.val, f.mask)
 }
 
 // futexWaitAbsolute performs a FUTEX_WAIT_BITSET, blocking until the wait is
@@ -82,7 +107,7 @@ func futexWaitAbsolute(t *kernel.Task, clockRealtime bool, ts linux.Timespec, fo
 // If blocking is interrupted, forever determines how to restart the
 // syscall. If forever is true, the syscall is restarted with the original
 // arguments. If forever is false, duration is a relative timeout and the
-// syscall is restarted with the remaining timeout.
+// syscall is restarted until the deadline that it set.
 func futexWaitDuration(t *kernel.Task, duration time.Duration, forever bool, addr hostarch.Addr, private bool, val, mask uint32) (uintptr, error) {
 	w := t.FutexWaiter()
 	err := t.Futex().WaitPrepare(w, t, addr, private, val, mask)
@@ -90,7 +115,19 @@ func futexWaitDuration(t *kernel.Task, duration time.Duration, forever bool, add
 		return 0, err
 	}
 
-	remaining, err := t.BlockWithTimeout(w.C, !forever, duration)
+	var deadline ktime.Time
+	if !forever {
+		deadline = t.Kernel().MonotonicClock().Now().Add(duration)
+	}
+	return futexWaitBlock(t, forever, deadline, addr, private, val, mask)
+}
+
+// futexWaitBlock blocks for a FUTEX_WAIT that t's futex waiter is prepared
+// for, forever if forever is true, otherwise until deadline, and decides how
+// to restart the syscall if blocking is interrupted (see futexWaitDuration).
+func futexWaitBlock(t *kernel.Task, forever bool, deadline ktime.Time, addr hostarch.Addr, private bool, val, mask uint32) (uintptr, error) {
+	w := t.FutexWaiter()
+	err := t.BlockWithDeadline(w.C, !forever, deadline)
 	t.Futex().WaitComplete(w, t)
 	if err == nil {
 		return 0, nil
@@ -104,14 +141,16 @@ func futexWaitDuration(t *kernel.Task, duration time.Duration, forever bool, add
 
 	// The wait was interrupted and we need to restart. Decide how.
 
-	// The wait duration was absolute, restart with the original arguments.
+	// The wait had no timeout, restart with the original arguments.
 	if forever {
 		return 0, linuxerr.ERESTARTSYS
 	}
 
-	// The wait duration was relative, restart with the remaining duration.
-	t.SetSyscallRestartBlock(&futexWaitRestartBlock{
-		duration: remaining,
+	// The wait had a relative timeout, restart until its deadline, which
+	// a pause that interrupts the wait, such as one for a checkpoint, must
+	// not move.
+	t.SetSyscallRestartBlock(&futexWaitDeadlineRestartBlock{
+		deadline: deadline,
 		addr:     uint64(addr),
 		private:  private,
 		val:      val,

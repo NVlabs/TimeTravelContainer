@@ -106,12 +106,10 @@ func releaseState(t *kernel.Task, state []pollState) {
 	}
 }
 
-// pollBlock polls the PollFDs in "pfd" with a bounded time specified in "timeout"
-// when "timeout" is greater than zero.
-//
-// pollBlock returns the remaining timeout, which is always 0 on a timeout; and 0 or
-// positive if interrupted by a signal.
-func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.Duration, uintptr, error) {
+// pollBlock polls the PollFDs in "pfd". If none is ready, it returns at once
+// if "timeout" is 0, and otherwise waits for one: forever if "timeout" is
+// negative, else until "deadline", which the caller sets from "timeout".
+func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration, deadline ktime.Time) (uintptr, error) {
 	var ch chan struct{}
 	if timeout != 0 {
 		ch = make(chan struct{}, 1)
@@ -126,7 +124,7 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 	n := uintptr(0)
 	for i := range pfd {
 		if err := initReadiness(t, &pfd[i], &state[i], ch); err != nil {
-			return timeout, 0, err
+			return 0, err
 		}
 		if pfd[i].REvents != 0 {
 			n++
@@ -135,7 +133,7 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 	}
 
 	if timeout == 0 {
-		return timeout, n, nil
+		return n, nil
 	}
 	if n == 0 {
 		// Record which descriptors this wait is for. select() reaches here
@@ -171,22 +169,20 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 		}
 	}
 
-	haveTimeout := timeout >= 0
+	haveDeadline := timeout > 0
 
 	for n == 0 {
-		var err error
 		// Wait for a notification.
-		timeout, err = t.BlockWithTimeout(ch, haveTimeout, timeout)
-		if err != nil {
+		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
 				err = nil
 			}
-			return timeout, 0, err
+			return 0, err
 		}
 
 		// We got notified, count how many files are ready. If none,
 		// then this was a spurious notification, and we just go back
-		// to sleep with the remaining timeout.
+		// to sleep until the deadline.
 		for i := range state {
 			if state[i].file == nil {
 				continue
@@ -201,7 +197,7 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 		}
 	}
 
-	return timeout, n, nil
+	return n, nil
 }
 
 // CopyInPollFDs copies an array of struct pollfd unless nfds exceeds the max.
@@ -220,10 +216,11 @@ func CopyInPollFDs(t *kernel.Task, addr hostarch.Addr, nfds uint) ([]linux.PollF
 	return pfd, nil
 }
 
-func doPoll(t *kernel.Task, addr hostarch.Addr, nfds uint, timeout time.Duration) (time.Duration, uintptr, error) {
+// doPoll polls the nfds PollFDs at addr (see pollBlock).
+func doPoll(t *kernel.Task, addr hostarch.Addr, nfds uint, timeout time.Duration, deadline ktime.Time) (uintptr, error) {
 	pfd, err := CopyInPollFDs(t, addr, nfds)
 	if err != nil {
-		return timeout, 0, err
+		return 0, err
 	}
 
 	// Linux adds POLLHUP and POLLERR just before polling, in
@@ -232,7 +229,7 @@ func doPoll(t *kernel.Task, addr hostarch.Addr, nfds uint, timeout time.Duration
 	for i := range pfd {
 		pfd[i].Events |= linux.POLLHUP | linux.POLLERR
 	}
-	remainingTimeout, n, err := pollBlock(t, pfd, timeout)
+	n, err := pollBlock(t, pfd, timeout, deadline)
 	err = linuxerr.ConvertIntr(err, linuxerr.EINTR)
 
 	// Copy out only the revents field, matching Linux behavior.
@@ -246,12 +243,12 @@ func doPoll(t *kernel.Task, addr hostarch.Addr, nfds uint, timeout time.Duration
 		for i := range pfd {
 			off := hostarch.Addr(i*sizeofPollFD + linux.ReventsOffsetInPollFD)
 			if _, copyErr := primitive.CopyInt16Out(t, addr+off, pfd[i].REvents); copyErr != nil {
-				return remainingTimeout, 0, copyErr
+				return 0, copyErr
 			}
 		}
 	}
 
-	return remainingTimeout, n, err
+	return n, err
 }
 
 // CopyInFDSet copies an fd set from select(2)/pselect(2).
@@ -272,7 +269,9 @@ func CopyInFDSet(t *kernel.Task, addr hostarch.Addr, nBytes, nBitsInLastPartialB
 	return set, nil
 }
 
-func doSelect(t *kernel.Task, nfds int, readFDs, writeFDs, exceptFDs hostarch.Addr, timeout time.Duration) (uintptr, error) {
+// doSelect waits for the file descriptors of the fd sets at readFDs,
+// writeFDs and exceptFDs (see pollBlock).
+func doSelect(t *kernel.Task, nfds int, readFDs, writeFDs, exceptFDs hostarch.Addr, timeout time.Duration, deadline ktime.Time) (uintptr, error) {
 	if nfds < 0 || nfds > fileCap {
 		return 0, linuxerr.EINVAL
 	}
@@ -350,7 +349,7 @@ func doSelect(t *kernel.Task, nfds int, readFDs, writeFDs, exceptFDs hostarch.Ad
 	}
 
 	// Do the syscall, then count the number of bits set.
-	if _, _, err = pollBlock(t, pfd, timeout); err != nil {
+	if _, err = pollBlock(t, pfd, timeout, deadline); err != nil {
 		return 0, linuxerr.ConvertIntr(err, linuxerr.EINTR)
 	}
 
@@ -406,47 +405,45 @@ func doSelect(t *kernel.Task, nfds int, readFDs, writeFDs, exceptFDs hostarch.Ad
 	return bitSetCount, nil
 }
 
-// timeoutRemaining returns the amount of time remaining for the specified
-// timeout or 0 if it has elapsed.
+// timeoutRemaining returns the amount of time remaining until deadline or 0
+// if it has passed.
 //
-// startNs must be from CLOCK_MONOTONIC.
-func timeoutRemaining(t *kernel.Task, startNs ktime.Time, timeout time.Duration) time.Duration {
-	now := t.Kernel().MonotonicClock().Now()
-	remaining := timeout - now.Sub(startNs)
-	if remaining < 0 {
-		remaining = 0
-	}
-	return remaining
+// deadline must be from CLOCK_MONOTONIC.
+func timeoutRemaining(t *kernel.Task, deadline ktime.Time) time.Duration {
+	return max(deadline.Sub(t.Kernel().MonotonicClock().Now()), 0)
 }
 
-// copyOutTimespecRemaining copies the time remaining in timeout to timespecAddr.
+// copyOutTimespecRemaining copies the time remaining until deadline, which
+// timeout set, to timespecAddr.
 //
-// startNs must be from CLOCK_MONOTONIC.
-func copyOutTimespecRemaining(t *kernel.Task, startNs ktime.Time, timeout time.Duration, timespecAddr hostarch.Addr) error {
+// deadline must be from CLOCK_MONOTONIC.
+func copyOutTimespecRemaining(t *kernel.Task, deadline ktime.Time, timeout time.Duration, timespecAddr hostarch.Addr) error {
 	if timeout <= 0 {
 		return nil
 	}
-	remaining := timeoutRemaining(t, startNs, timeout)
+	remaining := timeoutRemaining(t, deadline)
 	tsRemaining := linux.NsecToTimespec(remaining.Nanoseconds())
 	_, err := tsRemaining.CopyOut(t, timespecAddr)
 	return err
 }
 
-// copyOutTimevalRemaining copies the time remaining in timeout to timevalAddr.
+// copyOutTimevalRemaining copies the time remaining until deadline, which
+// timeout set, to timevalAddr.
 //
-// startNs must be from CLOCK_MONOTONIC.
-func copyOutTimevalRemaining(t *kernel.Task, startNs ktime.Time, timeout time.Duration, timevalAddr hostarch.Addr) error {
+// deadline must be from CLOCK_MONOTONIC.
+func copyOutTimevalRemaining(t *kernel.Task, deadline ktime.Time, timeout time.Duration, timevalAddr hostarch.Addr) error {
 	if timeout <= 0 {
 		return nil
 	}
-	remaining := timeoutRemaining(t, startNs, timeout)
+	remaining := timeoutRemaining(t, deadline)
 	tvRemaining := linux.NsecToTimeval(remaining.Nanoseconds())
 	_, err := tvRemaining.CopyOut(t, timevalAddr)
 	return err
 }
 
 // pollRestartBlock encapsulates the state required to restart poll(2) via
-// restart_syscall(2).
+// restart_syscall(2), with the timeout that remained. Only images saved
+// before pollDeadlineRestartBlock hold one.
 //
 // +stateify savable
 type pollRestartBlock struct {
@@ -460,14 +457,42 @@ func (p *pollRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
 	return poll(t, p.pfdAddr, p.nfds, p.timeout)
 }
 
+// pollDeadlineRestartBlock restarts poll(2) via restart_syscall(2): until
+// the deadline that its timeout set, if it has one (timeout > 0), as Linux's
+// do_restart_poll() does.
+//
+// +stateify savable
+type pollDeadlineRestartBlock struct {
+	pfdAddr  hostarch.Addr
+	nfds     uint
+	timeout  time.Duration
+	deadline ktime.Time
+}
+
+// Restart implements kernel.SyscallRestartBlock.Restart.
+func (p *pollDeadlineRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
+	return pollUntil(t, p.pfdAddr, p.nfds, p.timeout, p.deadline)
+}
+
 func poll(t *kernel.Task, pfdAddr hostarch.Addr, nfds uint, timeout time.Duration) (uintptr, error) {
-	remainingTimeout, n, err := doPoll(t, pfdAddr, nfds, timeout)
-	// On an interrupt poll(2) is restarted with the remaining timeout.
+	var deadline ktime.Time
+	if timeout > 0 {
+		deadline = t.Kernel().MonotonicClock().Now().Add(timeout)
+	}
+	return pollUntil(t, pfdAddr, nfds, timeout, deadline)
+}
+
+// pollUntil polls as poll(2), with timeout's deadline if it has one.
+func pollUntil(t *kernel.Task, pfdAddr hostarch.Addr, nfds uint, timeout time.Duration, deadline ktime.Time) (uintptr, error) {
+	n, err := doPoll(t, pfdAddr, nfds, timeout, deadline)
+	// On an interrupt poll(2) is restarted with the same deadline, which a
+	// pause that interrupts it, such as one for a checkpoint, must not move.
 	if linuxerr.Equals(linuxerr.EINTR, err) {
-		t.SetSyscallRestartBlock(&pollRestartBlock{
-			pfdAddr: pfdAddr,
-			nfds:    nfds,
-			timeout: remainingTimeout,
+		t.SetSyscallRestartBlock(&pollDeadlineRestartBlock{
+			pfdAddr:  pfdAddr,
+			nfds:     nfds,
+			timeout:  timeout,
+			deadline: deadline,
 		})
 		return 0, linuxerr.ERESTART_RESTARTBLOCK
 	}
@@ -496,17 +521,20 @@ func Ppoll(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		return 0, nil, err
 	}
 
-	var startNs ktime.Time
+	// A restart after an interrupt that no signal handler handles, such as
+	// a pause for a checkpoint, keeps the deadline (see
+	// kernel.Task.TimeoutDeadline).
+	var deadline ktime.Time
 	if timeout > 0 {
-		startNs = t.Kernel().MonotonicClock().Now()
+		deadline = t.TimeoutDeadline(timeout)
 	}
 
 	if err := setTempSignalSet(t, maskAddr, maskSize); err != nil {
 		return 0, nil, err
 	}
 
-	_, n, err := doPoll(t, pfdAddr, nfds, timeout)
-	copyErr := copyOutTimespecRemaining(t, startNs, timeout, timespecAddr)
+	n, err := doPoll(t, pfdAddr, nfds, timeout, deadline)
+	copyErr := copyOutTimespecRemaining(t, deadline, timeout, timespecAddr)
 	// doPoll returns EINTR if interrupted, but ppoll is normally restartable
 	// if interrupted by something other than a signal handled by the
 	// application (i.e. returns ERESTARTNOHAND). However, if
@@ -541,9 +569,13 @@ func Select(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 		timeout = time.Duration(timeval.ToNsecCapped())
 	}
-	startNs := t.Kernel().MonotonicClock().Now()
-	n, err := doSelect(t, nfds, readFDs, writeFDs, exceptFDs, timeout)
-	copyErr := copyOutTimevalRemaining(t, startNs, timeout, timevalAddr)
+	// See comment in Ppoll.
+	var deadline ktime.Time
+	if timeout > 0 {
+		deadline = t.TimeoutDeadline(timeout)
+	}
+	n, err := doSelect(t, nfds, readFDs, writeFDs, exceptFDs, timeout, deadline)
+	copyErr := copyOutTimevalRemaining(t, deadline, timeout, timevalAddr)
 	// See comment in Ppoll.
 	if linuxerr.Equals(linuxerr.EINTR, err) && copyErr == nil {
 		err = linuxerr.ERESTARTNOHAND
@@ -571,9 +603,10 @@ func Pselect6(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		return 0, nil, err
 	}
 
-	var startNs ktime.Time
+	// See comment in Ppoll.
+	var deadline ktime.Time
 	if timeout > 0 {
-		startNs = t.Kernel().MonotonicClock().Now()
+		deadline = t.TimeoutDeadline(timeout)
 	}
 
 	if maskWithSizeAddr != 0 {
@@ -589,8 +622,8 @@ func Pselect6(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		}
 	}
 
-	n, err := doSelect(t, nfds, readFDs, writeFDs, exceptFDs, timeout)
-	copyErr := copyOutTimespecRemaining(t, startNs, timeout, timespecAddr)
+	n, err := doSelect(t, nfds, readFDs, writeFDs, exceptFDs, timeout, deadline)
+	copyErr := copyOutTimespecRemaining(t, deadline, timeout, timespecAddr)
 	// See comment in Ppoll.
 	if linuxerr.Equals(linuxerr.EINTR, err) && copyErr == nil {
 		err = linuxerr.ERESTARTNOHAND

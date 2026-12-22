@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <linux/futex.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,14 +31,21 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -271,6 +287,208 @@ TEST(SigstopTest, RestartSyscall) {
   ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0), SyscallSucceeds());
   ASSERT_TRUE(WIFEXITED(status));
   ASSERT_EQ(WEXITSTATUS(status), kChildMainThreadExitCode);
+}
+
+// A wait that a stop interrupts: the child process of RunStoppedWait waits
+// with a timeout of kStoppedWaitTimeout, and is stopped with SIGSTOP once it
+// has waited for kStoppedWaitStopAfter, for kStoppedWaitStopFor.
+constexpr absl::Duration kStoppedWaitTimeout = absl::Seconds(2);
+constexpr absl::Duration kStoppedWaitStopAfter = absl::Milliseconds(300);
+constexpr absl::Duration kStoppedWaitStopFor = absl::Milliseconds(1500);
+
+// A stopped wait whose timeout the time spent stopped counts toward ends at
+// its timeout. One whose timeout it does not ends at least kStoppedWaitLate,
+// half of kStoppedWaitStopFor, after its timeout.
+constexpr absl::Duration kStoppedWaitLate = absl::Milliseconds(750);
+
+// kStoppedWaitEarly is how much earlier than its timeout a wait may seem to
+// end, as the waiting process measures it.
+constexpr absl::Duration kStoppedWaitEarly = absl::Milliseconds(50);
+
+// WaitUntilSleeping waits until process pid sleeps, as it does in a wait.
+void WaitUntilSleeping(pid_t pid) {
+  const std::string path = absl::StrCat("/proc/", pid, "/stat");
+  for (int i = 0; i < 1000; i++) {
+    const std::string stat = ASSERT_NO_ERRNO_AND_VALUE(GetContents(path));
+    // The state follows the command name, which is in parentheses.
+    const size_t end = stat.rfind(')');
+    ASSERT_NE(end, std::string::npos);
+    ASSERT_GT(stat.size(), end + 2);
+    if (stat[end + 2] == 'S') {
+      return;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  FAIL() << "process " << pid << " did not sleep";
+}
+
+// RunStoppedWait runs wait, which waits with a timeout of kStoppedWaitTimeout
+// and returns true if the wait timed out as it should, in a child process
+// that it stops during the wait (see kStoppedWaitStopAfter), and sets elapsed
+// to how long the wait took.
+void RunStoppedWait(const std::function<bool()>& wait,
+                    absl::Duration* elapsed) {
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  FileDescriptor rfd(pipe_fds[0]);
+  FileDescriptor wfd(pipe_fds[1]);
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    // Tell the parent that the wait starts, then how long it took, or -1 if
+    // it did not time out.
+    struct timespec start, finish;
+    TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    const char c = 0;
+    TEST_PCHECK(WriteFd(wfd.get(), &c, 1) == 1);
+    const bool timed_out = wait();
+    TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
+    int64_t ns = -1;
+    if (timed_out) {
+      ns = absl::ToInt64Nanoseconds(absl::DurationFromTimespec(finish) -
+                                    absl::DurationFromTimespec(start));
+    }
+    TEST_PCHECK(WriteFd(wfd.get(), &ns, sizeof(ns)) == sizeof(ns));
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  Cleanup kill_child([pid] {
+    kill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  });
+  wfd.reset();
+
+  char c;
+  ASSERT_THAT(ReadFd(rfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(WaitUntilSleeping(pid));
+  absl::SleepFor(kStoppedWaitStopAfter);
+  ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
+              SyscallSucceedsWithValue(pid));
+  ASSERT_TRUE(WIFSTOPPED(status)) << status;
+  absl::SleepFor(kStoppedWaitStopFor);
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+
+  int64_t ns;
+  ASSERT_THAT(ReadFd(rfd.get(), &ns, sizeof(ns)),
+              SyscallSucceedsWithValue(sizeof(ns)));
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  kill_child.Release();
+  ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+  ASSERT_GE(ns, 0) << "the wait did not time out";
+  *elapsed = absl::Nanoseconds(ns);
+}
+
+// Linux restarts a poll(2) that a stop interrupts until the deadline that its
+// timeout set (see do_restart_poll()), so the time spent stopped counts toward
+// the timeout.
+TEST(SigstopTest, PollRestartKeepsDeadline) {
+#ifdef SYS_poll
+  const DisableSave ds;  // Timing-related.
+  absl::Duration elapsed;
+  ASSERT_NO_FATAL_FAILURE(RunStoppedWait(
+      [] {
+        struct pollfd pfd = {};
+        return syscall(SYS_poll, &pfd, 0,
+                       absl::ToInt64Milliseconds(kStoppedWaitTimeout)) == 0;
+      },
+      &elapsed));
+  EXPECT_GE(elapsed, kStoppedWaitTimeout - kStoppedWaitEarly);
+  EXPECT_LT(elapsed, kStoppedWaitTimeout + kStoppedWaitLate);
+#else
+  GTEST_SKIP() << "no poll(2) on this architecture";
+#endif
+}
+
+// So does a FUTEX_WAIT with a timeout (see futex_wait_restart()).
+TEST(SigstopTest, FutexWaitRestartKeepsDeadline) {
+  const DisableSave ds;  // Timing-related.
+  absl::Duration elapsed;
+  ASSERT_NO_FATAL_FAILURE(RunStoppedWait(
+      [] {
+        uint32_t word = 0;
+        const struct timespec ts = absl::ToTimespec(kStoppedWaitTimeout);
+        return syscall(SYS_futex, &word, FUTEX_WAIT_PRIVATE, 0, &ts, nullptr,
+                       0) == -1 &&
+               errno == ETIMEDOUT;
+      },
+      &elapsed));
+  EXPECT_GE(elapsed, kStoppedWaitTimeout - kStoppedWaitEarly);
+  EXPECT_LT(elapsed, kStoppedWaitTimeout + kStoppedWaitLate);
+}
+
+// Linux restarts a select(2), pselect6(2) or ppoll(2) that a stop interrupts
+// with the time that remained when it stopped, which it copies out (see
+// poll_select_finish()), so the time spent stopped does not count toward the
+// timeout. gVisor keeps the deadline instead, as for the waits above: it does
+// not tell a stop from a pause of the sandbox, such as one for a checkpoint,
+// which must not make a wait late.
+void ExpectStoppedSelectTimesOut(absl::Duration elapsed) {
+  EXPECT_GE(elapsed, kStoppedWaitTimeout - kStoppedWaitEarly);
+  if (IsRunningOnGvisor()) {
+    EXPECT_LT(elapsed, kStoppedWaitTimeout + kStoppedWaitLate);
+  } else {
+    EXPECT_GE(elapsed, kStoppedWaitTimeout + kStoppedWaitLate);
+  }
+}
+
+TEST(SigstopTest, SelectRestartTimesOut) {
+#ifdef SYS_select
+  const DisableSave ds;  // Timing-related.
+  absl::Duration elapsed;
+  ASSERT_NO_FATAL_FAILURE(RunStoppedWait(
+      [] {
+        struct timeval tv = absl::ToTimeval(kStoppedWaitTimeout);
+        return syscall(SYS_select, 0, nullptr, nullptr, nullptr, &tv) == 0 &&
+               tv.tv_sec == 0 && tv.tv_usec == 0;
+      },
+      &elapsed));
+  ExpectStoppedSelectTimesOut(elapsed);
+#else
+  GTEST_SKIP() << "no select(2) on this architecture";
+#endif
+}
+
+// The kernel's signal set, which pselect6(2) and ppoll(2) take with its size.
+constexpr size_t kKernelSigsetSize = sizeof(uint64_t);
+
+TEST(SigstopTest, PselectRestartTimesOut) {
+  const DisableSave ds;  // Timing-related.
+  absl::Duration elapsed;
+  ASSERT_NO_FATAL_FAILURE(RunStoppedWait(
+      [] {
+        struct timespec ts = absl::ToTimespec(kStoppedWaitTimeout);
+        sigset_t mask;
+        sigemptyset(&mask);
+        const struct {
+          const sigset_t* mask;
+          size_t size;
+        } mask_arg = {&mask, kKernelSigsetSize};
+        return syscall(SYS_pselect6, 0, nullptr, nullptr, nullptr, &ts,
+                       &mask_arg) == 0 &&
+               ts.tv_sec == 0 && ts.tv_nsec == 0;
+      },
+      &elapsed));
+  ExpectStoppedSelectTimesOut(elapsed);
+}
+
+TEST(SigstopTest, PpollRestartTimesOut) {
+  const DisableSave ds;  // Timing-related.
+  absl::Duration elapsed;
+  ASSERT_NO_FATAL_FAILURE(RunStoppedWait(
+      [] {
+        struct timespec ts = absl::ToTimespec(kStoppedWaitTimeout);
+        sigset_t mask;
+        sigemptyset(&mask);
+        struct pollfd pfd = {};
+        return syscall(SYS_ppoll, &pfd, 0, &ts, &mask, kKernelSigsetSize) ==
+                   0 &&
+               ts.tv_sec == 0 && ts.tv_nsec == 0;
+      },
+      &elapsed));
+  ExpectStoppedSelectTimesOut(elapsed);
 }
 
 void RunChild() {
