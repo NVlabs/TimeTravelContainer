@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <fcntl.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -19,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <vector>
@@ -26,12 +33,15 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -305,6 +315,57 @@ TEST_P(AllSocketPairTest, Accept) {
   ASSERT_THAT(accepted = accept(sockets->first_fd(), nullptr, nullptr),
               SyscallSucceeds());
   ASSERT_THAT(close(accepted), SyscallSucceeds());
+}
+
+// ExpectAcceptTimesOut expects a blocking accept on a listener with the
+// receive timeout tv to fail with EAGAIN after no less than min_wait, as on
+// Linux, where an accept waits no longer than SO_RCVTIMEO.
+void ExpectAcceptTimesOut(const SocketPair& sockets, struct timeval tv,
+                          absl::Duration min_wait) {
+  ASSERT_THAT(bind(sockets.first_fd(), sockets.first_addr(),
+                   sockets.first_addr_size()),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sockets.first_fd(), 5), SyscallSucceeds());
+  int flags;
+  ASSERT_THAT(flags = fcntl(sockets.first_fd(), F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sockets.first_fd(), F_SETFL, flags & ~O_NONBLOCK),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(sockets.first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // An accept that ignores the timeout is ended by a connection after five
+  // seconds, so that the test fails rather than hangs.
+  std::atomic<bool> done(false);
+  ScopedThread unblocker([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      EXPECT_THAT(connect(sockets.second_fd(), sockets.first_addr(),
+                          sockets.first_addr_size()),
+                  SyscallSucceeds());
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(accept(sockets.first_fd(), nullptr, nullptr),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_GE(absl::Now() - start, min_wait);
+  done.store(true);
+}
+
+TEST_P(AllSocketPairTest, AcceptRcvTimeout) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  // Linux counts the timeout in jiffies, and may wake one jiffy early.
+  ExpectAcceptTimesOut(*sockets, absl::ToTimeval(absl::Milliseconds(200)),
+                       absl::Milliseconds(150));
+}
+
+TEST_P(AllSocketPairTest, AcceptRcvTimeoutNegSec) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  // Linux stores a negative timeout as one of 0 ticks: do not wait.
+  ExpectAcceptTimesOut(*sockets, {.tv_sec = -1, .tv_usec = 0},
+                       absl::ZeroDuration());
 }
 
 TEST_P(AllSocketPairTest, AcceptValidAddrLen) {

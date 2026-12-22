@@ -1012,14 +1012,18 @@ func (s *sock) blockingAccept(t *kernel.Task, peerAddr *tcpip.FullAddress) (tcpi
 	}()
 
 	// Try to accept the connection again; if it fails, then wait until we
-	// get a notification.
+	// get a notification, or the receive timeout.
+	haveDeadline, deadline := s.AcceptDeadline(t)
 	for {
 		ep, wq, err := s.Endpoint.Accept(peerAddr)
 		if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
 			return ep, wq, syserr.TranslateNetstackError(err)
 		}
 
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				return nil, nil, syserr.ErrTryAgain
+			}
 			return nil, nil, syserr.FromError(err)
 		}
 	}

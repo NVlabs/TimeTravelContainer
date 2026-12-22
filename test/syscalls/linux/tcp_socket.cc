@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -1295,6 +1296,59 @@ TEST_P(SimpleTcpSocketTest, PollAroundAccept) {
       ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
   EXPECT_THAT(RetryEINTR(poll)(&poll_fd, /* nfds*/ 1, /* timeout */ 0),
               SyscallSucceedsWithValue(0));
+}
+
+// ExpectAcceptTimesOut expects an accept on a listener with the receive
+// timeout tv to fail with EAGAIN after no less than min_wait, as on Linux,
+// where an accept waits no longer than SO_RCVTIMEO.
+void ExpectAcceptTimesOut(int family, struct timeval tv,
+                          absl::Duration min_wait) {
+  const FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage addr =
+      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(family));
+  socklen_t addrlen = sizeof(addr);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), SOMAXCONN), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &addrlen),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(listener.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // An accept that ignores the timeout is ended by a connection after five
+  // seconds, so that the test fails rather than hangs.
+  std::atomic<bool> done(false);
+  ScopedThread unblocker([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      const FileDescriptor connector =
+          ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_STREAM, IPPROTO_TCP));
+      EXPECT_THAT(
+          RetryEINTR(connect)(connector.get(), AsSockAddr(&addr), addrlen),
+          SyscallSucceeds());
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(accept(listener.get(), nullptr, nullptr),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_GE(absl::Now() - start, min_wait);
+  done.store(true);
+}
+
+TEST_P(SimpleTcpSocketTest, AcceptRcvTimeout) {
+  // Linux counts the timeout in jiffies, and may wake one jiffy early.
+  ExpectAcceptTimesOut(GetParam(), absl::ToTimeval(absl::Milliseconds(200)),
+                       absl::Milliseconds(150));
+}
+
+TEST_P(SimpleTcpSocketTest, AcceptRcvTimeoutNegSec) {
+  // Linux stores a negative timeout as one of 0 ticks: do not wait.
+  ExpectAcceptTimesOut(GetParam(), {.tv_sec = -1, .tv_usec = 0},
+                       absl::ZeroDuration());
 }
 
 TEST_P(SimpleTcpSocketTest, NonBlockingConnectRetry) {

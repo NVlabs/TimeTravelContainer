@@ -184,13 +184,17 @@ func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (tr
 	}()
 
 	// Try to accept the connection; if it fails, then wait until we get a
-	// notification.
+	// notification, or the receive timeout.
+	haveDeadline, deadline := s.AcceptDeadline(t)
 	for {
 		if ep, err := s.ep.Accept(t, peerAddr); err != syserr.ErrWouldBlock {
 			return ep, err
 		}
 
-		if err := t.Block(ch); err != nil {
+		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				return nil, syserr.ErrTryAgain
+			}
 			return nil, syserr.FromError(err)
 		}
 	}

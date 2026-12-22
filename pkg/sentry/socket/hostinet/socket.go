@@ -510,9 +510,13 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 	fd, syscallErr := accept4(s.fd, peerAddrPtr, peerAddrlenPtr, linux.SOCK_NONBLOCK|linux.SOCK_CLOEXEC)
 	if blocking {
 		var ch chan struct{}
+		haveDeadline, deadline := s.AcceptDeadline(t)
 		for linuxerr.Equals(linuxerr.ErrWouldBlock, syscallErr) {
 			if ch != nil {
-				if syscallErr = t.Block(ch); syscallErr != nil {
+				if syscallErr = t.BlockWithDeadline(ch, haveDeadline, deadline); syscallErr != nil {
+					if linuxerr.Equals(linuxerr.ETIMEDOUT, syscallErr) {
+						syscallErr = linuxerr.ErrWouldBlock
+					}
 					break
 				}
 			} else {

@@ -404,6 +404,19 @@ func (to *SendReceiveTimeout) RecvTimeout() int64 {
 	return to.recv.Load()
 }
 
+// AcceptDeadline returns the deadline of an accept that starts waiting now:
+// as on Linux (inet_csk_accept and unix_accept, through sock_rcvtimeo), an
+// accept waits no longer than the receive timeout (SO_RCVTIMEO), and then
+// fails with EAGAIN. A timeout of 0 is none. A negative one, which Linux
+// stores as a timeout of 0 ticks, lets the accept not wait at all.
+func (to *SendReceiveTimeout) AcceptDeadline(t *kernel.Task) (haveDeadline bool, deadline ktime.Time) {
+	timeout := to.RecvTimeout()
+	if timeout == 0 {
+		return false, ktime.Time{}
+	}
+	return true, t.Kernel().MonotonicClock().Now().Add(time.Duration(max(timeout, 0)))
+}
+
 // SetSendTimeout implements Socket.SetSendTimeout.
 func (to *SendReceiveTimeout) SetSendTimeout(nanoseconds int64) {
 	to.send.Store(nanoseconds)
