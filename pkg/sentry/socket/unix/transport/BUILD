@@ -126,6 +126,7 @@ go_test(
         "connectionless_test.go",
         "host_test.go",
         "live_fork_test.go",
+        "message_buf_test.go",
         "peer_type_test.go",
         "queue_limit_test.go",
         "queue_test.go",

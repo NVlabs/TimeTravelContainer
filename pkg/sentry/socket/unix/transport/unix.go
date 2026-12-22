@@ -519,11 +519,6 @@ func (m *message) Release(ctx context.Context) {
 	m.Control.Release(ctx)
 }
 
-// Peek returns a copy of the message.
-func (m *message) Peek() *message {
-	return &message{Data: m.Data, Control: m.Control.Clone(), Address: m.Address}
-}
-
 // Truncate reduces the length of the message payload to n bytes.
 //
 // Preconditions: n <= m.Length().
@@ -596,30 +591,26 @@ type queueReceiver struct {
 
 // Recv implements Receiver.Recv.
 func (q *queueReceiver) Recv(ctx context.Context, data [][]byte, args RecvArgs) (RecvOutput, bool, *syserr.Error) {
-	var m *message
-	var notify bool
-	var err *syserr.Error
 	if args.Peek {
-		m, err = q.readQueue.Peek()
-	} else {
-		m, notify, err = q.readQueue.Dequeue()
+		copied, msgLen, c, from, err := q.readQueue.PeekInto(data)
+		if err != nil {
+			return RecvOutput{}, false, err
+		}
+		return RecvOutput{RecvLen: copied, MsgLen: msgLen, Control: c, Source: from}, false, nil
 	}
+	m, notify, err := q.readQueue.Dequeue()
 	if err != nil {
 		return RecvOutput{}, false, err
 	}
-	src := []byte(m.Data)
-	var copied int64
-	for i := 0; i < len(data) && len(src) > 0; i++ {
-		n := copy(data[i], src)
-		copied += int64(n)
-		src = src[n:]
-	}
 	out := RecvOutput{
-		RecvLen: copied,
-		MsgLen:  int64(len(m.Data)),
+		RecvLen: copyMessageData(data, m.Data),
+		MsgLen:  m.Length(),
 		Control: m.Control,
 		Source:  m.Address,
 	}
+	// The message is this receiver's alone since its Dequeue.
+	putMessageBuf(m.Data)
+	m.Data = nil
 	return out, notify, nil
 }
 
@@ -677,10 +668,39 @@ func (q *queueReceiver) Release(ctx context.Context) {
 type streamQueueReceiver struct {
 	queueReceiver
 
-	mu      streamQueueReceiverMutex `state:"nosave"`
-	buffer  []byte
+	mu     streamQueueReceiverMutex `state:"nosave"`
+	buffer []byte
+	// pooled is the message buffer that buffer is what is left to read of,
+	// which goes back to its pool once buffer is read; nil after a restore,
+	// whose buffer is the decoder's. It is protected by mu.
+	pooled  []byte `state:"nosave"`
 	control ControlMessages
 	addr    Address
+}
+
+// setBufferLocked makes buf, the data of a message that q dequeued, the
+// buffer to read from, after returning the last one, read whole, to its pool.
+//
+// Preconditions: q.mu is locked.
+func (q *streamQueueReceiver) setBufferLocked(buf []byte) {
+	q.releaseBufferLocked()
+	q.buffer = buf
+	q.pooled = buf
+}
+
+// releaseBufferLocked returns the buffer to its pool if it has been read
+// whole.
+//
+// Preconditions: q.mu is locked.
+func (q *streamQueueReceiver) releaseBufferLocked() {
+	if len(q.buffer) != 0 {
+		return
+	}
+	q.buffer = nil
+	if q.pooled != nil {
+		putMessageBuf(q.pooled)
+		q.pooled = nil
+	}
 }
 
 func vecCopy(data [][]byte, buf []byte) (int64, [][]byte, []byte) {
@@ -741,7 +761,7 @@ func (q *streamQueueReceiver) Recv(ctx context.Context, data [][]byte, args Recv
 			return RecvOutput{}, false, err
 		}
 		notify = n
-		q.buffer = []byte(m.Data)
+		q.setBufferLocked(m.Data)
 		q.control = m.Control
 		q.addr = m.Address
 	}
@@ -765,6 +785,7 @@ func (q *streamQueueReceiver) Recv(ctx context.Context, data [][]byte, args Recv
 
 	// Consume data and control message since we are not peeking.
 	copied, data, q.buffer = vecCopy(data, q.buffer)
+	q.releaseBufferLocked()
 
 	// Save the original state of q.control.
 	c := q.control
@@ -799,7 +820,7 @@ func (q *streamQueueReceiver) Recv(ctx context.Context, data [][]byte, args Recv
 			break
 		}
 		notify = notify || n
-		q.buffer = []byte(m.Data)
+		q.setBufferLocked(m.Data)
 		q.control = m.Control
 		q.addr = m.Address
 
@@ -822,6 +843,7 @@ func (q *streamQueueReceiver) Recv(ctx context.Context, data [][]byte, args Recv
 
 		var cpd int64
 		cpd, data, q.buffer = vecCopy(data, q.buffer)
+		q.releaseBufferLocked()
 		copied += cpd
 
 		if cpd == 0 {

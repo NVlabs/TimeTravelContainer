@@ -18,13 +18,73 @@
 package transport
 
 import (
+	"math/bits"
+
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bufcharge"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+// A queued message's data is in a buffer from a pool, as processes pass
+// messages over unix sockets as fast as they make system calls, and a buffer
+// allocated for each made the garbage collector most of the Sentry's CPU when
+// two processes passed 16 KiB back and forth. The receiver that reads a
+// message whole returns its buffer to the pool (putMessageBuf). A message
+// that the queue drops unread, or that a restore made, leaves its buffer to
+// the collector.
+//
+// The pools hold buffers of four sizes in each doubling from 256 bytes to 256
+// KiB, so a message's buffer is less than a quarter larger than it; messages
+// of other sizes get buffers of their own.
+const (
+	messageBufMinShift       = 8
+	messageBufMaxShift       = 18
+	messageBufClassesPerStep = 4
+)
+
+var messageBufPools [(messageBufMaxShift - messageBufMinShift) * messageBufClassesPerStep]sync.Pool
+
+// messageBufClass returns the index and size of the smallest pooled buffers
+// that hold n bytes, or ok false if none do.
+func messageBufClass(n int) (class, size int, ok bool) {
+	if n <= 1<<messageBufMinShift || n > 1<<messageBufMaxShift {
+		return 0, 0, false
+	}
+	// 2^(k-1) < n <= 2^k, in messageBufClassesPerStep steps.
+	k := bits.Len(uint(n - 1))
+	base := 1 << (k - 1)
+	step := base / messageBufClassesPerStep
+	i := (n - base + step - 1) / step
+	return (k-1-messageBufMinShift)*messageBufClassesPerStep + i - 1, base + i*step, true
+}
+
+// getMessageBuf returns a buffer of n bytes for a message's data. Its bytes
+// are not zeroed.
+func getMessageBuf(n int) []byte {
+	class, size, ok := messageBufClass(n)
+	if !ok {
+		return make([]byte, n)
+	}
+	if b, _ := messageBufPools[class].Get().(*[]byte); b != nil {
+		return (*b)[:n]
+	}
+	return make([]byte, n, size)
+}
+
+// putMessageBuf returns b, a message's buffer that nothing refers to any
+// more, to its pool.
+func putMessageBuf(b []byte) {
+	class, size, ok := messageBufClass(cap(b))
+	if !ok || size != cap(b) {
+		return
+	}
+	b = b[:size]
+	messageBufPools[class].Put(&b)
+}
 
 // queue is a buffer queue.
 //
@@ -182,9 +242,9 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 		return 0, false, syserr.ErrWouldBlock
 	}
 
-	// Aggregate l bytes of data. This will truncate the data if l is less than
-	// the total bytes held in data.
-	v := make([]byte, l)
+	// Aggregate l bytes of data, which fill v whole. This will truncate the
+	// data if l is less than the total bytes held in data.
+	v := getMessageBuf(int(l))
 	for i, b := 0, v; i < len(data) && len(b) > 0; i++ {
 		n := copy(b, data[i])
 		b = b[n:]
@@ -246,8 +306,12 @@ func (q *queue) Dequeue() (e *message, notify bool, err *syserr.Error) {
 	return e, notify, nil
 }
 
-// Peek returns the first entry in the data queue, if one exists.
-func (q *queue) Peek() (*message, *syserr.Error) {
+// PeekInto copies the data of the first entry in the data queue, if one
+// exists, into data, and returns the bytes it copied, the entry's length, a
+// clone of its control messages and its address. It copies with q.mu held:
+// once q.mu is released the entry may be dequeued, and its buffer reused for
+// another message.
+func (q *queue) PeekInto(data [][]byte) (copied, msgLen int64, c ControlMessages, from Address, err *syserr.Error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -258,10 +322,22 @@ func (q *queue) Peek() (*message, *syserr.Error) {
 				err = syserr.ErrConnectionReset
 			}
 		}
-		return nil, err
+		return 0, 0, ControlMessages{}, Address{}, err
 	}
 
-	return q.dataList.Front().Peek(), nil
+	m := q.dataList.Front()
+	return copyMessageData(data, m.Data), m.Length(), m.Control.Clone(), m.Address, nil
+}
+
+// copyMessageData copies src into data, in order, as much as data holds.
+func copyMessageData(data [][]byte, src []byte) int64 {
+	var copied int64
+	for i := 0; i < len(data) && len(src) > 0; i++ {
+		n := copy(data[i], src)
+		copied += int64(n)
+		src = src[n:]
+	}
+	return copied
 }
 
 // QueuedSize returns the number of bytes currently in the queue, that is, the
