@@ -35,14 +35,17 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -1936,6 +1939,127 @@ TEST(PtraceTest, ArchPrctl) {
   reaped = true;
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
+}
+
+// ptrace_test_getppid_site is "mov $SYS_getppid, %eax; syscall; ret": a
+// system call site that systrap patches, into a jump to a trampoline of its
+// own, once it has run a few times.
+asm(R"(
+  .pushsection .text
+  .globl ptrace_test_getppid_site
+  .type ptrace_test_getppid_site, @function
+ptrace_test_getppid_site:
+  mov $110, %eax
+  syscall
+  ret
+  .size ptrace_test_getppid_site, .-ptrace_test_getppid_site
+  .popsection
+)");
+extern "C" void ptrace_test_getppid_site();
+
+// A debugger reads a system call site, and breaks on its syscall instruction,
+// as the process has the site, whether the platform patched it or not:
+// PTRACE_PEEKTEXT, /proc/PID/mem and process_vm_readv read "mov; syscall",
+// and an int3 written on the syscall instruction stops the process there.
+// After the debugger restores the code and detaches, the process runs on.
+TEST(PtraceTest, PatchedSyscallSite) {
+  const uintptr_t site = reinterpret_cast<uintptr_t>(ptrace_test_getppid_site);
+  constexpr uint8_t kCode[] = {0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05};
+  static_assert(SYS_getppid == 0x6e);
+  // The child counts its calls of the site in shared memory.
+  const Mapping counter_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto* const calls =
+      reinterpret_cast<std::atomic<uint64_t>*>(counter_mapping.ptr());
+  int ready[2];
+  ASSERT_THAT(pipe(ready), SyscallSucceeds());
+
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    close(ready[0]);
+    for (int i = 0; i < 1000; i++) {
+      ptrace_test_getppid_site();
+      calls->fetch_add(1);
+    }
+    char c = 0;
+    TEST_PCHECK(write(ready[1], &c, 1) == 1);
+    for (;;) {
+      ptrace_test_getppid_site();
+      calls->fetch_add(1);
+    }
+  }
+  // In parent process.
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto kill_child = Cleanup([&] {
+    kill(child_pid, SIGKILL);
+    waitpid(child_pid, nullptr, 0);
+  });
+  close(ready[1]);
+  char c;
+  ASSERT_THAT(ReadFd(ready[0], &c, 1), SyscallSucceedsWithValue(1));
+  close(ready[0]);
+
+  ASSERT_THAT(ptrace(PTRACE_ATTACH, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+
+  // The code, as each of the three reads it.
+  errno = 0;
+  const long word = ptrace(PTRACE_PEEKTEXT, child_pid, site, 0);
+  ASSERT_EQ(errno, 0);
+  EXPECT_EQ(memcmp(&word, kCode, sizeof(kCode)), 0)
+      << " PTRACE_PEEKTEXT read " << std::hex << word;
+  const FileDescriptor mem = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", child_pid, "/mem"), O_RDWR));
+  uint8_t code[sizeof(kCode)] = {};
+  ASSERT_THAT(pread(mem.get(), code, sizeof(code), site),
+              SyscallSucceedsWithValue(sizeof(code)));
+  EXPECT_EQ(memcmp(code, kCode, sizeof(kCode)), 0) << " /proc/PID/mem";
+  // A read that starts in the site, as at the syscall instruction.
+  uint8_t syscall_inst[2] = {};
+  ASSERT_THAT(pread(mem.get(), syscall_inst, sizeof(syscall_inst), site + 5),
+              SyscallSucceedsWithValue(sizeof(syscall_inst)));
+  EXPECT_EQ(syscall_inst[0], 0x0f);
+  EXPECT_EQ(syscall_inst[1], 0x05);
+  memset(code, 0, sizeof(code));
+  struct iovec local = {code, sizeof(code)};
+  struct iovec remote = {reinterpret_cast<void*>(site), sizeof(code)};
+  ASSERT_THAT(process_vm_readv(child_pid, &local, 1, &remote, 1, 0),
+              SyscallSucceedsWithValue(sizeof(code)));
+  EXPECT_EQ(memcmp(code, kCode, sizeof(kCode)), 0) << " process_vm_readv";
+
+  // A breakpoint on the syscall instruction, written as debuggers write
+  // breakpoints: a word of the code read with PTRACE_PEEKTEXT, changed.
+  long breakpoint = word;
+  reinterpret_cast<uint8_t*>(&breakpoint)[5] = 0xcc;
+  ASSERT_THAT(ptrace(PTRACE_POKETEXT, child_pid, site, breakpoint),
+              SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+      << " status " << status;
+  struct user_regs_struct regs;
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  EXPECT_EQ(regs.rip, site + 6);
+  EXPECT_EQ(regs.rax, SYS_getppid);
+
+  // Restore the code, run the syscall instruction, and let the child go.
+  ASSERT_THAT(ptrace(PTRACE_POKETEXT, child_pid, site, word),
+              SyscallSucceeds());
+  regs.rip = site + 5;
+  ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_DETACH, child_pid, 0, 0), SyscallSucceeds());
+  const uint64_t before = calls->load();
+  const absl::Time deadline = absl::Now() + absl::Seconds(30);
+  while (calls->load() < before + 1000 && absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_GE(calls->load(), before + 1000);
 }
 #endif
 

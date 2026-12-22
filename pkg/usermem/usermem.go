@@ -142,6 +142,16 @@ type IOOpts struct {
 	// debugger that reads all of a process's memory, as GDB's gcore does,
 	// does not make the process allocate it.
 	ZeroUnallocated bool
+
+	// If Remote is true, the IO is another process's access to the memory,
+	// as Linux's FOLL_REMOTE is: ptrace(2)'s peeks and pokes,
+	// /proc/[pid]/mem, process_vm_readv(2) and process_vm_writev(2), with
+	// which debuggers read code and write breakpoints. It reads and writes
+	// the application's code as the application has it, not as the
+	// platform patched it (see platform.RemoteCodeIO): systrap patches
+	// syscall instructions to jump to trampolines of its own. CopyIn and
+	// CopyOut of mm.MemoryManager honor it, where executable mappings are.
+	Remote bool
 }
 
 // IOReadWriter is an io.ReadWriter that reads from / writes to addresses

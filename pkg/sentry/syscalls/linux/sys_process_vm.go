@@ -124,7 +124,7 @@ func processVMOp(t *kernel.Task, args arch.SyscallArguments, op processVMOpType)
 	}
 	remoteOps := processVMOps{
 		mm:     remoteMM,
-		ioOpts: usermem.IOOpts{ZeroUnallocated: true},
+		ioOpts: usermem.IOOpts{ZeroUnallocated: true, Remote: true},
 		iovecs: remoteIovecs,
 	}
 

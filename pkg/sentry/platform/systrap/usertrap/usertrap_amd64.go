@@ -177,6 +177,7 @@ func init() {
 	platform.RegisterSyscallPatchRetirer(func(ctx context.Context, mm platform.MemoryManager, threads []*arch.Context64) error {
 		return RetireForeign(ctx, mm, threads)
 	})
+	platform.RegisterRemoteCodeIO(remoteCodeIO{})
 }
 
 // +marshal
@@ -434,6 +435,8 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 		// RetireForStep would restore the code before the next step.
 		return nil
 	}
+	codeMu.RLock()
+	defer codeMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
@@ -611,6 +614,8 @@ func (s *State) Disable(ctx context.Context, mm memoryManager) error {
 	if task == nil {
 		return fmt.Errorf("no task found")
 	}
+	codeMu.RLock()
+	defer codeMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
@@ -756,6 +761,8 @@ func (s *State) RetireForStep(ctx context.Context, ac *arch.Context64) error {
 	if task == nil {
 		return fmt.Errorf("no task found")
 	}
+	codeMu.RLock()
+	defer codeMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return retireForStep(task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true}), ac)
@@ -834,6 +841,199 @@ func RetireForeign(ctx context.Context, mm memoryManager, threads []*arch.Contex
 		return fmt.Errorf("invalid next usertrap index %d", hdr.nextTrap)
 	}
 	return retireTraps(cc, addr, hdr.nextTrap)
+}
+
+// codeMu excludes another process's reads and writes of an address space's
+// memory (remoteCodeIO), which see and restore the code that patches
+// replaced, from the changes of patched code (PatchSyscall, RetireForStep,
+// Disable), from HandleFault, which decodes it, and from the forks of address
+// spaces, which copy it (PreFork). Remote IO locks it for writing, and the
+// others, before State.mu, for reading. It is one lock for all address
+// spaces, as remote IO knows no State: the remote IO of code is rare (that of
+// data does not come here, see mm.MemoryManager.executableIn), and the others
+// run once per patched site or fault.
+var codeMu sync.RWMutex
+
+// remoteCodeIO implements platform.RemoteCodeIO: through it, a debugger reads
+// the code that each patch replaced in the place of the patch, and a
+// breakpoint that it writes into a patch, at the syscall instruction say,
+// restores that code first, instead of making the patch's jmp go astray.
+type remoteCodeIO struct{}
+
+// CopyIn implements platform.RemoteCodeIO.CopyIn. It reads without codeMu, so
+// that a long read, as a core dump's, holds up no patching: a patch that was
+// half written or half retired as it was read is whole, or the code it
+// replaced is, once codeMu is locked, and its bytes are replaced as a whole
+// patch's are.
+func (remoteCodeIO) CopyIn(ctx context.Context, mm platform.MemoryManager, addr hostarch.Addr, b []byte, read func() (int, error)) (int, error) {
+	n, err := read()
+	if n > 0 {
+		codeMu.Lock()
+		originalCode(ctx, mm, addr, b[:n])
+		codeMu.Unlock()
+	}
+	return n, err
+}
+
+// CopyOut implements platform.RemoteCodeIO.CopyOut. It writes with codeMu
+// locked, so that no patch is written over the code it restored before the
+// write lands.
+func (remoteCodeIO) CopyOut(ctx context.Context, mm platform.MemoryManager, addr hostarch.Addr, b []byte, write func() (int, error)) (int, error) {
+	codeMu.Lock()
+	defer codeMu.Unlock()
+	retirePatchesIn(ctx, mm, addr, len(b))
+	return write()
+}
+
+// originalCode replaces, in b, which mm holds at addr, the bytes of each
+// patch with the code that the patch replaced.
+//
+// Preconditions: codeMu is locked for writing.
+func originalCode(ctx context.Context, mm memoryManager, addr hostarch.Addr, b []byte) {
+	ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(len(b))}
+	patchesIn(ctx, mm, ar, func(_ marshal.CopyContext, _ hostarch.Addr, info *trapInfo, _ bool) {
+		patchAR := info.patchRange()
+		in := patchAR.Intersect(ar)
+		for a := in.Start; a < in.End; a++ {
+			b[a-ar.Start] = info.original[a-patchAR.Start]
+		}
+	})
+}
+
+// retirePatchesIn restores the code that each patch that overlaps the length
+// bytes at addr in mm replaced (retireTrap).
+//
+// Preconditions: codeMu is locked for writing.
+func retirePatchesIn(ctx context.Context, mm memoryManager, addr hostarch.Addr, length int) {
+	end, ok := addr.AddLength(uint64(length))
+	if !ok {
+		// The write fails.
+		return
+	}
+	patchesIn(ctx, mm, hostarch.AddrRange{Start: addr, End: end}, func(cc marshal.CopyContext, trapAddr hostarch.Addr, info *trapInfo, patched bool) {
+		if !patched {
+			return
+		}
+		if err := retireTrap(cc, trapAddr, info); err != nil {
+			ctx.Debugf("Retiring the usertrap at %#x for a remote write: %v", info.patchAddr, err)
+		}
+	})
+}
+
+// patchesIn calls f for each trap of mm's table whose patch overlaps ar and is
+// in place (patched true), or whose patch's place holds the code that the
+// patch replaced (patched false): restored, or about to be patched, or as a
+// read without codeMu could have seen either half done. f gets a copy context
+// of mm that ignores memory permissions, the trap's address and what the trap
+// is. A place that holds other code holds the application's.
+//
+// Preconditions: codeMu is locked for writing.
+func patchesIn(ctx context.Context, mm memoryManager, ar hostarch.AddrRange, f func(cc marshal.CopyContext, trapAddr hostarch.Addr, info *trapInfo, patched bool)) {
+	tableAddr, off, err := mm.FindVMAByName(trapTableAddrRange, tableVMAName)
+	if err != nil || off != 0 {
+		// Systrap patched nothing in mm.
+		return
+	}
+	cc := &usermem.IOCopyContext{Ctx: ctx, IO: mm, Opts: usermem.IOOpts{IgnorePermissions: true}}
+	var hdr header
+	if _, err := hdr.CopyIn(cc, tableAddr); err != nil || !validNextTrap(hdr.nextTrap) ||
+		hdr.flags&headerFlagDisabled != 0 {
+		return
+	}
+	// Traps 1 to nextTrap-1: those up to the table's last, and the trap
+	// past its end that builds before counted (see retireTraps).
+	traps, ok := tableTraps(cc, tableAddr, min(hdr.nextTrap, trapNR))
+	if !ok {
+		return
+	}
+	if hdr.nextTrap > trapNR {
+		trapAddr := tableAddr + hostarch.Addr(trapSize*trapNR)
+		if info := readTrap(cc, trapAddr); info.kind != trapNone {
+			// A copy: tableCache's traps stay as they are.
+			traps = append(traps[:len(traps):len(traps)], cachedTrap{addr: trapAddr, info: info, patch: info.patchRange()})
+		}
+	}
+	for i := range traps {
+		t := &traps[i]
+		if !t.patch.Overlaps(ar) {
+			continue
+		}
+		code := make([]byte, len(t.info.original))
+		if _, err := primitive.CopyUint8SliceIn(cc, t.patch.Start, code); err != nil {
+			continue
+		}
+		switch {
+		case bytes.Equal(code, t.info.patch(t.addr)):
+			f(cc, t.addr, &t.info, true)
+		case bytes.Equal(code, t.info.original):
+			f(cc, t.addr, &t.info, false)
+		}
+	}
+}
+
+// tableCache is the table that tableTraps read last, and the traps that it
+// made of it. A trap is what parseTrap makes of its address and bytes, so a
+// table of the same address and bytes, as a debugger's reads and writes of
+// code read again and again, has the same traps, which tableTraps does not
+// parse again; whether their patches are in place, patchesIn reads each time.
+// A table with a trap more, or another address space's other table, has other
+// bytes.
+//
+// It is guarded by codeMu, locked for writing.
+var tableCache struct {
+	tableAddr hostarch.Addr
+	table     []byte
+	traps     []cachedTrap
+	// spare is the buffer that tableTraps reads the next table into.
+	spare []byte
+}
+
+// cachedTrap is a trap at addr, which info describes, whose patch's addresses
+// are patch.
+type cachedTrap struct {
+	addr  hostarch.Addr
+	info  trapInfo
+	patch hostarch.AddrRange
+}
+
+// tableTraps returns the traps 1 to n-1 of the table at tableAddr, which it
+// reads through cc, other than those of kind trapNone, from tableCache or into
+// it. The caller does not change them.
+//
+// Preconditions: codeMu is locked for writing. n <= trapNR.
+func tableTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, n uint32) ([]cachedTrap, bool) {
+	c := &tableCache
+	if c.spare == nil {
+		c.spare = make([]byte, trapSize*trapNR)
+	}
+	table := c.spare[:trapSize*n]
+	if _, err := primitive.CopyUint8SliceIn(cc, tableAddr, table); err != nil {
+		return nil, false
+	}
+	if c.table != nil && tableAddr == c.tableAddr && bytes.Equal(table, c.table) {
+		return c.traps, true
+	}
+	traps := c.traps[:0]
+	for trap := uint32(1); trap < n; trap++ {
+		trapAddr := tableAddr + hostarch.Addr(trapSize*trap)
+		info := parseTrap(trapAddr, table[trapSize*trap:trapSize*(trap+1)])
+		if info.kind == trapNone {
+			continue
+		}
+		traps = append(traps, cachedTrap{addr: trapAddr, info: info, patch: info.patchRange()})
+	}
+	spare := c.table
+	if spare == nil {
+		spare = make([]byte, trapSize*trapNR)
+	}
+	c.tableAddr, c.table, c.traps, c.spare = tableAddr, table, traps, spare[:cap(spare)]
+	return traps, true
+}
+
+// patchRange returns the addresses of the patch that jumps to the trap, the
+// addresses of the code it replaced.
+func (info *trapInfo) patchRange() hostarch.AddrRange {
+	return hostarch.AddrRange{Start: hostarch.Addr(info.patchAddr), End: hostarch.Addr(info.patchAddr) + hostarch.Addr(len(info.original))}
 }
 
 func isPatchableSyscall(code []byte, sysno uintptr) bool {
@@ -1488,6 +1688,8 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 		return fmt.Errorf("no task found")
 	}
 
+	codeMu.RLock()
+	defer codeMu.RUnlock()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1580,9 +1782,12 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 }
 
 // PreFork locks the trap table for reading. This call guarantees that the trap
-// table will not be changed before the next PostFork call.
+// table, and the code patched to jump to it, will not be changed before the
+// next PostFork call: a fork copies the code as it is, and the copy of a patch
+// half written or half retired would stay so.
 // +checklocksacquireread:s.mu
 func (s *State) PreFork() {
+	codeMu.RLock()
 	s.mu.RLock()
 }
 
@@ -1590,4 +1795,5 @@ func (s *State) PreFork() {
 // +checklocksreleaseread:s.mu
 func (s *State) PostFork() {
 	s.mu.RUnlock()
+	codeMu.RUnlock()
 }

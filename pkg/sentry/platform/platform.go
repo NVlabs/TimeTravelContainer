@@ -278,6 +278,52 @@ func RetireForeignSyscallPatches(ctx context.Context, p Platform, mm MemoryManag
 	return syscallPatchRetirer(ctx, mm, threads)
 }
 
+// RemoteCodeIO is what another process's reads and writes of an address
+// space's code (usermem.IOOpts.Remote, where executable mappings are) go
+// through, so that they see and change the application's code as the
+// application has it, not as a SyscallPatchRunner patched it: a patch is a
+// jump to a trampoline that stands in for the instructions it replaced. A
+// debugger that read a patch would disassemble the jump, and a breakpoint it
+// wrote into one, on the syscall instruction, say, would corrupt the jump.
+type RemoteCodeIO interface {
+	// CopyIn returns what read, which reads mm's memory at addr into b,
+	// returns, after replacing, in what it read, the bytes of each patch
+	// with the code that the patch replaced.
+	CopyIn(ctx context.Context, mm MemoryManager, addr hostarch.Addr, b []byte, read func() (int, error)) (int, error)
+
+	// CopyOut restores the code that each patch that b overlaps at addr
+	// replaced, then returns what write, which writes b to mm's memory at
+	// addr, returns.
+	CopyOut(ctx context.Context, mm MemoryManager, addr hostarch.Addr, b []byte, write func() (int, error)) (int, error)
+}
+
+// remoteCodeIO is the RemoteCodeIO that RegisterRemoteCodeIO registered.
+var remoteCodeIO RemoteCodeIO
+
+// RegisterRemoteCodeIO registers r. The package that patches syscall
+// instructions registers it when it is initialized.
+func RegisterRemoteCodeIO(r RemoteCodeIO) {
+	remoteCodeIO = r
+}
+
+// RemoteCopyIn is the registered RemoteCodeIO's CopyIn, or read if none is
+// registered.
+func RemoteCopyIn(ctx context.Context, mm MemoryManager, addr hostarch.Addr, b []byte, read func() (int, error)) (int, error) {
+	if remoteCodeIO == nil {
+		return read()
+	}
+	return remoteCodeIO.CopyIn(ctx, mm, addr, b, read)
+}
+
+// RemoteCopyOut is the registered RemoteCodeIO's CopyOut, or write if none
+// is registered.
+func RemoteCopyOut(ctx context.Context, mm MemoryManager, addr hostarch.Addr, b []byte, write func() (int, error)) (int, error) {
+	if remoteCodeIO == nil {
+		return write()
+	}
+	return remoteCodeIO.CopyOut(ctx, mm, addr, b, write)
+}
+
 // TSCAdjustablePlatform is an optional interface that may be implemented by a
 // Platform that applies an offset to the guest TSC.
 type TSCAdjustablePlatform interface {

@@ -16,6 +16,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -1366,5 +1367,319 @@ func TestCmpFlags(t *testing.T) {
 		if got, want := cmpFlags(0x202, a, b), nativeCmpFlags(a, b)&arith|0x202; got != want {
 			t.Fatalf("cmpFlags(0x202, %#x, %#x) = %#x, want %#x", a, b, got, want)
 		}
+	}
+}
+
+// remoteMM is a retireMM that is a platform.MemoryManager.
+type remoteMM struct {
+	*retireMM
+}
+
+func (remoteMM) AddressSpace() platform.AddressSpace {
+	return nil
+}
+
+func TestRemoteCodeIO(t *testing.T) {
+	const tableAddr = hostarch.Addr(0x60000)
+	trapAt := func(trap uint32) hostarch.Addr {
+		return tableAddr + hostarch.Addr(trap*trapSize)
+	}
+	jmpTo := func(trap uint32) []byte {
+		code := jmpInst
+		binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAt(trap)))
+		return code[:]
+	}
+	mov := []byte{0x4c, 0x89, 0x5c, 0x24, 0x08}
+	goTrap, ok := goSyscallTrapCode(uint64(trapAt(6)), 0x80600)
+	if !ok {
+		t.Fatalf("goSyscallTrapCode(%#x, %#x) does not reach", trapAt(6), 0x80600)
+	}
+	sites := []struct {
+		name string
+		addr hostarch.Addr
+		trap []byte
+		// code is the site's code; original, as a remote read sees it.
+		code, original []byte
+	}{
+		{
+			name:     "mov $sysno",
+			addr:     0x80010,
+			trap:     sysnoTrapCode(uint64(trapAt(1)), 0x80010+7, 110),
+			code:     jmpTo(1),
+			original: []byte{0xb8, 0x6e, 0, 0, 0, 0x0f, 0x05},
+		},
+		{
+			name:     "stack mov",
+			addr:     0x80100,
+			trap:     stackMovTrapCode(uint64(trapAt(2)), 0x80100+7, mov),
+			code:     jmpTo(2),
+			original: append(append([]byte(nil), mov...), 0x0f, 0x05),
+		},
+		{
+			// The application wrote code of its own over the patch.
+			name:     "changed",
+			addr:     0x80200,
+			trap:     sysnoTrapCode(uint64(trapAt(3)), 0x80200+7, 39),
+			code:     []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
+			original: []byte{0xe8, 1, 2, 3, 4, 0x0f, 0x05},
+		},
+		{
+			name:     "xor cmp",
+			addr:     0x80400,
+			trap:     xorCmpTrapCode(uint64(trapAt(4)), 0x80400+4),
+			code:     xorCmpPatch(trapAt(4)),
+			original: xorCmpCode[:],
+		},
+		{
+			// Retired: the code the patch replaced is back.
+			name:     "retired",
+			addr:     0x80500,
+			trap:     sysnoTrapCode(uint64(trapAt(5)), 0x80500+7, 60),
+			code:     []byte{0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05},
+			original: []byte{0xb8, 0x3c, 0, 0, 0, 0x0f, 0x05},
+		},
+		{
+			name:     "go syscall",
+			addr:     0x80600,
+			trap:     goTrap,
+			code:     goSyscallPatch(trapAt(6)),
+			original: goSyscallCode[:],
+		},
+	}
+	// The sites lie in code of 0x90s, one page of it.
+	const codeStart, codeEnd = hostarch.Addr(0x80000), hostarch.Addr(0x81000)
+	newMM := func(flags uint32) remoteMM {
+		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, codeEnd)}, tableAddr: tableAddr}
+		for a := codeStart; a < codeEnd; a++ {
+			m.Bytes[a] = 0x90
+		}
+		hdr := header{nextTrap: uint32(len(sites)) + 1, flags: flags}
+		hdr.MarshalBytes(m.Bytes[tableAddr:])
+		for i, s := range sites {
+			copy(m.Bytes[trapAt(uint32(i)+1):], s.trap)
+			copy(m.Bytes[s.addr:], s.code)
+		}
+		return remoteMM{m}
+	}
+	// want returns the code at ar as the application has it, with each
+	// site's original code.
+	want := func(ar hostarch.AddrRange) []byte {
+		code := make([]byte, codeEnd)
+		for a := codeStart; a < codeEnd; a++ {
+			code[a] = 0x90
+		}
+		for _, s := range sites {
+			copy(code[s.addr:], s.original)
+		}
+		return code[ar.Start:ar.End]
+	}
+	ctx := context.Background()
+	rio := remoteCodeIO{}
+	read := func(m remoteMM, ar hostarch.AddrRange) ([]byte, int, error) {
+		b := make([]byte, ar.Length())
+		n, err := rio.CopyIn(ctx, m, ar.Start, b, func() (int, error) {
+			return m.CopyIn(ctx, ar.Start, b, usermem.IOOpts{})
+		})
+		return b, n, err
+	}
+
+	// Reads of all the code, of each site, and of windows that start or end
+	// in a patch's bytes, or hold a few of them only.
+	m := newMM(0)
+	reads := []hostarch.AddrRange{{Start: codeStart, End: codeEnd}}
+	for _, s := range sites {
+		end := s.addr + hostarch.Addr(len(s.code))
+		reads = append(reads,
+			hostarch.AddrRange{Start: s.addr, End: end},
+			hostarch.AddrRange{Start: s.addr - 3, End: s.addr + 2},
+			hostarch.AddrRange{Start: s.addr + 5, End: end + 4},
+			hostarch.AddrRange{Start: s.addr + 1, End: s.addr + 3},
+			hostarch.AddrRange{Start: s.addr + 5, End: s.addr + 13})
+	}
+	for _, ar := range reads {
+		b, n, err := read(m, ar)
+		if err != nil || n != len(b) {
+			t.Fatalf("read of [%#x, %#x): %d bytes, %v", ar.Start, ar.End, n, err)
+		}
+		if w := want(ar); !bytes.Equal(b, w) {
+			t.Errorf("read of [%#x, %#x): %x, want %x", ar.Start, ar.End, b, w)
+		}
+	}
+	// The reads changed no code.
+	for _, s := range sites {
+		if got := m.Bytes[s.addr : s.addr+hostarch.Addr(len(s.code))]; !bytes.Equal(got, s.code) {
+			t.Errorf("%s: the reads changed the code %x to %x", s.name, s.code, got)
+		}
+	}
+
+	// A read that is cut short has the code of what it read only.
+	ar := hostarch.AddrRange{Start: sites[0].addr, End: sites[0].addr + 7}
+	b := make([]byte, ar.Length())
+	if n, err := rio.CopyIn(ctx, m, ar.Start, b, func() (int, error) {
+		return m.CopyIn(ctx, ar.Start, b[:3], usermem.IOOpts{})
+	}); n != 3 || err != nil {
+		t.Fatalf("short read: %d bytes, %v", n, err)
+	}
+	if w := append(append([]byte(nil), sites[0].original[:3]...), 0, 0, 0, 0); !bytes.Equal(b, w) {
+		t.Errorf("short read: %x, want %x", b, w)
+	}
+
+	// A read that saw a patch half retired, which is back to the code it
+	// replaced by the time codeMu is locked, has that code.
+	retired := sites[4]
+	b = append([]byte{faultInst[0]}, retired.original[1:]...)
+	codeMu.Lock()
+	originalCode(ctx, m, retired.addr, b)
+	codeMu.Unlock()
+	if !bytes.Equal(b, retired.original) {
+		t.Errorf("read of a patch half retired: %x, want %x", b, retired.original)
+	}
+
+	// Without a table, or with one retired when the process set GS, there
+	// is nothing to replace.
+	for _, flags := range []uint32{0, headerFlagDisabled} {
+		m := newMM(flags)
+		if flags == 0 {
+			m.tableAddr = 0
+		}
+		ar := hostarch.AddrRange{Start: sites[0].addr, End: sites[0].addr + 7}
+		if b, _, _ := read(m, ar); !bytes.Equal(b, sites[0].code) {
+			t.Errorf("flags %#x, table %#x: read %x, want %x", flags, m.tableAddr, b, sites[0].code)
+		}
+	}
+
+	// A write restores the code of the patches it overlaps, then lands; the
+	// other patches stay.
+	write := func(m remoteMM, addr hostarch.Addr, b []byte) {
+		t.Helper()
+		n, err := rio.CopyOut(ctx, m, addr, b, func() (int, error) {
+			return m.CopyOut(ctx, addr, b, usermem.IOOpts{})
+		})
+		if n != len(b) || err != nil {
+			t.Fatalf("write of %d bytes at %#x: %d, %v", len(b), addr, n, err)
+		}
+	}
+	m = newMM(0)
+	// A breakpoint on the syscall of the mov $sysno site.
+	write(m, sites[0].addr+5, []byte{0xcc})
+	if got, w := m.Bytes[sites[0].addr:sites[0].addr+7], []byte{0xb8, 0x6e, 0, 0, 0, 0xcc, 0x05}; !bytes.Equal(got, w) {
+		t.Errorf("breakpoint in a patch: code %x, want %x", got, w)
+	}
+	// A word, as PTRACE_POKETEXT writes, over the end of the stack mov
+	// site's patch and the start of nothing.
+	word := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	write(m, sites[1].addr+3, word)
+	w := append(append(append([]byte(nil), sites[1].original[:3]...), word...), 0x90)
+	if got := m.Bytes[sites[1].addr : sites[1].addr+12]; !bytes.Equal(got, w) {
+		t.Errorf("word over a patch's end: code %x, want %x", got, w)
+	}
+	// Over the application's own code, and the retired code, the write
+	// lands as it is.
+	write(m, sites[2].addr, []byte{0xcc})
+	if got, w := m.Bytes[sites[2].addr:sites[2].addr+7], append([]byte{0xcc}, sites[2].code[1:]...); !bytes.Equal(got, w) {
+		t.Errorf("breakpoint in changed code: code %x, want %x", got, w)
+	}
+	// One write over the xor cmp and go syscall sites' patches, and all
+	// between them.
+	big := make([]byte, sites[5].addr+3-(sites[3].addr+2))
+	for i := range big {
+		big[i] = 0xcc
+	}
+	write(m, sites[3].addr+2, big)
+	if got, w := m.Bytes[sites[3].addr:sites[3].addr+2], sites[3].original[:2]; !bytes.Equal(got, w) {
+		t.Errorf("write over the xor cmp site: code %x, want %x", got, w)
+	}
+	if got, w := m.Bytes[sites[5].addr+3:sites[5].addr+hostarch.Addr(len(goSyscallCode))], goSyscallCode[3:]; !bytes.Equal(got, w) {
+		t.Errorf("write over the go syscall site: code %x, want %x", got, w)
+	}
+	// Writes elsewhere leave the patches alone.
+	m = newMM(0)
+	write(m, codeStart+0x900, []byte{0xcc, 0xcc})
+	for _, s := range sites {
+		if got := m.Bytes[s.addr : s.addr+hostarch.Addr(len(s.code))]; !bytes.Equal(got, s.code) {
+			t.Errorf("%s: a write elsewhere changed the code %x to %x", s.name, s.code, got)
+		}
+	}
+}
+
+// Remote reads of code see the traps of the table as it is, not as tableCache
+// holds it: after a patch more, after a trap of the table changed in place,
+// and in another address space with the same table's bytes at another
+// address.
+func TestRemoteCodeIOTableChanges(t *testing.T) {
+	const codeStart, codeEnd = hostarch.Addr(0x80000), hostarch.Addr(0x81000)
+	type site struct {
+		addr  hostarch.Addr
+		sysno uint32
+	}
+	mov := func(sysno uint32) []byte {
+		code := []byte{0xb8, 0, 0, 0, 0, 0x0f, 0x05}
+		binary.LittleEndian.PutUint32(code[1:5], sysno)
+		return code
+	}
+	// newMM returns the memory of a process whose table, at tableAddr,
+	// has a trap for each of sites, and whose code holds their patches.
+	newMM := func(tableAddr hostarch.Addr, sites []site) remoteMM {
+		m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, codeEnd)}, tableAddr: tableAddr}
+		for a := codeStart; a < codeEnd; a++ {
+			m.Bytes[a] = 0x90
+		}
+		hdr := header{nextTrap: uint32(len(sites)) + 1}
+		hdr.MarshalBytes(m.Bytes[tableAddr:])
+		for i, s := range sites {
+			trapAddr := tableAddr + hostarch.Addr((i+1)*trapSize)
+			copy(m.Bytes[trapAddr:], sysnoTrapCode(uint64(trapAddr), uint64(s.addr)+7, s.sysno))
+			code := jmpInst
+			binary.LittleEndian.PutUint32(code[jmpInstOpcodeLen:], uint32(trapAddr))
+			copy(m.Bytes[s.addr:], code[:])
+		}
+		return remoteMM{m}
+	}
+	ctx := context.Background()
+	read := func(m remoteMM, addr hostarch.Addr) []byte {
+		b := make([]byte, 7)
+		if n, err := (remoteCodeIO{}).CopyIn(ctx, m, addr, b, func() (int, error) {
+			return m.CopyIn(ctx, addr, b, usermem.IOOpts{})
+		}); n != len(b) || err != nil {
+			t.Fatalf("read at %#x: %d bytes, %v", addr, n, err)
+		}
+		return b
+	}
+
+	const tableAddr = hostarch.Addr(0x60000)
+	sites := []site{{0x80010, 110}, {0x80100, 39}}
+	m := newMM(tableAddr, sites)
+	for _, s := range sites {
+		if got := read(m, s.addr); !bytes.Equal(got, mov(s.sysno)) {
+			t.Errorf("read at %#x: %x, want %x", s.addr, got, mov(s.sysno))
+		}
+	}
+
+	// A patch more.
+	more := newMM(tableAddr, append(sites, site{0x80300, 60}))
+	if got := read(more, 0x80300); !bytes.Equal(got, mov(60)) {
+		t.Errorf("read of the patch more: %x, want %x", got, mov(60))
+	}
+
+	// Trap 2 changed in place, to stand in for another site's code: the
+	// first site's patch to it is no patch of the table's.
+	changed := newMM(tableAddr, []site{sites[0], {0x80400, 231}})
+	copy(changed.Bytes[0x80100:], m.Bytes[0x80100:0x80107])
+	read(m, sites[1].addr)
+	if got := read(changed, 0x80400); !bytes.Equal(got, mov(231)) {
+		t.Errorf("read of the changed trap's site: %x, want %x", got, mov(231))
+	}
+	if got, w := read(changed, 0x80100), m.Bytes[0x80100:0x80107]; !bytes.Equal(got, w) {
+		t.Errorf("read of the changed trap's former site: %x, want %x", got, w)
+	}
+
+	// The same table's bytes at another address: its traps are not the
+	// table's, and the code that jumps to them is the application's.
+	moved := newMM(tableAddr, sites)
+	moved.tableAddr = tableAddr + 0x1000
+	copy(moved.Bytes[moved.tableAddr:], m.Bytes[tableAddr:tableAddr+3*trapSize])
+	read(m, sites[0].addr)
+	if got, w := read(moved, sites[0].addr), m.Bytes[sites[0].addr:sites[0].addr+7]; !bytes.Equal(got, w) {
+		t.Errorf("read with the table moved: %x, want %x", got, w)
 	}
 }

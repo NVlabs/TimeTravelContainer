@@ -111,11 +111,44 @@ func translateIOError(ctx context.Context, err error) error {
 	return linuxerr.EFAULT
 }
 
+// executableIn returns whether an executable vma maps any of the length bytes
+// at addr. Patches lie in code that ran, in executable vmas: the remote IO
+// (usermem.IOOpts.Remote) of only these goes through platform.RemoteCodeIO,
+// so that the remote IO of data, as MPI's process_vm_readv(2) transfers are,
+// costs a vma lookup more and no more. A patch in code that the application
+// has since made non-executable, as the W^X of a JIT does, is then read and
+// written as it is.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) executableIn(addr hostarch.Addr, length int) bool {
+	end, ok := addr.AddLength(uint64(length))
+	if !ok || length == 0 {
+		// The IO fails or does nothing.
+		return false
+	}
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	for vseg := mm.vmas.LowerBoundSegment(addr); vseg.Ok() && vseg.Start() < end; vseg = vseg.NextSegment() {
+		if vseg.ValuePtr().realPerms.Execute {
+			return true
+		}
+	}
+	return false
+}
+
 // CopyOut implements usermem.IO.CopyOut.
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte, opts usermem.IOOpts) (int, error) {
+	if opts.Remote {
+		opts.Remote = false
+		if mm.executableIn(addr, len(src)) {
+			return platform.RemoteCopyOut(ctx, mm, addr, src, func() (int, error) {
+				return mm.CopyOut(ctx, addr, src, opts)
+			})
+		}
+	}
 	ar, ok := mm.CheckIORange(addr, int64(len(src)))
 	if !ok {
 		return 0, linuxerr.EFAULT
@@ -178,6 +211,14 @@ func (mm *MemoryManager) imCopyOut(ctx context.Context, ar hostarch.AddrRange, s
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) CopyIn(ctx context.Context, addr hostarch.Addr, dst []byte, opts usermem.IOOpts) (int, error) {
+	if opts.Remote {
+		opts.Remote = false
+		if mm.executableIn(addr, len(dst)) {
+			return platform.RemoteCopyIn(ctx, mm, addr, dst, func() (int, error) {
+				return mm.CopyIn(ctx, addr, dst, opts)
+			})
+		}
+	}
 	ar, ok := mm.CheckIORange(addr, int64(len(dst)))
 	if !ok {
 		return 0, linuxerr.EFAULT

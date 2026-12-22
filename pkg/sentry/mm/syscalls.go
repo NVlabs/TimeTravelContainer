@@ -2071,6 +2071,12 @@ func (mm *MemoryManager) IsMembarrierRSeqEnabled() bool {
 	return mm.membarrierRSeqEnabled.Load() != 0
 }
 
+// errVMANotFound is FindVMAByName's error. A debugger's every read and write
+// of code looks for systrap's trap table, which the address spaces of other
+// platforms, and those that systrap patched nothing in, have not: a
+// formatted error cost each a microsecond.
+var errVMANotFound = errors.New("no vma of the name in the range")
+
 // FindVMAByName finds a vma with the specified name and returns its start address and offset.
 //
 // +checklocksexclude:mm.mappingMu
@@ -2089,7 +2095,7 @@ func (mm *MemoryManager) FindVMAByName(ar hostarch.AddrRange, name string) (host
 			return start, vma.off, nil
 		}
 	}
-	return 0, 0, fmt.Errorf("could not find %q in %s", name, ar)
+	return 0, 0, errVMANotFound
 }
 
 // FindVMARange returns the address range of the vma containing addr, or an

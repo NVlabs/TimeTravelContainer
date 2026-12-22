@@ -49,6 +49,7 @@ go_test(
         "//pkg/hostarch",
         "//pkg/sentry/arch",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/platform",
         "//pkg/usermem",
     ],
 )

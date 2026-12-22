@@ -623,7 +623,7 @@ func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 		if _, err := src.CopyIn(ctx, chunk); err != nil {
 			return 0, linuxerr.EFAULT
 		}
-		n, _ := m.CopyOut(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true})
+		n, _ := m.CopyOut(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true, Remote: true})
 		done += int64(n)
 		if n < len(chunk) {
 			break
@@ -652,7 +652,7 @@ func (fd *memFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 	var done int64
 	for dst.NumBytes() != 0 {
 		chunk := buf[:min(dst.NumBytes(), int64(len(buf)))]
-		n, _ := m.CopyIn(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true, ZeroUnallocated: true})
+		n, _ := m.CopyIn(ctx, hostarch.Addr(offset+done), chunk, usermem.IOOpts{IgnorePermissions: true, ZeroUnallocated: true, Remote: true})
 		if _, err := dst.CopyOut(ctx, chunk[:n]); err != nil {
 			return 0, linuxerr.EFAULT
 		}
