@@ -3490,6 +3490,23 @@ TEST(PtraceTest, SleepRestartsWithRegistersPutBack) {
   EXPECT_LT(result[2], restarted + kSecond);
 }
 
+// PtraceXorCmpReadLoop(fd, buf, len) reads len bytes of fd into buf over and
+// over through "xor %eax,%eax; syscall; cmp $-4096,%rax", as glibc's read
+// (2.26 to 2.40) does, which Systrap patches once the loop has run it a few
+// times. The read returns to ptrace_xor_cmp_read_cmp, the cmp.
+extern "C" void PtraceXorCmpReadLoop(int fd, void* buf, size_t len);
+extern "C" char ptrace_xor_cmp_read_cmp[];
+asm(".text\n"
+    ".globl PtraceXorCmpReadLoop\n"
+    ".type PtraceXorCmpReadLoop, @function\n"
+    "PtraceXorCmpReadLoop:\n"
+    "  .byte 0x31, 0xc0\n"  // xor %eax,%eax
+    "  syscall\n"
+    ".globl ptrace_xor_cmp_read_cmp\n"
+    "ptrace_xor_cmp_read_cmp:\n"
+    "  .byte 0x48, 0x3d, 0x00, 0xf0, 0xff, 0xff\n"  // cmp $-4096,%rax
+    "  jmp PtraceXorCmpReadLoop\n");
+
 // kGoSyscallReadLoop is code that reads len bytes of fd into buf over and
 // over, called as void(int fd, void* buf, size_t len), through "mov
 // %rbx,%rdi; syscall; cmp $-4095,%rax", as Go's syscall package makes every
@@ -3506,7 +3523,7 @@ constexpr unsigned char kGoSyscallReadLoop[] = {
 };
 constexpr uintptr_t kGoSyscallReadLoopCmp = 10;
 
-// The length of the cmp after the read.
+// The length of the cmp after the read of both loops.
 constexpr uintptr_t kReadLoopCmpLen = 6;
 
 // MapGoSyscallReadLoop maps kGoSyscallReadLoop below 2 GiB.
@@ -3526,7 +3543,8 @@ PosixErrorOr<Mapping> MapGoSyscallReadLoop() {
 }
 
 // A loop of reads that Systrap patches with a trap whose read returns to the
-// cmp after it, of which the trap has a copy (trapGoSyscall).
+// cmp after it, which the Sentry runs for the task (trapXorCmp) or of which
+// the trap has a copy (trapGoSyscall).
 struct ReadLoop {
   const char* name;
   // run reads len bytes of fd into buf over and over.
@@ -3535,10 +3553,12 @@ struct ReadLoop {
   uintptr_t cmp;
 };
 
-// ReadLoops returns the loops: the one in go_loop, which
-// MapGoSyscallReadLoop mapped.
+// ReadLoops returns both loops, one in go_loop, which MapGoSyscallReadLoop
+// mapped.
 std::vector<ReadLoop> ReadLoops(const Mapping& go_loop) {
   return {
+      {"xor cmp", PtraceXorCmpReadLoop,
+       reinterpret_cast<uintptr_t>(ptrace_xor_cmp_read_cmp)},
       {"go syscall",
        reinterpret_cast<void (*)(int, void*, size_t)>(go_loop.ptr()),
        go_loop.addr() + kGoSyscallReadLoopCmp},
@@ -3547,7 +3567,8 @@ std::vector<ReadLoop> ReadLoops(const Mapping& go_loop) {
 
 // A tracer that stops a task as a read that Systrap patched returns, at its
 // syscall-exit-stop, steps the cmp after the read, as natively. The step ran
-// the instruction after the cmp too: the task ran the trap's copy of it.
+// the instruction after the cmp too: the Sentry ran the cmp for the task, or
+// the task ran the trap's copy of it.
 TEST(PtraceTest, SingleStepFromSyscallExitRunsCmp) {
   const Mapping go_loop = ASSERT_NO_ERRNO_AND_VALUE(MapGoSyscallReadLoop());
   for (const ReadLoop& loop : ReadLoops(go_loop)) {
@@ -3622,7 +3643,9 @@ TEST(PtraceTest, SingleStepFromSyscallExitRunsCmp) {
 
 // A tracer that stops a task in a blocking read that Systrap patched, which
 // then restarts, steps the read, as natively: the step stops as the read
-// returns (TRAP_BRKPT), at the cmp after it.
+// returns (TRAP_BRKPT), at the cmp after it. In a trapXorCmp patch, the step
+// ran the "and" that the patch's bytes make where the read restarts, and
+// stopped in the patch.
 TEST(PtraceTest, SingleStepOverRestartedPatchedSyscall) {
   const Mapping go_loop = ASSERT_NO_ERRNO_AND_VALUE(MapGoSyscallReadLoop());
   for (const ReadLoop& loop : ReadLoops(go_loop)) {

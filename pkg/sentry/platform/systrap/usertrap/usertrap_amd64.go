@@ -755,9 +755,9 @@ func retireTrap(cc marshal.CopyContext, trapAddr hostarch.Addr, info *trapInfo) 
 
 // RetireForStep restores, before ac, a context that single-steps (its TF
 // set), runs, the code that a patch at its instruction pointer replaced,
-// including a trapGoSyscall patch at whose syscall or cmp its syscall
-// restarts or returned, or the code that the patch that jumps to the trap
-// that it stopped in replaced, to which it then moves ac back, as
+// including a trapXorCmp or trapGoSyscall patch at whose syscall or cmp its
+// syscall restarts or returned, or the code that the patch that jumps to the
+// trap that it stopped in replaced, to which it then moves ac back, as
 // UnwindTrap. A context that stepped into a patch's jmp stopped at the first
 // instruction of its trap, and each later step stopped there again, as the
 // trap's code runs in the stub: a debugger that attached to a process with
@@ -799,10 +799,10 @@ func retireForStep(cc marshal.CopyContext, ac *arch.Context64) error {
 			}
 			return nil
 		}
-		// The syscall or the cmp of a trapGoSyscall patch, where a context
-		// whose syscall restarts or returned resumes (GoSyscallReturn,
-		// UnwindTrap): it steps through the code that the patch replaced
-		// too, the syscall or the cmp.
+		// The syscall or the cmp of a trapXorCmp or trapGoSyscall patch,
+		// where a context whose syscall restarts or returned resumes
+		// (CompleteXorCmp, GoSyscallReturn, UnwindTrap): it steps through
+		// the code that the patch replaced too, the syscall or the cmp.
 		for _, at := range stepRetireOffsets {
 			if ip < at.off || !mayBeGuardedJmp(code, int(at.off)) {
 				continue
@@ -1541,13 +1541,15 @@ func patchAt(cc marshal.CopyContext, site hostarch.Addr, kind trapKind) (hostarc
 	return trapAddr, info, true
 }
 
-// stepRetireOffsets are the offsets in the trapGoSyscall patch of the
-// syscall, where a syscall that the Sentry restarts resumes, and of the cmp,
-// where the syscall returns.
+// stepRetireOffsets are the offsets in the trapXorCmp and trapGoSyscall
+// patches of the syscall, where a syscall that the Sentry restarts resumes,
+// and of the cmp, where the syscall returns.
 var stepRetireOffsets = [...]struct {
 	kind trapKind
 	off  hostarch.Addr
 }{
+	{trapXorCmp, xorCmpSyscallOffset},
+	{trapXorCmp, xorCmpRetOffset},
 	{trapGoSyscall, goSyscallMovLen},
 	{trapGoSyscall, goSyscallRetOffset},
 }

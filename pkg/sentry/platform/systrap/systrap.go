@@ -322,14 +322,15 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 restart:
 	// A context that single-steps (TF) steps through the code that a syscall
 	// patch replaced, not through the patch and its trap, the stub's code.
-	// One at the cmp that its syscall returned to steps that cmp: systrap
-	// does not resume it at the trap's copy of the cmp (goSyscallRet),
-	// after which the step would stop past the next instruction.
+	// One at the cmp that its syscall returned to steps that cmp: neither
+	// does the Sentry run it for the context (xorCmpRet), nor resume the
+	// context at the trap's copy of it (goSyscallRet), after which the step
+	// would stop past the next instruction.
 	if !disableSyscallPatching && ac.SingleStep() {
 		if err := s.usertrap.RetireForStep(ctx, ac); err != nil {
 			ctx.Warningf("Retiring a syscall patch for a single step: %v", err)
 		}
-		c.goSyscallRet = 0
+		c.xorCmpRet, c.goSyscallRet = 0, 0
 	}
 	isSyscall, needPatch, at, err := s.switchToApp(c, ac)
 	if sc := c.sharedContext.Load(); sc != nil && sc.placementID != 0 {

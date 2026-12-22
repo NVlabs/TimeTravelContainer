@@ -608,6 +608,11 @@ func TestRetireForStep(t *testing.T) {
 	if !ok {
 		t.Fatalf("goSyscallTrapCode(%#x, %#x) does not reach", trapAt(goTrapNum), 0x80600)
 	}
+	// So is the trapXorCmp trap's (guardsXorCmp), the last one.
+	const xorCmpTrapNum = 20
+	if !guardsXorCmp(trapAt(xorCmpTrapNum)) {
+		t.Fatalf("trap %d at %#x does not guard a trapXorCmp patch", xorCmpTrapNum, trapAt(xorCmpTrapNum))
+	}
 	sites := []struct {
 		addr                  hostarch.Addr
 		trap                  uint32
@@ -615,7 +620,7 @@ func TestRetireForStep(t *testing.T) {
 	}{
 		{addr: 0x80010, trap: 1, code: sysnoTrapCode(uint64(trapAt(1)), 0x80010+7, 202), patch: jmpTo(1), original: []byte{0xb8, 0xca, 0, 0, 0, 0x0f, 0x05}},
 		{addr: 0x80100, trap: 2, code: stackMovTrapCode(uint64(trapAt(2)), 0x80100+7, mov), patch: jmpTo(2), original: append(append([]byte(nil), mov...), 0x0f, 0x05)},
-		{addr: 0x80400, trap: 4, code: xorCmpTrapCode(uint64(trapAt(4)), 0x80400+4), patch: xorCmpPatch(trapAt(4)), original: xorCmpCode[:]},
+		{addr: 0x80400, trap: xorCmpTrapNum, code: xorCmpTrapCode(uint64(trapAt(xorCmpTrapNum)), 0x80400+4), patch: xorCmpPatch(trapAt(xorCmpTrapNum)), original: xorCmpCode[:]},
 		{addr: 0x80600, trap: goTrapNum, code: goTrap, patch: goSyscallPatch(trapAt(goTrapNum)), original: goSyscallCode[:]},
 	}
 	breakpoint := append([]byte{0xcc}, sites[0].patch[1:]...)
@@ -639,7 +644,7 @@ func TestRetireForStep(t *testing.T) {
 		{name: "mov $sysno trap", ip: trapAt(1) + 8, restored: 0, wantIP: sites[0].addr},
 		{name: "stack mov trap", ip: trapAt(2) + 8, restored: 1, wantIP: sites[1].addr},
 		{name: "stack mov trap past the mov", ip: trapAt(2) + stackMovTrapResume, restored: 1, wantIP: sites[1].addr + stackMovLen},
-		{name: "xor cmp trap", ip: trapAt(4) + 8, restored: 2, wantIP: sites[2].addr},
+		{name: "xor cmp trap", ip: trapAt(xorCmpTrapNum) + 8, restored: 2, wantIP: sites[2].addr},
 		{name: "go syscall trap past the mov", ip: trapAt(goTrapNum) + goSyscallTrapResume, restored: 3, wantIP: sites[3].addr + goSyscallMovLen},
 		{name: "go syscall trap redoing the syscall", ip: trapAt(goTrapNum) + goSyscallTrapRestart, restored: 3, wantIP: sites[3].addr + goSyscallMovLen},
 		{name: "go syscall trap at the cmp", ip: trapAt(goTrapNum) + goSyscallTrapRet, restored: 3, wantIP: sites[3].addr + goSyscallRetOffset},
@@ -648,7 +653,13 @@ func TestRetireForStep(t *testing.T) {
 		// (GoSyscallReturn), and one that it restarts.
 		{name: "go syscall patch at the cmp", ip: sites[3].addr + goSyscallRetOffset, restored: 3, wantIP: sites[3].addr + goSyscallRetOffset},
 		{name: "go syscall patch at the syscall", ip: sites[3].addr + goSyscallMovLen, restored: 3, wantIP: sites[3].addr + goSyscallMovLen},
+		// Where a syscall from a trapXorCmp trap returns, and where one
+		// that the Sentry restarts resumes.
+		{name: "xor cmp patch at the cmp", ip: sites[2].addr + xorCmpRetOffset, restored: 2, wantIP: sites[2].addr + xorCmpRetOffset},
+		{name: "xor cmp patch at the syscall", ip: sites[2].addr + xorCmpSyscallOffset, restored: 2, wantIP: sites[2].addr + xorCmpSyscallOffset},
+		{name: "in the jmp of an xor cmp patch", ip: sites[2].addr + hostarch.Addr(jmpInstOpcodeLen), restored: none, wantIP: sites[2].addr + hostarch.Addr(jmpInstOpcodeLen)},
 		{name: "in the jmp of a go syscall patch", ip: sites[3].addr + hostarch.Addr(jmpInstOpcodeLen+1), restored: none, wantIP: sites[3].addr + hostarch.Addr(jmpInstOpcodeLen+1)},
+		{name: "after an xor cmp patch", ip: sites[2].addr + hostarch.Addr(len(xorCmpCode)), restored: none, wantIP: sites[2].addr + hostarch.Addr(len(xorCmpCode))},
 		{name: "guard of another patch", ip: sites[2].addr + 7, restored: none, wantIP: sites[2].addr + 7},
 		// The trap of a patch with a breakpoint in it, which its tracer
 		// puts back when it removes the breakpoint, stays as it is.
@@ -661,7 +672,7 @@ func TestRetireForStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &retireMM{BytesIO: usermem.BytesIO{Bytes: make([]byte, 0x81000)}, tableAddr: tableAddr}
-			hdr := header{nextTrap: goTrapNum + 1}
+			hdr := header{nextTrap: xorCmpTrapNum + 1}
 			hdr.MarshalBytes(m.Bytes[tableAddr:])
 			for _, s := range sites {
 				copy(m.Bytes[trapAt(s.trap):], s.code)
@@ -671,7 +682,7 @@ func TestRetireForStep(t *testing.T) {
 			if tc.first != nil {
 				copy(m.Bytes[sites[0].addr:], tc.first)
 			}
-			table := append([]byte(nil), m.Bytes[tableAddr:trapAt(goTrapNum+1)]...)
+			table := append([]byte(nil), m.Bytes[tableAddr:trapAt(xorCmpTrapNum+1)]...)
 			ac := &arch.Context64{}
 			ac.SetIP(uintptr(tc.ip))
 			cc := &usermem.IOCopyContext{Ctx: context.Background(), IO: m, Opts: usermem.IOOpts{IgnorePermissions: true}}
@@ -697,7 +708,7 @@ func TestRetireForStep(t *testing.T) {
 				t.Errorf("the copy of a patch changed to %x", got)
 			}
 			// The table keeps its traps, for the patches left and copies.
-			if got := m.Bytes[tableAddr:trapAt(goTrapNum+1)]; !bytes.Equal(got, table) {
+			if got := m.Bytes[tableAddr:trapAt(xorCmpTrapNum+1)]; !bytes.Equal(got, table) {
 				t.Errorf("the table changed")
 			}
 		})
