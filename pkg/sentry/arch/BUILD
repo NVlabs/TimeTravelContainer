@@ -60,6 +60,7 @@ go_test(
     size = "small",
     srcs = [
         "fpstate_amd64_test.go",
+        "fullrestore_amd64_test.go",
         "signal_arm64_test.go",
         "signal_fault_amd64_test.go",
         "xstate_layout_amd64_test.go",

@@ -12,10 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <signal.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 
 #include <cstdint>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "test/util/logging.h"
@@ -374,6 +381,98 @@ TEST(ExceptionTest, Int3Compact) {
 
   EXPECT_EXIT(Int3Compact(), ::testing::KilledBySignal(SIGTRAP), "");
 }
+
+// SelfStepGetppid makes a getppid system call. If step is not zero, it sets
+// the trap flag (POPF) just before, so that each instruction from the mov
+// before the system call to the POPF that clears the flag stops with a
+// SIGTRAP, at the labels after it.
+extern "C" void SelfStepGetppid(uint64_t step);
+extern "C" char self_step_syscall[], self_step_pushf[], self_step_andq[],
+    self_step_popf[], self_step_end[];
+asm(".text\n"
+    ".globl SelfStepGetppid\n"
+    ".type SelfStepGetppid, @function\n"
+    "SelfStepGetppid:\n"
+    "  test %rdi, %rdi\n"
+    "  jz 1f\n"
+    "  pushfq\n"
+    "  orq $0x100, (%rsp)\n"
+    "  popfq\n"
+    "1:\n"
+    "  mov $110, %eax\n"  // SYS_getppid
+    ".globl self_step_syscall\n"
+    "self_step_syscall:\n"
+    "  syscall\n"
+    "  nop\n"
+    ".globl self_step_pushf\n"
+    "self_step_pushf:\n"
+    "  pushfq\n"
+    ".globl self_step_andq\n"
+    "self_step_andq:\n"
+    "  andq $~0x100, (%rsp)\n"
+    ".globl self_step_popf\n"
+    "self_step_popf:\n"
+    "  popfq\n"
+    ".globl self_step_end\n"
+    "self_step_end:\n"
+    "  ret\n");
+
+constexpr int kMaxSelfSteps = 32;
+volatile uintptr_t self_step_ips[kMaxSelfSteps];
+volatile int self_step_codes[kMaxSelfSteps];
+volatile int self_steps;
+
+void SelfStepHandler(int sig, siginfo_t* info, void* context) {
+  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
+  const int n = self_steps;
+  if (n < kMaxSelfSteps) {
+    self_step_ips[n] = uc->uc_mcontext.gregs[REG_RIP];
+    self_step_codes[n] = info->si_code;
+  }
+  self_steps = n + 1;
+  if (n + 1 >= kMaxSelfSteps) {
+    // Steps that make no progress would stop forever.
+    uc->uc_mcontext.gregs[REG_EFL] &= ~0x100;
+  }
+}
+
+// SelfStepOverGetppid runs SelfStepGetppid warmups times, then steps it with
+// the trap flag that it sets itself, and checks where each step stopped: as
+// on Linux, after the mov, then past both the system call and the
+// instruction after it (the system call's return makes no stop of its own:
+// Linux returns from a system call with IRET while the flag is set, which
+// traps only after the next instruction), then after each instruction up to
+// the POPF that clears the flag.
+void SelfStepOverGetppid(int warmups) {
+  struct sigaction sa = {};
+  sa.sa_sigaction = SelfStepHandler;
+  sa.sa_flags = SA_SIGINFO;
+  auto const cleanup = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGTRAP, sa));
+  for (int i = 0; i < warmups; i++) {
+    SelfStepGetppid(0);
+  }
+  self_steps = 0;
+  SelfStepGetppid(1);
+
+  // Offsets from the system call instruction.
+  const uintptr_t base = reinterpret_cast<uintptr_t>(self_step_syscall);
+  std::vector<int64_t> stops;
+  for (int i = 0; i < self_steps && i < kMaxSelfSteps; i++) {
+    stops.push_back(static_cast<int64_t>(self_step_ips[i] - base));
+    EXPECT_EQ(self_step_codes[i], TRAP_TRACE) << " step " << i;
+  }
+  std::vector<int64_t> want;
+  for (char* stop : {self_step_syscall, self_step_pushf, self_step_andq,
+                     self_step_popf, self_step_end}) {
+    want.push_back(
+        static_cast<int64_t>(reinterpret_cast<uintptr_t>(stop) - base));
+  }
+  EXPECT_EQ(stops, want) << " steps " << self_steps;
+}
+
+// An application that single-steps itself over a system call stops as it
+// would natively.
+TEST(ExceptionTest, SelfStepOverSyscall) { SelfStepOverGetppid(0); }
 #endif
 
 }  // namespace testing

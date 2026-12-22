@@ -363,12 +363,18 @@ func (s *State) FullRestore() bool {
 	//	* R11 matches our flags value.
 	//	* Usermode does not expect to set either the resume flag or the
 	//   virtual mode flags (unlikely.)
+	//	* The trap flag is clear. SYSRET restores it, but unlike IRET,
+	//	  SYSRET then traps before the instruction at the return address
+	//	  runs, so a task that single-steps would trap at that instruction
+	//	  each time it resumed, and never run it. Linux returns with IRET
+	//	  if the flag is set (do_syscall_64()).
 	//	* CS and SS are set to the standard selectors.
 	//
 	// That is, SYSRET results in the correct final state.
 	fastRestore := s.Regs.Rcx == s.Regs.Rip &&
 		s.Regs.Eflags == s.Regs.R11 &&
 		(s.Regs.Eflags&eflagsRF == 0) &&
+		(s.Regs.Eflags&eflagsTF == 0) &&
 		(s.Regs.Eflags&eflagsVM == 0) &&
 		s.Regs.Cs == userCS &&
 		s.Regs.Ss == userDS
