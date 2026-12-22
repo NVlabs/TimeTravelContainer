@@ -123,6 +123,31 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 		haveDeadline = true
 	}
 
+	n, err := getEvents(t, ctx, minEvents, events, eventsAddr, haveDeadline, deadline)
+	// A wait that a signal handler does not interrupt, as the sentry's pause
+	// for a checkpoint or a live fork does, restarts, with the same deadline,
+	// rather than fail with EINTR, as Linux's does for a signal.
+	if linuxerr.Equals(linuxerr.ErrInterrupted, err) {
+		if !haveDeadline {
+			return 0, nil, linuxerr.ERESTARTNOHAND
+		}
+		t.SetSyscallRestartBlock(&ioGeteventsRestartBlock{
+			id:         id,
+			minEvents:  minEvents,
+			events:     events,
+			eventsAddr: eventsAddr,
+			deadline:   deadline,
+		})
+		return 0, nil, linuxerr.ERESTART_RESTARTBLOCK
+	}
+	return n, nil, err
+}
+
+// getEvents gets from ctx between minEvents and events events into
+// eventsAddr, waiting until deadline, if haveDeadline, for minEvents of them.
+// It returns ErrInterrupted for a wait that an interrupt ended before any
+// event.
+func getEvents(t *kernel.Task, ctx *mm.AIOContext, minEvents, events int32, eventsAddr hostarch.Addr, haveDeadline bool, deadline ktime.Time) (uintptr, error) {
 	// Loop over all requests.
 	for count := int32(0); count < events; count++ {
 		// Get a request, per semantics.
@@ -131,16 +156,16 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 			var ok bool
 			v, ok = ctx.PopRequest()
 			if !ok {
-				return uintptr(count), nil, nil
+				return uintptr(count), nil
 			}
 		} else {
 			var err error
 			v, err = waitForRequest(ctx, t, haveDeadline, deadline)
 			if err != nil {
 				if count > 0 || linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-					return uintptr(count), nil, nil
+					return uintptr(count), nil
 				}
-				return 0, nil, linuxerr.ConvertIntr(err, linuxerr.EINTR)
+				return 0, err
 			}
 		}
 
@@ -149,10 +174,10 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 		// Copy out the result.
 		if _, err := ev.CopyOut(t, eventsAddr); err != nil {
 			if count > 0 {
-				return uintptr(count), nil, nil
+				return uintptr(count), nil
 			}
 			// Nothing done.
-			return 0, nil, err
+			return 0, err
 		}
 
 		// Keep rolling.
@@ -160,7 +185,33 @@ func IoGetevents(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 	}
 
 	// Everything finished.
-	return uintptr(events), nil, nil
+	return uintptr(events), nil
+}
+
+// ioGeteventsRestartBlock restarts an io_getevents(2) with a timeout via
+// restart_syscall(2), until its deadline.
+//
+// +stateify savable
+type ioGeteventsRestartBlock struct {
+	id         uint64
+	minEvents  int32
+	events     int32
+	eventsAddr hostarch.Addr
+	deadline   ktime.Time
+}
+
+// Restart implements kernel.SyscallRestartBlock.Restart.
+func (r *ioGeteventsRestartBlock) Restart(t *kernel.Task) (uintptr, error) {
+	ctx, ok := t.MemoryManager().LookupAIOContext(t, r.id)
+	if !ok {
+		return 0, linuxerr.EINVAL
+	}
+	n, err := getEvents(t, ctx, r.minEvents, r.events, r.eventsAddr, true, r.deadline)
+	if linuxerr.Equals(linuxerr.ErrInterrupted, err) {
+		t.SetSyscallRestartBlock(r)
+		return 0, linuxerr.ERESTART_RESTARTBLOCK
+	}
+	return n, err
 }
 
 func waitForRequest(ctx *mm.AIOContext, t *kernel.Task, haveDeadline bool, deadline ktime.Time) (any, error) {
