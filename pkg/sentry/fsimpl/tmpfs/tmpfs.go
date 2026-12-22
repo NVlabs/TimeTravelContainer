@@ -1708,12 +1708,21 @@ func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error
 		// A directory's fsync promises its entries, which are this branch's
 		// published namespace, and its own metadata; no file's data rides
 		// along. They may be durable already.
+		//
+		// Its fdatasync promises the entries alone, the directory's data:
+		// as a file's, it leaves the times that an entry's change set for
+		// the directory's next fsync or flush. SQLite fdatasyncs the
+		// directory of each journal it creates, after the journal, whose
+		// sync made the entry durable; publishing the directory's times
+		// synced the volume's journal again, 1.1 ms of each commit.
 		node := fd.inode()
-		node.mu.Lock()
-		err := fs.flushDiskInodeMetadataLocked(node)
-		node.mu.Unlock()
-		if err != nil {
-			return err
+		if !opts.DataOnly {
+			node.mu.Lock()
+			err := fs.flushDiskInodeMetadataLocked(node)
+			node.mu.Unlock()
+			if err != nil {
+				return err
+			}
 		}
 		return diskVolumeError("sync inode metadata", waitOutHandoff(ctx, func() error {
 			return fs.diskVolume.Repository.SyncInodeMetadata(fs.diskVolume.Branch, fd.inode().ino)

@@ -181,3 +181,94 @@ func TestDiskVolumeFdatasyncSkipsTimestamps(t *testing.T) {
 	fdatasync("new object", false)
 	checkVolume("new object")
 }
+
+// A directory's fdatasync(2) leaves the times that a change of its entries
+// set for its fsync(2), as a file's leaves its own: SQLite fdatasyncs the
+// directory of each journal it creates, whose entry the journal's own sync
+// made durable.
+func TestDiskVolumeDirectoryFdatasyncSkipsTimes(t *testing.T) {
+	ctx := contexttest.RootContext(t)
+	creds := auth.CredentialsFromContext(ctx)
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenManager: %v", err)
+	}
+	repository, err := manager.Create("dir-fdatasync-test")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	defer repository.Close()
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	opts := vfs.GetFilesystemOptions{InternalData: FilesystemOpts{DiskVolume: &DiskVolumeOptions{Repository: repository, Branch: ttcvolume.MainBranch}}}
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: opts}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	ctx = vfs.WithMountNamespace(ctx, mntns)
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+	at := func(path string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(path)}
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, at("d"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	const old = int64(1e9)
+	if err := vfsObj.SetStatAt(ctx, creds, at("d"), &vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MTIME, Mtime: linux.StatxTimestamp{Sec: old / 1e9}}}); err != nil {
+		t.Fatalf("utimes: %v", err)
+	}
+	dir, err := vfsObj.OpenAt(ctx, creds, at("d"), &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+	if err != nil {
+		t.Fatalf("open d: %v", err)
+	}
+	defer dir.DecRef(ctx)
+	node := dir.Impl().(*directoryFD).inode()
+	// published returns the directory's mtime as the volume has it.
+	published := func() int64 {
+		t.Helper()
+		meta, err := repository.Inode(ttcvolume.MainBranch, node.ino)
+		if err != nil {
+			t.Fatalf("Inode: %v", err)
+		}
+		return meta.MtimeNsec
+	}
+	if err := dir.Sync(ctx); err != nil {
+		t.Fatalf("fsync d: %v", err)
+	}
+	if got := published(); got != old {
+		t.Fatalf("after fsync, the volume has the directory's mtime %d, want %d", got, old)
+	}
+
+	journal, err := vfsObj.OpenAt(ctx, creds, at("d/journal"), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0644})
+	if err != nil {
+		t.Fatalf("create d/journal: %v", err)
+	}
+	defer journal.DecRef(ctx)
+	if _, err := journal.PWrite(ctx, usermem.BytesIOSequence([]byte("journal")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("pwrite: %v", err)
+	}
+	if err := journal.SyncData(ctx); err != nil {
+		t.Fatalf("fdatasync d/journal: %v", err)
+	}
+	mtime := node.mtime.Load()
+	if mtime == old {
+		t.Fatal("creating a file left its directory's mtime")
+	}
+	if err := dir.SyncData(ctx); err != nil {
+		t.Fatalf("fdatasync d: %v", err)
+	}
+	if got := published(); got != old {
+		t.Errorf("fdatasync of the directory published its mtime %d, want it left at %d", got, old)
+	}
+	if err := dir.Sync(ctx); err != nil {
+		t.Fatalf("fsync d: %v", err)
+	}
+	if got := published(); got != mtime {
+		t.Errorf("after fsync of the directory, the volume has its mtime %d, want %d", got, mtime)
+	}
+}
