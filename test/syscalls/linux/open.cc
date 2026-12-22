@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -410,6 +415,36 @@ TEST_F(OpenTest, DotsFromRoot) {
 TEST_F(OpenTest, DirectoryWritableFails) {
   ASSERT_THAT(open(GetAbsoluteTestTmpdir().c_str(), O_RDWR),
               SyscallFailsWithErrno(EISDIR));
+}
+
+// open(O_TMPFILE) makes an unnamed file in a directory, or, on a filesystem
+// that cannot make one, fails with EOPNOTSUPP. It never opens the directory
+// for writing, which fails with EISDIR, as on kernels that predate O_TMPFILE.
+TEST_F(OpenTest, TmpfileOrNotSupported) {
+  const int fd =
+      open(GetAbsoluteTestTmpdir().c_str(), O_TMPFILE | O_RDWR, 0600);
+  const int err = errno;
+  if (fd < 0) {
+    EXPECT_EQ(err, EOPNOTSUPP) << strerror(err);
+  } else {
+    const FileDescriptor tmp(fd);
+    struct stat st;
+    ASSERT_THAT(fstat(tmp.get(), &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_nlink, 0);
+  }
+  // procfs cannot make one: EOPNOTSUPP, or EACCES or EROFS where the
+  // directory may not be written at all.
+  const int proc_fd = open("/proc", O_TMPFILE | O_RDWR, 0600);
+  const int proc_errno = errno;
+  if (proc_fd >= 0) {
+    close(proc_fd);
+  }
+  EXPECT_EQ(proc_fd, -1);
+  EXPECT_THAT(proc_errno, ::testing::AnyOf(::testing::Eq(EOPNOTSUPP),
+                                           ::testing::Eq(EACCES),
+                                           ::testing::Eq(EROFS)))
+      << strerror(proc_errno);
 }
 
 TEST_F(OpenTest, DirectoryDirectFails) {
