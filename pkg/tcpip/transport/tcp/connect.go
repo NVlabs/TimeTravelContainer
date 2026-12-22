@@ -719,6 +719,12 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 
 	h.ep.setEndpointState(StateEstablished)
 
+	// Keepalives turned on before the connection was established, on the
+	// endpoint or on the listener that accepted it, start now, as Linux's do
+	// (see tcp_finish_connect() and tcp_create_openreq_child()): no segment
+	// may come after the handshake to start them.
+	h.ep.resetKeepaliveTimer(true /* receivedData */)
+
 	// Completing the 3-way handshake is an indication that the route is valid
 	// and the remote is reachable as the only way we can complete a handshake
 	// is if our SYN reached the remote and their ACK reached us.

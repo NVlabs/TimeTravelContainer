@@ -9130,6 +9130,109 @@ func TestTCPUserTimeout(t *testing.T) {
 	}
 }
 
+// TestKeepaliveBeforeConnect checks that keepalives turned on before a
+// connection is established start with it, as on Linux (see
+// tcp_finish_connect()): no segment comes after the handshake of an idle
+// connection to start them.
+func TestKeepaliveBeforeConnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	c.Create(-1 /* epRcvBuf */)
+	const keepAliveIdle = 100 * time.Millisecond
+	keepAliveIdleOpt := tcpip.KeepaliveIdleOption(keepAliveIdle)
+	if err := c.EP.SetSockOpt(&keepAliveIdleOpt); err != nil {
+		t.Fatalf("c.EP.SetSockOpt(&%T(%s)): %s", keepAliveIdleOpt, keepAliveIdle, err)
+	}
+	c.EP.SocketOptions().SetKeepAlive(true)
+	c.Connect(context.TestInitialSequenceNumber, 30000, nil /* options */)
+
+	// The connection is idle from the handshake on: a keepalive comes once
+	// it has been for keepAliveIdle.
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	b := c.GetPacket()
+	defer b.Release()
+	checker.IPv4(t, b,
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)),
+			checker.TCPAckNum(uint32(iss)),
+			checker.TCPFlags(header.TCPFlagAck),
+		),
+	)
+}
+
+// TestAcceptedKeepalive tests that a connection accepted by a listener with
+// keepalives on has them on, with the listener's idle time, from the
+// handshake on.
+func TestAcceptedKeepalive(t *testing.T) {
+	for _, cookieEnabled := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("syn-cookies enabled: %t", cookieEnabled), func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			if err := c.Stack().SetTransportProtocolOption(header.TCPProtocolNumber, &cookieEnabled); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, %T) = %s", header.TCPProtocolNumber, cookieEnabled, err)
+			}
+
+			c.Create(-1 /* epRcvBuf */)
+			const keepAliveIdle = 100 * time.Millisecond
+			keepAliveIdleOpt := tcpip.KeepaliveIdleOption(keepAliveIdle)
+			if err := c.EP.SetSockOpt(&keepAliveIdleOpt); err != nil {
+				t.Fatalf("c.EP.SetSockOpt(&%T(%s)): %s", keepAliveIdleOpt, keepAliveIdle, err)
+			}
+			c.EP.SocketOptions().SetKeepAlive(true)
+			if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatal("Bind failed:", err)
+			}
+			if err := c.EP.Listen(10); err != nil {
+				t.Fatal("Listen failed:", err)
+			}
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			c.WQ.EventRegister(&we)
+			defer c.WQ.EventUnregister(&we)
+			irs, iss := executeHandshake(t, c, context.TestPort, bool(cookieEnabled))
+			ep, _, err := c.EP.Accept(nil)
+			if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
+				select {
+				case <-ch:
+					ep, _, err = c.EP.Accept(nil)
+				case <-time.After(1 * time.Second):
+					t.Fatalf("Timed out waiting for accept")
+				}
+			}
+			if err != nil {
+				t.Fatalf("Accept failed: %s", err)
+			}
+			defer ep.Close()
+
+			if !ep.SocketOptions().GetKeepAlive() {
+				t.Errorf("got accepted GetKeepAlive() = false, want = true")
+			}
+			var gotIdle tcpip.KeepaliveIdleOption
+			if err := ep.GetSockOpt(&gotIdle); err != nil {
+				t.Fatalf("ep.GetSockOpt(&%T): %s", gotIdle, err)
+			}
+			if time.Duration(gotIdle) != keepAliveIdle {
+				t.Errorf("got accepted %T = %s, want = %s", gotIdle, time.Duration(gotIdle), keepAliveIdle)
+			}
+
+			// The connection is idle from the handshake on: a keepalive comes
+			// once it has been for keepAliveIdle.
+			b := c.GetPacket()
+			defer b.Release()
+			checker.IPv4(t, b,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPSeqNum(uint32(iss)),
+					checker.TCPAckNum(uint32(irs)+1),
+					checker.TCPFlags(header.TCPFlagAck),
+				),
+			)
+		})
+	}
+}
+
 func TestKeepaliveWithUserTimeout(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
