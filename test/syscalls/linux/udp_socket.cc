@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/icmp6.h>
@@ -1533,6 +1538,28 @@ TEST_P(UdpSocketTest, FIONREADWriteShutdown) {
   n = -1;
   EXPECT_THAT(ioctl(bind_.get(), FIONREAD, &n), SyscallSucceedsWithValue(0));
   EXPECT_EQ(n, sizeof(str));
+}
+
+// A datagram leaves its socket as it is sent: SIOCOUTQ (TIOCOUTQ) finds
+// nothing queued (see udp_ioctl()).
+TEST_P(UdpSocketTest, SendQueueSize) {
+  ASSERT_NO_ERRNO(BindLoopback());
+
+  int n = -1;
+  EXPECT_THAT(ioctl(sock_.get(), TIOCOUTQ, &n), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(n, 0);
+
+  constexpr int psize = 100;
+  char buf[psize] = {};
+  ASSERT_THAT(sendto(sock_.get(), buf, psize, 0, bind_addr_, addrlen_),
+              SyscallSucceedsWithValue(psize));
+  struct pollfd pfd = {bind_.get(), POLLIN, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, /*timeout=*/1000),
+              SyscallSucceedsWithValue(1));
+
+  n = -1;
+  EXPECT_THAT(ioctl(sock_.get(), TIOCOUTQ, &n), SyscallSucceedsWithValue(0));
+  EXPECT_EQ(n, 0);
 }
 
 // NOTE: Do not use `FIONREAD` as test name because it will be replaced by the

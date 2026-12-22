@@ -2198,6 +2198,29 @@ func (e *Endpoint) readyReceiveSize() (int, tcpip.Error) {
 	return e.RcvBufUsed, nil
 }
 
+// sendQueueSize returns the number of bytes in the send buffer: those not
+// yet acknowledged, sent or not, as Linux's SIOCOUTQ does (see tcp_ioctl()),
+// which counts none before the connection is established.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (e *Endpoint) sendQueueSize() (int, tcpip.Error) {
+	e.LockUser()
+	defer e.UnlockUser()
+
+	switch e.EndpointState() {
+	case StateListen:
+		return 0, &tcpip.ErrInvalidEndpointState{}
+	case StateSynSent, StateSynRecv:
+		return 0, nil
+	}
+
+	e.sndQueueInfo.sndQueueMu.Lock()
+	defer e.sndQueueInfo.sndQueueMu.Unlock()
+
+	return e.sndQueueInfo.SndBufUsed, nil
+}
+
 // GetSockOptInt implements tcpip.Endpoint.GetSockOptInt.
 //
 // +checklocksexclude:e.segmentQueue.mu
@@ -2243,6 +2266,9 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 
 	case tcpip.ReceiveQueueSizeOption:
 		return e.readyReceiveSize()
+
+	case tcpip.SendQueueSizeOption:
+		return e.sendQueueSize()
 
 	case tcpip.IPv4TTLOption:
 		e.LockUser()

@@ -631,6 +631,12 @@ func (e *endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 		e.rcvMu.Unlock()
 		return v, nil
 
+	case tcpip.SendQueueSizeOption:
+		// A datagram leaves the endpoint as it is sent: none waits to. Linux
+		// counts the memory of those that its device has not yet taken (see
+		// udp_ioctl()).
+		return 0, nil
+
 	default:
 		return e.net.GetSockOptInt(opt)
 	}

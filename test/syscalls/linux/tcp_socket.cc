@@ -1115,6 +1115,39 @@ TEST_P(TcpSocketTest, FullSendBufferStaysFull) {
   }
 }
 
+// SIOCOUTQ (TIOCOUTQ) counts the bytes not yet acknowledged, which a peer
+// whose receive buffer is full leaves in the send buffer (see tcp_ioctl()).
+TEST_P(TcpSocketTest, SendQueueSize) {
+  int size = -1;
+  ASSERT_THAT(ioctl(connected_.get(), TIOCOUTQ, &size), SyscallSucceeds());
+  EXPECT_EQ(size, 0);
+
+  FillSocketBuffers(connected_.get(), accepted_.get());
+  ASSERT_THAT(ioctl(connected_.get(), TIOCOUTQ, &size), SyscallSucceeds());
+  EXPECT_GT(size, 0);
+
+  // Once the peer reads everything, nothing is left.
+  std::vector<char> buf(1 << 16);
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  do {
+    while (RetryEINTR(recv)(accepted_.get(), buf.data(), buf.size(),
+                            MSG_DONTWAIT) > 0) {
+    }
+    ASSERT_THAT(ioctl(connected_.get(), TIOCOUTQ, &size), SyscallSucceeds());
+    if (size == 0) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  } while (absl::Now() < deadline);
+  EXPECT_EQ(size, 0);
+}
+
+TEST_P(TcpSocketTest, ListenerSendQueueSizeFails) {
+  int size = -1;
+  EXPECT_THAT(ioctl(listener_.get(), TIOCOUTQ, &size),
+              SyscallFailsWithErrno(EINVAL));
+}
+
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
