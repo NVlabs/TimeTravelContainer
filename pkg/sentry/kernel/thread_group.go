@@ -322,9 +322,23 @@ type ThreadGroup struct {
 	// coredumpFilter is used to track which memory regions the process requests to be
 	// saved on core dump. It can be accessed from userspace as /proc/[pid]/coredump_filter.
 	//
-	// Since gVisor does not perform core dumps, it has no effect.
+	// gVisor does not perform core dumps, but tools that write a core file of
+	// a running process, such as GDB's gcore, follow it.
 	coredumpFilter atomicbitops.Uint32
 }
+
+const (
+	// defaultCoredumpFilter is the coredump filter that a process starts
+	// with, Linux's MMF_DUMP_FILTER_DEFAULT as distributions build it
+	// (CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS): anonymous private and shared
+	// memory, ELF headers and private huge pages. A forked process inherits
+	// its parent's instead.
+	defaultCoredumpFilter = 0x33
+
+	// coredumpFilterMask is the bits of a coredump filter that Linux keeps
+	// (MMF_DUMP_FILTER_BITS).
+	coredumpFilterMask = 1<<9 - 1
+)
 
 // NewThreadGroup returns a new, empty thread group in PID namespace pidns. The
 // thread group leader will send its parent terminationSignal when it exits.
@@ -344,6 +358,7 @@ func (k *Kernel) NewThreadGroup(pidns *PIDNamespace, sh *SignalHandlers, termina
 		execveCredsMutexWaiters: make(map[*Task]struct{}),
 		ioUsage:                 &usage.IO{},
 		limits:                  limits,
+		coredumpFilter:          atomicbitops.FromUint32(defaultCoredumpFilter),
 	}
 	tg.itimerRealTimer = ktime.NewSampledTimer(k.timekeeper.monotonicClock, &tg.itimerRealListener)
 	tg.itimerRealListener.tg = tg

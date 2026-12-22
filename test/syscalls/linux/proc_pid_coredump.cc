@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -50,6 +55,28 @@ TEST(ProcPidCoredumpFilterTest, BasicRead) {
   auto const coredump_filter = ASSERT_NO_ERRNO_AND_VALUE(
       ReadProcHexNumber("/proc/self/coredump_filter"));
   EXPECT_GE(coredump_filter, 0);
+}
+
+// A process starts with Linux's default filter (MMF_DUMP_FILTER_DEFAULT),
+// which has its anonymous private and shared memory dumped: tools that write a
+// core file of a running process, such as GDB's gcore, follow the filter.
+TEST(ProcPidCoredumpFilterTest, DefaultDumpsAnonymousMemory) {
+  auto const coredump_filter = ASSERT_NO_ERRNO_AND_VALUE(
+      ReadProcHexNumber("/proc/self/coredump_filter"));
+  EXPECT_EQ(coredump_filter & 0x3, 0x3) << coredump_filter;
+}
+
+// Linux keeps the low 9 bits of a filter written (MMF_DUMP_FILTER_BITS).
+TEST(ProcPidCoredumpFilterTest, WriteKeepsFilterBits) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/coredump_filter", O_WRONLY));
+  const std::string value = "0xffffffff";
+  ASSERT_THAT(RetryEINTR(write)(fd.get(), value.c_str(), value.size()),
+              SyscallSucceedsWithValue(value.size()));
+
+  auto const coredump_filter = ASSERT_NO_ERRNO_AND_VALUE(
+      ReadProcHexNumber("/proc/self/coredump_filter"));
+  EXPECT_EQ(coredump_filter, 0x1ff);
 }
 
 TEST(ProcPidCoredumpFilterTest, BasicWrite) {

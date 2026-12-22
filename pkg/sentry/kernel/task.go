@@ -1050,9 +1050,10 @@ func (t *Task) SetPersonality(personality uint32) uint32 {
 	return t.personality.Swap(personality)
 }
 
-// SetCoredumpFilter sets the task's coredump filter.
+// SetCoredumpFilter sets the task's coredump filter to the bits of
+// coredumpFilter that Linux keeps.
 func (t *Task) SetCoredumpFilter(coredumpFilter uint32) {
-	t.tg.coredumpFilter.Store(coredumpFilter)
+	t.tg.coredumpFilter.Store(coredumpFilter & coredumpFilterMask)
 }
 
 // GetCoredumpFilter returns the task's coredump filter.
