@@ -427,7 +427,13 @@ func (s *State) PatchSyscall(ctx context.Context, ac *arch.Context64, mm memoryM
 	// TODO(gvisor.dev/issue/11649): for a full fix we'd need to roll back
 	//     existing patched syscalls, in case the traced program was patched
 	//     before being traced (e.g. PTRACE_ATTACH on an already running
-	//     process).
+	//     process). A context that single-steps steps through the code
+	//     that a patch replaced, which RetireForStep restores; a breakpoint
+	//     that a tracer writes into a patch still breaks it.
+	if ac.SingleStep() {
+		// RetireForStep would restore the code before the next step.
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
@@ -651,70 +657,144 @@ func retireTraps(cc marshal.CopyContext, tableAddr hostarch.Addr, nextTrap uint3
 		if info.kind == trapNone {
 			continue
 		}
-		patchAddr := hostarch.Addr(info.patchAddr)
-		original := info.original
+		if err := retireTrap(cc, trapAddr, &info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-		expectedPatch := info.patch(trapAddr)
-		current := make([]byte, len(expectedPatch))
-		if _, err := primitive.CopyUint8SliceIn(cc, patchAddr, current); err != nil {
-			// The patched mapping may have been legitimately unmapped since the
-			// trap was allocated.
-			continue
-		}
-		if !bytes.Equal(current, expectedPatch) {
-			// Do not overwrite code that the application changed after TTC
-			// installed the patch.
-			continue
-		}
+// retireTrap restores, through cc, the code that the patch that jumps to the
+// trap at trapAddr, which info describes, replaced, if the patch is there, as
+// retireTraps.
+func retireTrap(cc marshal.CopyContext, trapAddr hostarch.Addr, info *trapInfo) error {
+	patchAddr := hostarch.Addr(info.patchAddr)
+	original := info.original
 
-		if info.kind == trapXorCmp || info.kind == trapGoSyscall {
-			steps := xorCmpRetireSteps()
-			if info.kind == trapGoSyscall {
-				steps = goSyscallRetireSteps()
-			}
-			if err := writeSteps(cc, patchAddr, steps); err != nil {
-				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
-			}
-			continue
-		}
+	expectedPatch := info.patch(trapAddr)
+	current := make([]byte, len(expectedPatch))
+	if _, err := primitive.CopyUint8SliceIn(cc, patchAddr, current); err != nil {
+		// The patched mapping may have been legitimately unmapped since the
+		// trap was allocated.
+		return nil
+	}
+	if !bytes.Equal(current, expectedPatch) {
+		// Do not overwrite code that the application changed after TTC
+		// installed the patch.
+		return nil
+	}
 
-		// Reverse the installation protocol. The invalid first byte makes
-		// concurrent entrants fault until the complete original instruction
-		// sequence is visible; HandleFault restarts them after this lock drops.
-		faultInstB := primitive.ByteSlice(faultInst[:])
-		if _, err := faultInstB.CopyOut(cc, patchAddr); err != nil {
-			return fmt.Errorf("arming usertrap retirement at %#x: %w", patchAddr, err)
+	if info.kind == trapXorCmp || info.kind == trapGoSyscall {
+		steps := xorCmpRetireSteps()
+		if info.kind == trapGoSyscall {
+			steps = goSyscallRetireSteps()
 		}
-		if info.kind == trapStackMov {
-			// The syscall's first byte, the jmp's at faultInstOffset, stays
-			// invalid until the rest of the mov and the syscall's second
-			// byte are back: a thread there ran the mov and resumes at the
-			// syscall.
-			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:faultInstOffset]); err != nil {
-				_, _ = primitive.CopyUint8SliceOut(cc, patchAddr, expectedPatch[:1])
-				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
-			}
-			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset)+1, original[faultInstOffset+1:]); err != nil {
-				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
-			}
-			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset), original[faultInstOffset:faultInstOffset+1]); err != nil {
-				return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
-			}
-			if _, err := primitive.CopyUint8SliceOut(cc, patchAddr, original[:1]); err != nil {
-				return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
-			}
-			continue
+		if err := writeSteps(cc, patchAddr, steps); err != nil {
+			return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 		}
-		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:]); err != nil {
-			// Best effort: restore the old jump opcode so a failed transition
-			// does not strand the instruction at the fault byte.
+		return nil
+	}
+
+	// Reverse the installation protocol. The invalid first byte makes
+	// concurrent entrants fault until the complete original instruction
+	// sequence is visible; HandleFault restarts them after this lock drops.
+	faultInstB := primitive.ByteSlice(faultInst[:])
+	if _, err := faultInstB.CopyOut(cc, patchAddr); err != nil {
+		return fmt.Errorf("arming usertrap retirement at %#x: %w", patchAddr, err)
+	}
+	if info.kind == trapStackMov {
+		// The syscall's first byte, the jmp's at faultInstOffset, stays
+		// invalid until the rest of the mov and the syscall's second
+		// byte are back: a thread there ran the mov and resumes at the
+		// syscall.
+		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:faultInstOffset]); err != nil {
 			_, _ = primitive.CopyUint8SliceOut(cc, patchAddr, expectedPatch[:1])
+			return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+		}
+		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset)+1, original[faultInstOffset+1:]); err != nil {
+			return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+		}
+		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+hostarch.Addr(faultInstOffset), original[faultInstOffset:faultInstOffset+1]); err != nil {
 			return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
 		}
 		if _, err := primitive.CopyUint8SliceOut(cc, patchAddr, original[:1]); err != nil {
 			return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
 		}
+		return nil
 	}
+	if _, err := primitive.CopyUint8SliceOut(cc, patchAddr+1, original[1:]); err != nil {
+		// Best effort: restore the old jump opcode so a failed transition
+		// does not strand the instruction at the fault byte.
+		_, _ = primitive.CopyUint8SliceOut(cc, patchAddr, expectedPatch[:1])
+		return fmt.Errorf("retiring usertrap at %#x: %w", patchAddr, err)
+	}
+	if _, err := primitive.CopyUint8SliceOut(cc, patchAddr, original[:1]); err != nil {
+		return fmt.Errorf("completing usertrap retirement at %#x: %w", patchAddr, err)
+	}
+	return nil
+}
+
+// RetireForStep restores, before ac, a context that single-steps (its TF
+// set), runs, the code that a patch at its instruction pointer replaced, or
+// the code that the patch that jumps to the trap that it stopped in replaced,
+// to which it then moves ac back, as UnwindTrap. A context that stepped into
+// a patch's jmp stopped at the first instruction of its trap, and each later
+// step stopped there again, as the trap's code runs in the stub: a debugger
+// that attached to a process with patched syscalls (PTRACE_ATTACH,
+// PTRACE_SEIZE) and stepped it got no further than its first patched
+// syscall.
+//
+// The table keeps its traps and stays enabled, as for RetireForeign, and
+// RetireForStep retires no other patch: a patch that a tracer's breakpoint
+// keeps from being restored, which the tracer puts back when it removes the
+// breakpoint, and a copy of a patch that a debugger steps elsewhere (GDB's
+// displaced stepping over a breakpoint) still jump to a trap that runs. A
+// context that single-steps patches no syscall, nor does a traced task; other
+// tasks of the address space may patch a restored syscall again.
+func (s *State) RetireForStep(ctx context.Context, ac *arch.Context64) error {
+	task := kernel.TaskFromContext(ctx)
+	if task == nil {
+		return fmt.Errorf("no task found")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return retireForStep(task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true}), ac)
+}
+
+// retireForStep is RetireForStep, through cc, which ignores memory
+// permissions.
+func retireForStep(cc marshal.CopyContext, ac *arch.Context64) error {
+	ip := hostarch.Addr(ac.IP())
+	if !trapTableAddrRange.Contains(ip) {
+		code := make([]byte, len(jmpInst))
+		if _, err := primitive.CopyUint8SliceIn(cc, ip, code); err != nil {
+			// The step faults, as it would have.
+			return nil
+		}
+		trapAddr, ok := jmpTarget(code)
+		if !ok {
+			return nil
+		}
+		if info := readTrap(cc, trapAddr); info.kind != trapNone && hostarch.Addr(info.patchAddr) == ip {
+			return retireTrap(cc, trapAddr, &info)
+		}
+		return nil
+	}
+	trapAddr, info, to, ok := trapUnwind(cc, ip)
+	if !ok {
+		return nil
+	}
+	if err := retireTrap(cc, trapAddr, &info); err != nil {
+		return err
+	}
+	code := make([]byte, len(info.original))
+	if _, err := primitive.CopyUint8SliceIn(cc, hostarch.Addr(info.patchAddr), code); err != nil ||
+		!bytes.Equal(code, info.original) {
+		// Not the replaced code, but a breakpoint in the patch, say: the
+		// context stays in the trap.
+		return nil
+	}
+	ac.SetIP(to)
 	return nil
 }
 
@@ -1333,23 +1413,31 @@ func (s *State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
 
 // unwindTrap is UnwindTrap, reading the traps through cc.
 func unwindTrap(cc marshal.CopyContext, ac *arch.Context64) {
-	ip := hostarch.Addr(ac.IP())
+	if _, _, to, ok := trapUnwind(cc, hostarch.Addr(ac.IP())); ok {
+		ac.SetIP(to)
+	}
+}
+
+// trapUnwind returns the address and the description of the trap that a
+// context at ip stopped in, reading the traps through cc, and where in the
+// code that the trap's patch replaced it would have stopped instead, if it
+// stopped where UnwindTrap moves a context from.
+func trapUnwind(cc marshal.CopyContext, ip hostarch.Addr) (hostarch.Addr, trapInfo, uintptr, bool) {
 	if !trapTableAddrRange.Contains(ip) {
-		return
+		return 0, trapInfo{}, 0, false
 	}
 	// parseTrap checks the self pointer before the first instruction of a
 	// trap, which identifies the trap.
 	if info := readTrap(cc, ip-8); info.kind != trapNone {
-		ac.SetIP(uintptr(info.patchAddr))
-		return
+		return ip - 8, info, uintptr(info.patchAddr), true
 	}
 	if info := readTrap(cc, ip-stackMovTrapResume); info.kind == trapStackMov {
-		ac.SetIP(uintptr(info.retAddr - arch.SyscallWidth))
-		return
+		return ip - stackMovTrapResume, info, uintptr(info.retAddr - arch.SyscallWidth), true
 	}
 	if info := readTrap(cc, ip-goSyscallTrapResume); info.kind == trapGoSyscall {
-		ac.SetIP(uintptr(info.patchAddr + goSyscallMovLen))
+		return ip - goSyscallTrapResume, info, uintptr(info.patchAddr + goSyscallMovLen), true
 	}
+	return 0, trapInfo{}, 0, false
 }
 
 // HandleFault handles a fault on a patched syscall instruction.
@@ -1373,41 +1461,43 @@ func (s *State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMa
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	// A trapXorCmp patch, or the code that replaced it, is recognized by all
-	// of its code, before the patches of the other kinds by part of theirs.
-	if handleXorCmpFault(task, ac, atomic.LoadUint32(&s.mode) == usertrapModeDisabled) {
+	// While the table is enabled, PatchSyscall writes patches, and
+	// RetireForStep retires some; Disable retires them all, and the table is
+	// disabled after. A trapXorCmp patch, or the code that replaced it, is
+	// recognized by all of its code, before the patches of the other kinds by
+	// part of theirs.
+	disabled := atomic.LoadUint32(&s.mode) == usertrapModeDisabled
+	if (!disabled && handleXorCmpFault(task, ac, false)) || handleXorCmpFault(task, ac, true) {
 		return ErrFaultRestart
 	}
 	// So is a trapGoSyscall patch, whose jmp and guards at the syscall and
 	// the cmp the patches of the other kinds would take for theirs.
-	if handleGoSyscallFault(task, ac, atomic.LoadUint32(&s.mode) == usertrapModeDisabled) {
+	if (!disabled && handleGoSyscallFault(task, ac, false)) || handleGoSyscallFault(task, ac, true) {
 		return ErrFaultRestart
 	}
 
-	if atomic.LoadUint32(&s.mode) == usertrapModeDisabled {
-		// During retirement, a concurrent thread may have decoded the invalid
-		// guard byte before the original instruction was restored. It reaches
-		// here only after Disable releases s.mu, so restart at the now-complete
-		// original sequence. Handle both the inverse guard at patchAddr and the
-		// forward-patching guard at patchAddr+faultInstOffset.
-		for _, delta := range []uintptr{0, faultInstOffset} {
-			if ac.IP() < delta {
-				continue
-			}
-			ip := ac.IP() - delta
-			code := make([]byte, len(jmpInst))
-			if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err != nil {
-				continue
-			}
-			if isPatchableSyscall(code, uintptr(binary.LittleEndian.Uint32(code[1:5]))) {
-				ac.SetIP(ip)
-				return ErrFaultRestart
-			}
-			if isStackMovSyscall(code) {
-				// Restart where the thread faulted: at the mov, or at
-				// the syscall once it has run the mov.
-				return ErrFaultRestart
-			}
+	// During retirement, a concurrent thread may have decoded the invalid
+	// guard byte before the original instruction was restored. It reaches
+	// here only after retireTrap's caller releases s.mu, so restart at the
+	// now-complete original sequence. Handle both the inverse guard at
+	// patchAddr and the forward-patching guard at patchAddr+faultInstOffset.
+	for _, delta := range []uintptr{0, faultInstOffset} {
+		if ac.IP() < delta {
+			continue
+		}
+		ip := ac.IP() - delta
+		code := make([]byte, len(jmpInst))
+		if _, err := primitive.CopyUint8SliceIn(task, hostarch.Addr(ip), code); err != nil {
+			continue
+		}
+		if isPatchableSyscall(code, uintptr(binary.LittleEndian.Uint32(code[1:5]))) {
+			ac.SetIP(ip)
+			return ErrFaultRestart
+		}
+		if isStackMovSyscall(code) {
+			// Restart where the thread faulted: at the mov, or at
+			// the syscall once it has run the mov.
+			return ErrFaultRestart
 		}
 	}
 

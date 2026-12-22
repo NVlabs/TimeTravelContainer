@@ -312,6 +312,13 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 	}
 
 restart:
+	// A context that single-steps (TF) steps through the code that a syscall
+	// patch replaced, not through the patch and its trap, the stub's code.
+	if !disableSyscallPatching && ac.SingleStep() {
+		if err := s.usertrap.RetireForStep(ctx, ac); err != nil {
+			ctx.Warningf("Retiring a syscall patch for a single step: %v", err)
+		}
+	}
 	isSyscall, needPatch, at, err := s.switchToApp(c, ac)
 	if sc := c.sharedContext.Load(); sc != nil && sc.placementID != 0 {
 		// Before CPUID emulation, which reports the CPU.

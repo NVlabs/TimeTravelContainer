@@ -2683,6 +2683,73 @@ TEST(PtraceTest, SingleStepAfterPatchedSyscall) {
   }
   EXPECT_GT(steps, 0);
 }
+
+// PtraceGetppidLoop calls getppid over and over, through one "mov
+// $SYS_getppid, %eax; syscall" sequence, which Systrap patches once the loop
+// has run it a few times, then a nop and a jmp back. ptrace_getppid_loop_end
+// follows the loop.
+extern "C" void PtraceGetppidLoop();
+extern "C" char ptrace_getppid_loop_end[];
+asm(".text\n"
+    ".globl PtraceGetppidLoop\n"
+    ".type PtraceGetppidLoop, @function\n"
+    "PtraceGetppidLoop:\n"
+    "  mov $110, %eax\n"
+    "  syscall\n"
+    "  nop\n"
+    "  jmp PtraceGetppidLoop\n"
+    ".globl ptrace_getppid_loop_end\n"
+    "ptrace_getppid_loop_end:\n");
+
+// A tracer that seizes a running process steps it through system calls that
+// Systrap patched before, as natively: each step stops in the loop.
+TEST(PtraceTest, SingleStepThroughPatchedSyscall) {
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    // In child process.
+    TEST_PCHECK(prctl(PR_SET_PDEATHSIG, SIGKILL) == 0);
+    PtraceGetppidLoop();
+    _exit(1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  auto cleanup = Cleanup([child_pid] {
+    kill(child_pid, SIGKILL);
+    RetryEINTR(waitpid)(child_pid, nullptr, 0);
+  });
+
+  // Systrap patches no system call of a traced task: the child runs its loop
+  // a while before the tracer seizes it.
+  absl::SleepFor(absl::Milliseconds(100));
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_INTERRUPT, child_pid, 0, 0), SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status)) << " status " << status;
+
+  const uintptr_t start = reinterpret_cast<uintptr_t>(PtraceGetppidLoop);
+  const uintptr_t end = reinterpret_cast<uintptr_t>(ptrace_getppid_loop_end);
+  int from_mov = 0;
+  for (int i = 0; i < 100; i++) {
+    struct user_regs_struct regs = {};
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    if (regs.rip == start) {
+      from_mov++;
+    }
+    ASSERT_THAT(ptrace(PTRACE_SINGLESTEP, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+        << " status " << status;
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                SyscallSucceeds());
+    ASSERT_GE(regs.rip, start) << " step " << i;
+    ASSERT_LT(regs.rip, end) << " step " << i;
+  }
+  // The loop is four instructions: a quarter of the steps run the mov.
+  EXPECT_GE(from_mov, 20);
+}
 #endif  // __x86_64__
 
 TEST(PtraceTest, SeizeSetOptions) {
