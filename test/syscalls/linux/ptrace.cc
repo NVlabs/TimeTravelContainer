@@ -17,6 +17,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#if defined(__x86_64__)
+#include <asm/prctl.h>
+#endif
 #include <elf.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -1844,6 +1847,95 @@ TEST(PtraceTest, SetGSBase) {
     EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
         << " status " << status;
   }
+}
+
+// A tracer gets and sets its tracee's FS and GS bases with PTRACE_ARCH_PRCTL,
+// which works as arch_prctl(2) with its arguments swapped. gdbserver gets
+// each thread's thread pointer so.
+TEST(PtraceTest, ArchPrctl) {
+  uint64_t fs_base;
+  ASSERT_THAT(syscall(SYS_arch_prctl, ARCH_GET_FS, &fs_base),
+              SyscallSucceeds());
+
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    MaybeSave();
+    RaiseSignal(SIGSTOP);
+    uint64_t value;
+    asm volatile("movq %%gs:0, %0" : "=r"(value));
+    _exit(value == tracee_gs_value ? 0 : 1);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  bool reaped = false;
+  Cleanup kill_child([&] {
+    if (!reaped) {
+      kill(child_pid, SIGKILL);
+      waitpid(child_pid, nullptr, 0);
+    }
+  });
+
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+
+  // The child has the thread pointer of the thread that forked it.
+  uint64_t got = 0;
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, &got, ARCH_GET_FS),
+              SyscallSucceeds());
+  EXPECT_EQ(got, fs_base);
+  got = 1;
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, &got, ARCH_GET_GS),
+              SyscallSucceeds());
+  errno = 0;
+  EXPECT_EQ(got, static_cast<uint64_t>(ptrace(
+                     PTRACE_PEEKUSER, child_pid,
+                     offsetof(struct user_regs_struct, gs_base), 0)));
+  EXPECT_EQ(errno, 0);
+
+  // The FS base goes back before the child runs: its libc keeps its thread
+  // pointer there.
+  const uint64_t other_fs = fs_base + 4096;
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, other_fs, ARCH_SET_FS),
+              SyscallSucceeds());
+  errno = 0;
+  EXPECT_EQ(static_cast<uint64_t>(
+                ptrace(PTRACE_PEEKUSER, child_pid,
+                       offsetof(struct user_regs_struct, fs_base), 0)),
+            other_fs);
+  EXPECT_EQ(errno, 0);
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, fs_base, ARCH_SET_FS),
+              SyscallSucceeds());
+
+  const uint64_t gs_base = reinterpret_cast<uint64_t>(&tracee_gs_value);
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, gs_base, ARCH_SET_GS),
+              SyscallSucceeds());
+  got = 0;
+  ASSERT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, &got, ARCH_GET_GS),
+              SyscallSucceeds());
+  EXPECT_EQ(got, gs_base);
+
+  // It fails as arch_prctl(2) does.
+  const uint64_t kNonCanonicalBase = 0x4141414142424242;
+  EXPECT_THAT(
+      ptrace(PTRACE_ARCH_PRCTL, child_pid, kNonCanonicalBase, ARCH_SET_FS),
+      SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(
+      ptrace(PTRACE_ARCH_PRCTL, child_pid, kNonCanonicalBase, ARCH_SET_GS),
+      SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, &got, 0x1234),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(ptrace(PTRACE_ARCH_PRCTL, child_pid, nullptr, ARCH_GET_FS),
+              SyscallFailsWithErrno(EFAULT));
+
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  reaped = true;
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
 }
 #endif
 

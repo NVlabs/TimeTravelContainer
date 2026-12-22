@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -124,8 +125,53 @@ func (t *Task) ptraceArch(target *Task, req int64, addr, data hostarch.Addr) err
 		}
 		return err
 
+	case linux.PTRACE_ARCH_PRCTL:
+		// "Works just like arch_prctl, except that the arguments are
+		// reversed" (arch_ptrace() in arch/x86/kernel/ptrace.c): data is the
+		// code and addr its argument. gdbserver gets each thread's thread
+		// pointer so.
+		return t.ptraceArchPrctl(target, int32(data), addr)
+
 	default:
 		return linuxerr.EIO
+	}
+}
+
+// ptraceArchPrctl does arch_prctl(code, addr) for target, as
+// do_arch_prctl_64() does for a tracer in Linux: the bases that it gets go to
+// t's memory.
+func (t *Task) ptraceArchPrctl(target *Task, code int32, addr hostarch.Addr) error {
+	switch code {
+	case linux.ARCH_GET_FS:
+		_, err := primitive.CopyUint64Out(t, addr, uint64(target.Arch().TLS()))
+		return err
+	case linux.ARCH_SET_FS:
+		if !target.Arch().SetTLS(uintptr(addr)) {
+			return linuxerr.EPERM
+		}
+		return nil
+	case linux.ARCH_GET_GS:
+		if !platform.SupportsGuestGSBase(target.Kernel().Platform) {
+			return linuxerr.EINVAL
+		}
+		_, err := primitive.CopyUint64Out(t, addr, uint64(target.Arch().GSBase()))
+		return err
+	case linux.ARCH_SET_GS:
+		if !platform.SupportsGuestGSBase(target.Kernel().Platform) {
+			return linuxerr.EINVAL
+		}
+		// As for PTRACE_POKEUSER of the GS base.
+		if target.Arch().GSBase() != uintptr(addr) {
+			if err := platform.PrepareGuestGSBase(target, target.Kernel().Platform, target.MemoryManager()); err != nil {
+				return err
+			}
+		}
+		if !target.Arch().SetGSBase(uintptr(addr)) {
+			return linuxerr.EPERM
+		}
+		return nil
+	default:
+		return linuxerr.EINVAL
 	}
 }
 
