@@ -656,6 +656,20 @@ func (s *sock) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bo
 	}
 	defer ns.DecRef(t)
 
+	// An accepted socket is a clone of its listener (see Linux's
+	// sk_clone_lock()): it has the listener's timeouts, SO_TIMESTAMP and
+	// TCP_INQ, as its endpoint has the listener's other options.
+	if nsock, ok := ns.Impl().(*sock); ok {
+		nsock.SetRecvTimeout(s.RecvTimeout())
+		nsock.SetSendTimeout(s.SendTimeout())
+		s.readMu.Lock()
+		timestamp, inq := s.sockOptTimestamp, s.sockOptInq
+		s.readMu.Unlock()
+		nsock.readMu.Lock()
+		nsock.sockOptTimestamp, nsock.sockOptInq = timestamp, inq
+		nsock.readMu.Unlock()
+	}
+
 	if err := ns.SetStatusFlags(t, t.Credentials(), uint32(flags&linux.SOCK_NONBLOCK)); err != nil {
 		return 0, nil, 0, syserr.FromError(err)
 	}

@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tcp
 
 import (
@@ -359,8 +362,11 @@ func (l *listenContext) performHandshake(s *segment, opts header.TCPSynOptions, 
 	return ep, nil
 }
 
-// propagateInheritableOptionsLocked propagates any options set on the listening
-// endpoint to the newly created endpoint.
+// propagateInheritableOptionsLocked propagates the options set on the
+// listening endpoint to the newly created endpoint, as a Linux listener's
+// accepted sockets, its clones (see sk_clone_lock() and
+// tcp_create_openreq_child()), have them: SO_KEEPALIVE and TCP_KEEPIDLE, say,
+// which nginx's listen so_keepalive sets on the listener alone.
 //
 // +checklocks:e.mu
 // +checklocks:n.mu
@@ -374,10 +380,23 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	n.boundBindToDevice = e.boundBindToDevice
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
-	n.ops.SetMark(e.ops.GetMark())
-	// n is not yet connected, so there is no delayed data for the handler to
-	// flush. The handler also acquires n.mu, which is already held.
-	n.ops.SetDelayOptionNoNotify(e.ops.GetDelayOption())
+	n.sendTOS = e.sendTOS
+	n.ipv4TTL = e.ipv4TTL
+	n.ipv6HopLimit = e.ipv6HopLimit
+	n.windowClamp = e.windowClamp
+	n.tcpLingerTimeout = e.tcpLingerTimeout
+	n.maxSynRetries = e.maxSynRetries
+	n.pmtud = e.pmtud
+	e.keepalive.Lock()
+	idle, interval, count := e.keepalive.idle, e.keepalive.interval, e.keepalive.count
+	e.keepalive.Unlock()
+	n.keepalive.Lock()
+	n.keepalive.idle, n.keepalive.interval, n.keepalive.count = idle, interval, count
+	n.keepalive.Unlock()
+	// n is not yet connected, so there is no delayed data for its handler to
+	// flush, nor keepalive timer to start. The handler also acquires n.mu,
+	// which is already held.
+	n.ops.InheritFrom(&e.ops)
 }
 
 // reserveTupleLocked reserves an accepted endpoint's tuple.

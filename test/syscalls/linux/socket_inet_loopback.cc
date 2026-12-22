@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -1342,6 +1347,111 @@ TEST_P(SocketInetLoopbackTest, AcceptedInheritsTCPNoDelay) {
     EXPECT_EQ(get_len, sizeof(get));
     EXPECT_EQ(get, nodelay);
   }
+}
+
+// An accepted socket is a clone of its listener: it has the options set on
+// the listener, as nginx's listen so_keepalive expects of SO_KEEPALIVE and
+// TCP_KEEPIDLE, which it sets on the listener alone.
+TEST_P(SocketInetLoopbackTest, AcceptedInheritsListenerOptions) {
+  SocketInetTestParam const& param = GetParam();
+  TestAddress const& listener = param.listener;
+  TestAddress const& connector = param.connector;
+
+  const FileDescriptor listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
+  struct IntOption {
+    int level, name, value;
+    const char* desc;
+  };
+  std::vector<IntOption> options = {
+      {SOL_SOCKET, SO_KEEPALIVE, 1, "SO_KEEPALIVE"},
+      {SOL_SOCKET, SO_SNDBUF, 98304, "SO_SNDBUF"},
+      {SOL_SOCKET, SO_REUSEADDR, 1, "SO_REUSEADDR"},
+      {SOL_SOCKET, SO_TIMESTAMP, 1, "SO_TIMESTAMP"},
+      {IPPROTO_TCP, TCP_KEEPIDLE, 77, "TCP_KEEPIDLE"},
+      {IPPROTO_TCP, TCP_KEEPINTVL, 11, "TCP_KEEPINTVL"},
+      {IPPROTO_TCP, TCP_KEEPCNT, 5, "TCP_KEEPCNT"},
+      {IPPROTO_TCP, TCP_WINDOW_CLAMP, 40000, "TCP_WINDOW_CLAMP"},
+      {IPPROTO_TCP, TCP_LINGER2, 13, "TCP_LINGER2"},
+      {IPPROTO_TCP, TCP_SYNCNT, 3, "TCP_SYNCNT"},
+      {IPPROTO_TCP, TCP_CORK, 1, "TCP_CORK"},
+      {IPPROTO_TCP, TCP_INQ, 1, "TCP_INQ"},
+  };
+  if (listener.family() == AF_INET) {
+    options.push_back({IPPROTO_IP, IP_TOS, 0x10, "IP_TOS"});
+    options.push_back({IPPROTO_IP, IP_TTL, 33, "IP_TTL"});
+  }
+  for (const IntOption& o : options) {
+    ASSERT_THAT(setsockopt(listen_fd.get(), o.level, o.name, &o.value,
+                           sizeof(o.value)),
+                SyscallSucceeds())
+        << o.desc;
+  }
+  constexpr struct linger kLinger = {1, 7};
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_LINGER, &kLinger,
+                         sizeof(kLinger)),
+              SyscallSucceeds());
+  constexpr struct timeval kRecvTimeout = {3, 500000};
+  constexpr struct timeval kSendTimeout = {4, 250000};
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_RCVTIMEO,
+                         &kRecvTimeout, sizeof(kRecvTimeout)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_SNDTIMEO,
+                         &kSendTimeout, sizeof(kSendTimeout)),
+              SyscallSucceeds());
+
+  sockaddr_storage listen_addr = listener.addr;
+  ASSERT_THAT(
+      bind(listen_fd.get(), AsSockAddr(&listen_addr), listener.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), SOMAXCONN), SyscallSucceeds());
+  socklen_t addrlen = listener.addr_len;
+  ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&listen_addr), &addrlen),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(listener.family(), listen_addr));
+
+  FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage conn_addr = connector.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+  ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
+                                  connector.addr_len),
+              SyscallSucceeds());
+  auto accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+
+  for (const IntOption& o : options) {
+    int want = -1;
+    socklen_t len = sizeof(want);
+    ASSERT_THAT(getsockopt(listen_fd.get(), o.level, o.name, &want, &len),
+                SyscallSucceeds())
+        << o.desc;
+    int got = -1;
+    len = sizeof(got);
+    ASSERT_THAT(getsockopt(accepted.get(), o.level, o.name, &got, &len),
+                SyscallSucceeds())
+        << o.desc;
+    EXPECT_EQ(got, want) << o.desc;
+  }
+  struct linger linger = {};
+  socklen_t len = sizeof(linger);
+  ASSERT_THAT(
+      getsockopt(accepted.get(), SOL_SOCKET, SO_LINGER, &linger, &len),
+      SyscallSucceeds());
+  EXPECT_EQ(linger.l_onoff, kLinger.l_onoff);
+  EXPECT_EQ(linger.l_linger, kLinger.l_linger);
+  struct timeval tv = {};
+  len = sizeof(tv);
+  ASSERT_THAT(getsockopt(accepted.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(tv.tv_sec, kRecvTimeout.tv_sec);
+  EXPECT_EQ(tv.tv_usec, kRecvTimeout.tv_usec);
+  len = sizeof(tv);
+  ASSERT_THAT(getsockopt(accepted.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(tv.tv_sec, kSendTimeout.tv_sec);
+  EXPECT_EQ(tv.tv_usec, kSendTimeout.tv_usec);
 }
 
 TEST_P(SocketInetLoopbackTest, TCPAcceptAfterReset) {

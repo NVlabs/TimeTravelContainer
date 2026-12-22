@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package tcpip
 
 import (
@@ -578,6 +581,47 @@ func (so *SocketOptions) SetLinger(linger LingerOption) {
 	so.mu.Lock()
 	so.linger = linger
 	so.mu.Unlock()
+}
+
+// InheritFrom sets the options of a TCP connection that a listener accepts
+// from the listener's, from, as Linux's accepted sockets, clones of their
+// listener (see sk_clone_lock()), have them: all but those of the connection's
+// own receive buffer and acknowledgements. It does not notify so's handler:
+// so's endpoint is not yet connected, and the caller holds its lock.
+//
+// +checklocksexclude:so.mu
+// +checklocksexclude:from.mu
+func (so *SocketOptions) InheritFrom(from *SocketOptions) {
+	for _, f := range [][2]*atomicbitops.Uint32{
+		{&so.broadcastEnabled, &from.broadcastEnabled},
+		{&so.passCredEnabled, &from.passCredEnabled},
+		{&so.noChecksumEnabled, &from.noChecksumEnabled},
+		{&so.reuseAddressEnabled, &from.reuseAddressEnabled},
+		{&so.reusePortEnabled, &from.reusePortEnabled},
+		{&so.keepAliveEnabled, &from.keepAliveEnabled},
+		{&so.multicastLoopEnabled, &from.multicastLoopEnabled},
+		{&so.receiveTOSEnabled, &from.receiveTOSEnabled},
+		{&so.receiveTTLEnabled, &from.receiveTTLEnabled},
+		{&so.receiveHopLimitEnabled, &from.receiveHopLimitEnabled},
+		{&so.receiveTClassEnabled, &from.receiveTClassEnabled},
+		{&so.receivePacketInfoEnabled, &from.receivePacketInfoEnabled},
+		{&so.receiveIPv6PacketInfoEnabled, &from.receiveIPv6PacketInfoEnabled},
+		{&so.hdrIncludedEnabled, &from.hdrIncludedEnabled},
+		{&so.v6OnlyEnabled, &from.v6OnlyEnabled},
+		{&so.delayOptionEnabled, &from.delayOptionEnabled},
+		{&so.corkOptionEnabled, &from.corkOptionEnabled},
+		{&so.receiveOriginalDstAddress, &from.receiveOriginalDstAddress},
+		{&so.ipv4RecvErrEnabled, &from.ipv4RecvErrEnabled},
+		{&so.ipv6RecvErrEnabled, &from.ipv6RecvErrEnabled},
+	} {
+		f[0].Store(f[1].Load())
+	}
+	so.experimentOptionValue.Store(from.experimentOptionValue.Load())
+	so.mark.Store(from.mark.Load())
+	so.bindToDevice.Store(from.bindToDevice.Load())
+	so.sendBufferSize.Store(from.sendBufferSize.Load())
+	so.rcvlowat.Store(from.rcvlowat.Load())
+	so.SetLinger(from.GetLinger())
 }
 
 // GetExperimentOptionValue gets value for the experiment IP option header.
