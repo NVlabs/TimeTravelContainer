@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -157,9 +158,27 @@ func totalIovecLength(iovecs []hostarch.AddrRange) uint64 {
 	return total
 }
 
-// maxScratchBufferSize is the maximum size of a scratch buffer. It should be
-// sufficiently large to minimizing the number of trips through MM.
-const maxScratchBufferSize = 1 << 20
+// maxScratchBufferSize is the size of the scratch buffer through which
+// process_vm_readv(2) and process_vm_writev(2) copy, so the most they copy with
+// one trip through each MemoryManager. A buffer that stays in the CPU's cache
+// from its write to its read is worth more trips. The runtime's memmove moves
+// 1 MiB and more with non-temporal stores, past the cache, so through a 1 MiB
+// buffer a 1 MiB transfer took 2.3 to 3 times as long as through 128 KiB.
+// Smaller than the L2 cache also counts: on Zen 3 (512 KiB L2), copies through
+// 64 or 128 KiB beat those through 256 KiB by 8% and through 512 KiB by 18%.
+const maxScratchBufferSize = 128 << 10
+
+// processVMBufPool holds the scratch buffers of process_vm_readv(2) and
+// process_vm_writev(2), of maxScratchBufferSize bytes. A buffer allocated for
+// each call, as MPI's CMA transfers make them by the ten thousand a second,
+// made the Sentry's garbage collection most of their cost: a 64 KiB transfer
+// took 37 us, and the collector half of the Sentry's CPU.
+var processVMBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, maxScratchBufferSize)
+		return &b
+	},
+}
 
 type processVMOps struct {
 	mm     *mm.MemoryManager
@@ -168,18 +187,9 @@ type processVMOps struct {
 }
 
 func processVMCopyIovecs(t *kernel.Task, readOps, writeOps processVMOps) (int, error) {
-	// Get scratch buffer from the calling task.
-	// Size should be max be size of largest read iovec.
-	var bufSize int
-	for _, readIovec := range readOps.iovecs {
-		if int(readIovec.Length()) > bufSize {
-			bufSize = int(readIovec.Length())
-		}
-	}
-	if bufSize > maxScratchBufferSize {
-		bufSize = maxScratchBufferSize
-	}
-	buf := t.CopyScratchBuffer(bufSize)
+	bufPtr := processVMBufPool.Get().(*[]byte)
+	defer processVMBufPool.Put(bufPtr)
+	buf := *bufPtr
 
 	// Number of bytes written.
 	var n int
