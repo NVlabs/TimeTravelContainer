@@ -3450,11 +3450,15 @@ TEST(PtraceTest, SleepRestartsWithRegistersPutBack) {
     close(results[1]);
   });
 
-  // The child's nanosleep returns ERESTART_RESTARTBLOCK at the stop.
+  // The child's nanosleep returns ERESTART_RESTARTBLOCK at the stop. A stop
+  // of the whole sandbox before it, a checkpoint's, restarted the sleep
+  // through restart_syscall, as a stop of the task does on Linux.
   absl::SleepFor(absl::Milliseconds(100));
   struct user_regs_struct saved = {};
   ASSERT_NO_FATAL_FAILURE(StopTracee(child_pid, true, &saved));
-  EXPECT_EQ(saved.orig_rax, static_cast<uint64_t>(SYS_nanosleep));
+  EXPECT_TRUE(saved.orig_rax == static_cast<uint64_t>(SYS_nanosleep) ||
+              saved.orig_rax == static_cast<uint64_t>(SYS_restart_syscall))
+      << " orig_rax " << saved.orig_rax;
   EXPECT_EQ(saved.rax, static_cast<uint64_t>(-kERestartRestartBlock));
 
   struct user_regs_struct regs = saved;
