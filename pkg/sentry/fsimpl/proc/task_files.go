@@ -599,8 +599,20 @@ func (fd *memFD) Seek(ctx context.Context, offset int64, whence int32) (int64, e
 
 // memRWChunk is the most that a read or write of /proc/[pid]/mem buffers at
 // once. Linux buffers a page at a time (fs/proc/base.c:mem_rw()); a larger
-// chunk takes mm's locks less often.
-const memRWChunk = 1 << 20
+// chunk takes mm's locks less often, and one that stays in the CPU's cache
+// from its write to its read copies fastest, as process_vm_readv(2)'s
+// measured (see syscalls/linux.maxScratchBufferSize).
+const memRWChunk = 128 << 10
+
+// memRWBufPool holds the buffers of reads and writes of /proc/[pid]/mem, of
+// memRWChunk bytes. A buffer allocated for each made the Sentry's garbage
+// collection most of their cost, as it did process_vm_readv(2)'s.
+var memRWBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, memRWChunk)
+		return &b
+	},
+}
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
@@ -616,7 +628,9 @@ func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 	// Linux's mem_rw() does, so that a large write does not hold all of its
 	// data in the sentry at once. As there, a write stops where the memory
 	// cannot be written, and fails with EIO if that is where it starts.
-	buf := make([]byte, min(src.NumBytes(), memRWChunk))
+	bufPtr := memRWBufPool.Get().(*[]byte)
+	defer memRWBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var done int64
 	for src.NumBytes() != 0 {
 		chunk := buf[:min(src.NumBytes(), int64(len(buf)))]
@@ -648,7 +662,9 @@ func (fd *memFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 	defer m.DecUsers(ctx)
 	// Buffer the read data because of MM locks, a chunk at a time, as PWrite
 	// does.
-	buf := make([]byte, min(dst.NumBytes(), memRWChunk))
+	bufPtr := memRWBufPool.Get().(*[]byte)
+	defer memRWBufPool.Put(bufPtr)
+	buf := *bufPtr
 	var done int64
 	for dst.NumBytes() != 0 {
 		chunk := buf[:min(dst.NumBytes(), int64(len(buf)))]
