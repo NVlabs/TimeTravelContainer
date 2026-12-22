@@ -690,13 +690,17 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	if err != nil {
 		return err
 	}
-	defer ep.Release(t)
 
 	// Initialize the peer credentials of client endpoint.
 	s.ep.SetPeerCreds(control.MakeCreds(t))
 
 	// Connect the server endpoint.
 	err = s.ep.Connect(t, ep)
+	q := ep.BacklogWaitQueue()
+	ep.Release(t)
+	if err == syserr.ErrTryAgain && blocking && q != nil {
+		err = s.waitForBacklog(t, sockaddr, q)
+	}
 
 	if err == syserr.ErrWrongProtocolForSocket {
 		// Linux for abstract sockets returns ErrConnectionRefused
@@ -708,6 +712,51 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	}
 
 	return err
+}
+
+// waitForBacklog connects s to the listener at sockaddr, whose backlog was
+// full, once the backlog has room: as on Linux (unix_stream_connect()), a
+// blocking connect waits for room no longer than the send timeout
+// (SO_SNDTIMEO), and then fails with EAGAIN. q is the listener's backlog wait
+// queue. As Linux does, it looks the listener up again for each try, and
+// holds no reference on it while it waits: the listener closes with its last
+// file, and then refuses the connection.
+func (s *Socket) waitForBacklog(t *kernel.Task, sockaddr []byte, q *waiter.Queue) *syserr.Error {
+	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	q.EventRegister(&e)
+	defer func() {
+		q.EventUnregister(&e)
+	}()
+	haveDeadline, deadline := s.ConnectDeadline(t)
+	for {
+		// The backlog may have made room before e was registered.
+		ep, err := s.extractEndpoint(t, sockaddr)
+		if err != nil {
+			return err
+		}
+		if nq := ep.BacklogWaitQueue(); nq != q {
+			// Another endpoint took the address.
+			if nq == nil {
+				err = s.ep.Connect(t, ep)
+				ep.Release(t)
+				return err
+			}
+			q.EventUnregister(&e)
+			q = nq
+			q.EventRegister(&e)
+		}
+		err = s.ep.Connect(t, ep)
+		ep.Release(t)
+		if err != syserr.ErrTryAgain {
+			return err
+		}
+		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				return syserr.ErrTryAgain
+			}
+			return syserr.FromError(err)
+		}
+	}
 }
 
 // SendMsg implements the linux syscall sendmsg(2) for unix sockets backed by

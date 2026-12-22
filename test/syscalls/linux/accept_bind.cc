@@ -368,6 +368,109 @@ TEST_P(AllSocketPairTest, AcceptRcvTimeoutNegSec) {
                        absl::ZeroDuration());
 }
 
+// ListenWithFullBacklog has the first socket of sockets listen with a backlog
+// of 0, which one connection fills, as Linux queues one connection more than
+// the backlog, and has the second socket block to connect. It returns the
+// queued connection.
+PosixErrorOr<FileDescriptor> ListenWithFullBacklog(const SocketPair& sockets) {
+  RETURN_ERROR_IF_SYSCALL_FAIL(bind(sockets.first_fd(), sockets.first_addr(),
+                                    sockets.first_addr_size()));
+  RETURN_ERROR_IF_SYSCALL_FAIL(listen(sockets.first_fd(), 0));
+  int type;
+  socklen_t typelen = sizeof(type);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockopt(sockets.first_fd(), SOL_SOCKET, SO_TYPE, &type, &typelen));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor queued, Socket(AF_UNIX, type, 0));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(queued.get(), sockets.first_addr(), sockets.first_addr_size()));
+  int flags;
+  RETURN_ERROR_IF_SYSCALL_FAIL(flags = fcntl(sockets.second_fd(), F_GETFL));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      fcntl(sockets.second_fd(), F_SETFL, flags & ~O_NONBLOCK));
+  return queued;
+}
+
+// A blocking connect to a listener whose backlog is full waits for room, as
+// on Linux (unix_stream_connect()).
+TEST_P(AllSocketPairTest, ConnectWaitsForBacklogRoom) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const FileDescriptor queued =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenWithFullBacklog(*sockets));
+
+  // The listener takes the queued connection after a while.
+  constexpr absl::Duration kDelay = absl::Milliseconds(300);
+  const ScopedThread acceptor([&] {
+    absl::SleepFor(kDelay);
+    const int fd = accept(sockets->first_fd(), nullptr, nullptr);
+    EXPECT_THAT(fd, SyscallSucceeds());
+    if (fd >= 0) {
+      close(fd);
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(connect(sockets->second_fd(), sockets->first_addr(),
+                      sockets->first_addr_size()),
+              SyscallSucceeds());
+  EXPECT_GE(absl::Now() - start, kDelay / 2);
+}
+
+// A connect that waits for room in a full backlog is refused once the
+// listener closes, as Linux's unix_release_sock() wakes it.
+TEST_P(AllSocketPairTest, ConnectWaitingForBacklogRefusedAtClose) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const FileDescriptor queued =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenWithFullBacklog(*sockets));
+  // A connect that misses the close waits out this timeout and fails.
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+
+  const ScopedThread closer([&] {
+    absl::SleepFor(absl::Milliseconds(300));
+    EXPECT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(connect(sockets->second_fd(), sockets->first_addr(),
+                      sockets->first_addr_size()),
+              SyscallFailsWithErrno(ECONNREFUSED));
+  EXPECT_LT(absl::Now() - start, absl::Seconds(2));
+}
+
+// A blocking connect waits for room in a full backlog no longer than its
+// send timeout (SO_SNDTIMEO), and then fails with EAGAIN, as on Linux.
+TEST_P(AllSocketPairTest, ConnectSendTimeoutBacklogFull) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const FileDescriptor queued =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenWithFullBacklog(*sockets));
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+
+  // A connect that ignores the timeout gets room after five seconds, so that
+  // the test fails rather than hangs.
+  std::atomic<bool> done(false);
+  const ScopedThread unblocker([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      const int fd = accept(sockets->first_fd(), nullptr, nullptr);
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(connect(sockets->second_fd(), sockets->first_addr(),
+                      sockets->first_addr_size()),
+              SyscallFailsWithErrno(EAGAIN));
+  // Linux counts the timeout in jiffies, and may wake one jiffy early.
+  EXPECT_GE(absl::Now() - start, absl::Milliseconds(150));
+  done.store(true);
+}
+
 TEST_P(AllSocketPairTest, AcceptValidAddrLen) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 

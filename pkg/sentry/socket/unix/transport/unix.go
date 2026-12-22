@@ -451,6 +451,12 @@ type BoundEndpoint interface {
 	// enabled on this end.
 	Passcred() bool
 
+	// BacklogWaitQueue returns the queue of the connections that wait for
+	// room in this listener's full backlog, which it notifies with
+	// waiter.WritableEvents whenever they may try again, or nil if
+	// connections cannot wait for this endpoint.
+	BacklogWaitQueue() *waiter.Queue
+
 	// Release releases any resources held by the BoundEndpoint. It must be
 	// called before dropping all references to a BoundEndpoint returned by a
 	// function.
@@ -1132,6 +1138,12 @@ func (e *baseEndpoint) EventUnregister(we *waiter.Entry) {
 // Passcred implements Credentialer.Passcred.
 func (e *baseEndpoint) Passcred() bool {
 	return e.SocketOptions().GetPassCred()
+}
+
+// BacklogWaitQueue implements BoundEndpoint.BacklogWaitQueue for endpoints
+// without a backlog.
+func (e *baseEndpoint) BacklogWaitQueue() *waiter.Queue {
+	return nil
 }
 
 // ConnectedPasscred implements Credentialer.ConnectedPasscred.

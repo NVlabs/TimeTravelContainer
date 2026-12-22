@@ -142,6 +142,12 @@ type connectionedEndpoint struct {
 	//
 	// recvShutdown is protected by baseEndpoint.mu.
 	recvShutdown bool
+
+	// backlogWaiters is the queue of the connections that wait for room in
+	// the full backlog of this listener, as Linux's wait on its peer_wait
+	// (see unix_wait_for_peer()). No task waits in it while the kernel is
+	// saved.
+	backlogWaiters waiter.Queue `state:"nosave"`
 }
 
 // ErrListenerShutDown is returned by Accept when the listener was shut down
@@ -154,6 +160,11 @@ var (
 	_ = BoundEndpoint((*connectionedEndpoint)(nil))
 	_ = Endpoint((*connectionedEndpoint)(nil))
 )
+
+// BacklogWaitQueue implements BoundEndpoint.BacklogWaitQueue.
+func (e *connectionedEndpoint) BacklogWaitQueue() *waiter.Queue {
+	return &e.backlogWaiters
+}
 
 // NewConnectioned creates a new unbound connectionedEndpoint.
 func NewConnectioned(ctx context.Context, stype linux.SockType, uid uniqueid.Provider) Endpoint {
@@ -297,6 +308,9 @@ func (e *connectionedEndpoint) Close(ctx context.Context) {
 	}
 	e.Unlock()
 	if acceptedChan != nil {
+		// The connections that wait for room find the listener gone, as
+		// unix_release_sock() wakes them.
+		e.backlogWaiters.Notify(waiter.WritableEvents)
 		for n := range acceptedChan {
 			// When listener is closed, pending connections should receive
 			// ECONNRESET instead of EOF to match Linux behavior.
@@ -516,6 +530,8 @@ func (e *connectionedEndpoint) Listen(ctx context.Context, backlog int) *syserr.
 		for ep := range origChan {
 			e.acceptedChan <- ep
 		}
+		// A larger backlog has room for connections that wait.
+		e.backlogWaiters.Notify(waiter.WritableEvents)
 		if e.boundSocketFD != nil {
 			if err := e.boundSocketFD.Listen(ctx, int32(backlog)); err != nil {
 				return syserr.FromError(err)
@@ -580,6 +596,9 @@ func (e *connectionedEndpoint) getAcceptedEndpointLocked(ctx context.Context) (*
 	// an RPC to the gofer on the common path.
 	select {
 	case ne := <-e.acceptedChan:
+		// A connection that waits for room may take its place, as
+		// unix_accept() wakes one.
+		e.backlogWaiters.Notify(waiter.WritableEvents)
 		return ne, nil
 	default:
 		// No internal connections.
@@ -675,6 +694,8 @@ func (e *connectionedEndpoint) Shutdown(flags tcpip.ShutdownFlags) *syserr.Error
 		// the mask has Notify wake each exclusive waiter, such as every
 		// task blocked in accept(2), not one of them.
 		e.WaitQueue.Notify(waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp)
+		// The connections that wait for room are refused now.
+		e.backlogWaiters.Notify(waiter.WritableEvents)
 		return nil
 	}
 	e.Unlock()

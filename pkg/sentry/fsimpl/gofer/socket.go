@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package gofer
 
 import (
@@ -127,4 +130,10 @@ func (e *endpoint) Release(ctx context.Context) {
 // Passcred implements transport.BoundEndpoint.Passcred.
 func (e *endpoint) Passcred() bool {
 	return false
+}
+
+// BacklogWaitQueue implements transport.BoundEndpoint.BacklogWaitQueue: a
+// connection to a host socket does not wait for room in its backlog.
+func (e *endpoint) BacklogWaitQueue() *waiter.Queue {
+	return nil
 }
