@@ -99,7 +99,21 @@ type State struct {
 	// patch. None comes back: newTrapLocked hands out no spare trap for them.
 	noXorCmpTrap    bool `state:"nosave"`
 	noGoSyscallTrap bool `state:"nosave"`
+	// goSites holds the traps of trapGoSyscall patches that syscalls
+	// returned into, with the sites of their patches (GoSyscallReturn). It
+	// is replaced whole, under goSitesMu.
+	goSites   atomic.Pointer[[]goSite] `state:"nosave"`
+	goSitesMu sync.Mutex               `state:"nosave"`
 }
+
+// goSite is a trapGoSyscall trap and the site of its patch.
+type goSite struct {
+	trap, site uint64
+}
+
+// maxGoSites bounds State.goSites. Each Go runtime makes its system calls
+// through one site.
+const maxGoSites = 16
 
 // trapGuard is what the address of a trap must make of the patch that jumps
 // to it, for the patch to be written and run safely.
@@ -740,14 +754,15 @@ func retireTrap(cc marshal.CopyContext, trapAddr hostarch.Addr, info *trapInfo) 
 }
 
 // RetireForStep restores, before ac, a context that single-steps (its TF
-// set), runs, the code that a patch at its instruction pointer replaced, or
-// the code that the patch that jumps to the trap that it stopped in replaced,
-// to which it then moves ac back, as UnwindTrap. A context that stepped into
-// a patch's jmp stopped at the first instruction of its trap, and each later
-// step stopped there again, as the trap's code runs in the stub: a debugger
-// that attached to a process with patched syscalls (PTRACE_ATTACH,
-// PTRACE_SEIZE) and stepped it got no further than its first patched
-// syscall.
+// set), runs, the code that a patch at its instruction pointer replaced,
+// including a trapGoSyscall patch at whose syscall or cmp its syscall
+// restarts or returned, or the code that the patch that jumps to the trap
+// that it stopped in replaced, to which it then moves ac back, as
+// UnwindTrap. A context that stepped into a patch's jmp stopped at the first
+// instruction of its trap, and each later step stopped there again, as the
+// trap's code runs in the stub: a debugger that attached to a process with
+// patched syscalls (PTRACE_ATTACH, PTRACE_SEIZE) and stepped it got no
+// further than its first patched syscall.
 //
 // The table keeps its traps and stays enabled, as for RetireForeign, and
 // RetireForStep retires no other patch: a patch that a tracer's breakpoint
@@ -778,12 +793,23 @@ func retireForStep(cc marshal.CopyContext, ac *arch.Context64) error {
 			// The step faults, as it would have.
 			return nil
 		}
-		trapAddr, ok := jmpTarget(code)
-		if !ok {
+		if trapAddr, ok := jmpTarget(code); ok {
+			if info := readTrap(cc, trapAddr); info.kind != trapNone && hostarch.Addr(info.patchAddr) == ip {
+				return retireTrap(cc, trapAddr, &info)
+			}
 			return nil
 		}
-		if info := readTrap(cc, trapAddr); info.kind != trapNone && hostarch.Addr(info.patchAddr) == ip {
-			return retireTrap(cc, trapAddr, &info)
+		// The syscall or the cmp of a trapGoSyscall patch, where a context
+		// whose syscall restarts or returned resumes (GoSyscallReturn,
+		// UnwindTrap): it steps through the code that the patch replaced
+		// too, the syscall or the cmp.
+		for _, at := range stepRetireOffsets {
+			if ip < at.off || !mayBeGuardedJmp(code, int(at.off)) {
+				continue
+			}
+			if trapAddr, info, ok := patchAt(cc, ip-at.off, at.kind); ok {
+				return retireTrap(cc, trapAddr, &info)
+			}
 		}
 		return nil
 	}
@@ -1492,6 +1518,50 @@ func goSyscallRetireSteps() []codeStep {
 	}
 }
 
+// patchAt returns the trap that the patch of kind at site jumps to, and the
+// trap's description, reading through cc, if the patch is there, whole.
+func patchAt(cc marshal.CopyContext, site hostarch.Addr, kind trapKind) (hostarch.Addr, trapInfo, bool) {
+	code := make([]byte, len(jmpInst))
+	if _, err := primitive.CopyUint8SliceIn(cc, site, code); err != nil {
+		return 0, trapInfo{}, false
+	}
+	trapAddr, ok := jmpTarget(code)
+	if !ok {
+		return 0, trapInfo{}, false
+	}
+	info := readTrap(cc, trapAddr)
+	if info.kind != kind || info.patchAddr != uint64(site) {
+		return 0, trapInfo{}, false
+	}
+	patch := info.patch(trapAddr)
+	code = make([]byte, len(patch))
+	if _, err := primitive.CopyUint8SliceIn(cc, site, code); err != nil || !bytes.Equal(code, patch) {
+		return 0, trapInfo{}, false
+	}
+	return trapAddr, info, true
+}
+
+// stepRetireOffsets are the offsets in the trapGoSyscall patch of the
+// syscall, where a syscall that the Sentry restarts resumes, and of the cmp,
+// where the syscall returns.
+var stepRetireOffsets = [...]struct {
+	kind trapKind
+	off  hostarch.Addr
+}{
+	{trapGoSyscall, goSyscallMovLen},
+	{trapGoSyscall, goSyscallRetOffset},
+}
+
+// mayBeGuardedJmp returns whether code, len(jmpInst) bytes at offset off (at
+// most jmpInstOpcodeLen+2) in a guardedJmp patch, may be the patch's: whether
+// it has the two high bytes of the trap's address, those of every trap in
+// trapTableAddrRange, where the patch has them. It spares reading the code
+// before most instructions that a context steps.
+func mayBeGuardedJmp(code []byte, off int) bool {
+	hi := jmpInstOpcodeLen + 2 - off
+	return code[hi] == byte(trapTableAddrRange.Start>>16) && code[hi+1] == byte(trapTableAddrRange.Start>>24)
+}
+
 // goSyscallFaultOffsets are the offsets in a trapGoSyscall patch, or in the
 // code it replaced, of the instructions that a thread faults on: the mov,
 // while PatchSyscall writes the patch or Disable retires it, the syscall and
@@ -1587,19 +1657,75 @@ func jmpTarget(code []byte) (hostarch.Addr, bool) {
 	return hostarch.Addr(binary.LittleEndian.Uint32(code[jmpInstOpcodeLen:])), true
 }
 
+// GoSyscallReturn returns where the syscall that a context made from the trap
+// of a trapGoSyscall patch returns natively, the cmp after the syscall in the
+// code that the patch replaced, if ip, where the syscall returns in the trap,
+// is such a trap's (goSyscallTrapRet).
+//
+// Systrap reports the syscall there, as it reports the syscalls of the other
+// patches, which return to the code that they replaced: a signal that the
+// syscall's return delivers then shows its handler that code, not the trap,
+// the stub's. Go's runtime acts on that PC: its traceback of a crash stopped
+// at an "unknown pc", and its CPU profiles counted the sample of a SIGPROF
+// that came due during a syscall, which the Sentry delivers when the syscall
+// returns, in no function and with no callers: all of a syscall loop's time.
+// A context that resumes at the cmp unchanged resumes in the trap (systrap
+// moves it back), and one that a signal handler returns there faults on the
+// patch's guard, from which HandleFault resumes it in the trap.
+func (s *State) GoSyscallReturn(ctx context.Context, ip uintptr) (uintptr, bool) {
+	if !trapTableAddrRange.Contains(hostarch.Addr(ip)) {
+		return 0, false
+	}
+	trapAddr := uint64(ip) - goSyscallTrapRet
+	if sites := s.goSites.Load(); sites != nil {
+		for _, gs := range *sites {
+			if gs.trap == trapAddr {
+				return uintptr(gs.site) + goSyscallRetOffset, true
+			}
+		}
+	}
+	task := kernel.TaskFromContext(ctx)
+	if task == nil {
+		return 0, false
+	}
+	return s.addGoSite(task.OwnCopyContext(usermem.IOOpts{IgnorePermissions: true}), trapAddr)
+}
+
+// addGoSite is GoSyscallReturn for the trap at trapAddr, which s.goSites does
+// not hold: it reads the trap through cc, and adds it if it is a
+// trapGoSyscall trap.
+func (s *State) addGoSite(cc marshal.CopyContext, trapAddr uint64) (uintptr, bool) {
+	info := readTrap(cc, hostarch.Addr(trapAddr))
+	if info.kind != trapGoSyscall {
+		return 0, false
+	}
+	s.goSitesMu.Lock()
+	defer s.goSitesMu.Unlock()
+	var sites []goSite
+	if old := s.goSites.Load(); old != nil && len(*old) < maxGoSites {
+		sites = append(sites, *old...)
+	}
+	sites = append(sites, goSite{trap: trapAddr, site: info.patchAddr})
+	s.goSites.Store(&sites)
+	return uintptr(info.patchAddr) + goSyscallRetOffset, true
+}
+
 // UnwindTrap moves a context that stopped in a trap before the trap deferred
-// interrupts back to where the patched instructions would have stopped: to the
-// jmp if it stopped at the trap's first instruction, or to the syscall if it
-// stopped past the copy of the mov of a trapStackMov or trapGoSyscall trap.
-// There, a resumed thread faults on the guard byte and HandleFault resumes it
-// past the copy. Contexts stop deeper in a trap only in syshandler, which
-// reports the syscall's, or, in a trapGoSyscall trap, in the code its syscall
-// returns to, which uses no GS and runs as it is anywhere (goSyscallTrapCode).
+// interrupts, or after its syscall returned to it, back to where the patched
+// instructions would have stopped: to the jmp if it stopped at the trap's
+// first instruction; to the syscall if it stopped past the copy of the mov of
+// a trapStackMov or trapGoSyscall trap, or at the jmps with which a
+// trapGoSyscall trap redoes a syscall that the Sentry restarts; to the cmp if
+// it stopped at a trapGoSyscall trap's copy of the cmp, and past the cmp if at
+// the jmp back after it. At the syscall and the cmp, a resumed thread faults
+// on the patch's guard and HandleFault resumes it in the trap again. Contexts
+// stop deeper in a trap only in syshandler, which reports the syscall's.
 //
 // Signal handlers then see the original code: glibc 2.41+ acts on a SIGCANCEL
 // at once only if it interrupted __syscall_cancel_arch, so one that stopped a
-// thread in the trap would leave the thread to block in its syscall. And
-// trap code never runs with an application GS after Disable.
+// thread in the trap would leave the thread to block in its syscall, and Go's
+// runtime unwinds no stack from a PC in a trap (GoSyscallReturn). And trap
+// code never runs with an application GS after Disable.
 //
 // While the table is enabled, a context goes back only to code that redoes
 // what it did (unwindTrapToRedo).
@@ -1648,6 +1774,21 @@ func unwindTrap(cc marshal.CopyContext, ac *arch.Context64) {
 	}
 }
 
+// goSyscallUnwinds are the offsets in a trapGoSyscall trap that UnwindTrap
+// moves a context from (trap), with the offsets in the code that the trap's
+// patch replaced that it moves the context to (code).
+var goSyscallUnwinds = [...]struct{ trap, code hostarch.Addr }{
+	// Past the copy of the mov, and at the jmps that redo a restarted
+	// syscall: the syscall.
+	{goSyscallTrapResume, goSyscallMovLen},
+	{goSyscallTrapRestart, goSyscallMovLen},
+	{goSyscallTrapToSyscall, goSyscallMovLen},
+	// The copy of the cmp: the cmp.
+	{goSyscallTrapRet, goSyscallRetOffset},
+	// The jmp back: past the cmp.
+	{goSyscallTrapBack, hostarch.Addr(len(goSyscallCode))},
+}
+
 // trapUnwind returns the address and the description of the trap that a
 // context at ip stopped in, reading the traps through cc, and where in the
 // code that the trap's patch replaced it would have stopped instead, if it
@@ -1664,8 +1805,10 @@ func trapUnwind(cc marshal.CopyContext, ip hostarch.Addr) (hostarch.Addr, trapIn
 	if info := readTrap(cc, ip-stackMovTrapResume); info.kind == trapStackMov {
 		return ip - stackMovTrapResume, info, uintptr(info.retAddr - arch.SyscallWidth), true
 	}
-	if info := readTrap(cc, ip-goSyscallTrapResume); info.kind == trapGoSyscall {
-		return ip - goSyscallTrapResume, info, uintptr(info.patchAddr + goSyscallMovLen), true
+	for _, at := range goSyscallUnwinds {
+		if info := readTrap(cc, ip-at.trap); info.kind == trapGoSyscall {
+			return ip - at.trap, info, uintptr(info.patchAddr) + uintptr(at.code), true
+		}
 	}
 	return 0, trapInfo{}, 0, false
 }

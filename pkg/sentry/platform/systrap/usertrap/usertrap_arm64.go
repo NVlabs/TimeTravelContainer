@@ -68,6 +68,12 @@ func (*State) HandleFault(ctx context.Context, ac *arch.Context64, mm memoryMana
 func (*State) UnwindTrap(ctx context.Context, ac *arch.Context64) {
 }
 
+// GoSyscallReturn reports no syscall on arm64 as syscall trapping is not
+// supported.
+func (*State) GoSyscallReturn(ctx context.Context, ip uintptr) (uintptr, bool) {
+	return 0, false
+}
+
 // RetireForStep does nothing on arm64 as syscall trapping is not supported.
 func (*State) RetireForStep(ctx context.Context, ac *arch.Context64) error {
 	return nil

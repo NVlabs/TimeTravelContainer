@@ -1118,6 +1118,12 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		}
 		c.xorCmpRet = 0
 	}
+	if c.goSyscallRet != 0 {
+		if uint64(ac.IP()) == c.goSyscallRet {
+			ac.SetIP(uintptr(c.goSyscallTrapRet))
+		}
+		c.goSyscallRet = 0
+	}
 	ctx := c.sharedContext.Load()
 	ctx.shared.Regs = regs.PtraceRegs
 	restoreArchSpecificState(ctx.shared, ac)

@@ -172,6 +172,14 @@ type platformContext struct {
 	// context resumes there, the Sentry runs the cmp, which the usertrap's
 	// patch replaced.
 	xorCmpRet uint64
+
+	// goSyscallRet is where the syscall that the context made last returns
+	// natively, if it came from a usertrap of Go's syscalls: the cmp of the
+	// code that the usertrap's patch replaced, where systrap reports it
+	// (usertrap.State.GoSyscallReturn), and goSyscallTrapRet where it
+	// returns in the usertrap. If the context resumes at goSyscallRet,
+	// it resumes at goSyscallTrapRet, as the usertrap would have.
+	goSyscallRet, goSyscallTrapRet uint64
 }
 
 // LastHostCPU implements platform.HostCPUContext.LastHostCPU.
@@ -314,10 +322,14 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 restart:
 	// A context that single-steps (TF) steps through the code that a syscall
 	// patch replaced, not through the patch and its trap, the stub's code.
+	// One at the cmp that its syscall returned to steps that cmp: systrap
+	// does not resume it at the trap's copy of the cmp (goSyscallRet),
+	// after which the step would stop past the next instruction.
 	if !disableSyscallPatching && ac.SingleStep() {
 		if err := s.usertrap.RetireForStep(ctx, ac); err != nil {
 			ctx.Warningf("Retiring a syscall patch for a single step: %v", err)
 		}
+		c.goSyscallRet = 0
 	}
 	isSyscall, needPatch, at, err := s.switchToApp(c, ac)
 	if sc := c.sharedContext.Load(); sc != nil && sc.placementID != 0 {
@@ -345,6 +357,14 @@ restart:
 	}
 
 	if isSyscall {
+		if !disableSyscallPatching {
+			// A syscall from the usertrap of Go's syscalls returns into
+			// the usertrap; it is reported where it returns natively.
+			if ret, ok := s.usertrap.GoSyscallReturn(ctx, ac.IP()); ok {
+				c.goSyscallRet, c.goSyscallTrapRet = uint64(ret), uint64(ac.IP())
+				ac.SetIP(ret)
+			}
+		}
 		return nil, hostarch.NoAccess, nil
 	}
 

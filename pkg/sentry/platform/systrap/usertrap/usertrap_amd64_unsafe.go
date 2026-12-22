@@ -245,9 +245,10 @@ const (
 // trap's copy of the mov, as one that ran the original mov. None of the code
 // from the restart on uses GS, which is not the stub's on a platform without
 // usertraps, nor once Disable retired the patch, when the jmp finds the
-// syscall the patch replaced. A signal handler sees a syscall that it
-// interrupted there too, rather than in the code the patch replaced, which
-// changes nothing for Go: its signal handlers act on Go's code only.
+// syscall the patch replaced. Systrap reports the syscall at the cmp of the
+// code the patch replaced (GoSyscallReturn), and UnwindTrap moves a context
+// that stopped in this code there, so that a signal handler sees where the
+// syscall returns natively.
 func goSyscallTrapCode(trapAddr, site uint64) ([]byte, bool) {
 	// mov    %rbx,%rdi                 (the copy)
 	// movl   $ThreadStatePrep, %gs:offset(msg.State)
