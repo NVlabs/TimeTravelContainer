@@ -346,6 +346,7 @@ go_library(
         "task_stop.go",
         "task_stub_syscalls.go",
         "task_syscall.go",
+        "task_timeout.go",
         "task_usermem.go",
         "task_work.go",
         "task_work_mutex.go",

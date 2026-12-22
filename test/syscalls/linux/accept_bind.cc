@@ -18,6 +18,8 @@
  */
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -28,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -39,6 +42,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -469,6 +473,58 @@ TEST_P(AllSocketPairTest, ConnectSendTimeoutBacklogFull) {
   // Linux counts the timeout in jiffies, and may wake one jiffy early.
   EXPECT_GE(absl::Now() - start, absl::Milliseconds(150));
   done.store(true);
+}
+
+// ExpectSignalEndsTimedWait expects op, a socket call that waits with a
+// timeout of its socket (SO_RCVTIMEO or SO_SNDTIMEO) of 3 seconds, to fail
+// with EINTR when a signal handler installed with SA_RESTART runs half a
+// second into the wait: on Linux, such a call does not restart (see
+// sock_intr_errno()).
+void ExpectSignalEndsTimedWait(const std::function<int()>& op) {
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  const auto cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const pthread_t target = pthread_self();
+  const ScopedThread signaler([&] {
+    absl::SleepFor(absl::Milliseconds(500));
+    ASSERT_EQ(pthread_kill(target, SIGUSR1), 0);
+  });
+  EXPECT_THAT(op(), SyscallFailsWithErrno(EINTR));
+}
+
+TEST_P(AllSocketPairTest, AcceptRcvTimeoutSignalFailsWithEINTR) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  ASSERT_THAT(bind(sockets->first_fd(), sockets->first_addr(),
+                   sockets->first_addr_size()),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(sockets->first_fd(), 5), SyscallSucceeds());
+  int flags;
+  ASSERT_THAT(flags = fcntl(sockets->first_fd(), F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sockets->first_fd(), F_SETFL, flags & ~O_NONBLOCK),
+              SyscallSucceeds());
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  ExpectSignalEndsTimedWait(
+      [&] { return accept(sockets->first_fd(), nullptr, nullptr); });
+}
+
+TEST_P(AllSocketPairTest, ConnectSendTimeoutSignalFailsWithEINTR) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const FileDescriptor queued =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenWithFullBacklog(*sockets));
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  ExpectSignalEndsTimedWait([&] {
+    return connect(sockets->second_fd(), sockets->first_addr(),
+                   sockets->first_addr_size());
+  });
 }
 
 TEST_P(AllSocketPairTest, AcceptValidAddrLen) {

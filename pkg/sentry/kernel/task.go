@@ -121,6 +121,20 @@ type Task struct {
 	// paused.
 	bypassSeccompRestartSyscall bool
 
+	// haveTimeoutDeadline is true while timeoutDeadline holds the deadline of
+	// the current system call's last wait with a timeout, for the system call
+	// to restart with if an interrupt ends it (see TimeoutDeadline).
+	// executeSyscall reads it after every system call, so it is here, beside
+	// haveSyscallReturn, which the task reads each time it returns to the
+	// application. haveRestartDeadline is true while restartDeadline holds
+	// the deadline that the next such wait takes instead, as
+	// timeoutRestartBlock restarts a system call.
+	//
+	// These fields are exclusive to the task goroutine, and are set only
+	// while a system call runs.
+	haveTimeoutDeadline bool `state:"nosave"`
+	haveRestartDeadline bool `state:"nosave"`
+
 	// interruptChan is notified whenever the task goroutine is interrupted
 	// (usually by a pending signal). interruptChan is effectively a condition
 	// variable that can be used in select statements.
@@ -785,6 +799,12 @@ type Task struct {
 	// pid lives on beyond the Task itself as long as there are open pidfds.
 	// Access is synchronized by the TaskSet mutex.
 	pid *pid
+
+	// timeoutDeadline and restartDeadline are the deadlines of
+	// haveTimeoutDeadline and haveRestartDeadline. They are exclusive to the
+	// task goroutine.
+	timeoutDeadline ktime.Time `state:"nosave"`
+	restartDeadline ktime.Time `state:"nosave"`
 }
 
 // Task related metrics

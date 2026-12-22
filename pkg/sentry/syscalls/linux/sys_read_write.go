@@ -582,7 +582,7 @@ func blockPolicy(t *kernel.Task, file *vfs.FileDescription, write bool) (allowBl
 			return false, ktime.Time{}, false
 		}
 		if dl > 0 {
-			return true, t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond), true
+			return true, t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond), true
 		}
 	}
 	return true, ktime.Time{}, false

@@ -676,7 +676,7 @@ func RecvMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	var haveDeadline bool
 	var deadline ktime.Time
 	if dl := s.RecvTimeout(); dl > 0 {
-		deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
+		deadline = t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond)
 		haveDeadline = true
 	} else if dl < 0 {
 		flags |= linux.MSG_DONTWAIT
@@ -747,7 +747,7 @@ func RecvMMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 
 	if !haveDeadline {
 		if dl := s.RecvTimeout(); dl > 0 {
-			deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
+			deadline = t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond)
 			haveDeadline = true
 		} else if dl < 0 {
 			flags |= linux.MSG_DONTWAIT
@@ -949,7 +949,7 @@ func recvFrom(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, fla
 	var haveDeadline bool
 	var deadline ktime.Time
 	if dl := s.RecvTimeout(); dl > 0 {
-		deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
+		deadline = t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond)
 		haveDeadline = true
 	} else if dl < 0 {
 		flags |= linux.MSG_DONTWAIT
@@ -1148,7 +1148,7 @@ func sendSingleMsg(t *kernel.Task, s socket.Socket, file *vfs.FileDescription, m
 	var haveDeadline bool
 	var deadline ktime.Time
 	if dl := s.SendTimeout(); dl > 0 {
-		deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
+		deadline = t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond)
 		haveDeadline = true
 	} else if dl < 0 {
 		flags |= linux.MSG_DONTWAIT
@@ -1208,7 +1208,7 @@ func sendTo(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, flags
 	var haveDeadline bool
 	var deadline ktime.Time
 	if dl := s.SendTimeout(); dl > 0 {
-		deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
+		deadline = t.TimeoutDeadline(time.Duration(dl) * time.Nanosecond)
 		haveDeadline = true
 	} else if dl < 0 {
 		flags |= linux.MSG_DONTWAIT

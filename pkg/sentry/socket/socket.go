@@ -422,14 +422,19 @@ func (to *SendReceiveTimeout) ConnectDeadline(t *kernel.Task) (haveDeadline bool
 }
 
 // timeoutDeadline returns the deadline of a wait that starts now with a
-// socket's timeout of SO_RCVTIMEO or SO_SNDTIMEO. A timeout of 0 is none. A
-// negative one, which Linux stores as a timeout of 0 ticks, lets the wait
-// not wait at all.
+// socket's timeout of SO_RCVTIMEO or SO_SNDTIMEO, which a restart of the
+// system call keeps (see kernel.Task.TimeoutDeadline). A timeout of 0 is
+// none. A negative one, which Linux stores as a timeout of 0 ticks, lets the
+// wait not wait at all.
 func timeoutDeadline(t *kernel.Task, timeout int64) (haveDeadline bool, deadline ktime.Time) {
-	if timeout == 0 {
+	switch {
+	case timeout == 0:
 		return false, ktime.Time{}
+	case timeout < 0:
+		return true, t.Kernel().MonotonicClock().Now()
+	default:
+		return true, t.TimeoutDeadline(time.Duration(timeout))
 	}
-	return true, t.Kernel().MonotonicClock().Now().Add(time.Duration(max(timeout, 0)))
 }
 
 // SetSendTimeout implements Socket.SetSendTimeout.

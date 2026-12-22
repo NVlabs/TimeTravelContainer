@@ -19,6 +19,8 @@
 
 #include "test/syscalls/linux/socket_stream_blocking.h"
 
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -28,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <functional>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -37,6 +40,7 @@
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -249,6 +253,61 @@ TEST_P(BlockingStreamSocketPairTest, WriteWaitsPastRecvTimeout) {
   });
   EXPECT_THAT(write(sockets->first_fd(), buf.data(), buf.size()),
               SyscallSucceedsWithValue(buf.size()));
+}
+
+// ExpectSignalEndsTimedWait expects op, a socket call that waits with a
+// timeout of its socket (SO_RCVTIMEO or SO_SNDTIMEO) of 3 seconds, to fail
+// with EINTR when a signal handler installed with SA_RESTART runs half a
+// second into the wait: on Linux, such a call does not restart (see
+// sock_intr_errno()).
+void ExpectSignalEndsTimedWait(const std::function<int()>& op) {
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  const auto cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const pthread_t target = pthread_self();
+  const ScopedThread signaler([&] {
+    absl::SleepFor(absl::Milliseconds(500));
+    ASSERT_EQ(pthread_kill(target, SIGUSR1), 0);
+  });
+  EXPECT_THAT(op(), SyscallFailsWithErrno(EINTR));
+}
+
+TEST_P(BlockingStreamSocketPairTest, RecvTimeoutSignalFailsWithEINTR) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  char buf[16];
+  ExpectSignalEndsTimedWait(
+      [&] { return recv(sockets->first_fd(), buf, sizeof(buf), 0); });
+  ExpectSignalEndsTimedWait(
+      [&] { return read(sockets->first_fd(), buf, sizeof(buf)); });
+}
+
+TEST_P(BlockingStreamSocketPairTest, WriteSendTimeoutSignalFailsWithEINTR) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  // Fill the buffers, twice for TCP, whose acknowledgments may make room.
+  const DisableSave ds;
+  std::vector<char> buf(kPageSize);
+  for (int i = 0; i < 2; i++) {
+    int ret;
+    while ((ret = send(sockets->first_fd(), buf.data(), buf.size(),
+                       MSG_DONTWAIT)) > 0) {
+    }
+    ASSERT_THAT(ret, SyscallFailsWithErrno(EAGAIN));
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  ExpectSignalEndsTimedWait(
+      [&] { return write(sockets->first_fd(), buf.data(), buf.size()); });
 }
 
 }  // namespace testing
