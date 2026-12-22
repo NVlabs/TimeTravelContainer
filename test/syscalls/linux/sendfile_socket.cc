@@ -12,28 +12,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
@@ -230,6 +243,164 @@ TEST_P(SendFileTest, SendpageFromEmptyFileToUDP) {
   // 0x7ffff000 (MAX_RW_COUNT) bytes.
   EXPECT_THAT(sendfile(socks->first_fd(), fd.get(), 0x0, 0x8000000000004),
               SyscallSucceedsWithValue(0));
+}
+
+// FillStream fills the buffers of a stream socket pair from fd, twice: TCP's
+// acknowledgments may make room.
+void FillStream(int fd) {
+  std::vector<char> buf(kPageSize);
+  for (int i = 0; i < 2; i++) {
+    int ret;
+    while ((ret = send(fd, buf.data(), buf.size(), MSG_DONTWAIT)) > 0) {
+    }
+    ASSERT_THAT(ret, SyscallFailsWithErrno(EAGAIN));
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+}
+
+// Drain reads what fd has to read.
+void Drain(int fd) {
+  std::vector<char> buf(kPageSize);
+  while (recv(fd, buf.data(), buf.size(), MSG_DONTWAIT) > 0) {
+  }
+}
+
+// ExpectTimesOut expects op, which waits on a socket with a timeout of 200
+// milliseconds, to fail with EAGAIN after no less than 150: Linux counts the
+// timeout in jiffies, and may wake one jiffy early. unblock ends a wait that
+// ignores the timeout after five seconds, so that the test fails rather than
+// hangs.
+void ExpectTimesOut(const std::function<int()>& op,
+                    const std::function<void()>& unblock) {
+  std::atomic<bool> done(false);
+  ScopedThread unblocker([&] {
+    for (int i = 0; i < 500 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      unblock();
+    }
+  });
+  const absl::Time start = absl::Now();
+  EXPECT_THAT(op(), SyscallFailsWithErrno(EAGAIN));
+  EXPECT_GE(absl::Now() - start, absl::Milliseconds(150));
+  done.store(true);
+}
+
+// Tests that a sendfile to a stream socket whose buffers are full waits no
+// longer than the socket's send timeout, as on Linux, where
+// splice_to_socket() sends with it.
+TEST_P(SendFileTest, SendTimeout) {
+  auto socks = ASSERT_NO_ERRNO_AND_VALUE(Sockets(SOCK_STREAM));
+  const DisableSave ds;  // Timing-related.
+  ASSERT_NO_FATAL_FAILURE(FillStream(socks->second_fd()));
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(setsockopt(socks->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      GetAbsoluteTestTmpdir(), std::string(kPageSize, 'a'),
+      TempPath::kDefaultFileMode));
+  const FileDescriptor inf =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(in_file.path(), O_RDONLY));
+  ExpectTimesOut(
+      [&] {
+        return sendfile(socks->second_fd(), inf.get(), nullptr, kPageSize);
+      },
+      [&] { Drain(socks->first_fd()); });
+}
+
+// Tests that a splice from a pipe to a stream socket whose buffers are full
+// waits no longer than the socket's send timeout, as on Linux.
+TEST_P(SendFileTest, SpliceSendTimeout) {
+  auto socks = ASSERT_NO_ERRNO_AND_VALUE(Sockets(SOCK_STREAM));
+  const DisableSave ds;  // Timing-related.
+  ASSERT_NO_FATAL_FAILURE(FillStream(socks->second_fd()));
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(setsockopt(socks->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  const std::string buf(kPageSize, 'a');
+  ASSERT_THAT(write(wfd.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
+  ExpectTimesOut(
+      [&] {
+        return splice(rfd.get(), nullptr, socks->second_fd(), nullptr,
+                      kPageSize, 0);
+      },
+      [&] { Drain(socks->first_fd()); });
+}
+
+// Tests that a splice to a pipe from a stream socket with nothing to read
+// waits no longer than the socket's receive timeout, as on Linux, whose
+// sockets' splice_read waits with it.
+TEST_P(SendFileTest, SpliceRecvTimeout) {
+  auto socks = ASSERT_NO_ERRNO_AND_VALUE(Sockets(SOCK_STREAM));
+  const DisableSave ds;  // Timing-related.
+  const struct timeval tv = absl::ToTimeval(absl::Milliseconds(200));
+  ASSERT_THAT(setsockopt(socks->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ExpectTimesOut(
+      [&] {
+        return splice(socks->first_fd(), nullptr, wfd.get(), nullptr,
+                      kPageSize, 0);
+      },
+      [&] {
+        char c = 'a';
+        EXPECT_THAT(send(socks->second_fd(), &c, 1, 0),
+                    SyscallSucceedsWithValue(1));
+      });
+}
+
+// Tests that a signal handler installed with SA_RESTART that runs during a
+// sendfile to a socket with a send timeout ends the sendfile with EINTR, as
+// on Linux, where such a wait does not restart (see sock_intr_errno()).
+TEST_P(SendFileTest, SendTimeoutSignalFailsWithEINTR) {
+  auto socks = ASSERT_NO_ERRNO_AND_VALUE(Sockets(SOCK_STREAM));
+  const DisableSave ds;  // Timing-related.
+  ASSERT_NO_FATAL_FAILURE(FillStream(socks->second_fd()));
+  const struct timeval tv = absl::ToTimeval(absl::Seconds(3));
+  ASSERT_THAT(setsockopt(socks->second_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv,
+                         sizeof(tv)),
+              SyscallSucceeds());
+  const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      GetAbsoluteTestTmpdir(), std::string(kPageSize, 'a'),
+      TempPath::kDefaultFileMode));
+  const FileDescriptor inf =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(in_file.path(), O_RDONLY));
+
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  sa.sa_flags = SA_RESTART;
+  sigemptyset(&sa.sa_mask);
+  const auto cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  // The signal comes after 500 milliseconds. A sendfile that it does not end
+  // is unblocked after five seconds, so that the test fails rather than hangs.
+  const pthread_t target = pthread_self();
+  std::atomic<bool> done(false);
+  const ScopedThread signaler([&] {
+    absl::SleepFor(absl::Milliseconds(500));
+    ASSERT_EQ(pthread_kill(target, SIGUSR1), 0);
+    for (int i = 0; i < 450 && !done.load(); i++) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (!done.load()) {
+      Drain(socks->first_fd());
+    }
+  });
+  EXPECT_THAT(sendfile(socks->second_fd(), inf.get(), nullptr, kPageSize),
+              SyscallFailsWithErrno(EINTR));
+  done.store(true);
 }
 
 INSTANTIATE_TEST_SUITE_P(AddressFamily, SendFileTest,

@@ -19,6 +19,7 @@ package linux
 
 import (
 	"io"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -27,6 +28,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -828,6 +831,28 @@ type dualWaiter struct {
 	inCh  chan struct{}
 	outW  waiter.Entry
 	outCh chan struct{}
+
+	// inTimeout and outTimeout bound the waits for inFile and outFile.
+	inTimeout  endTimeout
+	outTimeout endTimeout
+}
+
+// endTimeout bounds a dualWaiter's waits for one of its files. For a socket,
+// they end at a deadline that its timeout sets at the first of them,
+// SO_RCVTIMEO for the input and SO_SNDTIMEO for the output, as on Linux, where
+// splice_to_socket() sends with the socket's send timeout and a socket's
+// splice_read (see tcp_splice_read()) waits with its receive timeout.
+type endTimeout struct {
+	// set is true once the fields below are, at the first wait.
+	set bool
+
+	// over is true if the waits fail at once: for a negative timeout, which
+	// Linux keeps as one of 0 ticks, and once the deadline has passed.
+	over bool
+
+	// haveDeadline and deadline are those of a positive timeout.
+	haveDeadline bool
+	deadline     ktime.Time
 }
 
 // waitForBoth waits for both dw.inFile and dw.outFile to be ready.
@@ -841,7 +866,7 @@ func (dw *dualWaiter) waitForBoth(t *kernel.Task) error {
 			// We might be ready now. Try again before blocking.
 			return nil
 		}
-		if err := t.Block(dw.inCh); err != nil {
+		if err := dw.block(t, dw.inCh, true /* in */); err != nil {
 			return err
 		}
 	}
@@ -862,7 +887,41 @@ func (dw *dualWaiter) waitForOut(t *kernel.Task) error {
 		// We might be ready to write now. Try again before blocking.
 		return nil
 	}
-	return t.Block(dw.outCh)
+	return dw.block(t, dw.outCh, false /* in */)
+}
+
+// block waits on ch for dw.inFile if in is set, or else for dw.outFile, no
+// longer than a socket's timeout allows (see endTimeout); then it fails with
+// EWOULDBLOCK.
+func (dw *dualWaiter) block(t *kernel.Task, ch <-chan struct{}, in bool) error {
+	fd, et := dw.outFile, &dw.outTimeout
+	if in {
+		fd, et = dw.inFile, &dw.inTimeout
+	}
+	if !et.set {
+		et.set = true
+		if s, ok := fd.Impl().(socket.Socket); ok {
+			timeout := s.SendTimeout()
+			if in {
+				timeout = s.RecvTimeout()
+			}
+			switch {
+			case timeout < 0:
+				et.over = true
+			case timeout > 0:
+				et.haveDeadline, et.deadline = true, t.TimeoutDeadline(time.Duration(timeout))
+			}
+		}
+	}
+	if et.over {
+		return linuxerr.ErrWouldBlock
+	}
+	err := t.BlockWithDeadline(ch, et.haveDeadline, et.deadline)
+	if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+		et.over = true
+		return linuxerr.ErrWouldBlock
+	}
+	return err
 }
 
 // destroy cleans up resources help by dw. No more calls to wait* can occur
