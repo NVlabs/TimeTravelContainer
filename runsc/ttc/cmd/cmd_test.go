@@ -8282,6 +8282,53 @@ func TestColdBranchManifestLeavesOutTheNodesFiles(t *testing.T) {
 	}
 }
 
+// A fork that failed after it forked a repository, as one that a GPU refuses
+// does, left its source in the fresh origin the fork gave it. The failed fork
+// abandoned that origin with the rest, and every later publication of the
+// branch failed: "file does not exist". It keeps the origins branches work in.
+func TestFailedForkKeepsTheOriginsItsSourceWorksIn(t *testing.T) {
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.CreateWithOrigin("rootfs", 1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	fork, err := repository.BeginForkWithOrigins(ttcvolume.MainBranch, "child", 1002, 1003)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fork.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	// A repository is named once for each of its mounts; one removed since
+	// holds nothing.
+	inUse := filesystemOriginsInUse([]string{repository.Path(), repository.Path(), filepath.Join(t.TempDir(), "removed")})
+	abandon, err := abandonedFilesystemOrigins([]ttcsnapshot.SnapshotID{1002, 1003}, inUse)
+	if err != nil || !reflect.DeepEqual(abandon, []ttcsnapshot.SnapshotID{1003}) {
+		t.Fatalf("a fork that failed after the repository's: abandons %v, %v; want the child's origin 1003", abandon, err)
+	}
+	// One that failed before abandons everything it allocated.
+	abandon, err = abandonedFilesystemOrigins([]ttcsnapshot.SnapshotID{1004, 1005}, inUse)
+	if err != nil || !reflect.DeepEqual(abandon, []ttcsnapshot.SnapshotID{1004, 1005}) {
+		t.Fatalf("a fork that failed before the repository's: abandons %v, %v", abandon, err)
+	}
+	// Unread, the repositories might hold any of them: none is abandoned.
+	unreadable := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(unreadable, "branches"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadable, "branches", "main.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	abandon, err = abandonedFilesystemOrigins([]ttcsnapshot.SnapshotID{1002, 1003}, filesystemOriginsInUse([]string{repository.Path(), unreadable}))
+	if err == nil || len(abandon) != 0 {
+		t.Fatalf("unreadable repository: abandons %v, %v", abandon, err)
+	}
+}
+
 func TestColdManifestIdentityRetainsActivatedFilesystemAncestor(t *testing.T) {
 	manifest := coldBranchManifest{
 		Container: "physical", Branch: "child", PublicationID: "publication-cold",

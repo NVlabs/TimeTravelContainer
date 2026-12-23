@@ -17547,6 +17547,15 @@ func reconcileInterruptedMemoryGraph(graph *ttcsnapshot.Store, data *ttcsnapshot
 // origin the authority allocated, without reusing its ID; success transfers those origins to
 // the created repositories.
 func (b *runtimeBackend) newFilesystemOriginScope() (func(uint32) ([]ttcsnapshot.SnapshotID, error), func(bool) error) {
+	return b.newFilesystemOriginScopeKeeping(nil)
+}
+
+// newFilesystemOriginScopeKeeping is newFilesystemOriginScope, whose
+// completion of a failure abandons only the allocated origins that inUse does
+// not name, and none when inUse fails: an origin that a branch works in,
+// abandoned, is dead to the authority, and every later publication of the
+// branch failed.
+func (b *runtimeBackend) newFilesystemOriginScopeKeeping(inUse func([]ttcsnapshot.SnapshotID) (map[ttcsnapshot.SnapshotID]bool, error)) (func(uint32) ([]ttcsnapshot.SnapshotID, error), func(bool) error) {
 	if b.distributedSource == nil || b.distributedSource.authority == nil {
 		return nil, func(bool) error { return nil }
 	}
@@ -17596,16 +17605,42 @@ func (b *runtimeBackend) newFilesystemOriginScope() (func(uint32) ([]ttcsnapshot
 			allocated = nil
 			return nil
 		}
+		abandon, err := abandonedFilesystemOrigins(allocated, inUse)
+		allocated = nil
+		if err != nil {
+			return err
+		}
 		var result error
-		for _, origin := range allocated {
+		for _, origin := range abandon {
 			if err := b.distributedSource.authority.AbandonSnapshotOrigin(node, incarnation, uint64(origin)); err != nil {
 				result = errors.Join(result, fmt.Errorf("abandoning filesystem origin %d: %w", origin, err))
 			}
 		}
-		allocated = nil
 		return result
 	}
 	return allocate, finish
+}
+
+// abandonedFilesystemOrigins returns those of the origins that a failed scope
+// allocated that no branch works in, as inUse finds, all of them without
+// inUse, and none when inUse fails: an origin kept that nothing uses is the
+// node's reconciliation's to abandon, while one abandoned that a branch
+// works in is lost.
+func abandonedFilesystemOrigins(allocated []ttcsnapshot.SnapshotID, inUse func([]ttcsnapshot.SnapshotID) (map[ttcsnapshot.SnapshotID]bool, error)) ([]ttcsnapshot.SnapshotID, error) {
+	if inUse == nil || len(allocated) == 0 {
+		return allocated, nil
+	}
+	keep, err := inUse(allocated)
+	if err != nil {
+		return nil, fmt.Errorf("finding the filesystem origins in use, which are kept: %w", err)
+	}
+	abandon := make([]ttcsnapshot.SnapshotID, 0, len(allocated))
+	for _, origin := range allocated {
+		if !keep[origin] {
+			abandon = append(abandon, origin)
+		}
+	}
+	return abandon, nil
 }
 
 // ensureClusterFilesystemWorkingOrigins upgrades immutable cold repository
@@ -17693,7 +17728,17 @@ func (b *runtimeBackend) allocateFilesystemForkOrigins(containerID string, child
 	if err != nil {
 		return nil, finishNoop, err
 	}
-	allocate, finish := b.newFilesystemOriginScope()
+	paths := make([]string, 0, len(configs))
+	for _, config := range configs {
+		paths = append(paths, config.Path)
+	}
+	// A fork that failed after it sealed a source's working origin left the
+	// source in the fresh origin the fork gave it: the repository cannot
+	// reopen the sealed one, and the fork's abort removes only the child.
+	// Abandoned, the origin the source writes was dead to the authority:
+	// every later publication of the branch failed, "file does not exist",
+	// and the branch could neither start nor be removed.
+	allocate, finish := b.newFilesystemOriginScopeKeeping(filesystemOriginsInUse(paths))
 	assignments := make([]boot.FilesystemOriginAssignment, 0, len(configs))
 	seen := make(map[string]struct{}, len(configs))
 	for _, config := range configs {
@@ -17723,6 +17768,39 @@ func (b *runtimeBackend) allocateFilesystemForkOrigins(containerID string, child
 		return assignments[i].ResourceID.Path < assignments[j].ResourceID.Path
 	})
 	return assignments, finish, nil
+}
+
+// filesystemOriginsInUse returns a function that names which of the given
+// origins a branch of the repositories at paths works in, reading their
+// branch records: a repository open in a runtime reads as it is.
+func filesystemOriginsInUse(paths []string) func([]ttcsnapshot.SnapshotID) (map[ttcsnapshot.SnapshotID]bool, error) {
+	return func(origins []ttcsnapshot.SnapshotID) (map[ttcsnapshot.SnapshotID]bool, error) {
+		allocated := make(map[ttcsnapshot.SnapshotID]bool, len(origins))
+		for _, origin := range origins {
+			allocated[origin] = true
+		}
+		inUse := make(map[ttcsnapshot.SnapshotID]bool)
+		read := make(map[string]bool, len(paths))
+		for _, path := range paths {
+			if read[path] {
+				continue
+			}
+			read[path] = true
+			working, err := ttcvolume.WorkingOrigins(path)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("reading the branches of repository %s: %w", path, err)
+			}
+			for _, origin := range working {
+				if allocated[origin] {
+					inUse[origin] = true
+				}
+			}
+		}
+		return inUse, nil
+	}
 }
 
 func filesystemOriginAssignmentsPipe(assignments []boot.FilesystemOriginAssignment) (*os.File, error) {

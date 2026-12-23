@@ -1753,6 +1753,38 @@ func RemoteCatalogs(path string) (map[string]Branch, error) {
 	return catalogs, nil
 }
 
+// WorkingOrigins returns, by branch ID, the working snapshot origin of each
+// branch of the repository at path, reading only the records, as
+// RemoteCatalogs does. A fork that failed after it sealed its source's working
+// origin left the source in the fresh origin the fork gave it: a sealed origin
+// takes no more writes, and Abort removes only the child. It returns an error
+// satisfying os.ErrNotExist when path has no repository.
+func WorkingOrigins(path string) (map[string]ttcsnapshot.SnapshotID, error) {
+	entries, err := os.ReadDir(filepath.Join(path, "branches"))
+	if err != nil {
+		return nil, err
+	}
+	origins := make(map[string]ttcsnapshot.SnapshotID, len(entries))
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if entry.IsDir() || !ok || validateName(id, "branch") != nil {
+			continue
+		}
+		var branch Branch
+		if err := readJSON(filepath.Join(path, "branches", entry.Name()), &branch); errors.Is(err, os.ErrNotExist) {
+			// Removed since the directory was read.
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if branch.ID != id {
+			return nil, fmt.Errorf("invalid branch record for %q", id)
+		}
+		origins[id] = ttcsnapshot.SnapshotID(branch.WorkingSnapshot)
+	}
+	return origins, nil
+}
+
 // OpenRepositoryFD opens a repository from an already-open O_DIRECTORY file.
 // The descriptor is duplicated, so the caller retains ownership of dir.
 func OpenRepositoryFD(dir *os.File, mode CopyMode) (*Repository, error) {

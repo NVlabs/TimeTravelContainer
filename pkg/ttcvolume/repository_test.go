@@ -1050,6 +1050,44 @@ func TestClusteredRepositoryUsesExternallyAllocatedOrigins(t *testing.T) {
 	}
 }
 
+// A clustered fork that aborts leaves its source in the fresh origin the fork
+// gave it, which the cluster must not abandon; WorkingOrigins names it.
+func TestWorkingOriginsAfterAbortedClusteredFork(t *testing.T) {
+	manager, err := OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := manager.CreateWithOrigin("aborted-clustered", 1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	if err := repo.ForkWithOrigins(MainBranch, "other", 1002, 1003); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := repo.BeginForkWithOrigins(MainBranch, "child", 1004, 1005)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origins, err := WorkingOrigins(repo.Path()); err != nil || origins[MainBranch] != 1004 || origins["child"] != 1005 {
+		t.Fatalf("working origins during the fork=(%v,%v), want main 1004, child 1005", origins, err)
+	}
+	if err := tx.Abort(); err != nil {
+		t.Fatal(err)
+	}
+	origins, err := WorkingOrigins(repo.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]ttcsnapshot.SnapshotID{MainBranch: 1004, "other": 1003}
+	if !reflect.DeepEqual(origins, want) {
+		t.Fatalf("working origins after the abort=%v, want %v", origins, want)
+	}
+	if _, err := WorkingOrigins(filepath.Join(t.TempDir(), "missing")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("working origins of no repository: %v, want not exist", err)
+	}
+}
+
 func TestClusteredRepositoryOpenPreservesSealedBranchUntilActivation(t *testing.T) {
 	manager, err := OpenManager(t.TempDir())
 	if err != nil {
