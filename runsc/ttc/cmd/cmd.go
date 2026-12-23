@@ -2055,7 +2055,7 @@ func runContainer(args []string, stdout, stderr io.Writer, backend backend) erro
 }
 
 func runContainerCommand(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "dit", protocol.RunValueOptions...)
+	args = expandCombinedShortBools(args, protocol.RunShortBools, protocol.RunValueOptions...)
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "assign a container name")
@@ -2370,7 +2370,7 @@ func (e createFailure) Error() string { return e.err.Error() }
 func (e createFailure) Unwrap() error { return e.err }
 
 func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "it", protocol.RunValueOptions...)
+	args = expandCombinedShortBools(args, protocol.CreateShortBools, protocol.RunValueOptions...)
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "assign a container name")
@@ -2659,7 +2659,7 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 }
 
 func runStart(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "ai")
+	args = expandCombinedShortBools(args, protocol.StartShortBools)
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	attach := fs.Bool("attach", false, "attach stdout and stderr and wait")
@@ -3010,7 +3010,7 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 		}
 	}
 
-	args = expandCombinedShortBools(args, "dit", protocol.ExecValueOptions...)
+	args = expandCombinedShortBools(args, protocol.ExecShortBools, protocol.ExecValueOptions...)
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	detach := fs.Bool("detach", false, "run in the background")
@@ -4863,7 +4863,7 @@ func runList(args []string, stdout, stderr io.Writer, backend backend) error {
 }
 
 func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "aqls", "--filter", "-f", "--format", "--last", "-n")
+	args = expandCombinedShortBools(args, protocol.PsShortBools, "--filter", "-f", "--format", "--last", "-n")
 	fs := flag.NewFlagSet("ps", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	all := fs.Bool("all", false, "show created and exited branches")

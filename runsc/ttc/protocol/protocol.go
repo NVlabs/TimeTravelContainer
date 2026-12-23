@@ -6,7 +6,6 @@
 package protocol
 
 import (
-	"strconv"
 	"strings"
 	"time"
 )
@@ -63,38 +62,15 @@ func CommandUsesTerminalControl(args []string) bool {
 		// Whether the selected console is a TTY is known only by ttcd.
 		return true
 	case "start":
-		return commandBoolFlag(args[1:], 'a', "--attach")
+		return StartAttaches(args[1:])
 	case "run":
-		return commandBoolFlag(RunOptions(args[1:]), 't', "--tty")
+		return BoolOption(RunOptions(args[1:]), 't', "tty", RunShortBools)
 	case "exec":
 		if len(args) > 1 && (args[1] == "ls" || args[1] == "wait" || args[1] == "kill") {
 			return false
 		}
-		return commandBoolFlag(ExecOptions(args[1:]), 't', "--tty")
+		return BoolOption(ExecOptions(args[1:]), 't', "tty", ExecShortBools)
 	default:
 		return false
 	}
-}
-
-func commandBoolFlag(args []string, short byte, long string) bool {
-	value := false
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == long {
-			value = true
-			continue
-		}
-		if strings.HasPrefix(arg, long+"=") {
-			if parsed, err := strconv.ParseBool(strings.TrimPrefix(arg, long+"=")); err == nil {
-				value = parsed
-			}
-			continue
-		}
-		if len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], rune(short)) {
-			value = true
-		}
-	}
-	return value
 }

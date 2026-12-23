@@ -445,6 +445,11 @@ func TestGuestCommandArgumentsAreNotRunOptions(t *testing.T) {
 		{args: []string{"run", "-dit", "alpine", "ls"}, stdin: true, retry: true, terminal: true},
 		{args: []string{"run", "--name", "web", "-d", "alpine", "top", "-d", "1"}, retry: true},
 		{args: []string{"exec", "--env", "T=1", "-it", "demo@main", "sh"}, stdin: true, terminal: true},
+		// Options spelled as ttcd's parsing takes them, with two dashes.
+		{args: []string{"run", "--d", "--i", "alpine"}, stdin: true, retry: true},
+		{args: []string{"start", "--a", "web"}, terminal: true},
+		{args: []string{"start", "web"}, retry: true},
+		{args: []string{"run", "-ip", "10.0.0.5", "-dns", "1.1.1.1", "alpine", "ls"}},
 	} {
 		if got := commandUsesStdin(test.args); got != test.stdin {
 			t.Errorf("%q uses stdin: %t, want %t", test.args, got, test.stdin)

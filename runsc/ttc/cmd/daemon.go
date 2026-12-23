@@ -9287,9 +9287,9 @@ func daemonCommandNeedsMutationLock(args []string) bool {
 		_, _, _, err := parseCopyCommandArgs(args[1:])
 		return err == nil
 	case "run":
-		return daemonCommandBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
+		return protocol.RunDetaches(args[1:])
 	case "start":
-		return !daemonCommandBoolFlag(args[1:], 'a', "--attach")
+		return !protocol.StartAttaches(args[1:])
 	case "image":
 		return len(args) > 1 && (args[1] == "pull" || args[1] == "load" || args[1] == "save" || args[1] == "tag" || args[1] == "rm" || args[1] == "remove")
 	case "port":
@@ -9313,8 +9313,10 @@ func daemonCommandListsInventory(args []string) bool {
 	switch args[0] {
 	case "ls", "top", "_processes-local":
 		return true
-	case "ps", "inspect":
-		return !daemonCommandBoolFlag(args[1:], 's', "--size")
+	case "ps":
+		return !protocol.BoolOption(args[1:], 's', "size", protocol.PsShortBools)
+	case "inspect":
+		return !protocol.BoolOption(args[1:], 's', "size", "")
 	default:
 		return false
 	}
@@ -9358,9 +9360,9 @@ func daemonCommandReleasesLifecycleAfterStart(args []string) bool {
 	}
 	switch args[0] {
 	case "run":
-		return !daemonCommandBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
+		return !protocol.RunDetaches(args[1:])
 	case "start":
-		return daemonCommandBoolFlag(args[1:], 'a', "--attach")
+		return protocol.StartAttaches(args[1:])
 	default:
 		return false
 	}
@@ -9416,29 +9418,6 @@ func daemonCommandNeedsMutationJournal(args []string) bool {
 	}
 	_, destinationContainer, err := splitCopyContainerEndpoint(destination)
 	return err == nil && destinationContainer
-}
-
-func daemonCommandBoolFlag(args []string, short byte, long string) bool {
-	value := false
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == long {
-			value = true
-			continue
-		}
-		if strings.HasPrefix(arg, long+"=") {
-			if parsed, err := strconv.ParseBool(strings.TrimPrefix(arg, long+"=")); err == nil {
-				value = parsed
-			}
-			continue
-		}
-		if len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsRune(arg[1:], rune(short)) {
-			value = true
-		}
-	}
-	return value
 }
 
 func (s *daemonServer) lockDataRoot(dataRoot string) func() {
@@ -9735,32 +9714,12 @@ func daemonCommandUsesStdin(args []string) bool {
 			}
 		}
 		return false
-	}
-	options := args[1:]
-	switch args[0] {
-	case "attach", "start":
-	case "run":
-		options = protocol.RunOptions(options)
 	case "exec":
 		if len(args) > 1 && (args[1] == "ls" || args[1] == "wait" || args[1] == "kill") {
 			return false
 		}
-		options = protocol.ExecOptions(options)
-	default:
-		return false
 	}
-	for _, arg := range options {
-		if arg == "--" {
-			break
-		}
-		if arg == "-i" || arg == "--interactive" {
-			return true
-		}
-		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(strings.TrimPrefix(arg, "-"), "i") {
-			return true
-		}
-	}
-	return false
+	return protocol.Interactive(args[0], args[1:])
 }
 
 // daemonCommandUsesTerminalControl reports commands that may ask the client

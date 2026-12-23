@@ -38,6 +38,7 @@ import (
 	"gvisor.dev/gvisor/runsc/processutil"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	"gvisor.dev/gvisor/runsc/ttc/protocol"
 	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
@@ -2667,7 +2668,7 @@ func lifecycleCommandOperands(args []string) ([]string, error) {
 	fs.SetOutput(io.Discard)
 	switch args[0] {
 	case "start":
-		args = append([]string{args[0]}, expandCombinedShortBools(args[1:], "ai")...)
+		args = append([]string{args[0]}, expandCombinedShortBools(args[1:], protocol.StartShortBools)...)
 		fs.Bool("attach", false, "")
 		fs.Bool("a", false, "")
 		fs.Bool("interactive", false, "")

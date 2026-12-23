@@ -1422,26 +1422,9 @@ func commandUsesStdin(args []string) bool {
 		return false
 	case "restore":
 		return len(args) > 1 && args[len(args)-1] == "-"
-	}
-	options := args[1:]
-	switch args[0] {
-	case "attach", "start":
-	case "run":
-		options = protocol.RunOptions(options)
-	case "exec":
-		options = protocol.ExecOptions(options)
 	default:
-		return false
+		return protocol.Interactive(args[0], args[1:])
 	}
-	for _, arg := range options {
-		if arg == "--" {
-			break
-		}
-		if arg == "-i" || arg == "--interactive" || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg[1:], "i")) {
-			return true
-		}
-	}
-	return false
 }
 
 func hasFileOption(args []string, names ...string) bool {
@@ -1474,24 +1457,12 @@ func commandCanRetry(args []string) bool {
 	case "cp":
 		return len(args) > 2 && strings.Contains(args[len(args)-1], "@") && strings.Contains(args[len(args)-1], ":")
 	case "run":
-		return hasBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
+		return protocol.RunDetaches(args[1:])
 	case "start":
-		return !hasBoolFlag(args[1:], 'a', "--attach")
+		return !protocol.StartAttaches(args[1:])
 	default:
 		return false
 	}
-}
-
-func hasBoolFlag(args []string, short byte, long string) bool {
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == long || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.ContainsRune(arg[1:], rune(short))) {
-			return true
-		}
-	}
-	return false
 }
 
 // normalizeEnvironmentImports resolves run/create/exec --env NAME in this

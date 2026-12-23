@@ -2312,6 +2312,8 @@ func TestDaemonCommandUsesStdin(t *testing.T) {
 		{[]string{"container", "run", "-e", "A=1", "alpine", "grep", "-i", "x"}, false},
 		{[]string{"exec", "--env", "I=1", "demo@main", "grep", "-i", "x"}, false},
 		{[]string{"exec", "--env", "I=1", "-i", "demo@main", "sh"}, true},
+		{[]string{"start", "--a", "--i", "demo"}, true},
+		{[]string{"run", "-ip", "10.0.0.5", "alpine", "ls"}, false},
 	} {
 		if got := daemonCommandUsesStdin(test.args); got != test.want {
 			t.Errorf("daemonCommandUsesStdin(%q)=%t, want %t", test.args, got, test.want)
@@ -2408,6 +2410,10 @@ func TestDaemonCommandNeedsMutationLock(t *testing.T) {
 		{[]string{"run", "alpine", "date", "-d", "@0"}, false},
 		{[]string{"container", "run", "--rm", "alpine", "sh", "-c", "sleep 1", "-d"}, false},
 		{[]string{"run", "--name", "web", "-d", "alpine", "top", "-d", "1"}, true},
+		// The spellings that ttcd's parsing takes, and no more.
+		{[]string{"run", "--d", "alpine"}, true},
+		{[]string{"run", "-dns", "1.1.1.1", "alpine"}, false},
+		{[]string{"start", "--a", "demo"}, false},
 		{[]string{"start", "demo"}, true},
 		{[]string{"start", "-ai", "demo"}, false},
 		{[]string{"start", "--attach=false", "demo"}, true},
@@ -2480,7 +2486,7 @@ func TestDaemonMutationLocksAreScopedByDataRoot(t *testing.T) {
 }
 
 func TestDaemonLifecycleReadsDoNotEnterMutationJournal(t *testing.T) {
-	for _, args := range [][]string{{"ps", "-a"}, {"ls", "--json"}, {"inspect", "demo@main"}, {"container", "stats", "demo@main"}, {"run", "alpine"}, {"run", "alpine", "ls", "-d"}, {"start", "-a", "demo@main"}} {
+	for _, args := range [][]string{{"ps", "-a"}, {"ls", "--json"}, {"inspect", "demo@main"}, {"container", "stats", "demo@main"}, {"run", "alpine"}, {"run", "alpine", "ls", "-d"}, {"start", "-a", "demo@main"}, {"start", "--a", "demo@main"}} {
 		if !daemonCommandReadsLifecycle(args) {
 			t.Errorf("%v does not take the lifecycle lock", args)
 		}
@@ -2488,7 +2494,7 @@ func TestDaemonLifecycleReadsDoNotEnterMutationJournal(t *testing.T) {
 			t.Errorf("%v unnecessarily enters the mutation journal", args)
 		}
 	}
-	for _, args := range [][]string{{"run", "-d", "alpine"}, {"start", "demo@main"}, {"ps", "-a"}} {
+	for _, args := range [][]string{{"run", "-d", "alpine"}, {"run", "--d", "alpine"}, {"start", "demo@main"}, {"ps", "-a"}} {
 		if got := daemonCommandReleasesLifecycleAfterStart(args); got {
 			t.Errorf("%v unexpectedly releases an attached lifecycle lock", args)
 		}
@@ -2503,7 +2509,7 @@ func TestDaemonInventoryListingsMayRunWithoutTheLock(t *testing.T) {
 			t.Errorf("%v must be able to list without the lifecycle lock", args)
 		}
 	}
-	for _, args := range [][]string{{"ps", "--size"}, {"ps", "-as"}, {"inspect", "-s", "demo"}, {"container", "inspect", "demo", "--size"}, {"stats", "demo@main"}, {"diff", "demo@main"}, {"rm", "demo"}, {"dehydrate", "demo"}} {
+	for _, args := range [][]string{{"ps", "--size"}, {"ps", "-as"}, {"inspect", "-s", "demo"}, {"container", "inspect", "demo", "--size"}, {"ps", "--s"}, {"inspect", "--s", "demo"}, {"stats", "demo@main"}, {"diff", "demo@main"}, {"rm", "demo"}, {"dehydrate", "demo"}} {
 		if daemonCommandListsInventory(args) {
 			t.Errorf("%v must not run without the lifecycle lock", args)
 		}
