@@ -832,14 +832,14 @@ func (b *runtimeBackend) restoreCheckpoint(source, name string) (id string, retE
 	// covers, as a run's is.
 	b.resolvedFamilies.resolved(prepared.Container.Name, prepared.Container)
 	if err := finishFilesystemOrigins(true); err != nil {
-		return "", errors.Join(err, b.containerStore().RemoveContainer(prepared.Container.ID))
+		return "", errors.Join(err, b.removeNewFamily(prepared.Container))
 	}
 	// The cleanup below must not use id: a failed return has set it to "".
 	restored := prepared.Container.ID
 	id = restored
 	reservation, err := b.reserveNewContainerPlacement(prepared.Container)
 	if err != nil {
-		return "", errors.Join(err, b.containerStore().RemoveContainer(restored))
+		return "", errors.Join(err, b.removeNewFamily(prepared.Container))
 	}
 	cleanup := true
 	defer func() {
@@ -847,7 +847,7 @@ func (b *runtimeBackend) restoreCheckpoint(source, name string) (id string, retE
 			cleanupErr := errors.Join(
 				b.cancelNewContainerPlacement(reservation),
 				b.releaseRestoredMemory(restored),
-				b.containerStore().RemoveContainer(restored),
+				b.removeNewFamily(prepared.Container),
 			)
 			if cleanupErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("cleaning failed restore: %w", cleanupErr))

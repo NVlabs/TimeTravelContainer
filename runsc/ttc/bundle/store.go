@@ -2768,6 +2768,10 @@ func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts Pr
 		branch string
 	}
 	var snapshots []createdSnapshot
+	// The anonymous volumes made here, the container's alone: a making that
+	// fails after them removes them, as no one else can name them. One that
+	// failed resolving a user left them for good.
+	var anonymous []string
 	cleanup := func() {
 		for i := len(snapshots) - 1; i >= 0; i-- {
 			repository, openErr := manager.Open(snapshots[i].volume)
@@ -2776,6 +2780,9 @@ func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts Pr
 			}
 			_ = repository.RemoveBranch(snapshots[i].branch)
 			_ = repository.Close()
+		}
+		for _, id := range anonymous {
+			_ = manager.Remove(id)
 		}
 	}
 	success := false
@@ -2819,6 +2826,9 @@ func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts Pr
 			}
 		}
 		info := repository.Info()
+		if created && volumes[i].Anonymous {
+			anonymous = append(anonymous, info.ID)
+		}
 		if err := listContainers(); err != nil {
 			repository.Close()
 			return nil, nil, err

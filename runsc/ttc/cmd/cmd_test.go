@@ -8207,6 +8207,67 @@ func TestReconcileLeavesALongOperationsDehydrationAlone(t *testing.T) {
 	}
 }
 
+// A run, a create or a restore that fails after making its family removes
+// the family with the anonymous volumes made for it, which no one else can
+// name, and keeps its named volumes: a run whose container did not start
+// left its anonymous volume for good.
+func TestRemoveNewFamilyRemovesItsAnonymousVolumes(t *testing.T) {
+	dataRoot := t.TempDir()
+	manager, err := ttcvolume.OpenManager(dataRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make(map[string]string)
+	for _, name := range []string{"anon-made", "named", "anon-other"} {
+		repository, err := manager.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[name] = repository.Info().ID
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: "made", Name: "made", State: "created",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", FilesystemBranch: "main", State: "created"}},
+		Volumes: []ttcbundle.ManagedVolume{
+			{Name: "anon-made", ID: ids["anon-made"], Destination: "/data", Anonymous: true},
+			{Name: "named", ID: ids["named"], Destination: "/named"},
+		},
+	}
+	containerDir := filepath.Join(dataRoot, "containers", info.ID)
+	info.BundleDir = filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{dataRoot: dataRoot}
+	if err := backend.removeNewFamily(info); err != nil {
+		t.Fatalf("removeNewFamily: %v", err)
+	}
+	if _, err := os.Lstat(containerDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the family's directory is still there: %v", err)
+	}
+	volumes, err := manager.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, volume := range volumes {
+		names = append(names, volume.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"anon-other", "named"}; !slices.Equal(names, want) {
+		t.Errorf("volumes after removing the family = %v, want %v", names, want)
+	}
+}
+
 // ttcd killed after the Sentry made or renamed a branch, but before its record
 // did, left the branch running unrecorded: exec and rm could not find it, and
 // a fork could not take its name. Reconciliation gives a renamed branch, main

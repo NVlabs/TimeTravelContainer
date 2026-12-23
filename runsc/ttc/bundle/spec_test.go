@@ -3643,6 +3643,67 @@ func TestDiscardAbandonedContainerCreations(t *testing.T) {
 	}
 }
 
+// A making that fails after its volumes were made removes the anonymous
+// ones, which no one else can name, and keeps the named ones, as Docker
+// keeps the named volumes of a container it removes: a run that failed
+// resolving its user left its anonymous volume for good.
+func TestFailedMakingRemovesItsAnonymousVolumes(t *testing.T) {
+	root := t.TempDir()
+	rootfs := filepath.Join(t.TempDir(), "rootfs")
+	for _, dir := range []string{"data", "image", "named"} {
+		if err := os.MkdirAll(filepath.Join(rootfs, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	if err := ownership.Write(ownership.ManifestPath(rootfs), manifest); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := ttcvolume.OpenManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existing, err := manager.Create("existing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := existing.Close(); err != nil {
+		t.Fatal(err)
+	}
+	names := func() []string {
+		t.Helper()
+		volumes, err := manager.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, volume := range volumes {
+			names = append(names, volume.Name)
+		}
+		slices.Sort(names)
+		return names
+	}
+	store := Store{Root: root, ActiveRoot: root}
+	image := ocispec.Image{Config: ocispec.ImageConfig{Volumes: map[string]struct{}{"/image": {}}}}
+	volumes, cleanup, err := store.resolveManagedVolumes(image, rootfs, PrepareOptions{SpecOptions: SpecOptions{ManagedVolumes: []ManagedVolume{
+		{Destination: "/data", Anonymous: true},
+		{Name: "named", Destination: "/named"},
+		// One that was there already is kept, anonymous or not.
+		{Name: "existing", Destination: "/existing", Anonymous: true},
+	}}})
+	if err != nil {
+		t.Fatalf("resolveManagedVolumes: %v", err)
+	}
+	if len(volumes) != 4 || len(names()) != 4 {
+		t.Fatalf("volumes %v, resolved %+v, want existing, named and two anonymous ones", names(), volumes)
+	}
+	cleanup()
+	if got, want := names(), []string{"existing", "named"}; !slices.Equal(got, want) {
+		t.Errorf("volumes after the making failed = %v, want %v", got, want)
+	}
+}
+
 // A console's directory is made only below a container directory that
 // exists: made all the way down after a removal, it made the container's
 // directory again, with neither its record nor its marker.

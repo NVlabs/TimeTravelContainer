@@ -10143,14 +10143,14 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 	target := selector{container: id, branch: defaultBranchID}
 	reservation, err := b.reserveNewContainerPlacement(prepared.Container)
 	if err != nil {
-		return containerRunResult{}, errors.Join(err, finishFilesystemOrigins(false), store.RemoveContainer(id))
+		return containerRunResult{}, errors.Join(err, finishFilesystemOrigins(false), b.removeNewFamily(prepared.Container))
 	}
 	placementActive := false
 	cleanupPrepared := func(cause error) error {
 		if placementActive {
 			return cause
 		}
-		return errors.Join(cause, b.cancelNewContainerPlacement(reservation), store.RemoveContainer(id))
+		return errors.Join(cause, b.cancelNewContainerPlacement(reservation), b.removeNewFamily(prepared.Container))
 	}
 	if err := finishFilesystemOrigins(true); err != nil {
 		return containerRunResult{}, cleanupPrepared(err)
@@ -10324,10 +10324,10 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 		return "", errors.Join(err, finishFilesystemOrigins(false))
 	}
 	if err := finishFilesystemOrigins(true); err != nil {
-		return "", errors.Join(err, store.RemoveContainer(prepared.Container.ID))
+		return "", errors.Join(err, b.removeNewFamily(prepared.Container))
 	}
 	if err := b.registerCreatedContainerPlacement(prepared.Container); err != nil {
-		return "", errors.Join(err, store.RemoveContainer(prepared.Container.ID))
+		return "", errors.Join(err, b.removeNewFamily(prepared.Container))
 	}
 	// The family is made, not resolved by name: recorded, it is the one the
 	// reconciliation after the command looks at, as after a run.
@@ -13133,6 +13133,37 @@ func (b *runtimeBackend) remove(name string, force, volumes bool) error {
 	return b.removeFamily(name, force, volumes, nil)
 }
 
+// removeAnonymousVolumes removes the anonymous volumes made for info, a
+// family removed, as rm --volumes does.
+func (b *runtimeBackend) removeAnonymousVolumes(info ttcbundle.ContainerInfo) error {
+	var manager *ttcvolume.Manager
+	for _, volume := range info.Volumes {
+		if !volume.Anonymous {
+			continue
+		}
+		if manager == nil {
+			var err error
+			if manager, err = b.volumeManager(); err != nil {
+				return err
+			}
+		}
+		if err := manager.Remove(volume.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing anonymous volume %q: %w", volume.Name, err)
+		}
+	}
+	return nil
+}
+
+// removeNewFamily removes the family that a run, a create or a restore made
+// and failed to finish, with the anonymous volumes made for it: removed
+// alone, it left them for good, as no one else could name them.
+func (b *runtimeBackend) removeNewFamily(info ttcbundle.ContainerInfo) error {
+	if err := b.containerStore().RemoveContainer(info.ID); err != nil {
+		return err
+	}
+	return b.removeAnonymousVolumes(info)
+}
+
 // removeFamily is remove of the family name. If known, the caller's record of
 // it, is name's, the caller has renewed the node's execution lease for its
 // command, as a command's removals do once (branchRemovals), and the record
@@ -13304,16 +13335,8 @@ func (b *runtimeBackend) removeFamily(name string, force, volumes bool, known *t
 		return fmt.Errorf("reconciling filesystem origins after removing %q: %w", name, err)
 	}
 	if volumes {
-		manager, err := b.volumeManager()
-		if err != nil {
+		if err := b.removeAnonymousVolumes(info); err != nil {
 			return err
-		}
-		for _, volume := range info.Volumes {
-			if volume.Anonymous {
-				if err := manager.Remove(volume.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("removing anonymous volume %q: %w", volume.Name, err)
-				}
-			}
 		}
 	}
 	if _, err := store.PruneImageRoots(context.Background()); err != nil {
@@ -13657,16 +13680,8 @@ func (b *runtimeBackend) removeDistributedFamilyRecord(containerID string, volum
 		return err
 	}
 	if volumes {
-		manager, err := b.volumeManager()
-		if err != nil {
+		if err := b.removeAnonymousVolumes(info); err != nil {
 			return err
-		}
-		for _, volume := range info.Volumes {
-			if volume.Anonymous {
-				if err := manager.Remove(volume.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("removing anonymous volume %q: %w", volume.Name, err)
-				}
-			}
 		}
 	}
 	if _, err := store.PruneImageRoots(context.Background()); err != nil {
