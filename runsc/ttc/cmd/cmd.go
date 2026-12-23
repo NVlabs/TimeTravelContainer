@@ -4428,7 +4428,8 @@ func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
 			return err
 		}
 	}
-	if *format != "" {
+	// A bare "table" is the default table, as Docker's is.
+	if *format != "" && strings.TrimSpace(*format) != "table" {
 		return writePsFormat(stdout, rows, *format)
 	}
 	table := newTable(stdout)
@@ -4750,14 +4751,13 @@ func writePsFormat(w io.Writer, rows []psRow, format string) error {
 		}
 		return nil
 	}
-	withHeader := false
-	if format == "table" {
-		withHeader = true
-		format = ""
-	} else if strings.HasPrefix(format, "table ") {
-		withHeader = true
-		format = strings.TrimSpace(strings.TrimPrefix(format, "table "))
+	// As Docker's formatter takes a format: a table's begins with "table",
+	// and \t and \n are a tab and a newline, which a shell's quotes keep.
+	withHeader := strings.HasPrefix(format, "table")
+	if withHeader {
+		format = strings.TrimPrefix(format, "table")
 	}
+	format = strings.NewReplacer(`\t`, "\t", `\n`, "\n").Replace(strings.Trim(format, " "))
 	if format == "" {
 		format = "{{.ID}}"
 	}
@@ -4772,35 +4772,44 @@ func writePsFormat(w io.Writer, rows []psRow, format string) error {
 	if err != nil {
 		return fmt.Errorf("parsing ps format: %w", err)
 	}
+	// A table's columns are aligned as Docker's are, by a tabwriter of its
+	// settings.
+	var output bytes.Buffer
 	if withHeader {
 		header := psRow{
-			ID: "ID", Names: "NAMES", Container: "CONTAINER", Branch: "BRANCH",
+			ID: "CONTAINER ID", Names: "NAMES", Container: "CONTAINER", Branch: "BRANCH",
 			Image: "IMAGE", ImageID: "IMAGE ID", State: "STATE", Status: "STATUS",
 			Parent: "PARENT", CreatedAt: "CREATED AT", RunningFor: "CREATED",
 			Size: "SIZE",
 		}
-		if err := executePsTemplate(w, tmpl, header); err != nil {
+		if err := executePsTemplate(&output, tmpl, header); err != nil {
 			return err
 		}
 	}
 	for _, row := range rows {
-		if err := executePsTemplate(w, tmpl, row); err != nil {
+		if err := executePsTemplate(&output, tmpl, row); err != nil {
 			return err
 		}
 	}
-	return nil
+	if !withHeader {
+		_, err := output.WriteTo(w)
+		return err
+	}
+	table := tabwriter.NewWriter(w, 10, 1, 3, ' ', 0)
+	if _, err := output.WriteTo(table); err != nil {
+		return err
+	}
+	return table.Flush()
 }
 
-func executePsTemplate(w io.Writer, tmpl *template.Template, row psRow) error {
-	var output bytes.Buffer
-	if err := tmpl.Execute(&output, row); err != nil {
+// executePsTemplate writes a row of ps's format, which ends with a newline,
+// as each of Docker's does.
+func executePsTemplate(w *bytes.Buffer, tmpl *template.Template, row psRow) error {
+	if err := tmpl.Execute(w, row); err != nil {
 		return fmt.Errorf("executing ps format: %w", err)
 	}
-	if output.Len() == 0 || output.Bytes()[output.Len()-1] != '\n' {
-		output.WriteByte('\n')
-	}
-	_, err := io.Copy(w, &output)
-	return err
+	w.WriteByte('\n')
+	return nil
 }
 
 type topColumn struct {

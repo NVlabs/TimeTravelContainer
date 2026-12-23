@@ -1304,8 +1304,48 @@ func TestPsDockerFiltersLatestAndFormatting(t *testing.T) {
 	if status := runCommand([]string{"ps", "--all", "--filter", "branch=child", "--format", "table {{.Names}}\t{{.Status}}"}, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("formatted ps status=%d, stderr=%q", status, stderr.String())
 	}
-	if got := stdout.String(); !strings.HasPrefix(got, "NAMES\tSTATUS\nweb@child\tUp ") || !strings.HasSuffix(got, " (Paused)\n") {
+	if got := stdout.String(); !strings.HasPrefix(got, "NAMES       STATUS\nweb@child   Up ") || !strings.HasSuffix(got, " (Paused)\n") {
 		t.Errorf("formatted ps=%q, want the paused child up since it was made", got)
+	}
+}
+
+// A ps format is taken as Docker's formatter takes one: \t and \n, which a
+// shell's quotes keep, are a tab and a newline; a table's columns are
+// aligned as Docker's, with its headers; a bare "table" is the default
+// table; and each row ends with a newline of its own.
+func TestPsFormatIsDockers(t *testing.T) {
+	b := &fakeBackend{families: []Family{
+		{ID: "web", Image: "docker.io/library/alpine:3.20", Branches: []Branch{{ID: "main", State: "running"}}},
+		{ID: "database", Image: "docker.io/library/postgres:16", Branches: []Branch{{ID: "main", State: "running"}}},
+	}}
+	for _, test := range []struct {
+		format string
+		want   string
+	}{
+		{`table {{.Names}}\t{{.Image}}`, "NAMES           IMAGE\nweb@main        alpine:3.20\ndatabase@main   postgres:16\n"},
+		{`table{{.ID}}`, "CONTAINER ID\nweb@main\ndatabase@main\n"},
+		{`{{.Names}}\t{{.Image}}`, "web@main\talpine:3.20\ndatabase@main\tpostgres:16\n"},
+		{`{{.Names}}\n`, "web@main\n\ndatabase@main\n\n"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if status := runCommand([]string{"ps", "--format", test.format}, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("ps --format %q: status=%d, stderr=%q", test.format, status, stderr.String())
+		}
+		if got := stdout.String(); got != test.want {
+			t.Errorf("ps --format %q=%q, want %q", test.format, got, test.want)
+		}
+	}
+	var table, bare, stderr bytes.Buffer
+	if status := runCommand([]string{"ps"}, &table, &stderr, b); status != 0 {
+		t.Fatalf("ps: status=%d, stderr=%q", status, stderr.String())
+	}
+	if status := runCommand([]string{"ps", "--format", "table"}, &bare, &stderr, b); status != 0 || bare.String() != table.String() {
+		t.Errorf("ps --format table: status=%d, stdout=%q, want the default table %q", status, bare.String(), table.String())
+	}
+	// A row that fails its format writes nothing, as Docker's does.
+	var failed bytes.Buffer
+	if status := runCommand([]string{"ps", "--format", "{{.Names}}{{if eq .Branch \"main\"}}{{.Nosuch}}{{end}}"}, &failed, &stderr, b); status == 0 || failed.Len() != 0 {
+		t.Errorf("ps with a failing format: status=%d, stdout=%q", status, failed.String())
 	}
 }
 
