@@ -1221,6 +1221,110 @@ func TestSeedManagedVolumeCopiesImageTreeDirectly(t *testing.T) {
 	}
 }
 
+// A node that made an image root from its cluster's shared image pack copies
+// the image's files into a new volume, and not the empty placeholders of those
+// that no container has read.
+func TestSeedManagedVolumeFillsSharedPackPlaceholders(t *testing.T) {
+	store := Store{Root: t.TempDir(), ActiveRoot: t.TempDir()}
+	imageDir := t.TempDir()
+	rootfs := filepath.Join(imageDir, "rootfs")
+	data := filepath.Join(rootfs, "var", "lib", "app")
+	if err := os.MkdirAll(filepath.Join(data, "nested"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	payload := strings.Repeat("image payload\n", 1000)
+	payloadPath := filepath.Join(data, "nested", "payload")
+	if err := os.WriteFile(payloadPath, []byte(payload), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(payloadPath, filepath.Join(data, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	mtime := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(payloadPath, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	manifest.Entries["var/lib/app/nested/payload"] = ownership.Owner{UID: 12, GID: 22}
+	manifest.Entries["var/lib/app/hardlink"] = ownership.Owner{UID: 12, GID: 22}
+	if err := ownership.Write(ownership.ManifestPath(rootfs), manifest); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcimages.RootFSInfo{
+		Reference: "docker.io/library/test:latest", ConfigDigest: "sha256:" + strings.Repeat("a", 64),
+		Platform: "linux/amd64", LayerCount: 1,
+	}
+	key := imageRootKey("sha256:"+strings.Repeat("c", 64), info.Platform)
+	if err := store.publishSharedImagePack(key, imageDir, info); err != nil {
+		t.Fatalf("publishSharedImagePack: %v", err)
+	}
+	destination := filepath.Join(store.ActiveRoot, "images", key)
+	if err := os.MkdirAll(destination, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.materializeSharedImagePack(key, destination); err != nil || !found {
+		t.Fatalf("materializeSharedImagePack = (%t, %v), want found", found, err)
+	}
+	skeleton := filepath.Join(destination, "rootfs")
+	placeholder, err := os.Stat(filepath.Join(skeleton, "var", "lib", "app", "nested", "payload"))
+	if err != nil || placeholder.Size() != 0 {
+		t.Fatalf("the skeleton's payload = (%v, %v), want an empty placeholder", placeholder, err)
+	}
+	skeletonManifest, err := ownership.Read(ownership.ManifestPath(skeleton))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.Create("lazy-seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	if err := seedManagedVolume(repository, skeleton, "/var/lib/app", skeletonManifest); err != nil {
+		t.Fatal(err)
+	}
+	nested, err := repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, "nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := repository.Lookup(ttcvolume.MainBranch, nested, "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hardlink, err := repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, "hardlink"); err != nil || hardlink != copied {
+		t.Fatalf("hardlink = (%d, %v), want the payload's inode %d", hardlink, err, copied)
+	}
+	inode, err := repository.Inode(ttcvolume.MainBranch, copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inode.Size != int64(len(payload)) || inode.Mode != 0640 || inode.UID != 12 || inode.GID != 22 || inode.MtimeNsec != mtime.UnixNano() {
+		t.Fatalf("payload = size %d mode %#o owner %d:%d mtime %d, want %d %#o 12:22 %d",
+			inode.Size, inode.Mode, inode.UID, inode.GID, inode.MtimeNsec, len(payload), 0640, mtime.UnixNano())
+	}
+	got := make([]byte, len(payload))
+	if _, err := repository.ReadAt(ttcvolume.MainBranch, copied, got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != payload {
+		t.Fatalf("payload holds %d bytes of the image's, of %d", commonPrefix(got, []byte(payload)), len(payload))
+	}
+}
+
+// commonPrefix returns the length of the prefix that a and b share.
+func commonPrefix(a, b []byte) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
 func TestSeedCopiedHostMountDirectoryAndFile(t *testing.T) {
 	manager, err := ttcvolume.OpenManager(t.TempDir())
 	if err != nil {

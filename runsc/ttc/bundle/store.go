@@ -3184,6 +3184,19 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 	if !rootInfo.IsDir() {
 		return fmt.Errorf("image path is %s, but managed volumes require a directory", rootInfo.Mode().Type())
 	}
+	// An image root that a node made from its cluster's shared image pack
+	// holds empty placeholders of the files that no container has read: the
+	// pack fills each before it is copied, as a container's gofer has it
+	// fill one before the container reads it.
+	var lazy *ttcpack.LazyDirectory
+	if descriptor, err := ttcpack.ReadLazyDescriptor(rootfs); err == nil {
+		if lazy, err = ttcpack.OpenLazyDirectory(rootfs, descriptor); err != nil {
+			return fmt.Errorf("opening the image's shared pack: %w", err)
+		}
+		defer lazy.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("loading lazy rootfs image descriptor: %w", err)
+	}
 
 	root, err := repository.Inode(ttcvolume.MainBranch, ttcvolume.RootInode)
 	if err != nil {
@@ -3224,6 +3237,15 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 		}
 		name := filepath.Base(relative)
 		imageRelative := filepath.Join(relativeDestination, relative)
+		if lazy != nil && info.Mode().IsRegular() {
+			if err := lazy.Ensure(filepath.ToSlash(imageRelative)); err != nil {
+				return fmt.Errorf("filling image file %q from the shared pack: %w", imageRelative, err)
+			}
+			// Filling it gave the file its size, mode and times.
+			if info, err = os.Lstat(hostPath); err != nil {
+				return err
+			}
+		}
 		owner, _ := manifest.Lookup(filepath.ToSlash(imageRelative))
 		mode := uint32(info.Mode().Perm())
 
