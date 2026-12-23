@@ -19,6 +19,7 @@ package devpts
 
 import (
 	"bytes"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -390,18 +391,39 @@ func (l *lineDiscipline) inputQueueReadSize(t *kernel.Task, io usermem.IO, args 
 	return l.inQueue.readableSize(t, io, args)
 }
 
+// inputQueueRead reads the replica's input for a read that waits unless
+// nonblocking (O_NONBLOCK). A noncanonical read waits as VMIN and VTIME say
+// (termios(3)), as Linux's n_tty_read() does: with VMIN n > 0 for n bytes, or
+// for as many as it reads if fewer, unless nonblocking, when it takes what
+// there is; with VMIN and VTIME 0 not at all, returning 0 if there is nothing.
+// VTIME's timer is the waiting read's (see inputReadTimer).
+//
 // +checklocksexclude:l.termiosMu
 // +checklocksexclude:l.inQueue.mu
 // +checklocksexclude:l.outQueue.mu
 // +checklocksexclude:l.masterWaiter.mu
 // +checklocksexclude:l.replicaWaiter.mu
-func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSequence) (int64, error) {
+func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSequence, nonblocking bool) (int64, error) {
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
 	l.termiosMu.RLock()
-	// Replica never reads in packet mode.
-	n, pushed, notifyEcho, err := l.inQueue.read(ctx, dst, l, false /* packet */, &l.inputConsumedBytes)
 	isCanon := l.termios.LEnabled(linux.ICANON)
+	need, polling := 0, false
+	if !isCanon {
+		vmin := int64(l.termios.ControlCharacters[linux.VMIN])
+		polling = vmin == 0 && l.termios.ControlCharacters[linux.VTIME] == 0
+		if !nonblocking {
+			need = int(min(vmin, dst.NumBytes()))
+		}
+	}
+	// Replica never reads in packet mode.
+	n, pushed, notifyEcho, err := l.inQueue.read(ctx, dst, l, false /* packet */, &l.inputConsumedBytes, need)
 	l.termiosMu.RUnlock()
 	if err != nil {
+		if polling && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return 0, nil
+		}
 		return 0, err
 	}
 	if n > 0 {
@@ -423,8 +445,38 @@ func (l *lineDiscipline) inputQueueRead(ctx context.Context, dst usermem.IOSeque
 	if !pushed && isCanon {
 		return 0, nil // EOF
 	}
+	if !pushed && polling {
+		return 0, nil
+	}
 
 	return 0, linuxerr.ErrWouldBlock
+}
+
+// inputReadTimer returns how long a noncanonical read of the replica that waits
+// for input waits before it returns what there is (vfs.ReadTimer): VTIME tenths
+// of a second, with VMIN 0 for anything to read, and otherwise for each byte
+// after its first, so not before it has one (Linux: n_tty_read()). The mark
+// counts the input the queue has had, so that the timer restarts with each byte.
+//
+// +checklocksexclude:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+func (l *lineDiscipline) inputReadTimer() (time.Duration, uint64, bool) {
+	l.termiosMu.RLock()
+	defer l.termiosMu.RUnlock()
+	vtime := l.termios.ControlCharacters[linux.VTIME]
+	if l.termios.LEnabled(linux.ICANON) || vtime == 0 {
+		return 0, 0, false
+	}
+	timeout := time.Duration(vtime) * 100 * time.Millisecond
+	if l.termios.ControlCharacters[linux.VMIN] == 0 {
+		return timeout, 0, true
+	}
+	l.inQueue.mu.Lock()
+	defer l.inQueue.mu.Unlock()
+	if !l.inQueue.readable || len(l.inQueue.readBuf) == 0 {
+		return 0, 0, false
+	}
+	return timeout, l.inputConsumedBytes + uint64(len(l.inQueue.readBuf)), true
 }
 
 // +checklocksexclude:l.termiosMu
@@ -474,7 +526,7 @@ func (l *lineDiscipline) outputQueueRead(ctx context.Context, dst usermem.IOSequ
 	}
 	l.termiosMu.RLock()
 	// Ignore notifyEcho, as it cannot happen when reading from the output queue.
-	n, pushed, _, err := l.outQueue.read(ctx, dst, l, l.packet, &l.outputBytes)
+	n, pushed, _, err := l.outQueue.read(ctx, dst, l, l.packet, &l.outputBytes, 0 /* need */)
 	l.termiosMu.RUnlock()
 	if err != nil {
 		return 0, err

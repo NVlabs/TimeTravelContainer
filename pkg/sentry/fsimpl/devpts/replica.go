@@ -18,6 +18,8 @@
 package devpts
 
 import (
+	"time"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -99,6 +101,7 @@ type replicaFileDescription struct {
 }
 
 var _ vfs.FileDescriptionImpl = (*replicaFileDescription)(nil)
+var _ vfs.ReadTimer = (*replicaFileDescription)(nil)
 
 // Release implements fs.FileOperations.Release.
 func (rfd *replicaFileDescription) Release(ctx context.Context) {
@@ -142,7 +145,25 @@ func (rfd *replicaFileDescription) Read(ctx context.Context, dst usermem.IOSeque
 	if err := rfd.inode.t.replicaKTTY.CheckChange(ctx, linux.SIGTTIN); err != nil {
 		return 0, err
 	}
-	return rfd.inode.t.ld.inputQueueRead(ctx, dst)
+	return rfd.inode.t.ld.inputQueueRead(ctx, dst, rfd.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0)
+}
+
+// ReadTimeout implements vfs.ReadTimer.ReadTimeout.
+func (rfd *replicaFileDescription) ReadTimeout() (time.Duration, uint64, bool) {
+	return rfd.inode.t.ld.inputReadTimer()
+}
+
+// ReadExpired implements vfs.ReadTimer.ReadExpired. A read whose timer
+// (VTIME) expired takes what there is, however few bytes VMIN asks for.
+func (rfd *replicaFileDescription) ReadExpired(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	if err := rfd.inode.t.replicaKTTY.CheckChange(ctx, linux.SIGTTIN); err != nil {
+		return 0, err
+	}
+	n, err := rfd.inode.t.ld.inputQueueRead(ctx, dst, true /* nonblocking */)
+	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return 0, nil
+	}
+	return n, err
 }
 
 // ReadBlockStart implements vfs.ReadBlockObserver.

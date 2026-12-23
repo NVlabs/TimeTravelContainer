@@ -19,6 +19,7 @@ package vfs
 
 import (
 	"io"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -562,6 +563,22 @@ type FileDescriptionImpl interface {
 type ReadBlockObserver interface {
 	ReadBlockStart()
 	ReadBlockEnd()
+}
+
+// ReadTimer is optionally implemented by file descriptions whose blocking reads
+// end on a timer of their own, as a terminal's noncanonical reads do with VTIME
+// (termios(3)): when the timer expires, the read returns what there is to
+// read, possibly nothing, rather than wait on.
+type ReadTimer interface {
+	// ReadTimeout is called each time a blocking read is about to wait. It
+	// returns how long the read waits for its timer to expire, and a mark that
+	// restarts the timer whenever it changes, as a terminal's restarts with
+	// each byte it receives. ok is false if the read waits without a timer.
+	ReadTimeout() (timeout time.Duration, mark uint64, ok bool)
+
+	// ReadExpired reads what there is to read once the timer of a read has
+	// expired, and returns 0 bytes, not ErrWouldBlock, if there is nothing.
+	ReadExpired(ctx context.Context, dst usermem.IOSequence, opts ReadOptions) (int64, error)
 }
 
 // Dirent holds the information contained in struct linux_dirent64.

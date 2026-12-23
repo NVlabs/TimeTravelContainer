@@ -1307,6 +1307,220 @@ TEST_F(PtyTest, TermiosPollMaster) {
   ASSERT_THAT(WriteFd(replica_.get(), s, strlen(s) + 1), SyscallSucceeds());
 }
 
+// How long a read that a test expects to return by itself may block before
+// TimedRead ends it.
+constexpr absl::Duration kUnblockAfter = absl::Seconds(10);
+
+// Puts the replica in noncanonical mode, without echo, with VMIN min and VTIME
+// time, and has its reads block.
+void SetNoncanonical(int replica, cc_t min, cc_t time) {
+  struct kernel_termios t = {};
+  ASSERT_THAT(ioctl(replica, TCGETS, &t), SyscallSucceeds());
+  t.c_lflag &= ~(ICANON | ECHO);
+  t.c_cc[VMIN] = min;
+  t.c_cc[VTIME] = time;
+  ASSERT_THAT(ioctl(replica, TCSETS, &t), SyscallSucceeds());
+  int flags;
+  ASSERT_THAT(flags = fcntl(replica, F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(replica, F_SETFL, flags & ~O_NONBLOCK), SyscallSucceeds());
+}
+
+struct TimedReadResult {
+  ssize_t ret;
+  int err;
+  absl::Duration elapsed;
+};
+
+// Reads up to count bytes from fd and times the read. If the read is still
+// blocked after kUnblockAfter, a line written to unblock ends it, or failing
+// that SIGUSR1, so that a test of a read that should have returned by itself
+// fails rather than hangs.
+TimedReadResult TimedRead(int fd, char* buf, size_t count, int unblock) {
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  const auto cleanup =
+      TEST_CHECK_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const pid_t reader = gettid();
+  absl::Notification done;
+  ScopedThread unblocker([&] {
+    if (done.WaitForNotificationWithTimeout(kUnblockAfter)) {
+      return;
+    }
+    char c = '\n';
+    TEST_PCHECK(WriteFd(unblock, &c, 1) == 1);
+    // Input does not end a read of nothing.
+    while (!done.WaitForNotificationWithTimeout(absl::Seconds(1))) {
+      TEST_PCHECK(syscall(SYS_tgkill, getpid(), reader, SIGUSR1) == 0);
+    }
+  });
+  absl::Time start = absl::Now();
+  ssize_t ret = read(fd, buf, count);
+  int err = errno;
+  absl::Duration elapsed = absl::Now() - start;
+  done.Notify();
+  return {ret, err, elapsed};
+}
+
+// A read of 0 bytes returns 0 at once, whatever there is to read.
+TEST_F(PtyTest, ZeroLengthReadReturnsAtOnce) {
+  int flags;
+  ASSERT_THAT(flags = fcntl(replica_.get(), F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(replica_.get(), F_SETFL, flags & ~O_NONBLOCK),
+              SyscallSucceeds());
+  char buf[1];
+  TimedReadResult r = TimedRead(replica_.get(), buf, 0, master_.get());
+  EXPECT_EQ(r.ret, 0) << "errno " << r.err;
+  EXPECT_LT(r.elapsed, absl::Seconds(5));
+
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 1, 0));
+  r = TimedRead(replica_.get(), buf, 0, master_.get());
+  EXPECT_EQ(r.ret, 0) << "errno " << r.err;
+  EXPECT_LT(r.elapsed, absl::Seconds(5));
+}
+
+// With VMIN and VTIME 0, a read returns at once what there is to read, 0 if
+// nothing, even if it may block (termios(3), "polling read").
+TEST_F(PtyTest, NoncanonicalPollingReadReturnsAtOnce) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 0, 0));
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf),
+                                master_.get());
+  EXPECT_EQ(r.ret, 0) << "errno " << r.err << " after " << r.elapsed;
+
+  // A nonblocking read returns 0 too, rather than fail with EAGAIN.
+  ASSERT_THAT(fcntl(replica_.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  EXPECT_THAT(read(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  EXPECT_THAT(read(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(2));
+}
+
+// With VMIN 0 and VTIME t, a read waits up to t tenths of a second for
+// something to read, and returns 0 if nothing comes.
+TEST_F(PtyTest, NoncanonicalReadTimesOut) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 0, 2));
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf),
+                                master_.get());
+  EXPECT_EQ(r.ret, 0) << "errno " << r.err;
+  EXPECT_GE(r.elapsed, absl::Milliseconds(150));
+  EXPECT_LT(r.elapsed, absl::Seconds(5));
+
+  // A nonblocking read does not wait: it fails with EAGAIN.
+  ASSERT_THAT(fcntl(replica_.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  EXPECT_THAT(read(replica_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// A read with VMIN 0 and VTIME t returns what comes before its timer expires.
+TEST_F(PtyTest, NoncanonicalTimedReadReturnsInput) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 0, 50));
+  int mfd = master_.get();
+  ScopedThread writer([mfd] {
+    absl::SleepFor(absl::Milliseconds(300));
+    TEST_PCHECK(WriteFd(mfd, "a", 1) == 1);
+  });
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf), mfd);
+  EXPECT_EQ(r.ret, 1) << "errno " << r.err;
+  EXPECT_GE(r.elapsed, absl::Milliseconds(250));
+  EXPECT_LT(r.elapsed, absl::Seconds(4));
+}
+
+// With VMIN n > 0 and VTIME 0, a read waits until it has n bytes, or as many as
+// it reads if fewer.
+TEST_F(PtyTest, NoncanonicalReadWaitsForMinimum) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 3, 0));
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  int mfd = master_.get();
+  ScopedThread writer([mfd] {
+    absl::SleepFor(absl::Milliseconds(300));
+    TEST_PCHECK(WriteFd(mfd, "c", 1) == 1);
+  });
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf), mfd);
+  ASSERT_EQ(r.ret, 3) << "errno " << r.err;
+  EXPECT_EQ(std::string(buf, 3), "abc");
+  EXPECT_GE(r.elapsed, absl::Milliseconds(250));
+  writer.Join();
+
+  // A read of fewer than VMIN bytes returns once it has them.
+  ASSERT_THAT(WriteFd(master_.get(), "de", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  r = TimedRead(replica_.get(), buf, 2, mfd);
+  EXPECT_EQ(r.ret, 2) << "errno " << r.err;
+  EXPECT_LT(r.elapsed, absl::Seconds(4));
+
+  // A nonblocking read returns what there is.
+  ASSERT_THAT(WriteFd(master_.get(), "f", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 1));
+  ASSERT_THAT(fcntl(replica_.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  EXPECT_THAT(read(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(1));
+}
+
+// With VMIN n > 0 and VTIME t > 0, a read waits as long as it takes for its
+// first byte, and then up to t tenths of a second for each next one, until it
+// has n.
+TEST_F(PtyTest, NoncanonicalReadInterByteTimer) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 5, 2));
+  int mfd = master_.get();
+  ScopedThread writer([mfd] {
+    absl::SleepFor(absl::Milliseconds(600));
+    TEST_PCHECK(WriteFd(mfd, "ab", 2) == 2);
+  });
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf), mfd);
+  EXPECT_EQ(r.ret, 2) << "errno " << r.err;
+  // 600 ms for the first byte, then 200 ms for a third that never comes.
+  EXPECT_GE(r.elapsed, absl::Milliseconds(750));
+  EXPECT_LT(r.elapsed, absl::Seconds(5));
+}
+
+// The timer of a read with VMIN and VTIME restarts with each byte it reads.
+TEST_F(PtyTest, NoncanonicalReadTimerRestartsWithEachByte) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 5, 5));
+  int mfd = master_.get();
+  ScopedThread writer([mfd] {
+    for (char c : {'a', 'b', 'c'}) {
+      TEST_PCHECK(WriteFd(mfd, &c, 1) == 1);
+      absl::SleepFor(absl::Milliseconds(200));
+    }
+  });
+  char buf[16];
+  TimedReadResult r = TimedRead(replica_.get(), buf, sizeof(buf), mfd);
+  EXPECT_EQ(r.ret, 3) << "errno " << r.err;
+  // 400 ms for the three bytes, then 500 ms for a fourth that never comes.
+  EXPECT_GE(r.elapsed, absl::Milliseconds(850));
+  EXPECT_LT(r.elapsed, absl::Seconds(6));
+}
+
+// poll(2) finds the replica readable once a read would not wait for more: with
+// VMIN n and VTIME 0, once it has n bytes; with VTIME > 0, one is enough.
+TEST_F(PtyTest, NoncanonicalPollWaitsForMinimum) {
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 3, 0));
+  ASSERT_THAT(WriteFd(master_.get(), "ab", 2), SyscallSucceedsWithValue(2));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 2));
+  struct pollfd pfd = {replica_.get(), POLLIN, 0};
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(master_.get(), "c", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 3));
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  char buf[16];
+  ASSERT_THAT(read(replica_.get(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(3));
+
+  ASSERT_NO_FATAL_FAILURE(SetNoncanonical(replica_.get(), 3, 1));
+  ASSERT_THAT(WriteFd(master_.get(), "d", 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitUntilReceived(replica_.get(), 1));
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+}
+
 TEST_F(PtyTest, TermiosINLCR) {
   struct kernel_termios t = DefaultTermios();
   t.c_iflag |= INLCR;

@@ -77,16 +77,21 @@ type queue struct {
 	transformer
 }
 
-// readReadiness returns whether q is ready to be read from.
+// readReadiness returns whether q is ready to be read from under termios t.
 //
 // +checklocksexclude:q.mu
 func (q *queue) readReadiness(t *linux.KernelTermios) waiter.EventMask {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.readBuf) > 0 && q.readable {
-		return waiter.ReadableEvents
+	if len(q.readBuf) == 0 || !q.readable {
+		return waiter.EventMask(0)
 	}
-	return waiter.EventMask(0)
+	// A noncanonical read with VMIN n > 0 and VTIME 0 waits for n bytes, and
+	// so does poll (Linux: input_available_p()).
+	if !t.LEnabled(linux.ICANON) && t.ControlCharacters[linux.VTIME] == 0 && len(q.readBuf) < int(t.ControlCharacters[linux.VMIN]) {
+		return waiter.EventMask(0)
+	}
+	return waiter.ReadableEvents
 }
 
 // writeReadiness returns whether q is ready to be written to.
@@ -117,7 +122,8 @@ func (q *queue) readableSize(t *kernel.Task, io usermem.IO, args arch.SyscallArg
 
 }
 
-// read reads from q to userspace. It returns:
+// read reads from q to userspace, if it has at least need bytes to read. It
+// returns:
 //   - The number of bytes read
 //   - Whether any bytes were processed from the wait buffer.
 //   - Whether to notify master readers of possible echo output.
@@ -125,7 +131,7 @@ func (q *queue) readableSize(t *kernel.Task, io usermem.IO, args arch.SyscallArg
 // +checklocksread:l.termiosMu
 // +checklocksexclude:q.mu
 // +checklocksexclude:l.outQueue.mu
-func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipline, packet bool, consumed *uint64) (int64, bool, bool, error) {
+func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipline, packet bool, consumed *uint64, need int) (int64, bool, bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -133,6 +139,9 @@ func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipl
 		if l.numReplicas == 0 {
 			return 0, false, false, linuxerr.EIO
 		}
+		return 0, false, false, linuxerr.ErrWouldBlock
+	}
+	if len(q.readBuf) < need {
 		return 0, false, false, linuxerr.ErrWouldBlock
 	}
 

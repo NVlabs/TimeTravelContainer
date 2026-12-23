@@ -100,11 +100,18 @@ func read(t *kernel.Task, fd int32, file *vfs.FileDescription, dst usermem.IOSeq
 		return n, err
 	}
 
+	// A terminal's read may wait on a timer of its own (VTIME).
+	var timer readTimer
+	timer.rt, _ = file.Impl().(vfs.ReadTimer)
+
 	// Record what is being read. A task blocked in read(2) is the oldest shape
 	// of "waiting for a person" there is, and the syscall number alone cannot
 	// tell it apart from a task blocked reading a socket, which means work is
 	// still in flight.
-	t.SetWaitInfo("read", []int32{fd}, classifyWaitFDs(t, []int32{fd}, []*vfs.FileDescription{file}, false), -1)
+	fds := []int32{fd}
+	kinds := classifyWaitFDs(t, fds, []*vfs.FileDescription{file}, false)
+	waitTimeout := int64(-1)
+	t.SetWaitInfo("read", fds, kinds, waitTimeout)
 	defer t.ClearWaitInfo()
 
 	// Register for notifications.
@@ -126,9 +133,25 @@ func read(t *kernel.Task, fd int32, file *vfs.FileDescription, dst usermem.IOSeq
 			break
 		}
 
-		// Wait for a notification that we should retry.
-		if err = blockOnRead(t, file, ch, hasDeadline, deadline); err != nil {
+		// Wait for a notification that we should retry, or for the read's
+		// own timer.
+		waitDeadline, waitHasDeadline, timed := deadline, hasDeadline, false
+		if timer.rt != nil {
+			waitDeadline, waitHasDeadline, timed = timer.next(t, deadline, hasDeadline)
+			if ns := timer.timeoutNS(); ns != waitTimeout {
+				waitTimeout = ns
+				t.SetWaitInfo("read", fds, kinds, waitTimeout)
+			}
+		}
+		if err = blockOnRead(t, file, ch, waitHasDeadline, waitDeadline); err != nil {
 			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				if timed {
+					// The read's timer expired: it returns what there is.
+					dst = dst.DropFirst(int(n))
+					n, err = timer.rt.ReadExpired(t, dst, opts)
+					total += n
+					break
+				}
 				err = linuxerr.ErrWouldBlock
 			}
 			break
@@ -138,6 +161,47 @@ func read(t *kernel.Task, fd int32, file *vfs.FileDescription, dst usermem.IOSeq
 	passOn(file, &w)
 
 	return total, err
+}
+
+// readTimer is the timer of a read of a file with timers of its own
+// (vfs.ReadTimer).
+type readTimer struct {
+	rt vfs.ReadTimer
+
+	// running is whether the timer runs: it expires at deadline, and
+	// restarts when the file's mark differs from mark.
+	running  bool
+	timeout  time.Duration
+	mark     uint64
+	deadline ktime.Time
+}
+
+// next returns the deadline of the read's next wait, the earlier of its timer's
+// and deadline (if hasDeadline), whether it has one, and whether it is the
+// timer's.
+func (r *readTimer) next(t *kernel.Task, deadline ktime.Time, hasDeadline bool) (ktime.Time, bool, bool) {
+	timeout, mark, ok := r.rt.ReadTimeout()
+	if !ok {
+		r.running = false
+		return deadline, hasDeadline, false
+	}
+	if !r.running || mark != r.mark || timeout != r.timeout {
+		r.running, r.timeout, r.mark = true, timeout, mark
+		r.deadline = t.Kernel().MonotonicClock().Now().Add(timeout)
+	}
+	if hasDeadline && deadline.Before(r.deadline) {
+		return deadline, true, false
+	}
+	return r.deadline, true, true
+}
+
+// timeoutNS returns the timeout of the read's wait for its wait information: the
+// timer's if it runs, or else -1.
+func (r *readTimer) timeoutNS() int64 {
+	if !r.running {
+		return -1
+	}
+	return int64(r.timeout)
 }
 
 // ioWaitEntry returns the entry with which a task waits to read or write
