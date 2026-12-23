@@ -33,6 +33,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/pkg/ttcpack"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
@@ -3004,6 +3005,17 @@ func hostFileGuestOwner(info os.FileInfo) (uint32, uint32) {
 	return uid, gid
 }
 
+// copyHostData copies the data of source, a host file that info describes,
+// to destination, an empty data file of a volume, and leaves a hole of
+// destination wherever source has one.
+func copyHostData(destination, source *os.File, info os.FileInfo, buffer []byte) error {
+	if sparsefile.MayHaveHoles(info) {
+		return sparsefile.CopyFile(destination, source, info.Size())
+	}
+	_, err := io.CopyBuffer(destination, source, buffer)
+	return err
+}
+
 // hostAccessTime returns the access time of the host file that info
 // describes, in nanoseconds since the epoch, or its modification time where
 // info does not hold one.
@@ -3152,7 +3164,7 @@ func copyHostRegularIntoRepository(repository *ttcvolume.Repository, ino uint64,
 			destination.Close()
 			return err
 		}
-		if _, err := io.CopyBuffer(destination, source, make([]byte, 256*1024)); err != nil {
+		if err := copyHostData(destination, source, info, make([]byte, 256*1024)); err != nil {
 			destination.Close()
 			return err
 		}
@@ -3308,7 +3320,7 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 				source.Close()
 				return openErr
 			}
-			_, copyErr := io.CopyBuffer(destination, source, copyBuffer)
+			copyErr := copyHostData(destination, source, info, copyBuffer)
 			sourceCloseErr := source.Close()
 			destinationCloseErr := destination.Close()
 			if copyErr != nil {

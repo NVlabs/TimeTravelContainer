@@ -1601,6 +1601,101 @@ func TestSeedCopiedHostMountGivesTheDaemonsFilesToRoot(t *testing.T) {
 	}
 }
 
+// The copies of a sparse file into a volume, of a host path bound :copy and
+// of an image path, keep its holes.
+func TestSeedCopiesKeepHoles(t *testing.T) {
+	const size = 16 << 20
+	data := map[int64]string{0: "head", 8 << 20: "middle"}
+	sparse := func(t *testing.T, dir string) {
+		t.Helper()
+		file, err := os.Create(filepath.Join(dir, "sparse"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		for offset, text := range data {
+			if _, err := file.WriteAt([]byte(text), offset); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := file.Truncate(size); err != nil {
+			t.Fatal(err)
+		}
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+			t.Fatal(err)
+		}
+		if stat.Blocks*512 > 1<<20 {
+			t.Skipf("the test's file system keeps no holes: %d blocks", stat.Blocks)
+		}
+	}
+	check := func(t *testing.T, repository *ttcvolume.Repository, parent uint64) {
+		t.Helper()
+		number, err := repository.Lookup(ttcvolume.MainBranch, parent, "sparse")
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, inode, _, err := repository.OpenDataFile(ttcvolume.MainBranch, number, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		var stat unix.Stat_t
+		if err := unix.Fstat(int(file.Fd()), &stat); err != nil {
+			t.Fatal(err)
+		}
+		if inode.Size != size || stat.Size != size || stat.Blocks*512 > 1<<20 {
+			t.Errorf("copy: size %d (data file %d) in %d bytes of blocks, want %d in at most 1 MiB", inode.Size, stat.Size, stat.Blocks*512, size)
+		}
+		for offset, text := range data {
+			got := make([]byte, len(text))
+			if _, err := repository.ReadAt(ttcvolume.MainBranch, number, got, offset); err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != text {
+				t.Errorf("copy at %d = %q, want %q", offset, got, text)
+			}
+		}
+	}
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	source := t.TempDir()
+	sparse(t, source)
+	hostCopy, err := manager.Create("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCopy.Close()
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCopiedHostMount(hostCopy, source, info); err != nil {
+		t.Fatal(err)
+	}
+	check(t, hostCopy, ttcvolume.RootInode)
+
+	rootfs := t.TempDir()
+	if err := os.Mkdir(filepath.Join(rootfs, "data"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	sparse(t, filepath.Join(rootfs, "data"))
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	imageCopy, err := manager.Create("image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageCopy.Close()
+	if err := seedManagedVolume(imageCopy, rootfs, "/data", manifest); err != nil {
+		t.Fatal(err)
+	}
+	check(t, imageCopy, ttcvolume.RootInode)
+}
+
 // commonPrefix returns the length of the prefix that a and b share.
 func commonPrefix(a, b []byte) int {
 	n := 0

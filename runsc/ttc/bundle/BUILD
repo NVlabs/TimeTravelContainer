@@ -24,6 +24,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/log",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sparsefile",
         "//pkg/ttcpack",
         "//pkg/ttcsnapshot",
         "//pkg/ttcvolume",
