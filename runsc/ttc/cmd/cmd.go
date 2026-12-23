@@ -21053,6 +21053,7 @@ func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 		if err != nil {
 			return nil, err
 		}
+		imageRoot := repositoryImageRoot(config, info)
 		dir, err := os.Open(config.Path)
 		if err != nil {
 			return nil, fmt.Errorf("opening repository for %s: %w", mount, err)
@@ -21086,7 +21087,7 @@ func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 				path = filepath.Join(mount, strings.TrimPrefix(change.Path, "/"))
 			}
 			changes = append(changes, BranchPathChange{
-				Path: path, Kind: change.Kind, Type: change.Type, Mount: mount,
+				Path: path, Kind: diffChangeKind(change, imageRoot), Type: change.Type, Mount: mount,
 			})
 		}
 	}
@@ -21097,6 +21098,48 @@ func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 		return changes[i].Path < changes[j].Path
 	})
 	return changes, nil
+}
+
+// repositoryImageRoot is the root of the image under repository, which only
+// a rootfs's upper has: a volume's paths are no image's.
+func repositoryImageRoot(repository specutils.TTCVolumeRepository, info ttcbundle.ContainerInfo) string {
+	if repository.Source != specutils.TTCRootfsUpperSource {
+		return ""
+	}
+	return info.RootFS
+}
+
+// diffChangeKind is the kind of change, one of a repository's, as Docker's
+// diff gives it: the upper of a rootfs over imageRoot holds a changed path
+// of the image's as it holds a new one, which Docker's says is changed (C)
+// unless what the branch inherited hid the image's there.
+func diffChangeKind(change ttcvolume.PathChange, imageRoot string) string {
+	if change.Kind == "add" && !change.Hidden && imageRoot != "" && imageHasPath(imageRoot, change.Path) {
+		return "modify"
+	}
+	return change.Kind
+}
+
+// imageHasPath reports whether the image whose root is root has path, as
+// an overlay finds it there: through no symbolic link, which would lead out
+// of root.
+func imageHasPath(root, path string) bool {
+	current := root
+	components := strings.Split(strings.Trim(filepath.Clean("/"+path), "/"), "/")
+	for i, component := range components {
+		if component == "" {
+			continue
+		}
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return false
+		}
+		if i != len(components)-1 && !info.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 // syntheticRootfsMountChange hides rootfs entries created solely to host OCI

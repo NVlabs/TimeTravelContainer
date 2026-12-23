@@ -3395,9 +3395,90 @@ func TestBranchDiffReadsAReplacedWhiteoutAsThePathReturning(t *testing.T) {
 		if change.Kind != "add" || change.Type != "regular" {
 			t.Fatalf("a path that came back is reported as %+v", change)
 		}
+		if !change.Hidden {
+			t.Fatalf("a path that came back is not marked as one the fork hid: %+v", change)
+		}
 		return
 	}
 	t.Fatal("the path coming back is not in the diff at all")
+}
+
+// An addition under what the inherited layer hid from the layers below it —
+// a whiteout, or an opaque directory however far up — is marked as hidden
+// from them, so that a rootfs's diff does not take the image's path there
+// for the one the branch changed. One under a plain directory is not.
+func TestBranchDiffMarksAdditionsTheForkHid(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("diff-hidden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	if _, err := repository.CreateSpecial(MainBranch, RootInode, "gone", "char", 0, 0, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	opaque, err := repository.CreateDirectory(MainBranch, RootInode, "opaque", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opaqueMeta, err := repository.Inode(MainBranch, opaque)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opaqueMeta.Xattrs = map[string]string{"trusted.overlay.opaque": "y"}
+	if err := repository.UpdateMetadata(MainBranch, opaqueMeta); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := repository.CreateDirectory(MainBranch, opaque, "inner", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := repository.CreateDirectory(MainBranch, RootInode, "plain", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Fork(MainBranch, "child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Unlink("child", RootInode, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	gone, err := repository.CreateDirectory("child", RootInode, "gone", 0755, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []struct {
+		parent uint64
+		name   string
+	}{{gone, "f"}, {inner, "f"}, {plain, "f"}, {RootInode, "new"}} {
+		if _, err := repository.CreateRegular("child", file.parent, file.name, 0644, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changes, err := repository.BranchDiff("child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPath := map[string]PathChange{}
+	for _, change := range changes {
+		byPath[change.Path] = change
+	}
+	for path, hidden := range map[string]bool{
+		"/gone":           true,
+		"/gone/f":         true,
+		"/opaque/inner/f": true,
+		"/plain/f":        false,
+		"/new":            false,
+	} {
+		change, ok := byPath[path]
+		if !ok || change.Kind != "add" {
+			t.Errorf("%s is reported as %+v (present %t), not as an addition", path, change, ok)
+			continue
+		}
+		if change.Hidden != hidden {
+			t.Errorf("%s is reported as %+v, want Hidden %t", path, change, hidden)
+		}
+	}
 }
 
 func TestBranchDiffUsesWritableLayerMetadata(t *testing.T) {

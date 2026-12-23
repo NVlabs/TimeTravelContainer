@@ -4012,6 +4012,62 @@ func TestDiffHumanAndJSON(t *testing.T) {
 	}
 }
 
+// A rootfs's new path of the image's is a change of it (C), as Docker's
+// diff has it, and the image is read through no symbolic link.
+func TestDiffChangeKindOfTheImagesPaths(t *testing.T) {
+	root := t.TempDir()
+	host := t.TempDir()
+	for _, dir := range []string{"etc", "tmp", "usr/lib"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{"etc/profile", "usr/lib/x"} {
+		if err := os.WriteFile(filepath.Join(root, file), nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(host, "secret"), nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("usr/lib", filepath.Join(root, "lib")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(host, filepath.Join(root, "host")); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		change    ttcvolume.PathChange
+		imageRoot string
+		want      string
+	}{
+		{change: ttcvolume.PathChange{Path: "/etc/profile", Kind: "add"}, imageRoot: root, want: "modify"},
+		{change: ttcvolume.PathChange{Path: "/etc", Kind: "add"}, imageRoot: root, want: "modify"},
+		{change: ttcvolume.PathChange{Path: "/tmp/d", Kind: "add"}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/tmp/d/f", Kind: "add"}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/etc/profile/x", Kind: "add"}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/lib", Kind: "add"}, imageRoot: root, want: "modify"},
+		{change: ttcvolume.PathChange{Path: "/lib/x", Kind: "add"}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/host/secret", Kind: "add"}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/etc/profile", Kind: "add"}, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/etc/profile", Kind: "add", Hidden: true}, imageRoot: root, want: "add"},
+		{change: ttcvolume.PathChange{Path: "/etc/motd", Kind: "delete"}, imageRoot: root, want: "delete"},
+		{change: ttcvolume.PathChange{Path: "/etc/profile", Kind: "delete"}, imageRoot: root, want: "delete"},
+		{change: ttcvolume.PathChange{Path: "/etc/profile", Kind: "modify"}, imageRoot: root, want: "modify"},
+	} {
+		if got := diffChangeKind(test.change, test.imageRoot); got != test.want {
+			t.Errorf("diffChangeKind(%+v, %q)=%q, want %q", test.change, test.imageRoot, got, test.want)
+		}
+	}
+	info := ttcbundle.ContainerInfo{RootFS: root}
+	if got := repositoryImageRoot(specutils.TTCVolumeRepository{Source: specutils.TTCRootfsUpperSource}, info); got != root {
+		t.Errorf("the rootfs upper's image root is %q, want %q", got, root)
+	}
+	if got := repositoryImageRoot(specutils.TTCVolumeRepository{Source: "/data"}, info); got != "" {
+		t.Errorf("a volume's repository has the image root %q", got)
+	}
+}
+
 func TestSyntheticRootfsMountChange(t *testing.T) {
 	spec := &specs.Spec{Mounts: []specs.Mount{
 		{Destination: "/proc"},

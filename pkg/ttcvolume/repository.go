@@ -310,6 +310,11 @@ type PathChange struct {
 	Path string `json:"path"`
 	Kind string `json:"kind"`
 	Type string `json:"type,omitempty"`
+	// Hidden marks an addition of a path that the inherited layer hid from
+	// the layers below this one: a whiteout there, or something above it
+	// that is no directory or an opaque one. Whatever a lower layer has at
+	// the path was not there to change, so the path is still an addition.
+	Hidden bool `json:"hidden,omitempty"`
 }
 
 // Repository is one named persistent volume.
@@ -4988,9 +4993,9 @@ func (r *Repository) BranchDiff(branchID string) (changes []PathChange, resultEr
 			changes = append(changes, gone)
 		case baseGone && currentOK:
 			// It was hidden and now it is not, which is the path coming back.
-			changes = append(changes, PathChange{Path: path, Kind: "add", Type: currentInode.Type})
+			changes = append(changes, PathChange{Path: path, Kind: "add", Type: currentInode.Type, Hidden: true})
 		case currentOK && !baseOK:
-			changes = append(changes, PathChange{Path: path, Kind: "add", Type: currentInode.Type})
+			changes = append(changes, PathChange{Path: path, Kind: "add", Type: currentInode.Type, Hidden: hidesBelow(basePaths, path)})
 		case !currentOK && baseOK:
 			changes = append(changes, PathChange{Path: path, Kind: "delete", Type: baseInode.Type})
 		case currentOK && baseOK && !sameDiffInode(currentInode, baseInode):
@@ -4999,6 +5004,20 @@ func (r *Repository) BranchDiff(branchID string) (changes []PathChange, resultEr
 	}
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Path < changes[j].Path })
 	return changes, nil
+}
+
+// hidesBelow reports whether the layer whose paths are layer hides what the
+// layers below it have at name: whether something above name there is no
+// directory to look through, a whiteout say, or is an opaque directory.
+func hidesBelow(layer map[string]Inode, name string) bool {
+	for dir := filepath.Dir(name); ; dir = filepath.Dir(dir) {
+		if inode, ok := layer[dir]; ok && (inode.Type != "directory" || isOverlayOpaque(inode.Xattrs)) {
+			return true
+		}
+		if dir == "/" || dir == "." {
+			return false
+		}
+	}
 }
 
 // WriteLayerTar writes the complete branch-visible repository namespace as an
