@@ -1571,9 +1571,16 @@ func TestTopTableAndJSON(t *testing.T) {
 	if b.processTarget != (selector{container: "web", branch: "child"}) {
 		t.Errorf("top target=%+v", b.processTarget)
 	}
-	for _, text := range []string{"UID", "PID", "CMD", "1000", "worker"} {
-		if !strings.Contains(stdout.String(), text) {
-			t.Errorf("top output %q does not contain %q", stdout.String(), text)
+	// As Docker's, its columns are those of ps -ef, spaced as Docker's.
+	header := fmt.Sprintf("%-20s%-20s%-20s%-20s%-20s%-20s%-20s%s\n", "UID", "PID", "PPID", "C", "STIME", "TTY", "TIME", "CMD")
+	row := fmt.Sprintf("%-20s%-20s%-20s%-20s%-20s%-20s%-20s%s\n", "1000", "7", "1", "3", "12:34", "?", "9ms", "worker")
+	if got := stdout.String(); got != header+row {
+		t.Errorf("top output=%q, want %q", got, header+row)
+	}
+	for _, options := range [][]string{{"-ef"}, {"-f"}, {"-e"}} {
+		stdout.Reset()
+		if status := runCommand(append([]string{"top", "web@child"}, options...), &stdout, &stderr, b); status != 0 || stdout.String() != header+row {
+			t.Errorf("top %q: status=%d, output=%q, want %q", options, status, stdout.String(), header+row)
 		}
 	}
 	stdout.Reset()

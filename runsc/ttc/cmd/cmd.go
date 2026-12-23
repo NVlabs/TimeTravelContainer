@@ -5500,11 +5500,9 @@ type topColumn struct {
 	title string
 }
 
+// defaultTopColumns are the columns of ps -ef, which Docker's top shows
+// without ps options of its own.
 func defaultTopColumns() []topColumn {
-	return []topColumn{{"uid", "UID"}, {"pid", "PID"}, {"ppid", "PPID"}, {"pgid", "PGID"}, {"c", "C"}, {"tty", "TTY"}, {"stime", "STIME"}, {"time", "TIME"}, {"cmd", "CMD"}}
-}
-
-func fullTopColumns() []topColumn {
 	return []topColumn{{"uid", "UID"}, {"pid", "PID"}, {"ppid", "PPID"}, {"c", "C"}, {"stime", "STIME"}, {"tty", "TTY"}, {"time", "TIME"}, {"cmd", "CMD"}}
 }
 
@@ -5586,9 +5584,7 @@ func parseTopProcessOptions(args []string) ([]topColumn, error) {
 		case arg == "-e" || arg == "-A":
 			// The Sentry process RPC already returns every process in the branch.
 		case arg == "-f" || arg == "-ef" || arg == "-fe":
-			if !explicit {
-				columns = fullTopColumns()
-			}
+			// ps -f's columns are the default ones.
 		case arg == "-o" || arg == "--format" || arg == "-eo" || arg == "-Ao":
 			if i+1 >= len(args) {
 				return nil, fmt.Errorf("top %s requires a column list", arg)
@@ -5643,8 +5639,11 @@ func topColumnValue(process ProcessInfo, key string) string {
 	}
 }
 
+// writeTopTable writes processes' columns as Docker's top writes them, with
+// its tabwriter's settings.
 func writeTopTable(w io.Writer, processes []ProcessInfo, columns []topColumn) error {
-	table := newTable(w)
+	out := bufio.NewWriterSize(w, 64<<10)
+	table := &table{Writer: tabwriter.NewWriter(out, 20, 1, 3, ' ', 0), out: out}
 	for i, column := range columns {
 		if i != 0 {
 			fmt.Fprint(table, "\t")
