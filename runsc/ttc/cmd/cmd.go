@@ -20872,8 +20872,11 @@ func branchRemovalRequiresForce(state string, corrupted bool) bool {
 }
 
 func (b *runtimeBackend) processes(target selector) ([]ProcessInfo, error) {
-	resolved, _, err := b.resolveSelector(target)
+	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
+		return nil, err
+	}
+	if err := branchNotRunning(info, resolved.branch); err != nil {
 		return nil, err
 	}
 	return b.processesOf(resolved)
@@ -21486,20 +21489,30 @@ func repositoryGuestMount(spec *specs.Spec, repository specutils.TTCVolumeReposi
 	return "", fmt.Errorf("repository source %q has no guest mount", repository.Source)
 }
 
+// branchNotRunning says why a branch of info that is only created, has
+// exited, failed or been dehydrated has no runtime to ask, which runsc
+// reported as a file that does not exist, as Docker's kill and top say that
+// a container is not running. It is nil for any other branch.
+func branchNotRunning(info ttcbundle.ContainerInfo, branch string) error {
+	persistent, err := persistentBranchInfo(info, branch)
+	if err != nil {
+		return nil
+	}
+	switch state := normalizeLifecycleState(persistent.State); state {
+	case "created", "exited", "failed", "dead", "dehydrated":
+		return fmt.Errorf("branch is not running (%s)", state)
+	}
+	return nil
+}
+
 func (b *runtimeBackend) signal(target selector, signal int, all bool) error {
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
 		return err
 	}
 	target = resolved
-	// A branch that is only created, has exited, failed or been dehydrated
-	// has no runtime to signal, which runsc reported as a file that does not
-	// exist: say why, as Docker's kill says that a container is not running.
-	if branch, err := persistentBranchInfo(info, target.branch); err == nil {
-		switch state := normalizeLifecycleState(branch.State); state {
-		case "created", "exited", "failed", "dead", "dehydrated":
-			return fmt.Errorf("branch is not running (%s)", state)
-		}
+	if err := branchNotRunning(info, target.branch); err != nil {
+		return err
 	}
 	args := []string{"timetravel", "--signal", strconv.Itoa(signal)}
 	if all {

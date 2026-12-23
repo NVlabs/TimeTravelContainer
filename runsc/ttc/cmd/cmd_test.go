@@ -4458,14 +4458,30 @@ func TestKillOfABranchWithoutARuntime(t *testing.T) {
 			t.Errorf("kill of %s: status=%d, stderr=%q, want %q", branch, status, stderr.String(), want)
 		}
 	}
+	// Nor are its processes listed, as Docker's top says.
+	for branch, state := range map[string]string{"main": "exited", "cold": "dehydrated", "made": "created", "lost": "failed", "gone": "dead"} {
+		want := "branch is not running (" + state + ")"
+		var stdout, stderr bytes.Buffer
+		if status := runCommand([]string{"top", "web@" + branch}, &stdout, &stderr, backend); status != 1 || !strings.Contains(stderr.String(), "listing processes in web@"+branch+": "+want) {
+			t.Errorf("top of %s: status=%d, stderr=%q, want %q", branch, status, stderr.String(), want)
+		}
+	}
 	if data, _ := os.ReadFile(calls); len(data) != 0 {
-		t.Errorf("runsc was asked to signal a branch without a runtime: %q", data)
+		t.Errorf("runsc was asked to signal or list a branch without a runtime: %q", data)
 	}
 	if err := backend.signal(selector{container: "web", branch: "live"}, 9, false); err != nil {
 		t.Fatalf("signal of a running branch: %v", err)
 	}
 	if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "timetravel --signal 9 web signal live") {
 		t.Errorf("runsc calls=(%q, %v), want the running branch signaled", data, err)
+	}
+	// The runsc here lists nothing, which is no list to decode, but it is
+	// asked for the running branch's.
+	if _, err := backend.processes(selector{container: "web", branch: "live"}); err == nil || strings.Contains(err.Error(), "not running") {
+		t.Errorf("processes of a running branch: %v, want runsc's list decoded", err)
+	}
+	if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "timetravel web ps live") {
+		t.Errorf("runsc calls=(%q, %v), want the running branch's processes listed", data, err)
 	}
 }
 
