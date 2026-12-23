@@ -644,16 +644,25 @@ Commands:
 Manage TTC-owned persistent volumes.
 
 Commands:
-  create NAME          Create a volume
-  ls                   List volumes
-  inspect NAME...      Inspect volumes
-  rm [-f] NAME...      Remove volumes (alias: remove)`,
-	"volume create":  "Usage: ttc volume create NAME\n\nCreate an empty TTC-managed persistent volume.",
-	"volume ls":      "Usage: ttc volume ls [--json]\n\nList all managed volumes (alias: volume list); --json prints them as a JSON\narray of their names, drivers, and in a cluster nodes.",
-	"volume list":    "Usage: ttc volume list",
-	"volume inspect": "Usage: ttc volume inspect NAME [NAME...]",
-	"volume rm":      "Usage: ttc volume rm [-f|--force] NAME [NAME...]\n\n--force removes referenced volumes and defaults to false.",
-	"volume remove":  "Usage: ttc volume remove [-f|--force] NAME [NAME...]",
+  create NAME                Create a volume
+  ls [OPTIONS]               List volumes
+  inspect [OPTIONS] NAME...  Inspect volumes
+  rm [-f] NAME...            Remove volumes (alias: remove)`,
+	"volume create": "Usage: ttc volume create NAME\n\nCreate an empty TTC-managed persistent volume.",
+	"volume ls": `Usage: ttc volume ls [OPTIONS]
+
+List all managed volumes (alias: volume list). Options: -q|--quiet prints
+names only; -f|--filter KEY=VALUE (repeatable) keeps the volumes that name,
+driver, dangling and label match, as Docker's; --format TEMPLATE|json formats
+rows as Docker's; --json prints them as a JSON array of their names, drivers,
+and in a cluster nodes. All are disabled by default.`,
+	"volume list": "Usage: ttc volume list [OPTIONS]",
+	"volume inspect": `Usage: ttc volume inspect [-f|--format TEMPLATE|json] NAME [NAME...]
+
+The default is indented JSON for all requested volumes; as Docker's, those
+found are shown, and then those not found are reported.`,
+	"volume rm":     "Usage: ttc volume rm [-f|--force] NAME [NAME...]\n\n--force removes referenced volumes and defaults to false.",
+	"volume remove": "Usage: ttc volume remove [-f|--force] NAME [NAME...]",
 
 	"node": `Usage: ttc node COMMAND [OPTIONS]
 
