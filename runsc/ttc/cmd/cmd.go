@@ -878,23 +878,21 @@ func readKeyValueFiles(paths []string, kind string, lookup func(string) (string,
 	return values, nil
 }
 
-// collectEnvironment collects a create's environment, filling a variable
-// that it names without a value with lookup.
-func collectEnvironment(fileNames, direct []string, lookup func(string) (string, bool)) ([]string, error) {
-	values, err := readKeyValueFiles(fileNames, "environment", lookup)
+// collectEnvironment collects a create's environment: its files' variables,
+// then its options'. ttcd fills no variable from its own environment, which
+// need not be the client's, whose ttc filled each it could: as Docker has
+// them, a file's variable named without a value is left out, and an
+// option's unsets the image's.
+func collectEnvironment(fileNames, direct []string) ([]string, error) {
+	values, err := readKeyValueFiles(fileNames, "environment", nil)
 	if err != nil {
 		return nil, err
 	}
 	values = append(values, direct...)
-	for i, value := range values {
-		name, _, hasValue := strings.Cut(value, "=")
+	for _, value := range values {
+		name, _, _ := strings.Cut(value, "=")
 		if name == "" || strings.TrimSpace(name) != name {
 			return nil, fmt.Errorf("invalid environment variable %q", value)
-		}
-		if !hasValue {
-			if hostValue, ok := lookup(name); ok {
-				values[i] = name + "=" + hostValue
-			}
 		}
 	}
 	return values, nil
@@ -2112,7 +2110,7 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 	if err := memberFileRefusal(requester, envFiles, labelFiles); err != nil {
 		return err
 	}
-	envValues, err := collectEnvironment(envFiles, env, requester.environmentLookup())
+	envValues, err := collectEnvironment(envFiles, env)
 	if err != nil {
 		return err
 	}
@@ -2425,7 +2423,7 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 	if err := memberFileRefusal(requester, envFiles, labelFiles); err != nil {
 		return err
 	}
-	envValues, err := collectEnvironment(envFiles, env, requester.environmentLookup())
+	envValues, err := collectEnvironment(envFiles, env)
 	if err != nil {
 		return err
 	}

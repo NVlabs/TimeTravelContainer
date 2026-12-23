@@ -2366,15 +2366,16 @@ func TestRunAndCreateLoadEnvironmentAndLabels(t *testing.T) {
 			if status := runCommand(args, &stdout, &stderr, b); status != 0 {
 				t.Fatalf("%s status=%d, stderr=%q", command, status, stderr.String())
 			}
-			// A variable or a label that a file names without a value
-			// that the daemon has is left out, as Docker's CLI leaves
-			// it out; an option's is kept.
+			// ttcd fills no variable from its own environment, which
+			// need not be the client's: a variable or a label that a
+			// file names without a value is left out, as Docker's CLI
+			// leaves it out, and an option's is kept, to unset the
+			// image's.
 			wantEnv := []string{
 				"FROM_FILE=file",
-				"HOST_IMPORT=host-value",
 				"FROM_FILE=direct",
 				"DIRECT=value",
-				"DIRECT_IMPORT=direct-host",
+				"DIRECT_IMPORT",
 				absent,
 			}
 			if !reflect.DeepEqual(b.runRequest.env, wantEnv) {

@@ -402,16 +402,6 @@ func memberHostMountRefusal(requester daemonRequester, hostMounts int) error {
 	return errors.New("a member of the group the daemon is shared with may not bind mount a host path, which the daemon would open as its owner; use a TTC volume instead")
 }
 
-// environmentLookup fills an environment variable that a create names
-// without a value: from the daemon's environment for its owner, and for a
-// member, whose ttc filled it from its own if it could, from nothing.
-func (r daemonRequester) environmentLookup() func(string) (string, bool) {
-	if r.Owner {
-		return os.LookupEnv
-	}
-	return func(string) (string, bool) { return "", false }
-}
-
 // backendRequester is who asked for the command that backend runs.
 func backendRequester(backend backend) daemonRequester {
 	if runtime, ok := backend.(*runtimeBackend); ok && runtime.requester != nil {

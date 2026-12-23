@@ -271,15 +271,12 @@ func TestMemberCreateAndExecRefusals(t *testing.T) {
 	if err := memberExecRefusal(ownerRequester(), "/home/owner/process.json"); err != nil {
 		t.Errorf("owner's process file: %v", err)
 	}
-	// A member's variables named without a value never take the daemon's.
+	// A variable named without a value never takes the daemon's, a
+	// member's no more than the owner's: their ttc filled it if it could.
 	t.Setenv("TTC_GROUP_ACCESS_SECRET", "owner's")
-	values, err := collectEnvironment(nil, []string{"TTC_GROUP_ACCESS_SECRET", "SET=1"}, member.environmentLookup())
-	if err != nil || values[0] != "TTC_GROUP_ACCESS_SECRET" || values[1] != "SET=1" {
-		t.Fatalf("member's environment=(%q, %v)", values, err)
-	}
-	values, err = collectEnvironment(nil, []string{"TTC_GROUP_ACCESS_SECRET"}, ownerRequester().environmentLookup())
-	if err != nil || values[0] != "TTC_GROUP_ACCESS_SECRET=owner's" {
-		t.Fatalf("owner's environment=(%q, %v)", values, err)
+	values, err := collectEnvironment(nil, []string{"TTC_GROUP_ACCESS_SECRET", "SET=1"})
+	if err != nil || len(values) != 2 || values[0] != "TTC_GROUP_ACCESS_SECRET" || values[1] != "SET=1" {
+		t.Fatalf("environment=(%q, %v)", values, err)
 	}
 }
 
