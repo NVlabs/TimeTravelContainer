@@ -1990,8 +1990,6 @@ func eachTarget(targets []string, stderr io.Writer, op func(string) error) error
 	return last
 }
 
-// reportTargetError writes err to stderr as runCommand would, a failure of one
-// of several targets that is not the command's error.
 // parseInterspersed parses args by fs as Docker's commands parse theirs,
 // with flags after operands too, and returns the operands; "--" ends the
 // flags, as there.
@@ -2029,6 +2027,8 @@ func flagTakesValue(fs *flag.FlagSet, args []string, i int) bool {
 	return !ok || !boolean.IsBoolFlag()
 }
 
+// reportTargetError writes err to stderr as runCommand would, a failure of one
+// of several targets that is not the command's error.
 func reportTargetError(stderr io.Writer, err error) {
 	var status exitStatus
 	if !errors.As(err, &status) {
