@@ -476,10 +476,9 @@ func lifecycleTarget(command string, args []string) string {
 }
 
 func execTarget(args []string) string {
-	valueFlags := map[string]bool{
-		"--env": true, "-e": true, "--workdir": true, "-w": true,
-		"--user": true, "-u": true, "--additional-gids": true,
-		"--cap": true, "--process": true,
+	valueFlags := make(map[string]bool, len(execValueOptions))
+	for _, name := range execValueOptions {
+		valueFlags[name] = true
 	}
 	return firstCommandPositional(args, valueFlags)
 }

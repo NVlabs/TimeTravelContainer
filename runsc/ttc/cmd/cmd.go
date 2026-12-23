@@ -2938,6 +2938,10 @@ func runLogs(args []string, stderr io.Writer, backend backend) error {
 	return nil
 }
 
+// execValueOptions are the options of exec that take the next argument as
+// their value.
+var execValueOptions = []string{"--workdir", "-w", "--user", "-u", "--env", "-e", "--additional-gids", "--cap", "--process", "--session"}
+
 func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	if len(args) != 0 {
 		switch args[0] {
@@ -2950,7 +2954,7 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 		}
 	}
 
-	args = expandCombinedShortBools(args, "dit", "--workdir", "-w", "--user", "-u", "--env", "-e", "--additional-gids", "--cap", "--process", "--session")
+	args = expandCombinedShortBools(args, "dit", execValueOptions...)
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	detach := fs.Bool("detach", false, "run in the background")
