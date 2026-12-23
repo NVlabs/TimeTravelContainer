@@ -764,12 +764,12 @@ Options:
   --until TIME            RFC3339 timestamp, Unix time, or relative duration
   -t, --timestamps        Prefix timestamps (default: false)
   --details               Include configured attributes (default: false)`,
-	"cp": `Usage: ttc cp [-a|--archive] [-L|--follow-link] SRC_PATH DEST_PATH
+	"cp": `Usage: ttc cp [-a|--archive] [-L|--follow-link] [-q|--quiet] SRC_PATH DEST_PATH
 
 Exactly one endpoint must use CONTAINER@BRANCH:PATH. Use '-' for a tar stream.
 --archive preserves ownership and --follow-link follows the source symlink;
-both default to false. Paused, dehydrated, stopped, and exited branches are
-supported.`,
+both default to false. --quiet is accepted, as Docker's is; ttc cp shows no
+progress. Paused, dehydrated, stopped, and exited branches are supported.`,
 	"pull": `Usage: ttc pull [--platform OS/ARCH] [-q|--quiet] IMAGE
 
 Alias for 'ttc image pull'. Docker Hub and tag latest are the defaults;

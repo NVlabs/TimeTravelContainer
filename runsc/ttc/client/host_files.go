@@ -182,7 +182,9 @@ flags:
 			archive = true
 		case arg == "-L" || arg == "--follow-link":
 			followLink = true
-		case len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.Trim(arg[1:], "aL") == "":
+		case arg == "-q" || arg == "--quiet":
+			// Docker's cp quiets its progress with it; ttc cp shows none.
+		case len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && strings.Trim(arg[1:], "aLq") == "":
 			archive = archive || strings.ContainsRune(arg, 'a')
 			followLink = followLink || strings.ContainsRune(arg, 'L')
 		default:

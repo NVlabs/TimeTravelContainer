@@ -153,6 +153,28 @@ func TestPrepareMemberCopyToTheHost(t *testing.T) {
 	}
 }
 
+// A member's copy with Docker's -q, which ttc cp takes, is one that ttc copies
+// itself, as without it.
+func TestPrepareMemberCopyTakesQuiet(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(source, []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-q", "--quiet", "-aq"} {
+		args, stdin, _, finish, err := prepareMemberCopy([]string{"cp", flag, source, "box@main:/tmp/"}, nil, io.Discard, io.Discard)
+		if err != nil || finish == nil || len(args) < 2 || args[1] != protocol.CopyPreparedInput {
+			t.Errorf("%s: args=%q, finish %t, %v", flag, args, finish != nil, err)
+			continue
+		}
+		if _, err := io.Copy(io.Discard, stdin); err != nil {
+			t.Fatal(err)
+		}
+		if status := finish(0); status != 0 {
+			t.Errorf("%s: status %d", flag, status)
+		}
+	}
+}
+
 func TestPrepareMemberCopyLeavesStreamsToTTCD(t *testing.T) {
 	for _, args := range [][]string{
 		{"cp", "-", "box@main:/tmp/"},

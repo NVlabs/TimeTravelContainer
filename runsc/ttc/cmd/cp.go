@@ -100,6 +100,12 @@ func parseCopyCommandArgs(args []string) (copyCommandOptions, string, string, er
 			index++
 			continue
 		}
+		// Docker's cp shows its progress on a terminal unless quiet; ttc
+		// cp shows none.
+		if arg == "--quiet" || arg == "-q" {
+			index++
+			continue
+		}
 		if arg == copyPreparedInputArg {
 			opts.preparedInput = true
 			index++
@@ -118,6 +124,8 @@ func parseCopyCommandArgs(args []string) (copyCommandOptions, string, string, er
 					opts.archive = true
 				case 'L':
 					opts.followLink = true
+				case 'q':
+					// As --quiet.
 				default:
 					valid = false
 				}
@@ -133,7 +141,7 @@ func parseCopyCommandArgs(args []string) (copyCommandOptions, string, string, er
 		break
 	}
 	if len(args)-index != 2 {
-		return copyCommandOptions{}, "", "", errors.New("usage: ttc cp [-a|--archive] [-L|--follow-link] SRC_PATH DEST_PATH")
+		return copyCommandOptions{}, "", "", errors.New("usage: ttc cp [-a|--archive] [-L|--follow-link] [-q|--quiet] SRC_PATH DEST_PATH")
 	}
 	// As Docker's cp refuses them: an empty host path would name the
 	// working directory.

@@ -164,6 +164,17 @@ func TestParseCopyCommandArgs(t *testing.T) {
 	if _, _, _, err := parseCopyCommandArgs([]string{"--bogus", "a", "b"}); err == nil {
 		t.Fatal("unknown option unexpectedly accepted")
 	}
+	// Docker's -q, which quiets a progress that ttc cp does not show.
+	for _, args := range [][]string{
+		{"-q", "demo@main:/x", "out"},
+		{"--quiet", "demo@main:/x", "out"},
+		{"-aqL", "demo@main:/x", "out"},
+	} {
+		opts, source, destination, err := parseCopyCommandArgs(args)
+		if err != nil || source != "demo@main:/x" || destination != "out" || opts.archive != (args[0] == "-aqL") {
+			t.Errorf("parseCopyCommandArgs(%q) = (%+v, %q, %q, %v)", args, opts, source, destination, err)
+		}
+	}
 	// An empty operand, as Docker's cp refuses it.
 	for _, test := range []struct {
 		args []string

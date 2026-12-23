@@ -1015,7 +1015,8 @@ unless `new` exists. Destination parents must already exist.
 By default, copied entries use the destination side's user and group while
 retaining modes and timestamps. `-a`/`--archive` preserves numeric source
 UID/GID values as well. `-L`/`--follow-link` dereferences a symbolic link used
-as the source operand. Regular files, directories, symbolic and hard links,
+as the source operand. `-q`/`--quiet` is accepted, as Docker's is; `ttc cp`
+shows no progress. Regular files, directories, symbolic and hard links,
 FIFOs/device nodes where permitted, and extended attributes are carried in the
 archive stream. A sparse file copied to or from a host path keeps its holes;
 an archive that `-` streams holds it whole, so that any `tar` reads it.
