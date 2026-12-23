@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 //go:build linux
 // +build linux
 
@@ -23,6 +26,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/gohacks"
 )
 
 func (ep *Endpoint) futexSetPeerActive() error {
@@ -45,14 +49,23 @@ func (ep *Endpoint) futexWakePeer() error {
 }
 
 func (ep *Endpoint) futexWaitUntilActive() error {
+	start := gohacks.Nanotime()
+	if ep.spinNS != 0 {
+		ep.spinUntilActive(start + ep.spinNS)
+	}
+	slept := false
 	for {
 		switch cs := ep.connState().Load(); cs {
 		case ep.activeState:
+			if slept {
+				ep.spinNS = nextSpin(ep.spinNS, gohacks.Nanotime()-start)
+			}
 			return nil
 		case ep.inactiveState:
 			if ep.isShutdownLocally() {
 				return ShutdownError{}
 			}
+			slept = true
 			if err := ep.futexWaitConnState(ep.inactiveState); err != nil {
 				return fmt.Errorf("failed to FUTEX_WAIT for peer Endpoint: %v", err)
 			}
@@ -62,6 +75,17 @@ func (ep *Endpoint) futexWaitUntilActive() error {
 		default:
 			return fmt.Errorf("unexpected connection state before FUTEX_WAIT: %v", cs)
 		}
+	}
+}
+
+// spinUntilActive spins until the Endpoint is active, the connection is shut
+// down, or the monotonic clock (gohacks.Nanotime) passes deadline.
+func (ep *Endpoint) spinUntilActive(deadline int64) {
+	for i := 1; ep.connState().Load() == ep.inactiveState; i++ {
+		if i%16 == 0 && (gohacks.Nanotime() > deadline || ep.isShutdownLocally()) {
+			return
+		}
+		spinPause()
 	}
 }
 

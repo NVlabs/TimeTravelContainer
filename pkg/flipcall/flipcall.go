@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package flipcall implements a protocol providing Fast Local Interprocess
 // Procedure Calls between mutually-distrusting processes.
 package flipcall
@@ -55,6 +58,11 @@ type Endpoint struct {
 	// shutdown is non-zero if Endpoint.Shutdown() has been called, or if the
 	// Endpoint has acknowledged shutdown initiated by the peer.
 	shutdown atomicbitops.Uint32
+
+	// spinNS is how long, in nanoseconds, the Endpoint spins for control to
+	// return before it sleeps in FUTEX_WAIT (see nextSpin). Only the
+	// goroutine that waits for control uses it.
+	spinNS int64
 
 	ctrl endpointControlImpl
 }
