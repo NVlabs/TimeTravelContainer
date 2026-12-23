@@ -9287,7 +9287,7 @@ func daemonCommandNeedsMutationLock(args []string) bool {
 		_, _, _, err := parseCopyCommandArgs(args[1:])
 		return err == nil
 	case "run":
-		return daemonCommandBoolFlag(args[1:], 'd', "--detach")
+		return daemonCommandBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
 	case "start":
 		return !daemonCommandBoolFlag(args[1:], 'a', "--attach")
 	case "image":
@@ -9358,7 +9358,7 @@ func daemonCommandReleasesLifecycleAfterStart(args []string) bool {
 	}
 	switch args[0] {
 	case "run":
-		return !daemonCommandBoolFlag(args[1:], 'd', "--detach")
+		return !daemonCommandBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
 	case "start":
 		return daemonCommandBoolFlag(args[1:], 'a', "--attach")
 	default:
@@ -9735,15 +9735,21 @@ func daemonCommandUsesStdin(args []string) bool {
 			}
 		}
 		return false
-	case "attach", "run", "start":
+	}
+	options := args[1:]
+	switch args[0] {
+	case "attach", "start":
+	case "run":
+		options = protocol.RunOptions(options)
 	case "exec":
 		if len(args) > 1 && (args[1] == "ls" || args[1] == "wait" || args[1] == "kill") {
 			return false
 		}
+		options = protocol.ExecOptions(options)
 	default:
 		return false
 	}
-	for _, arg := range args[1:] {
+	for _, arg := range options {
 		if arg == "--" {
 			break
 		}

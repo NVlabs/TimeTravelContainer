@@ -64,11 +64,13 @@ func CommandUsesTerminalControl(args []string) bool {
 		return true
 	case "start":
 		return commandBoolFlag(args[1:], 'a', "--attach")
-	case "run", "exec":
-		if args[0] == "exec" && len(args) > 1 && (args[1] == "ls" || args[1] == "wait" || args[1] == "kill") {
+	case "run":
+		return commandBoolFlag(RunOptions(args[1:]), 't', "--tty")
+	case "exec":
+		if len(args) > 1 && (args[1] == "ls" || args[1] == "wait" || args[1] == "kill") {
 			return false
 		}
-		return commandBoolFlag(args[1:], 't', "--tty")
+		return commandBoolFlag(ExecOptions(args[1:]), 't', "--tty")
 	default:
 		return false
 	}

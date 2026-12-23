@@ -2307,6 +2307,11 @@ func TestDaemonCommandUsesStdin(t *testing.T) {
 		{[]string{"exec", "ls", "demo"}, false},
 		{[]string{"exec", "demo@main", "true"}, false},
 		{[]string{"logs", "-f", "demo"}, false},
+		// A guest command's arguments are not the run's or the exec's.
+		{[]string{"run", "alpine", "ls", "-li"}, false},
+		{[]string{"container", "run", "-e", "A=1", "alpine", "grep", "-i", "x"}, false},
+		{[]string{"exec", "--env", "I=1", "demo@main", "grep", "-i", "x"}, false},
+		{[]string{"exec", "--env", "I=1", "-i", "demo@main", "sh"}, true},
 	} {
 		if got := daemonCommandUsesStdin(test.args); got != test.want {
 			t.Errorf("daemonCommandUsesStdin(%q)=%t, want %t", test.args, got, test.want)
@@ -2329,6 +2334,9 @@ func TestDaemonCommandUsesTerminalControl(t *testing.T) {
 		{[]string{"start", "-a", "demo@main"}, true},
 		{[]string{"start", "demo@main"}, false},
 		{[]string{"logs", "-f", "demo@main"}, false},
+		{[]string{"run", "alpine", "ls", "-t"}, false},
+		{[]string{"run", "-e", "T=1", "-t", "alpine"}, true},
+		{[]string{"exec", "demo@main", "ls", "-t"}, false},
 	} {
 		if got := daemonCommandUsesTerminalControl(test.args); got != test.want {
 			t.Errorf("daemonCommandUsesTerminalControl(%q)=%t, want %t", test.args, got, test.want)
@@ -2397,6 +2405,9 @@ func TestDaemonCommandNeedsMutationLock(t *testing.T) {
 		{[]string{"run", "-d", "alpine"}, true},
 		{[]string{"run", "--detach=false", "alpine"}, false},
 		{[]string{"run", "alpine"}, false},
+		{[]string{"run", "alpine", "date", "-d", "@0"}, false},
+		{[]string{"container", "run", "--rm", "alpine", "sh", "-c", "sleep 1", "-d"}, false},
+		{[]string{"run", "--name", "web", "-d", "alpine", "top", "-d", "1"}, true},
 		{[]string{"start", "demo"}, true},
 		{[]string{"start", "-ai", "demo"}, false},
 		{[]string{"start", "--attach=false", "demo"}, true},
@@ -2469,7 +2480,7 @@ func TestDaemonMutationLocksAreScopedByDataRoot(t *testing.T) {
 }
 
 func TestDaemonLifecycleReadsDoNotEnterMutationJournal(t *testing.T) {
-	for _, args := range [][]string{{"ps", "-a"}, {"ls", "--json"}, {"inspect", "demo@main"}, {"container", "stats", "demo@main"}, {"run", "alpine"}, {"start", "-a", "demo@main"}} {
+	for _, args := range [][]string{{"ps", "-a"}, {"ls", "--json"}, {"inspect", "demo@main"}, {"container", "stats", "demo@main"}, {"run", "alpine"}, {"run", "alpine", "ls", "-d"}, {"start", "-a", "demo@main"}} {
 		if !daemonCommandReadsLifecycle(args) {
 			t.Errorf("%v does not take the lifecycle lock", args)
 		}

@@ -428,6 +428,36 @@ func TestDetachedTTYRequestKeepsTerminalControlStreamOpen(t *testing.T) {
 	}
 }
 
+// The arguments after a run's image, or an exec's container, are its guest
+// command's, not its own options, though ls's -d or -i looks like one: they
+// neither read the shell's stdin, which Docker's do not, nor make an attached
+// run a detached one, whose output its daemon holds until it ends.
+func TestGuestCommandArgumentsAreNotRunOptions(t *testing.T) {
+	for _, test := range []struct {
+		args                   []string
+		stdin, retry, terminal bool
+	}{
+		{args: []string{"run", "alpine", "ls", "-dit", "/"}},
+		{args: []string{"run", "--rm", "-e", "A=1", "alpine", "sh", "-c", "sleep 1", "-dit"}},
+		{args: []string{"container", "run", "--", "alpine", "grep", "-i", "x"}},
+		{args: []string{"exec", "demo@main", "ls", "-dit"}},
+		{args: []string{"exec", "-e", "I=1", "demo@main", "grep", "-i", "x"}},
+		{args: []string{"run", "-dit", "alpine", "ls"}, stdin: true, retry: true, terminal: true},
+		{args: []string{"run", "--name", "web", "-d", "alpine", "top", "-d", "1"}, retry: true},
+		{args: []string{"exec", "--env", "T=1", "-it", "demo@main", "sh"}, stdin: true, terminal: true},
+	} {
+		if got := commandUsesStdin(test.args); got != test.stdin {
+			t.Errorf("%q uses stdin: %t, want %t", test.args, got, test.stdin)
+		}
+		if got := commandCanRetry(test.args); got != test.retry {
+			t.Errorf("%q can retry: %t, want %t", test.args, got, test.retry)
+		}
+		if got := protocol.CommandUsesTerminalControl(test.args); got != test.terminal {
+			t.Errorf("%q uses terminal control: %t, want %t", test.args, got, test.terminal)
+		}
+	}
+}
+
 func TestNormalizeClientRelativePaths(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {

@@ -1422,11 +1422,18 @@ func commandUsesStdin(args []string) bool {
 		return false
 	case "restore":
 		return len(args) > 1 && args[len(args)-1] == "-"
-	case "attach", "run", "start", "exec":
+	}
+	options := args[1:]
+	switch args[0] {
+	case "attach", "start":
+	case "run":
+		options = protocol.RunOptions(options)
+	case "exec":
+		options = protocol.ExecOptions(options)
 	default:
 		return false
 	}
-	for _, arg := range args[1:] {
+	for _, arg := range options {
 		if arg == "--" {
 			break
 		}
@@ -1467,7 +1474,7 @@ func commandCanRetry(args []string) bool {
 	case "cp":
 		return len(args) > 2 && strings.Contains(args[len(args)-1], "@") && strings.Contains(args[len(args)-1], ":")
 	case "run":
-		return hasBoolFlag(args[1:], 'd', "--detach")
+		return hasBoolFlag(protocol.RunOptions(args[1:]), 'd', "--detach")
 	case "start":
 		return !hasBoolFlag(args[1:], 'a', "--attach")
 	default:

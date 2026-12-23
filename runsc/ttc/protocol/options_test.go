@@ -3,7 +3,10 @@
 
 package protocol
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestOptionTakesValue(t *testing.T) {
 	for _, test := range []struct {
@@ -35,6 +38,31 @@ func TestOptionTakesValue(t *testing.T) {
 	} {
 		if got := test.takesValue(test.arg); got != test.want {
 			t.Errorf("%q takes a value: %t, want %t", test.arg, got, test.want)
+		}
+	}
+}
+
+// A run's options end at its image, and an exec's at its container, as Go's
+// flag package ends them: what follows is the guest's command.
+func TestOptionsEndAtTheFirstOperand(t *testing.T) {
+	for _, test := range []struct {
+		options func([]string) []string
+		args    []string
+		want    []string
+	}{
+		{RunOptions, []string{"-d", "alpine", "ls", "-d"}, []string{"-d"}},
+		{RunOptions, []string{"--name", "-d", "-e", "A=1", "--rm", "alpine", "-i"}, []string{"--name", "-d", "-e", "A=1", "--rm"}},
+		{RunOptions, []string{"--name=web", "-it", "alpine"}, []string{"--name=web", "-it"}},
+		{RunOptions, []string{"--rm", "--", "alpine", "-d"}, []string{"--rm"}},
+		{RunOptions, []string{"-", "-d"}, []string{}},
+		{RunOptions, []string{"-it", "--name"}, []string{"-it", "--name"}},
+		{RunOptions, []string{"--session", "-d", "alpine"}, []string{"--session", "-d"}},
+		{ExecOptions, []string{"--session", "s1", "-i", "demo@main", "sh", "-t"}, []string{"--session", "s1", "-i"}},
+		{ExecOptions, []string{"--name", "-t", "demo@main"}, []string{"--name", "-t"}},
+		{ExecOptions, nil, nil},
+	} {
+		if got := test.options(test.args); !slices.Equal(got, test.want) {
+			t.Errorf("options of %q: %q, want %q", test.args, got, test.want)
 		}
 	}
 }

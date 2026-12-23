@@ -59,6 +59,34 @@ func ExecOptionTakesValue(arg string) bool {
 	return optionTakesValue(execValueOptions, arg)
 }
 
+// RunOptions returns the options that a run's or a create's arguments start
+// with, those before its image, its first operand. The arguments after the
+// image are the guest's command's, none of the run's, though ls's -d looks
+// like run's.
+func RunOptions(args []string) []string {
+	return leadingOptions(args, RunOptionTakesValue)
+}
+
+// ExecOptions is RunOptions of exec's arguments, whose first operand is its
+// container.
+func ExecOptions(args []string) []string {
+	return leadingOptions(args, ExecOptionTakesValue)
+}
+
+// leadingOptions returns the options that args start with, which end where
+// Go's flag package ends them: at the first operand, or at "--".
+func leadingOptions(args []string, takesValue func(string) bool) []string {
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; {
+		case arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-"):
+			return args[:i]
+		case takesValue(arg):
+			i++
+		}
+	}
+	return args
+}
+
 func optionTakesValue(names map[string]bool, arg string) bool {
 	name, ok := strings.CutPrefix(arg, "-")
 	if !ok {
