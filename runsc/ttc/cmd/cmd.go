@@ -7291,10 +7291,13 @@ func terminalType(value string) string {
 	return value
 }
 
+// environmentHasKey reports whether env, NAME=VALUE variables or an exec's
+// --env values, names key: an exec's NAME alone names it too, as one that
+// unsets it, as Docker's does.
 func environmentHasKey(env []string, key string) bool {
 	prefix := key + "="
 	for _, assignment := range env {
-		if strings.HasPrefix(assignment, prefix) {
+		if assignment == key || strings.HasPrefix(assignment, prefix) {
 			return true
 		}
 	}

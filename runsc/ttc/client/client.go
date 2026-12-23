@@ -1444,34 +1444,53 @@ func hasBoolFlag(args []string, short byte, long string) bool {
 	return false
 }
 
-// normalizeEnvironmentImports resolves run/create --env NAME in this process,
-// as Docker does. The command itself runs in ttcd, which may have been started
-// before NAME was exported and must not substitute its own environment for
-// the client's.
+// runValueFlags are the run and create flags that take a value as the next
+// argument.
+var runValueFlags = map[string]bool{
+	"--name": true, "--pull": true, "--workdir": true, "-w": true,
+	"--user": true, "-u": true, "--hostname": true, "-h": true,
+	"--network": true, "--net": true, "--ip": true, "--mac-address": true,
+	"--publish": true, "-p": true, "--add-host": true, "--dns": true,
+	"--dns-search": true, "--dns-option": true, "--dns-opt": true,
+	"--entrypoint": true, "--stop-signal": true, "--stop-timeout": true,
+	"--pids-limit": true, "--memory": true, "-m": true, "--memory-swap": true,
+	"--cpus": true, "--cpu-shares": true, "--cpu-period": true, "--cpu-quota": true,
+	"--shm-size": true, "--group-add": true, "--cap-add": true,
+	"--cap-drop": true, "--ulimit": true, "--env": true, "-e": true,
+	"--env-file": true, "--label": true, "-l": true, "--label-file": true,
+	"--volume": true, "-v": true, "--mount": true, "--tmpfs": true,
+	"--log-driver": true, "--log-opt": true, "--node": true, "--platform": true,
+}
+
+// execValueFlags are the exec flags that take a value as the next argument.
+var execValueFlags = map[string]bool{
+	"--workdir": true, "-w": true, "--user": true, "-u": true,
+	"--env": true, "-e": true, "--additional-gids": true, "--cap": true,
+	"--process": true, "--session": true,
+}
+
+// normalizeEnvironmentImports resolves run/create/exec --env NAME in this
+// process, as Docker does. The command itself runs in ttcd, which may have
+// been started before NAME was exported and must not substitute its own
+// environment for the client's.
 func normalizeEnvironmentImports(args []string) []string {
 	command := 0
 	if len(args) != 0 && args[0] == "container" {
 		command = 1
 	}
-	if command >= len(args) || (args[command] != "run" && args[command] != "create") {
+	if command >= len(args) {
+		return args
+	}
+	var valueFlags map[string]bool
+	switch args[command] {
+	case "run", "create":
+		valueFlags = runValueFlags
+	case "exec":
+		valueFlags = execValueFlags
+	default:
 		return args
 	}
 	result := append([]string(nil), args...)
-	valueFlags := map[string]bool{
-		"--name": true, "--pull": true, "--workdir": true, "-w": true,
-		"--user": true, "-u": true, "--hostname": true, "-h": true,
-		"--network": true, "--net": true, "--ip": true, "--mac-address": true,
-		"--publish": true, "-p": true, "--add-host": true, "--dns": true,
-		"--dns-search": true, "--dns-option": true, "--dns-opt": true,
-		"--entrypoint": true, "--stop-signal": true, "--stop-timeout": true,
-		"--pids-limit": true, "--memory": true, "-m": true, "--memory-swap": true,
-		"--cpus": true, "--cpu-shares": true, "--cpu-period": true, "--cpu-quota": true,
-		"--shm-size": true, "--group-add": true, "--cap-add": true,
-		"--cap-drop": true, "--ulimit": true, "--env": true, "-e": true,
-		"--env-file": true, "--label": true, "-l": true, "--label-file": true,
-		"--volume": true, "-v": true, "--mount": true, "--tmpfs": true,
-		"--log-driver": true, "--log-opt": true, "--node": true, "--platform": true,
-	}
 	resolve := func(value string) string {
 		if strings.Contains(value, "=") {
 			return value

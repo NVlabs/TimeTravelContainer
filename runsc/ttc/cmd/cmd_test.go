@@ -5897,6 +5897,38 @@ exit 0
 	}
 }
 
+// TestRuntimeBackendTerminalExecKeepsUnsetTERM checks that a terminal exec's
+// --env TERM, which the client leaves bare when it has no TERM, unsets TERM
+// rather than letting the client's terminal type set it, as Docker's does.
+func TestRuntimeBackendTerminalExecKeepsUnsetTERM(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	script := `#!/bin/sh
+case " $* " in
+  *" --env TERM "*) ;;
+  *) echo "unset TERM missing: $*" >&2; exit 2 ;;
+esac
+case " $* " in
+  *" --env TERM="*) echo "client TERM set an unset TERM: $*" >&2; exit 2 ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake runsc: %v", err)
+	}
+	var stderr bytes.Buffer
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, clientTERM: "xterm-256color", stderr: &stderr}
+	status, err := b.exec(execRequest{
+		target:   selector{container: "web", branch: "main"},
+		args:     []string{"true"},
+		env:      []string{"TERM"},
+		terminal: true,
+	})
+	if err != nil || status != 0 {
+		t.Fatalf("terminal exec returned status=%d err=%v stderr=%q", status, err, stderr.String())
+	}
+}
+
 func TestPurgeRuntimeDoesNotRequireBranchControlServer(t *testing.T) {
 	dir := t.TempDir()
 	runsc := filepath.Join(dir, "runsc")

@@ -81,6 +81,28 @@ func TestClosesInternalConsoleStdin(t *testing.T) {
 	}
 }
 
+// TestExecEnv checks that an exec's --env NAME=VALUE sets NAME and NAME alone
+// unsets it, as Docker's exec -e does with a variable that its client has
+// not set.
+func TestExecEnv(t *testing.T) {
+	env := []string{"A=1", "AB=7", "B=2", "PATH=/bin"}
+	got, err := execEnv(env, []string{"A", "B=3", "C=4", "PATH", "A=5", "D"})
+	if err != nil {
+		t.Fatalf("execEnv: %v", err)
+	}
+	if want := []string{"AB=7", "B=2", "B=3", "C=4", "A=5"}; !cmp.Equal(got, want) {
+		t.Errorf("execEnv = %q, want %q", got, want)
+	}
+	if want := []string{"A=1", "AB=7", "B=2", "PATH=/bin"}; !cmp.Equal(env, want) {
+		t.Errorf("execEnv changed the container's environment to %q", env)
+	}
+	for _, bad := range []string{"", "=x"} {
+		if got, err := execEnv(env, []string{bad}); err == nil {
+			t.Errorf("execEnv(%q) = %q, want an error", bad, got)
+		}
+	}
+}
+
 func TestCLIArgs(t *testing.T) {
 	testCases := []struct {
 		name     string
@@ -297,6 +319,26 @@ func TestCLIArgs(t *testing.T) {
 			name:    "supplementary GID exceeds uint32",
 			ex:      Exec{extraKGIDs: []string{"4294967296"}},
 			wantErr: strconv.ErrRange,
+		},
+		{
+			name: "bare env name unsets the container's variable",
+			ex:   Exec{env: []string{"FOO", "BAR=1"}},
+			spec: specs.Process{
+				Capabilities: &specs.LinuxCapabilities{Bounding: []string{"CAP_DAC_OVERRIDE"}},
+				Cwd:          "/",
+				Env:          []string{"FOO=bar", "PATH=/bin"},
+			},
+			argv: []string{"env"},
+			expected: controlapi.ExecArgs{
+				Argv:             []string{"env"},
+				Envv:             []string{"PATH=/bin", "BAR=1"},
+				WorkingDirectory: "/",
+				ExtraKGIDs:       []auth.KGID{},
+				Capabilities: &auth.TaskCapabilities{
+					BoundingCaps: auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE),
+				},
+				SupportTTYs: true,
+			},
 		},
 	}
 

@@ -792,7 +792,10 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		cwd = ex.cwd
 	}
 
-	envv := append(p.Env, ex.env...)
+	envv, err := execEnv(p.Env, ex.env)
+	if err != nil {
+		return nil, err
+	}
 
 	kuid := auth.KUID(p.User.UID)
 	if ex.user.kuidSet {
@@ -833,6 +836,31 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		NoNewPrivileges:  p.NoNewPrivileges,
 		SupportTTYs:      true,
 	}, nil
+}
+
+// execEnv returns the container's environment, env, with an exec's --env
+// variables, as Docker's exec -e gives them: NAME=VALUE sets NAME, replacing
+// the container's, and NAME alone unsets it.
+func execEnv(env, overrides []string) ([]string, error) {
+	result := append([]string(nil), env...)
+	for _, value := range overrides {
+		name, _, hasValue := strings.Cut(value, "=")
+		if name == "" {
+			return nil, fmt.Errorf("invalid environment variable %q", value)
+		}
+		if hasValue {
+			result = append(result, value)
+			continue
+		}
+		kept := result[:0]
+		for _, entry := range result {
+			if entryName, _, _ := strings.Cut(entry, "="); entryName != name {
+				kept = append(kept, entry)
+			}
+		}
+		result = kept
+	}
+	return result, nil
 }
 
 // stdioIsPty reports whether the exec's stdio are all terminals.

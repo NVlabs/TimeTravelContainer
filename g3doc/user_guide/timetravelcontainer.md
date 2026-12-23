@@ -963,6 +963,10 @@ are its group, then, unless a group is named, the groups that list the user,
 then the container's `--group-add` groups. An exec without `-u` runs as the
 container's process does, with its groups.
 
+`-e`/`--env NAME=VALUE` sets `NAME` for `ttc run`, `ttc create` and
+`ttc exec`, and `-e NAME` alone passes the value `NAME` has where `ttc` runs,
+as Docker's does. Where `NAME` is not set, `-e NAME` unsets it.
+
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:
 
