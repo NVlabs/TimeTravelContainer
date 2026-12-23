@@ -2195,8 +2195,11 @@ func TestBuildSpecCombinesImageAndOverrides(t *testing.T) {
 	if got, want := spec.Process.Args, []string{"/entry", "override", "arg"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("args=%q, want %q", got, want)
 	}
-	if got, want := spec.Process.Env, []string{"A=run", "C=new", "TERM=screen-256color"}; !reflect.DeepEqual(got, want) {
+	if got, want := spec.Process.Env, []string{"PATH=" + defaultPath, "HOSTNAME=demo", "TERM=screen-256color", "A=run", "C=new"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("env=%q, want %q", got, want)
+	}
+	if got, want := spec.Annotations[DaemonEnvAnnotation], `["PATH","HOSTNAME","TERM"]`; got != want {
+		t.Errorf("daemon environment annotation=%q, want %q", got, want)
 	}
 	if spec.Process.Cwd != "/work" || spec.Hostname != "demo" {
 		t.Errorf("cwd=%q hostname=%q", spec.Process.Cwd, spec.Hostname)
@@ -2307,8 +2310,88 @@ func TestBuildSpecPreservesConfiguredTerminalType(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSpec: %v", err)
 	}
-	if got, want := spec.Process.Env, []string{"TERM=vt100"}; !reflect.DeepEqual(got, want) {
+	if got, want := spec.Process.Env, []string{"PATH=" + defaultPath, "TERM=vt100"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("env=%q, want configured image terminal type %q", got, want)
+	}
+}
+
+// TestBuildSpecGivesDockerDaemonEnvironment checks that a container's process
+// has the variables Docker's daemon gives one, PATH, HOSTNAME and, with a
+// terminal, TERM, unless its image or run sets or unsets them, and that the
+// spec names those that keep the daemon's values.
+func TestBuildSpecGivesDockerDaemonEnvironment(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		imageEnv   []string
+		opts       SpecOptions
+		want       []string
+		wantDaemon string
+	}{{
+		name:       "image PATH",
+		imageEnv:   []string{"PATH=/image", "A=1"},
+		opts:       SpecOptions{Name: "demo"},
+		want:       []string{"PATH=/image", "HOSTNAME=demo", "A=1"},
+		wantDaemon: `["HOSTNAME"]`,
+	}, {
+		name:       "image without environment, run with one",
+		opts:       SpecOptions{Name: "demo", Env: []string{"FOO=1"}},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=demo", "FOO=1"},
+		wantDaemon: `["PATH","HOSTNAME"]`,
+	}, {
+		name:       "hostname flag",
+		opts:       SpecOptions{Name: "demo", Hostname: "h1"},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=h1"},
+		wantDaemon: `["PATH","HOSTNAME"]`,
+	}, {
+		name:       "image HOSTNAME",
+		imageEnv:   []string{"HOSTNAME=image"},
+		opts:       SpecOptions{Name: "demo"},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=image"},
+		wantDaemon: `["PATH"]`,
+	}, {
+		name:       "run sets HOSTNAME and unsets PATH",
+		opts:       SpecOptions{Name: "demo", Env: []string{"HOSTNAME=run", "PATH"}},
+		want:       []string{"HOSTNAME=run"},
+		wantDaemon: "",
+	}, {
+		name:       "terminal",
+		opts:       SpecOptions{Name: "demo", Terminal: true, TerminalType: "xterm-256color"},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=demo", "TERM=xterm-256color"},
+		wantDaemon: `["PATH","HOSTNAME","TERM"]`,
+	}, {
+		name:       "terminal without a type",
+		opts:       SpecOptions{Name: "demo", Terminal: true},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=demo", "TERM=xterm"},
+		wantDaemon: `["PATH","HOSTNAME","TERM"]`,
+	}, {
+		name:       "terminal with TERM unset",
+		opts:       SpecOptions{Name: "demo", Terminal: true, TerminalType: "xterm-256color", Env: []string{"TERM"}},
+		want:       []string{"PATH=" + defaultPath, "HOSTNAME=demo"},
+		wantDaemon: `["PATH","HOSTNAME"]`,
+	}, {
+		name:       "odd image variables",
+		imageEnv:   []string{"=odd", "", "BARE", "PATH=/image"},
+		opts:       SpecOptions{Name: "demo"},
+		want:       []string{"PATH=/image", "HOSTNAME=demo", "=odd"},
+		wantDaemon: `["HOSTNAME"]`,
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := test.opts
+			opts.RootFS = t.TempDir()
+			spec, err := BuildSpec(ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"sh"}, Env: test.imageEnv}}, opts)
+			if err != nil {
+				t.Fatalf("BuildSpec: %v", err)
+			}
+			if got := spec.Process.Env; !reflect.DeepEqual(got, test.want) {
+				t.Errorf("env=%q, want %q", got, test.want)
+			}
+			if got := spec.Annotations[DaemonEnvAnnotation]; got != test.wantDaemon {
+				t.Errorf("daemon environment annotation=%q, want %q", got, test.wantDaemon)
+			}
+		})
+	}
+	if _, err := BuildSpec(ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"sh"}}}, SpecOptions{Name: "demo", RootFS: t.TempDir(), Env: []string{"=x"}}); err == nil {
+		t.Error("BuildSpec accepted a run variable without a name")
 	}
 }
 
@@ -3127,6 +3210,18 @@ func TestSelectLogAttributes(t *testing.T) {
 	}
 	if _, err := selectLogAttributes(map[string]string{"env-regex": "["}, spec); err == nil {
 		t.Fatal("selectLogAttributes accepted an invalid regex")
+	}
+
+	// As Docker's, the log options see the container's own variables, not
+	// those that the daemon's defaults give.
+	spec.Process.Env = append(spec.Process.Env, "HOSTNAME=demo", "PATH=/bin")
+	spec.Annotations[DaemonEnvAnnotation] = `["PATH","HOSTNAME"]`
+	got, err = selectLogAttributes(map[string]string{"env": "HOSTNAME,PATH,APP_ENV"}, spec)
+	if err != nil {
+		t.Fatalf("selectLogAttributes: %v", err)
+	}
+	if want := map[string]string{"APP_ENV": "runtime"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("attributes with daemon defaults=%q, want %q", got, want)
 	}
 }
 

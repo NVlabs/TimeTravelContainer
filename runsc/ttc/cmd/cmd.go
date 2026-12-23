@@ -11409,12 +11409,14 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 	hostname := container.Name
 	configUser := inspectUser(process.User)
 	configCmd := append([]string(nil), process.Args...)
+	configEnv := append([]string(nil), process.Env...)
 	var entrypoint []string
 	labels := make(map[string]string)
 	if spec != nil {
 		if spec.Hostname != "" {
 			hostname = spec.Hostname
 		}
+		configEnv = ttcbundle.ConfigEnv(spec)
 		if value := ttcbundle.AnnotationValue(spec.Annotations, "dev.timetravelcontainer.config.user"); value != "" {
 			configUser = value
 		}
@@ -11522,7 +11524,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		},
 		Config: InspectConfig{
 			Hostname: hostname, User: configUser, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
-			Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: append([]string(nil), process.Env...), Cmd: configCmd,
+			Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: configEnv, Cmd: configCmd,
 			Image: container.Reference, Volumes: volumes, WorkingDir: process.Cwd, Entrypoint: entrypoint, Labels: labels, StopSignal: stopSignal,
 		},
 		HostConfig: InspectHostConfig{

@@ -965,7 +965,10 @@ container's process does, with its groups.
 
 `-e`/`--env NAME=VALUE` sets `NAME` for `ttc run`, `ttc create` and
 `ttc exec`, and `-e NAME` alone passes the value `NAME` has where `ttc` runs,
-as Docker's does. Where `NAME` is not set, `-e NAME` unsets it.
+as Docker's does. Where `NAME` is not set, `-e NAME` unsets it. As in Docker,
+a container's process also has `PATH`, `HOSTNAME`, its host name, and, with
+`-t`, `TERM`, unless its image or `-e` sets or unsets them; `ttc inspect`
+shows only the variables of the image and `-e`.
 
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:

@@ -50,6 +50,11 @@ const (
 	// DirectHostMountsAnnotation records the destinations of host binds that
 	// are writable binds of the host paths themselves.
 	DirectHostMountsAnnotation = specutils.AnnotationTTCDirectHostMounts
+	// DaemonEnvAnnotation records, as a JSON list, the names of the variables
+	// whose values a container's process has from Docker's daemon defaults,
+	// PATH, HOSTNAME and, with a terminal, TERM, rather than from its image or
+	// run. As Docker's, inspect does not show them as the container's own.
+	DaemonEnvAnnotation = "dev.timetravelcontainer.config.daemon-env"
 
 	// DefaultStopSignal matches Docker's default graceful-termination signal.
 	DefaultStopSignal = "SIGTERM"
@@ -607,19 +612,13 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("image and command override specify no command")
 	}
-	env, err := mergeEnv(image.Config.Env, opts.Env)
+	hostname := opts.Hostname
+	if hostname == "" {
+		hostname = opts.Name
+	}
+	env, daemonEnv, err := processEnv(image.Config.Env, opts.Env, hostname, opts.Terminal, opts.TerminalType)
 	if err != nil {
 		return nil, err
-	}
-	if len(env) == 0 {
-		env = []string{"PATH=" + defaultPath}
-	}
-	if opts.Terminal && !envHasKey(env, "TERM") {
-		terminalType := opts.TerminalType
-		if terminalType == "" {
-			terminalType = "xterm"
-		}
-		env = append(env, "TERM="+terminalType)
 	}
 	cwd := image.Config.WorkingDir
 	if opts.Cwd != "" {
@@ -649,10 +648,6 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	capabilities, err := buildProcessCapabilities(resolvedUser.UID, opts.CapAdd, opts.CapDrop)
 	if err != nil {
 		return nil, err
-	}
-	hostname := opts.Hostname
-	if hostname == "" {
-		hostname = opts.Name
 	}
 	shmSize, err := effectiveShmSize(opts.ShmSize)
 	if err != nil {
@@ -775,6 +770,13 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	annotations["dev.timetravelcontainer.config.cmd"] = string(commandJSON)
 	annotations["dev.timetravelcontainer.config.user"] = userSpec
 	annotations["dev.timetravelcontainer.config.labels"] = string(labelsJSON)
+	if len(daemonEnv) != 0 {
+		daemonEnvJSON, err := json.Marshal(daemonEnv)
+		if err != nil {
+			return nil, fmt.Errorf("encoding daemon environment names: %w", err)
+		}
+		annotations[DaemonEnvAnnotation] = string(daemonEnvJSON)
+	}
 	rlimits, err := buildRlimits(opts.Ulimits)
 	if err != nil {
 		return nil, err
@@ -1114,6 +1116,85 @@ func normalizeNetworkMode(mode string) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported network mode %q; supported modes are none, host, and ttc", mode)
 	}
+}
+
+// processEnv returns the environment a container's process starts with, as
+// Docker's daemon makes it: its defaults, PATH, HOSTNAME and, with a
+// terminal, TERM, which the image's variables and then the run's overrides
+// replace or add to, or, named alone, unset. It also returns the names of
+// the defaults that keep their values.
+func processEnv(imageEnv, overrides []string, hostname string, terminal bool, terminalType string) ([]string, []string, error) {
+	defaults := []string{"PATH=" + defaultPath}
+	if hostname != "" {
+		defaults = append(defaults, "HOSTNAME="+hostname)
+	}
+	if terminal {
+		if terminalType == "" {
+			terminalType = "xterm"
+		}
+		defaults = append(defaults, "TERM="+terminalType)
+	}
+	// An image's variable without a name, which Docker passes on, stays as
+	// it is; an empty one, which it drops, goes.
+	var named, unnamed []string
+	for _, assignment := range imageEnv {
+		switch {
+		case assignment == "":
+		case strings.HasPrefix(assignment, "="):
+			unnamed = append(unnamed, assignment)
+		default:
+			named = append(named, assignment)
+		}
+	}
+	env, err := mergeEnv(defaults, named)
+	if err != nil {
+		return nil, nil, err
+	}
+	env, err = mergeEnv(append(env, unnamed...), overrides)
+	if err != nil {
+		return nil, nil, err
+	}
+	var kept []string
+	for _, assignment := range defaults {
+		name, _, _ := strings.Cut(assignment, "=")
+		if !envNames(imageEnv, name) && !envNames(overrides, name) {
+			kept = append(kept, name)
+		}
+	}
+	return env, kept, nil
+}
+
+// ConfigEnv returns the environment of spec's process that is the container's
+// own configuration, as Docker's inspect and log options see it: without the
+// variables whose values the daemon's defaults give.
+func ConfigEnv(spec *specs.Spec) []string {
+	if spec == nil || spec.Process == nil {
+		return nil
+	}
+	var daemonEnv []string
+	if value := spec.Annotations[DaemonEnvAnnotation]; value != "" {
+		if err := json.Unmarshal([]byte(value), &daemonEnv); err != nil {
+			daemonEnv = nil
+		}
+	}
+	var env []string
+	for _, assignment := range spec.Process.Env {
+		if name, _, _ := strings.Cut(assignment, "="); !envNames(daemonEnv, name) {
+			env = append(env, assignment)
+		}
+	}
+	return env
+}
+
+// envNames reports whether env, whose entries are NAME=VALUE or NAME alone,
+// names name.
+func envNames(env []string, name string) bool {
+	for _, entry := range env {
+		if entryName, _, _ := strings.Cut(entry, "="); entryName == name {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeEnv(imageEnv, overrides []string) ([]string, error) {

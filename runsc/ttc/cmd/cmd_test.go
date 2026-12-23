@@ -3642,6 +3642,28 @@ func TestPublishedPortStateUsesActiveRoot(t *testing.T) {
 	}
 }
 
+// TestBuildInspectInfoOmitsDaemonEnv checks that inspect's Config.Env, as
+// Docker's, leaves out the variables that the daemon's defaults give, which
+// a container made before they were recorded still shows.
+func TestBuildInspectInfoOmitsDaemonEnv(t *testing.T) {
+	container := ttcbundle.ContainerInfo{ID: "demo-id", Name: "demo", State: "running"}
+	env := []string{"PATH=/image", "HOSTNAME=demo", "TERM=xterm", "A=1"}
+	spec := &specs.Spec{
+		Process:     &specs.Process{Args: []string{"sh"}, Env: env},
+		Annotations: map[string]string{ttcbundle.DaemonEnvAnnotation: `["HOSTNAME","TERM"]`},
+	}
+	if got, want := buildInspectInfo(container, spec, nil, "").Config.Env, []string{"PATH=/image", "A=1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Config.Env=%q, want %q", got, want)
+	}
+	if got := spec.Process.Env; !reflect.DeepEqual(got, []string{"PATH=/image", "HOSTNAME=demo", "TERM=xterm", "A=1"}) {
+		t.Errorf("inspect changed the spec's environment to %q", got)
+	}
+	spec.Annotations = nil
+	if got := buildInspectInfo(container, spec, nil, "").Config.Env; !reflect.DeepEqual(got, env) {
+		t.Errorf("Config.Env without the annotation=%q, want %q", got, env)
+	}
+}
+
 func TestBuildInspectInfo(t *testing.T) {
 	containerID := strings.Repeat("c", 64)
 	created := time.Date(2026, 7, 17, 1, 2, 3, 4, time.UTC)

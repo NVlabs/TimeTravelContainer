@@ -1761,11 +1761,9 @@ func selectLogAttributes(options map[string]string, spec *specs.Spec) (map[strin
 		}
 	}
 	environment := make(map[string]string)
-	if spec != nil && spec.Process != nil {
-		for _, assignment := range spec.Process.Env {
-			if key, value, ok := strings.Cut(assignment, "="); ok {
-				environment[key] = value
-			}
+	for _, assignment := range ConfigEnv(spec) {
+		if key, value, ok := strings.Cut(assignment, "="); ok {
+			environment[key] = value
 		}
 	}
 	attributes := make(map[string]string)
