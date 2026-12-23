@@ -208,7 +208,8 @@ flags:
 		reader, writer := io.Pipe()
 		written := make(chan error, 1)
 		go func() {
-			err := copyhelper.WriteArchive(source, followLink, writer)
+			// ttcd's copy helper unpacks a sparse member with its holes.
+			err := copyhelper.WriteArchive(source, followLink, true, writer)
 			_ = writer.CloseWithError(err)
 			written <- err
 		}()
@@ -246,7 +247,8 @@ flags:
 		}
 		return status
 	}
-	result := []string{"cp"}
+	// ttc unpacks a sparse member with its holes.
+	result := []string{"cp", protocol.CopySparseOutput}
 	if followLink {
 		result = append(result, "--follow-link")
 	}

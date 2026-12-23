@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 )
 
 const sourceContentsPAXKey = "TTC.source-contents"
@@ -32,16 +33,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	var err error
 	switch args[0] {
 	case "export":
-		follow := false
+		follow, sparse := false, false
 		args = args[1:]
-		if len(args) != 0 && args[0] == "--follow-link" {
-			follow = true
+		for len(args) > 1 && (args[0] == "--follow-link" || args[0] == "--sparse") {
+			follow = follow || args[0] == "--follow-link"
+			sparse = sparse || args[0] == "--sparse"
 			args = args[1:]
 		}
 		if len(args) != 1 {
 			err = errors.New("export requires one source path")
 		} else {
-			err = WriteArchive(args[0], follow, stdout)
+			err = WriteArchive(args[0], follow, sparse, stdout)
 		}
 	case "import":
 		preserveOwner := false
@@ -131,8 +133,15 @@ func readXattrs(name string) (map[string]string, error) {
 	return xattrs, nil
 }
 
-// WriteArchive writes a tar stream rooted at source.
-func WriteArchive(source string, followLink bool, output io.Writer) error {
+// lstat is os.Lstat, which WriteArchive walks its source with, and which a
+// test replaces.
+var lstat = os.Lstat
+
+// WriteArchive writes a tar stream rooted at source. If sparse, a file with
+// holes goes as a sparse member that holds its data alone, in GNU's PAX
+// format 1.0, which ExtractArchive unpacks with the holes; a reader that
+// does not know the format reads the member apart from the file.
+func WriteArchive(source string, followLink, sparse bool, output io.Writer) error {
 	contents := sourceContents(source)
 	physical := filepath.Clean(strings.TrimSuffix(source, string(filepath.Separator)+"."))
 	if physical == "" {
@@ -160,7 +169,7 @@ func WriteArchive(source string, followLink bool, output io.Writer) error {
 	hardlinks := make(map[fileIdentity]string)
 	var add func(string, string, bool) error
 	add = func(hostPath, archivePath string, root bool) error {
-		info, err := os.Lstat(hostPath)
+		info, err := lstat(hostPath)
 		if err != nil {
 			return err
 		}
@@ -208,15 +217,23 @@ func WriteArchive(source string, followLink bool, output io.Writer) error {
 		if root && contents {
 			header.PAXRecords[sourceContentsPAXKey] = "1"
 		}
-		if err := writer.WriteHeader(header); err != nil {
-			return err
-		}
 		if info.Mode().IsRegular() && header.Typeflag != tar.TypeLink {
 			file, err := os.Open(hostPath)
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(writer, file)
+			var copyErr error
+			if sparse {
+				// The file's holes as fstat(2) of it tells them, as cp(1)
+				// finds them: to stat(2), a TTC volume's file that the
+				// Sentry has not opened has every block that its size spans.
+				var opened os.FileInfo
+				if opened, copyErr = file.Stat(); copyErr == nil {
+					copyErr = sparsefile.WriteTar(writer, output, header, file, opened)
+				}
+			} else if copyErr = writer.WriteHeader(header); copyErr == nil {
+				_, copyErr = io.Copy(writer, file)
+			}
 			closeErr := file.Close()
 			if copyErr != nil {
 				return copyErr
@@ -224,6 +241,8 @@ func WriteArchive(source string, followLink bool, output io.Writer) error {
 			if closeErr != nil {
 				return closeErr
 			}
+		} else if err := writer.WriteHeader(header); err != nil {
+			return err
 		}
 		if info.IsDir() {
 			entries, err := os.ReadDir(hostPath)
@@ -540,7 +559,13 @@ func (p *extractionPlan) extractEntry(reader *tar.Reader, header *tar.Header, fi
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(file, reader)
+		var copyErr error
+		if sparsefile.IsTarSparse(header) {
+			// The holes of the file that the member is.
+			_, copyErr = sparsefile.Copy(file, reader, header.Size)
+		} else {
+			_, copyErr = io.Copy(file, reader)
+		}
 		closeErr := file.Close()
 		if copyErr != nil {
 			return copyErr

@@ -7298,6 +7298,7 @@ type fakeBackend struct {
 	copyExportTarget    selector
 	copyExportPath      string
 	copyExportFollow    bool
+	copyExportSparse    bool
 	copyExportData      []byte
 	copyImportTarget    selector
 	copyImportPath      string
@@ -7636,10 +7637,11 @@ func (b *fakeBackend) copyInput() io.Reader {
 	return b.copyStdin
 }
 
-func (b *fakeBackend) exportContainerPath(target selector, source string, followLink bool, output io.Writer) error {
+func (b *fakeBackend) exportContainerPath(target selector, source string, followLink, sparse bool, output io.Writer) error {
 	b.copyExportTarget = target
 	b.copyExportPath = source
 	b.copyExportFollow = followLink
+	b.copyExportSparse = sparse
 	if _, err := output.Write(b.copyExportData); err != nil {
 		return err
 	}

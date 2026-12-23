@@ -21,6 +21,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
@@ -32,6 +33,7 @@ const (
 	copyContentsPAXKey   = "TTC.source-contents"
 	copyHelperArg        = "_cp-helper"
 	copyPreparedInputArg = protocol.CopyPreparedInput
+	copySparseOutputArg  = protocol.CopySparseOutput
 )
 
 // guestCopyHelper contains a Linux executable used for copy operations inside
@@ -62,6 +64,7 @@ type copyCommandOptions struct {
 	archive       bool
 	followLink    bool
 	preparedInput bool
+	sparseOutput  bool
 }
 
 type copyContainerEndpoint struct {
@@ -71,7 +74,10 @@ type copyContainerEndpoint struct {
 
 type copyCommandBackend interface {
 	copyInput() io.Reader
-	exportContainerPath(target selector, source string, followLink bool, output io.Writer) error
+	// exportContainerPath writes the archive of a container's path to output;
+	// if sparse, a file with holes as a sparse member, which only readers
+	// that know GNU's sparse format read as the file.
+	exportContainerPath(target selector, source string, followLink, sparse bool, output io.Writer) error
 	importContainerPath(target selector, destination string, preserveOwner, rawArchive bool, input io.Reader) error
 }
 
@@ -96,6 +102,11 @@ func parseCopyCommandArgs(args []string) (copyCommandOptions, string, string, er
 		}
 		if arg == copyPreparedInputArg {
 			opts.preparedInput = true
+			index++
+			continue
+		}
+		if arg == copySparseOutputArg {
+			opts.sparseOutput = true
 			index++
 			continue
 		}
@@ -246,12 +257,14 @@ func runCopy(args []string, stdout, _ io.Writer, backend backend) error {
 
 	if sourceContainer {
 		if destination == "-" {
-			return copyBackend.exportContainerPath(sourceEndpoint.target, sourceEndpoint.path, opts.followLink, stdout)
+			// The user's archive, as Docker's, which any tar reads, unless
+			// ttc or ttcd unpacks it.
+			return copyBackend.exportContainerPath(sourceEndpoint.target, sourceEndpoint.path, opts.followLink, opts.sparseOutput, stdout)
 		}
 		reader, writer := io.Pipe()
 		producer := make(chan error, 1)
 		go func() {
-			err := copyBackend.exportContainerPath(sourceEndpoint.target, sourceEndpoint.path, opts.followLink, writer)
+			err := copyBackend.exportContainerPath(sourceEndpoint.target, sourceEndpoint.path, opts.followLink, true, writer)
 			_ = writer.CloseWithError(err)
 			producer <- err
 		}()
@@ -284,13 +297,20 @@ func (b *runtimeBackend) copyInput() io.Reader {
 	return b.stdin
 }
 
-func (b *runtimeBackend) exportContainerPath(target selector, source string, followLink bool, output io.Writer) error {
+func (b *runtimeBackend) exportContainerPath(target selector, source string, followLink, sparse bool, output io.Writer) error {
+	return b.runCopyHelper(target, copyHelperExportArgs(source, followLink, sparse), nil, output)
+}
+
+// copyHelperExportArgs returns the copy helper's arguments to export source.
+func copyHelperExportArgs(source string, followLink, sparse bool) []string {
 	args := []string{"export"}
 	if followLink {
 		args = append(args, "--follow-link")
 	}
-	args = append(args, source)
-	return b.runCopyHelper(target, args, nil, output)
+	if sparse {
+		args = append(args, "--sparse")
+	}
+	return append(args, source)
 }
 
 func (b *runtimeBackend) importContainerPath(target selector, destination string, preserveOwner, rawArchive bool, input io.Reader) error {
@@ -853,15 +873,14 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 		if root && contents {
 			header.PAXRecords[copyContentsPAXKey] = "1"
 		}
-		if err := writer.WriteHeader(header); err != nil {
-			return err
-		}
 		if info.Mode().IsRegular() && header.Typeflag != tar.TypeLink {
 			file, err := os.Open(hostPath)
 			if err != nil {
 				return err
 			}
-			_, copyErr := io.Copy(writer, file)
+			// A file with holes goes as a sparse member that holds its
+			// data alone, which the helper unpacks with the holes.
+			copyErr := sparsefile.WriteTar(writer, output, header, file, info)
 			closeErr := file.Close()
 			if copyErr != nil {
 				return copyErr
@@ -869,6 +888,8 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 			if closeErr != nil {
 				return closeErr
 			}
+		} else if err := writer.WriteHeader(header); err != nil {
+			return err
 		}
 		if info.IsDir() {
 			entries, err := os.ReadDir(hostPath)
@@ -1194,7 +1215,13 @@ func (p *copyExtractionPlan) extractEntry(reader *tar.Reader, header *tar.Header
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(file, reader)
+		var copyErr error
+		if sparsefile.IsTarSparse(header) {
+			// The holes of the file that the member is.
+			_, copyErr = sparsefile.Copy(file, reader, header.Size)
+		} else {
+			_, copyErr = io.Copy(file, reader)
+		}
 		closeErr := file.Close()
 		if copyErr != nil {
 			return copyErr

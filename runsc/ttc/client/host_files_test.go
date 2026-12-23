@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 
 	"gvisor.dev/gvisor/runsc/ttc/copyhelper"
@@ -58,6 +59,26 @@ func TestPrepareMemberCopyFromTheHost(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "f"), []byte("hello"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	// A file with holes, which ttcd's copy helper takes as a sparse member.
+	sparse, err := os.Create(filepath.Join(source, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("tail"), 8<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := sparse.Truncate(16 << 20); err != nil {
+		t.Fatal(err)
+	}
+	info, err := sparse.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sparse.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	holes := ok && stat.Blocks*512 <= 1<<20
 	args, stdin, _, finish, err := prepareMemberCopy([]string{"cp", "-aL", source, "box@main:/tmp/"}, nil, io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +101,19 @@ func TestPrepareMemberCopyFromTheHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if header.Name == "data/sparse" {
+			member := false
+			for key := range header.PAXRecords {
+				member = member || strings.HasPrefix(key, "GNU.sparse.")
+			}
+			if holes && !member {
+				t.Error("the file with holes went whole")
+			}
+			if len(data) != 16<<20 || string(data[8<<20:8<<20+4]) != "tail" {
+				t.Errorf("the file with holes: %d bytes", len(data))
+			}
+			continue
+		}
 		contents[header.Name] = string(data)
 	}
 	if contents["data/f"] != "hello" {
@@ -101,14 +135,14 @@ func TestPrepareMemberCopyToTheHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"cp", "--", "box@main:/etc/hostname", "-"}; !reflect.DeepEqual(args, want) || finish == nil {
+	if want := []string{"cp", protocol.CopySparseOutput, "--", "box@main:/etc/hostname", "-"}; !reflect.DeepEqual(args, want) || finish == nil {
 		t.Fatalf("args=%q, want %q", args, want)
 	}
 	if input, _ := io.ReadAll(stdin); len(input) != 0 {
 		t.Fatalf("the command reads the user's input %q", input)
 	}
 	// What ttcd writes of the container's file, as its copy helper does.
-	if err := copyhelper.WriteArchive(guest, false, stdout); err != nil {
+	if err := copyhelper.WriteArchive(guest, false, false, stdout); err != nil {
 		t.Fatal(err)
 	}
 	if status := finish(0); status != 0 {

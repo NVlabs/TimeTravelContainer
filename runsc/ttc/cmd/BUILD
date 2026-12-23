@@ -79,6 +79,7 @@ go_library(
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/ttcchunk",
         "//pkg/sentry/ttcremote",
+        "//pkg/sparsefile",
         "//pkg/ttcremote",
         "//pkg/ttcsnapshot",
         "//pkg/ttcvolume",

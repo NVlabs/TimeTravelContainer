@@ -221,6 +221,8 @@ func TestMemberHostPathRefusal(t *testing.T) {
 		{[]string{"cp", "-a", "--", "demo@main:/x", "./relative"}, true},
 		{[]string{"cp", "--ttc-prepared-input", "--", "-", "demo@main:/tmp/"}, false},
 		{[]string{"cp", "demo@main:/x", "-"}, false},
+		{[]string{"cp", "--ttc-sparse-output", "--", "demo@main:/x", "-"}, false},
+		{[]string{"cp", "--ttc-sparse-output", "demo@main:/x", "/home/owner/x"}, true},
 		{[]string{"checkpoint", "demo@main", "/home/owner/out.ckpt"}, true},
 		{[]string{"checkpoint", "--compression", "none", "demo@main", "-"}, false},
 		{[]string{"restore", "--name", "back", "/home/owner/in.ckpt"}, true},

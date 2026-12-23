@@ -59,6 +59,9 @@ func distributedCopyArgs(opts copyCommandOptions, source, destination string) []
 	if opts.preparedInput {
 		args = append(args, copyPreparedInputArg)
 	}
+	if opts.sparseOutput {
+		args = append(args, copySparseOutputArg)
+	}
 	if opts.archive {
 		args = append(args, "--archive")
 	}
@@ -66,6 +69,15 @@ func distributedCopyArgs(opts copyCommandOptions, source, destination string) []
 		args = append(args, "--follow-link")
 	}
 	return append(args, source, destination)
+}
+
+// distributedCopyDownloadArgs returns the arguments of the cp that the node
+// of route's container runs, to write the archive that this daemon unpacks.
+func distributedCopyDownloadArgs(route distributedCopyRoute) []string {
+	opts := route.opts
+	// This daemon unpacks a sparse member with its holes.
+	opts.sparseOutput = true
+	return distributedCopyArgs(opts, route.source, "-")
 }
 
 // daemonStdinFrameReader turns an ordinary byte stream into TTC daemon stdin
@@ -280,7 +292,7 @@ func (r *daemonCopyArchiveReader) Read(destination []byte) (int, error) {
 // response is complete do we update the local destination and reply to the
 // client. This preserves Docker cp's local-path meaning across cluster routing.
 func proxyDistributedCopyDownload(ctx context.Context, peer *cluster.Client, localRoot string, request daemonRequest, route distributedCopyRoute, conn io.Writer, writeMu *sync.Mutex) error {
-	request.Args = distributedCopyArgs(route.opts, route.source, "-")
+	request.Args = distributedCopyDownloadArgs(route)
 	header, err := json.Marshal(&request)
 	if err != nil {
 		return err

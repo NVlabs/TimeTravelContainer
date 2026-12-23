@@ -21,6 +21,11 @@ const DaemonAPIVersion = 10
 // of the user's: the copy then names what it copies as a cp of the path would.
 const CopyPreparedInput = "--ttc-prepared-input"
 
+// CopySparseOutput says of a cp to '-' that ttc or ttcd unpacks its archive,
+// rather than any tar of the user's: a file with holes may then go as a
+// sparse member, in GNU's PAX format 1.0, which holds its data alone.
+const CopySparseOutput = "--ttc-sparse-output"
+
 // StaleRouteRefusal begins a node's answer to a command routed to it by a
 // placement that another command has changed since: it moved the command's
 // branch, unplaced it, or claims it. The node refuses before it runs or

@@ -1015,7 +1015,8 @@ retaining modes and timestamps. `-a`/`--archive` preserves numeric source
 UID/GID values as well. `-L`/`--follow-link` dereferences a symbolic link used
 as the source operand. Regular files, directories, symbolic and hard links,
 FIFOs/device nodes where permitted, and extended attributes are carried in the
-archive stream.
+archive stream. A sparse file copied to or from a host path keeps its holes;
+an archive that `-` streams holds it whole, so that any `tar` reads it.
 
 Use `-` to stream an unmodified tar archive:
 

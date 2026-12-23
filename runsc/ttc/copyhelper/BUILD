@@ -16,7 +16,10 @@ go_library(
         "//runsc/ttc/cmd:__pkg__",
         "//runsc/ttc/copyguest/cmd:__pkg__",
     ],
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
+    deps = [
+        "//pkg/sparsefile",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
 
 go_test(

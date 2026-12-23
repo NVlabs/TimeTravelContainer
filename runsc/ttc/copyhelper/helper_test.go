@@ -6,11 +6,14 @@ package copyhelper
 import (
 	"archive/tar"
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -25,7 +28,7 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stream bytes.Buffer
-	if err := WriteArchive(source, false, &stream); err != nil {
+	if err := WriteArchive(source, false, false, &stream); err != nil {
 		t.Fatal(err)
 	}
 	destination := t.TempDir()
@@ -69,7 +72,7 @@ func TestRoundTripKeepsSpecialModeBits(t *testing.T) {
 		}
 	}
 	var stream bytes.Buffer
-	if err := WriteArchive(source, false, &stream); err != nil {
+	if err := WriteArchive(source, false, false, &stream); err != nil {
 		t.Fatal(err)
 	}
 	destination := t.TempDir()
@@ -130,6 +133,141 @@ func TestExtractKeepsAttributesOfReadOnlyFiles(t *testing.T) {
 	if info, err := os.Stat(ro); err != nil || info.Mode().Perm() != 0444 {
 		t.Errorf("the read-only file: %v, %v", info, err)
 	}
+}
+
+// A copy into a container leaves a hole of each page of zeros.
+func TestExtractKeepsHoles(t *testing.T) {
+	const size = 16 << 20
+	data := map[int64]string{0: "head", 8 << 20: "middle"}
+	source := filepath.Join(t.TempDir(), "tree")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(source, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for offset, text := range data {
+		if _, err := file.WriteAt([]byte(text), offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// check checks the copy of the file in destination.
+	check := func(t *testing.T, destination string) {
+		t.Helper()
+		name := filepath.Join(destination, "tree", "sparse")
+		got, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make([]byte, size)
+		for offset, text := range data {
+			copy(want[offset:], text)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("the copy of the sparse file differs from it")
+		}
+		var stat unix.Stat_t
+		if err := unix.Stat(name, &stat); err != nil {
+			t.Fatal(err)
+		}
+		if stat.Blocks*512 > 1<<20 {
+			t.Errorf("the copy takes %d bytes of blocks, want at most 1 MiB", stat.Blocks*512)
+		}
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(filepath.Join(source, "sparse"), &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Blocks*512 > 1<<20 {
+		t.Skipf("the test's file system keeps no holes: %d blocks", stat.Blocks)
+	}
+	var stream bytes.Buffer
+	if err := WriteArchive(source, false, true, &stream); err != nil {
+		t.Fatal(err)
+	}
+	if stream.Len() > 1<<20 {
+		t.Errorf("the sparse archive of the sparse file takes %d bytes, want at most 1 MiB", stream.Len())
+	}
+	destination := t.TempDir()
+	if err := ExtractArchive(&stream, destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, destination)
+
+	// The archive of a user's copy to '-' is a plain one, which any tar
+	// reads.
+	var plain bytes.Buffer
+	if status := Run([]string{"export", source}, nil, &plain, io.Discard); status != 0 {
+		t.Fatalf("export status %d", status)
+	}
+	var sparse bytes.Buffer
+	if status := Run([]string{"export", "--sparse", source}, nil, &sparse, io.Discard); status != 0 {
+		t.Fatalf("export --sparse status %d", status)
+	}
+	for _, archive := range []struct {
+		name   string
+		stream *bytes.Buffer
+		sparse bool
+	}{{"export", &plain, false}, {"export --sparse", &sparse, true}} {
+		reader := tar.NewReader(archive.stream)
+		for {
+			header, err := reader.Next()
+			if err != nil {
+				t.Fatalf("%s: no sparse file in the archive: %v", archive.name, err)
+			}
+			if header.Typeflag == tar.TypeReg {
+				if got := sparsefile.IsTarSparse(header); got != archive.sparse || header.Size != size {
+					t.Errorf("%s: the file's member of %d bytes is sparse: %t, want %t", archive.name, header.Size, got, archive.sparse)
+				}
+				break
+			}
+		}
+	}
+
+	// To stat(2), a TTC volume's file that the Sentry has not opened has
+	// every block that its size spans; the export finds its holes still.
+	saved := lstat
+	defer func() { lstat = saved }()
+	lstat = func(name string) (os.FileInfo, error) {
+		info, err := os.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			return info, err
+		}
+		return denseInfo{info}, nil
+	}
+	var unopened bytes.Buffer
+	if err := WriteArchive(source, false, true, &unopened); err != nil {
+		t.Fatal(err)
+	}
+	if unopened.Len() > 1<<20 {
+		t.Errorf("the sparse archive of the file that stat(2) shows dense takes %d bytes, want at most 1 MiB", unopened.Len())
+	}
+	unopenedDestination := t.TempDir()
+	if err := ExtractArchive(&unopened, unopenedDestination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, unopenedDestination)
+}
+
+// denseInfo is a regular file's information with every block that its size
+// spans, as the Sentry's stat(2) gives a TTC volume's file that it has not
+// opened.
+type denseInfo struct {
+	os.FileInfo
+}
+
+// Sys implements os.FileInfo.Sys.
+func (i denseInfo) Sys() any {
+	stat := *i.FileInfo.Sys().(*syscall.Stat_t)
+	stat.Blocks = (i.Size() + 4095) / 4096 * 8
+	return &stat
 }
 
 func TestRejectsTraversalAndSymlinkAncestor(t *testing.T) {

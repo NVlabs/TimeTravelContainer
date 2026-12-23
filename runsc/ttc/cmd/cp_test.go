@@ -7,20 +7,28 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
+	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	"gvisor.dev/gvisor/runsc/ttc/copyhelper"
 )
 
 func TestDistributedCopyRoute(t *testing.T) {
@@ -37,6 +45,18 @@ func TestDistributedCopyRoute(t *testing.T) {
 	}
 	if got := distributedCopyArgs(upload.opts, "-", upload.destination); strings.Join(got, "\x00") != "cp\x00--archive\x00--follow-link\x00-\x00demo@main:/guest/destination" {
 		t.Fatalf("rewritten upload = %q", got)
+	}
+	// The node of the container writes the archive that this daemon unpacks,
+	// with sparse members.
+	if got := distributedCopyDownloadArgs(download); strings.Join(got, "\x00") != "cp\x00--ttc-sparse-output\x00demo@main:/guest/source\x00-" {
+		t.Fatalf("rewritten download = %q", got)
+	}
+	if download.opts.sparseOutput {
+		t.Fatal("the rewrite changed the route")
+	}
+	opts, _, _, err := parseCopyCommandArgs(distributedCopyDownloadArgs(download)[1:])
+	if err != nil || !opts.sparseOutput {
+		t.Fatalf("the rewritten download parses as (%+v, %v)", opts, err)
 	}
 }
 
@@ -441,6 +461,141 @@ func TestExtractCopyArchiveKeepsAttributesOfReadOnlyFiles(t *testing.T) {
 	}
 }
 
+// A copy into a container sends the data of a sparse file alone, which the
+// container's helper unpacks with its holes; a copy out of one unpacks each
+// page of zeros as a hole.
+func TestCopyArchiveKeepsHoles(t *testing.T) {
+	const size = 16 << 20
+	data := map[int64]string{0: "head", 8 << 20: "middle"}
+	source := filepath.Join(t.TempDir(), "tree")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Create(filepath.Join(source, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for offset, text := range data {
+		if _, err := file.WriteAt([]byte(text), offset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// check checks the copy of the file in destination.
+	check := func(t *testing.T, destination string) {
+		t.Helper()
+		name := filepath.Join(destination, "tree", "sparse")
+		got, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make([]byte, size)
+		for offset, text := range data {
+			copy(want[offset:], text)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("the copy of the sparse file differs from it")
+		}
+		var stat unix.Stat_t
+		if err := unix.Stat(name, &stat); err != nil {
+			t.Fatal(err)
+		}
+		if stat.Blocks*512 > 1<<20 {
+			t.Errorf("the copy takes %d bytes of blocks, want at most 1 MiB", stat.Blocks*512)
+		}
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(filepath.Join(source, "sparse"), &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Blocks*512 > 1<<20 {
+		t.Skipf("the test's file system keeps no holes: %d blocks", stat.Blocks)
+	}
+	var archive bytes.Buffer
+	if err := writeCopyArchive(source, false, &archive); err != nil {
+		t.Fatal(err)
+	}
+	if archive.Len() > 1<<20 {
+		t.Errorf("the archive of the sparse file takes %d bytes, want at most 1 MiB", archive.Len())
+	}
+	helperDestination := t.TempDir()
+	if err := copyhelper.ExtractArchive(bytes.NewReader(archive.Bytes()), helperDestination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, helperDestination)
+
+	var exported bytes.Buffer
+	if err := copyhelper.WriteArchive(source, false, true, &exported); err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	if err := extractCopyArchive(&exported, destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, destination)
+
+	// A copy to a host path from a container on another node: there its
+	// helper writes the archive, as the cp that this daemon routes asks,
+	// which this daemon unpacks.
+	var routedArchive atomic.Int64
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request daemonRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Args) == 0 {
+			http.Error(w, fmt.Sprintf("request %q: %v", request.Args, err), http.StatusBadRequest)
+			return
+		}
+		opts, _, _, err := parseCopyCommandArgs(request.Args[1:])
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var archive bytes.Buffer
+		if err := copyhelper.WriteArchive(source, opts.followLink, opts.sparseOutput, &archive); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		routedArchive.Store(int64(archive.Len()))
+		var mu sync.Mutex
+		_ = writeDaemonFrame(w, &mu, daemonFrameStdout, archive.Bytes())
+		_ = writeDaemonStatus(w, &mu, 0)
+	}))
+	defer node.Close()
+	peer, err := cluster.NewPlainClient(node.URL, "ingress", "test-cluster-token", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routedDestination := t.TempDir()
+	args := []string{"cp", "demo@main:/tree", routedDestination}
+	route, _, err := parseDistributedCopyRoute(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer bytes.Buffer
+	var answerMu sync.Mutex
+	if err := proxyDistributedCopyDownload(context.Background(), peer, t.TempDir(), daemonRequest{Version: daemonAPIVersion, Action: "command", Args: args}, route, &answer, &answerMu); err != nil {
+		t.Fatal(err)
+	}
+	if typ, payload, err := readDaemonFrame(&answer); err != nil || typ != daemonFrameStatus || !bytes.Equal(payload, []byte{0, 0, 0, 0}) {
+		t.Fatalf("the routed copy's answer = (%q, %q, %v), want status 0", typ, payload, err)
+	}
+	check(t, routedDestination)
+	if routedArchive.Load() > 1<<20 {
+		t.Errorf("the routed archive of the sparse file takes %d bytes, want at most 1 MiB", routedArchive.Load())
+	}
+
+	if got, want := copyHelperExportArgs("/f", true, true), []string{"export", "--follow-link", "--sparse", "/f"}; !slices.Equal(got, want) {
+		t.Errorf("copyHelperExportArgs = %q, want %q", got, want)
+	}
+	if got, want := copyHelperExportArgs("/f", false, false), []string{"export", "/f"}; !slices.Equal(got, want) {
+		t.Errorf("copyHelperExportArgs = %q, want %q", got, want)
+	}
+}
+
 func TestCopyDirectoryContents(t *testing.T) {
 	source := filepath.Join(t.TempDir(), "source")
 	if err := os.Mkdir(source, 0755); err != nil {
@@ -535,8 +690,42 @@ func TestRunCopyStreamsBothDirections(t *testing.T) {
 			t.Fatal(err)
 		}
 		if stdout.String() != "archive" || backend.copyExportTarget != (selector{container: "demo", branch: "child"}) ||
-			backend.copyExportPath != "/source" || !backend.copyExportFollow {
-			t.Fatalf("export result=%q target=%+v path=%q follow=%t", stdout.String(), backend.copyExportTarget, backend.copyExportPath, backend.copyExportFollow)
+			backend.copyExportPath != "/source" || !backend.copyExportFollow || backend.copyExportSparse {
+			t.Fatalf("export result=%q target=%+v path=%q follow=%t sparse=%t", stdout.String(), backend.copyExportTarget, backend.copyExportPath, backend.copyExportFollow, backend.copyExportSparse)
+		}
+	})
+
+	t.Run("container to stdout that ttc unpacks", func(t *testing.T) {
+		backend := &fakeBackend{copyExportData: []byte("archive")}
+		var stdout bytes.Buffer
+		if err := runCopy([]string{copySparseOutputArg, "--", "demo@child:/source", "-"}, &stdout, io.Discard, backend); err != nil {
+			t.Fatal(err)
+		}
+		if stdout.String() != "archive" || backend.copyExportPath != "/source" || backend.copyExportFollow || !backend.copyExportSparse {
+			t.Fatalf("export result=%q path=%q follow=%t sparse=%t", stdout.String(), backend.copyExportPath, backend.copyExportFollow, backend.copyExportSparse)
+		}
+	})
+
+	t.Run("container to a host path", func(t *testing.T) {
+		source := filepath.Join(t.TempDir(), "source")
+		if err := os.WriteFile(source, []byte("data"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		var archive bytes.Buffer
+		if err := copyhelper.WriteArchive(source, false, true, &archive); err != nil {
+			t.Fatal(err)
+		}
+		backend := &fakeBackend{copyExportData: archive.Bytes()}
+		destination := filepath.Join(t.TempDir(), "copy")
+		if err := runCopy([]string{"demo@child:/source", destination}, io.Discard, io.Discard, backend); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(destination); err != nil || string(data) != "data" {
+			t.Fatalf("copy = %q, %v", data, err)
+		}
+		// ttc unpacks the archive itself, sparse members too.
+		if !backend.copyExportSparse {
+			t.Fatal("the copy to a host path asked for a plain archive")
 		}
 	})
 
