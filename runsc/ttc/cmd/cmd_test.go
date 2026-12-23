@@ -5110,7 +5110,7 @@ func TestBuildInspectInfo(t *testing.T) {
 	if info.State.Status != "paused" || !info.State.Running || !info.State.Paused || info.State.Pid != 4321 || info.State.ExitCode != 23 {
 		t.Errorf("state=%+v", info.State)
 	}
-	if info.Config.Hostname != "custom-host" || info.Config.User != "app" || info.Config.WorkingDir != "/work" || info.Config.Image != container.Reference {
+	if info.Config.Hostname != "custom-host" || info.Config.User != "app" || info.Config.WorkingDir != "/work" || info.Config.Image != "alpine:3.20" {
 		t.Errorf("config=%+v", info.Config)
 	}
 	if !reflect.DeepEqual(info.Config.Entrypoint, []string{"/bin/sh"}) || !reflect.DeepEqual(info.Config.Cmd, []string{"-c", "sleep 10"}) || info.Config.Labels["suite"] != "ttc" {

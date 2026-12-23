@@ -220,7 +220,7 @@ BUSYBOX_PREFIX=$(printf %.16s "$BUSYBOX_ID")
 [ "$(ttc inspect -f "{{.Id}}|{{.Name}}" "$BUSYBOX_PREFIX")" = "$BUSYBOX_ID|/$PREFIX-busybox" ] ||
   fail "inspect did not resolve an unambiguous ID prefix"
 [ "$(ttc inspect -f '{{.State.Status}}|{{.Config.Image}}|{{.Path}}|{{len .TTC.Branches}}' "$PREFIX-busybox")" = \
-  "created|docker.io/library/busybox:1.36|sh|1" ] ||
+  "created|busybox:1.36|sh|1" ] ||
   fail "created-container inspect did not expose Docker config and TTC branch state"
 [ "$(ttc inspect -f '{{index .Config.Labels "suite"}}|{{index .Config.Labels "file-only"}}|{{index .Config.Labels "empty"}}' "$PREFIX-busybox")" = \
   "create|value|" ] || fail "created-container inspect did not retain merged labels"
@@ -725,7 +725,7 @@ ttc exec "$LIFECYCLE@main" sh -c "grep -Eq \"^192\.0\.2\.10[[:space:]]+ttc\.loca
 ttc exec "$LIFECYCLE@child" sh -c "grep -Eq \"^2001:db8::10[[:space:]]+v6\.local$\" /etc/hosts; grep -qx \"search example.test\" /etc/resolv.conf; grep -qx \"options ndots:2\" /etc/resolv.conf" || fail "live-forked child lost generated network files"
 
 RUNNING_INSPECT=$(ttc inspect -f '{{.State.Status}}|{{.Config.Image}}|{{len .TTC.Branches}}' "$LIFECYCLE")
-[ "$RUNNING_INSPECT" = "running|docker.io/library/alpine:3.20|2" ] ||
+[ "$RUNNING_INSPECT" = "running|alpine:3.20|2" ] ||
   fail "running forked inspect returned $RUNNING_INSPECT"
 [ "$(ttc inspect -f '{{index .Config.Labels "suite"}}|{{index .Config.Labels "file-only"}}|{{index .Config.Labels "empty"}}' "$LIFECYCLE")" = \
   "lifecycle|value|" ] || fail "forked-container inspect did not retain merged labels"

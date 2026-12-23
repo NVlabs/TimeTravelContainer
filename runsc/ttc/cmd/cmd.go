@@ -12704,7 +12704,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		Config: InspectConfig{
 			Hostname: hostname, User: config.User, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
 			ExposedPorts: config.ExposedPorts, Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: config.Env, Cmd: config.Cmd,
-			Image: container.Reference, Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
+			Image: familiarImageReference(container.Reference), Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
 		},
 		HostConfig: InspectHostConfig{
 			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings,
