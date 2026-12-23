@@ -3609,6 +3609,23 @@ func TestDiscardAbandonedContainerCreations(t *testing.T) {
 	write(filepath.Join(containers, "early", containerCreationMarker), "in progress\n")
 	// Killed before publishing it.
 	write(filepath.Join(root, containerStagingDir, "staged", "bundle", "config.json"), "{}\n")
+	// The anonymous volumes their markers name: those of the one made are its
+	// own, and one named may not have been made.
+	manager, err := ttcvolume.OpenManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"anon-finished", "anon-half", "kept"} {
+		repository, err := manager.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(containers, "finished", containerCreationMarker), "in progress\nanonymous-volume anon-finished\n")
+	write(filepath.Join(containers, "half", containerCreationMarker), "in progress\nanonymous-volume anon-half\nanonymous-volume anon-unmade\n")
 
 	discarded, err := store.DiscardAbandonedContainerCreations()
 	if err != nil {
@@ -3640,6 +3657,18 @@ func TestDiscardAbandonedContainerCreations(t *testing.T) {
 	}
 	if listed, err := store.listContainers(true); err != nil || len(listed) != 2 {
 		t.Errorf("strict containers after discarding=%+v, err=%v", listed, err)
+	}
+	volumes, err := manager.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, volume := range volumes {
+		names = append(names, volume.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"anon-finished", "kept"}; !slices.Equal(names, want) {
+		t.Errorf("volumes after discarding = %v, want %v", names, want)
 	}
 }
 
@@ -3686,17 +3715,41 @@ func TestFailedMakingRemovesItsAnonymousVolumes(t *testing.T) {
 	}
 	store := Store{Root: root, ActiveRoot: root}
 	image := ocispec.Image{Config: ocispec.ImageConfig{Volumes: map[string]struct{}{"/image": {}}}}
+	containerDir := t.TempDir()
+	marker := filepath.Join(containerDir, containerCreationMarker)
+	if err := os.WriteFile(marker, []byte("in progress\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	volumes, cleanup, err := store.resolveManagedVolumes(image, rootfs, PrepareOptions{SpecOptions: SpecOptions{ManagedVolumes: []ManagedVolume{
 		{Destination: "/data", Anonymous: true},
 		{Name: "named", Destination: "/named"},
 		// One that was there already is kept, anonymous or not.
 		{Name: "existing", Destination: "/existing", Anonymous: true},
-	}}})
+	}}}, containerDir)
 	if err != nil {
 		t.Fatalf("resolveManagedVolumes: %v", err)
 	}
 	if len(volumes) != 4 || len(names()) != 4 {
 		t.Fatalf("volumes %v, resolved %+v, want existing, named and two anonymous ones", names(), volumes)
+	}
+	// The container's creation marker names the anonymous ones it made, for
+	// a daemon killed before the container was made.
+	want := "in progress\n"
+	for _, volume := range volumes {
+		if volume.Anonymous && volume.Name != "existing" {
+			want += anonymousVolumeLine + volume.Name + "\n"
+		}
+	}
+	if noted, err := os.ReadFile(marker); err != nil || string(noted) != want || strings.Count(want, "\n") != 3 {
+		t.Errorf("creation marker %q (%v), want %q", noted, err, want)
+	}
+	// A container made in the staging area has no marker to name them in.
+	staged := t.TempDir()
+	if err := noteAnonymousVolume(staged, "anon-staged"); err != nil {
+		t.Errorf("noting a volume of a staged container: %v", err)
+	}
+	if entries, err := os.ReadDir(staged); err != nil || len(entries) != 0 {
+		t.Errorf("staged container directory holds %v (%v)", entries, err)
 	}
 	cleanup()
 	if got, want := names(), []string{"existing", "named"}; !slices.Equal(got, want) {

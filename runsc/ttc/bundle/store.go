@@ -72,7 +72,16 @@ const removedContainerDir = "removed-containers"
 // all.
 const removedActiveContainerDir = "removed-local-containers"
 
+// containerCreationMarker marks the directory of a container made in place
+// as being made. After its first line, it names the anonymous volumes made
+// for the container, each before it is made, for the discard of a container
+// whose making did not finish to remove them (see noteAnonymousVolume), and
+// goes once the container's record names its volumes.
 const containerCreationMarker = ".creating"
+
+// anonymousVolumeLine starts a line of a creation marker that names an
+// anonymous volume.
+const anonymousVolumeLine = "anonymous-volume "
 
 // containerStagingDir holds unpublished container directories. Container
 // metadata is assembled here and atomically renamed into containers/ only
@@ -1900,17 +1909,6 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 	// The root is the container's once its record names it, when Prepare
 	// returns.
 	defer releaseImageRoot()
-	var cleanupManagedVolumeSnapshots func()
-	opts.ManagedVolumes, cleanupManagedVolumeSnapshots, err = s.resolveManagedVolumes(imageInfo.Image, rootfs, opts)
-	if err != nil {
-		return Prepared{}, err
-	}
-	keepManagedVolumeSnapshots := false
-	defer func() {
-		if !keepManagedVolumeSnapshots && cleanupManagedVolumeSnapshots != nil {
-			cleanupManagedVolumeSnapshots()
-		}
-	}()
 	id, containerDir, err := s.createContainerDir()
 	if err != nil {
 		return Prepared{}, err
@@ -1936,6 +1934,19 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 				cancel()
 			}
 			s.discardIncompleteContainer(id)
+		}
+	}()
+	// The container's directory is made first, to list the anonymous volumes
+	// made for it before they are: see DiscardAbandonedContainerCreations.
+	var cleanupManagedVolumeSnapshots func()
+	opts.ManagedVolumes, cleanupManagedVolumeSnapshots, err = s.resolveManagedVolumes(imageInfo.Image, rootfs, opts, containerDir)
+	if err != nil {
+		return Prepared{}, err
+	}
+	keepManagedVolumeSnapshots := false
+	defer func() {
+		if !keepManagedVolumeSnapshots && cleanupManagedVolumeSnapshots != nil {
+			cleanupManagedVolumeSnapshots()
 		}
 	}()
 	rootfsUpperID := ""
@@ -2248,6 +2259,9 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 			continue
 		}
 		name := fmt.Sprintf("restore-%s-%d", id[:12], index)
+		if err := noteAnonymousVolume(containerDir, name); err != nil {
+			return Prepared{}, err
+		}
 		imported, snapshot, err := importVolume(name, snapshotPath)
 		if err != nil {
 			return Prepared{}, fmt.Errorf("importing managed volume %q: %w", repository.Source, err)
@@ -2703,7 +2717,10 @@ func renameUnwritableDirectory(source, destination string) error {
 	return errors.Join(err, os.Chmod(moved, mode))
 }
 
-func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts PrepareOptions) ([]ManagedVolume, func(), error) {
+// resolveManagedVolumes resolves the volumes of the container being made in
+// containerDir, which lists the anonymous ones before they are made, if not
+// "".
+func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts PrepareOptions, containerDir string) ([]ManagedVolume, func(), error) {
 	volumes := append([]ManagedVolume(nil), opts.ManagedVolumes...)
 	// The containers that may attach a volume, listed once a volume needs them.
 	var containers []ContainerInfo
@@ -2804,6 +2821,11 @@ func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts Pr
 		repository, err := manager.Open(volumes[i].Name)
 		created := false
 		if errors.Is(err, os.ErrNotExist) {
+			if volumes[i].Anonymous && containerDir != "" {
+				if err := noteAnonymousVolume(containerDir, volumes[i].Name); err != nil {
+					return nil, nil, err
+				}
+			}
 			origins, allocationErr := allocateRepositoryOrigins(&opts, 1)
 			if allocationErr != nil {
 				return nil, nil, fmt.Errorf("allocating managed-volume working snapshot: %w", allocationErr)
@@ -7042,15 +7064,63 @@ func (s Store) RecoverContainerRemovals() (int, error) {
 	return removed, errors.Join(result, sweepErr)
 }
 
+// noteAnonymousVolume names name in the creation marker of the container being
+// made in containerDir, before the anonymous volume is made: see
+// containerCreationMarker. A container made in the staging area, on a
+// cluster node, has no marker, and is not discarded.
+func noteAnonymousVolume(containerDir, name string) error {
+	file, err := os.OpenFile(filepath.Join(containerDir, containerCreationMarker), os.O_WRONLY|os.O_APPEND, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("noting anonymous volume %q: %w", name, err)
+	}
+	_, err = file.WriteString(anonymousVolumeLine + name + "\n")
+	if err := errors.Join(err, file.Close()); err != nil {
+		return fmt.Errorf("noting anonymous volume %q: %w", name, err)
+	}
+	return nil
+}
+
+// removeNotedAnonymousVolumes removes the anonymous volumes that the creation
+// marker in dir, the directory of a container whose making did not finish,
+// names.
+func (s Store) removeNotedAnonymousVolumes(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, containerCreationMarker))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	var manager *ttcvolume.Manager
+	var result error
+	for _, line := range strings.Split(string(data), "\n") {
+		name, ok := strings.CutPrefix(line, anonymousVolumeLine)
+		if !ok {
+			continue
+		}
+		if manager == nil {
+			if manager, err = ttcvolume.OpenManager(s.activeRoot()); err != nil {
+				return err
+			}
+		}
+		if err := manager.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			result = errors.Join(result, fmt.Errorf("removing anonymous volume %q: %w", name, err))
+		}
+	}
+	return result
+}
+
 // DiscardAbandonedContainerCreations removes the containers whose making an
 // earlier daemon did not finish, and reports how many: each directory of the
 // staging area, and each one of containers/ without a record, marked as being
-// made or not, with the image content leased for it. A daemon killed while it
-// made one left it so for good, its repository, bundle and lease, as no
-// command lists or removes a container without a record, and recovery takes a
-// marked one for one being made, as one may be on another node of a cluster.
-// Only a caller that knows that none is being made may call it: a standalone
-// daemon that is starting, holds its root's lock and serves no one yet.
+// made or not, with the image content leased for it and the anonymous volumes
+// made for it. A daemon killed while it made one left it so for good, its
+// repository, bundle, lease and volumes, as no command lists or removes a
+// container without a record, and recovery takes a marked one for one being
+// made, as one may be on another node of a cluster. Only a caller that knows
+// that none is being made may call it: a standalone daemon that is starting,
+// holds its root's lock and serves no one yet.
 func (s Store) DiscardAbandonedContainerCreations() (int, error) {
 	discarded := 0
 	var result error
@@ -7063,6 +7133,8 @@ func (s Store) DiscardAbandonedContainerCreations() (int, error) {
 		if !entry.IsDir() {
 			continue
 		}
+		// One staged is renamed into containers/ before volumes are made for
+		// it.
 		if err := s.cleanupRemovedContainer(filepath.Join(staging, entry.Name()), nil); err != nil {
 			result = errors.Join(result, fmt.Errorf("discarding unpublished container %q: %w", entry.Name(), err))
 			continue
@@ -7084,6 +7156,10 @@ func (s Store) DiscardAbandonedContainerCreations() (int, error) {
 			if err != nil {
 				result = errors.Join(result, fmt.Errorf("checking container metadata for %q: %w", entry.Name(), err))
 			}
+			continue
+		}
+		if err := s.removeNotedAnonymousVolumes(filepath.Join(containersRoot, entry.Name())); err != nil {
+			result = errors.Join(result, fmt.Errorf("discarding the volumes of unfinished container %q: %w", entry.Name(), err))
 			continue
 		}
 		tombstone, err := s.stageContainerRemoval(entry.Name())
