@@ -4244,6 +4244,9 @@ func (b *runtimeBackend) migrate(target selector, targetNode string) error {
 		return err
 	}
 	target = resolved
+	if err := gpuFamilyStaysOnItsNode(info); err != nil {
+		return err
+	}
 	finishForegroundCapture, err := b.beginForegroundCapture(info, longOperation{branch: target.branch, state: "migrating"})
 	if err != nil {
 		return err

@@ -1002,13 +1002,15 @@ NVIDIA RTX PRO 6000 Blackwell and its driver 590.08, a pre-release.*
     node, on systrap and KVM, and on an M5 Pro Mac, with host isolation
     and without. A cross-build for another architecture, whose rules_go
     platform has no cgo, carries neither.
-*   **Not done:** B5; forks of `--nvproxy` families to other nodes;
-    NVIDIA's own Vulkan through `--nvproxy=graphics`, whose ICD does not
-    initialize on the pre-release driver under 590.48.01's interface; the
-    renderer's confinement on Linux; `--nvproxy` on KVM; on arm64, CUDA,
-    Android, and SVE on KVM; and a guest driver for containers whose glibc
-    is older than 2.38, which the guest's Venus driver, built on Debian
-    sid, needs.
+*   **Not done:** B5; forks and migrations of GPU families, `--gfx` or
+    `--nvproxy`, to other nodes, which ttc refuses before it captures the
+    source (the target's runtime would need the family's GPU flags, and its
+    GPUs' files from its own node); NVIDIA's own Vulkan through
+    `--nvproxy=graphics`, whose ICD does not initialize on the pre-release
+    driver under 590.48.01's interface; the renderer's confinement on Linux;
+    `--nvproxy` on KVM; on arm64, CUDA, Android, and SVE on KVM; and a guest
+    driver for containers whose glibc is older than 2.38, which the guest's
+    Venus driver, built on Debian sid, needs.
 
 ## Testing
 

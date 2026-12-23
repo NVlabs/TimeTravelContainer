@@ -2278,6 +2278,56 @@ func TestClaimUnplacedDistributedPhysicalBranch(t *testing.T) {
 	}
 }
 
+// A fork to another node or a migration of a branch of a family with GPUs is
+// refused before its source is captured. Neither carries the GPUs: a fork
+// went on to fail after the capture, the request that prepares its target
+// overflowed by the GPUs' driver files, "decoding cluster request: unexpected
+// EOF", and a migration that failed so could leave its branch migrating.
+func TestGPUFamilyStaysOnItsNode(t *testing.T) {
+	for _, test := range []struct {
+		gpu  ttcbundle.GPUOptions
+		want string
+	}{
+		{gpu: ttcbundle.GPUOptions{NVProxy: true, NVProxyFork: ttcbundle.GPUForkDeviceLost}, want: "has NVIDIA GPUs"},
+		{gpu: ttcbundle.GPUOptions{GFX: true, GFXFork: ttcbundle.GPUForkSnapshot}, want: "has the virtual GPU"},
+	} {
+		root := t.TempDir()
+		containerDir := filepath.Join(root, "containers", "family")
+		info := ttcbundle.ContainerInfo{
+			ID: "family", Name: "web", LiveForkEligible: true, GPUOptions: test.gpu,
+			BundleDir: filepath.Join(containerDir, "bundle"),
+			Branches:  []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running"}},
+		}
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend := &runtimeBackend{
+			dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
+			distributedSource: &distributedSourceRuntime{directory: directory, peers: map[string]*cluster.Client{"node-b": {}}},
+		}
+		source := selector{container: "web", branch: "main"}
+		if _, err := backend.forkRemote(source, "node-b", "web@child", false); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("a fork to another node: %v, want %q", err, test.want)
+		}
+		if _, err := backend.forkRemoteMany(source, "node-b", []string{"web@c1", "web@c2"}, false); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("forks to another node: %v, want %q", err, test.want)
+		}
+		if err := backend.migrate(source, "node-b"); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("a migration: %v, want %q", err, test.want)
+		}
+	}
+}
+
 func TestResolveSelectorMapsPrivateBranchInSamePhysicalFamily(t *testing.T) {
 	root := t.TempDir()
 	local := t.TempDir()

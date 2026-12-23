@@ -2988,6 +2988,23 @@ func reserveRemoteTarget(ctx context.Context, targetNode string, lookup func(str
 	}
 }
 
+// gpuFamilyStaysOnItsNode refuses to take a branch of a family with GPUs to
+// another node, by a fork or a migration, before its source is captured.
+// Neither carries the GPUs yet: the target's runtime has none of the
+// family's GPU flags, and the files of its GPUs, such as their drivers, went
+// as the contents of its TTC-generated mounts, in the request that prepares
+// the target. They overflowed it, which failed only after the capture,
+// "decoding cluster request: unexpected EOF".
+func gpuFamilyStaysOnItsNode(info ttcbundle.ContainerInfo) error {
+	switch {
+	case info.NVProxy:
+		return fmt.Errorf("container family %q has NVIDIA GPUs (--nvproxy), which forks to other nodes and migrations do not carry", info.Name)
+	case info.GFX:
+		return fmt.Errorf("container family %q has the virtual GPU (--gfx), which forks to other nodes and migrations do not carry", info.Name)
+	}
+	return nil
+}
+
 func (b *runtimeBackend) forkRemote(source selector, targetNode, targetDestination string, paused bool) (selector, error) {
 	ft := newForkTimer("source", targetNode+"/"+targetDestination)
 	defer ft.mark("return")
@@ -3015,6 +3032,9 @@ func (b *runtimeBackend) forkRemote(source selector, targetNode, targetDestinati
 	logicalSource.container = logicalSourceContainer
 	if !sourceInfo.LiveForkEligible {
 		return selector{}, fmt.Errorf("container family %q is not live fork eligible: %s", sourceInfo.Name, sourceInfo.LiveForkWaiver)
+	}
+	if err := gpuFamilyStaysOnItsNode(sourceInfo); err != nil {
+		return selector{}, err
 	}
 	sourceBranch, err := persistentBranchInfo(sourceInfo, source.branch)
 	if err != nil {
@@ -3748,6 +3768,9 @@ func (b *runtimeBackend) forkRemoteMany(source selector, targetNode string, targ
 	logicalSource.container = logicalFamilyID(sourceInfo)
 	if !sourceInfo.LiveForkEligible {
 		return nil, fmt.Errorf("container family %q is not live fork eligible: %s", sourceInfo.Name, sourceInfo.LiveForkWaiver)
+	}
+	if err := gpuFamilyStaysOnItsNode(sourceInfo); err != nil {
+		return nil, err
 	}
 	sourceBranch, err := persistentBranchInfo(sourceInfo, source.branch)
 	if err != nil {
