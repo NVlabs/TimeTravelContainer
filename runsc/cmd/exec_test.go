@@ -355,6 +355,12 @@ func TestCLIArgs(t *testing.T) {
 			wantErr: strconv.ErrRange,
 		},
 		{
+			name:    "relative working directory",
+			ex:      Exec{cwd: "tmp"},
+			spec:    specs.Process{Cwd: "/"},
+			wantErr: errRelativeWorkingDirectory,
+		},
+		{
 			name: "bare env name unsets the container's variable",
 			ex:   Exec{env: []string{"FOO", "BAR=1"}},
 			spec: specs.Process{

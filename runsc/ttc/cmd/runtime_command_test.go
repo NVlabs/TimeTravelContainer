@@ -16,9 +16,41 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot"
+	runsccmd "gvisor.dev/gvisor/runsc/cmd"
 	"gvisor.dev/gvisor/runsc/container"
 )
+
+// TestExecFailureStatus checks that an exec that fails reports Docker's exit
+// status: 1 for a user the sandbox refused, 127 and 126 for a process it did
+// not start for want of an executable or working directory or for lack of
+// permission, and otherwise 128, which leaves the runtime's loss to be found.
+func TestExecFailureStatus(t *testing.T) {
+	start := func(err error) error {
+		return &runsccmd.ExecStartError{Err: fmt.Errorf("executing processes for container: %w", fmt.Errorf("executing command %q in sandbox: %w", "x", err))}
+	}
+	for _, test := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"local error", errors.New("parsing process spec: no such file or directory"), 128},
+		{"user refused", &runsccmd.ExecUserError{Err: urpc.RemoteError{Message: `resolving user "x": unable to find user x: no matching entries in passwd file`}}, 1},
+		{"user unanswered", &runsccmd.ExecUserError{Err: errors.New("connecting to control server at PID 1: connection refused")}, 128},
+		{"executable not found", start(urpc.RemoteError{Message: `error finding executable "nope" in PATH [/bin]: no such file or directory`}), 127},
+		{"missing working directory", start(urpc.RemoteError{Message: `failed to find initial working directory "/x": no such file or directory`}), 127},
+		{"executable not permitted", start(urpc.RemoteError{Message: "failed to load /etc/passwd: permission denied"}), 126},
+		{"working directory a file", start(urpc.RemoteError{Message: `failed to find initial working directory "/etc/passwd": not a directory`}), 126},
+		{"other start error", start(urpc.RemoteError{Message: "invalid argument"}), 128},
+		{"start unanswered", start(errors.New("connecting to control server at PID 1: dial unix /run/x: connect: no such file or directory")), 128},
+		{"other sandbox error", fmt.Errorf("waiting: %w", urpc.RemoteError{Message: "no such file or directory"}), 128},
+	} {
+		if got := execFailureStatus(test.err); got != test.want {
+			t.Errorf("%s: execFailureStatus(%v) = %d, want %d", test.name, test.err, got, test.want)
+		}
+	}
+}
 
 func TestRunscCommandUsesEmbeddedRuntime(t *testing.T) {
 	command := runscCommand("/opt/ttc/ttcd", "--root", "/tmp/root", "list")

@@ -970,6 +970,11 @@ a container's process also has `PATH`, `HOSTNAME`, its host name, and, with
 `-t`, `TERM`, unless its image or `-e` sets or unsets them; `ttc inspect`
 shows only the variables of the image and `-e`.
 
+As Docker's, `ttc exec` exits with 127 when the container has no such command
+or working directory, with 126 when it may not run the command or use the
+directory, and with 1 when it has no such user or group. `-w` must name an
+absolute path.
+
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:
 

@@ -829,13 +829,45 @@ func embeddedExec(runtimeArgs, execArgs []string, detach bool, stdin io.Reader, 
 	status, err := runEmbeddedExec(runtimeArgs, execArgs, detach, stdin, stdout, stderr, execFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		// What runsc exits with when a command fails.
-		return 128
+		return execFailureStatus(err)
 	}
 	if status.Signaled() {
 		return 128 + int(status.Signal())
 	}
 	return status.ExitStatus()
+}
+
+// execFailureStatus returns the status of an exec that failed with err, as
+// Docker's exec gives it: 1 when the sandbox refused the exec's user or
+// groups, which Docker's daemon refuses before it runs one; when the sandbox
+// did not start its process, 126 if it may not run its executable or use its
+// working directory and 127 if it found neither; and otherwise 128, what
+// runsc exec exits with when a command fails.
+func execFailureStatus(err error) int {
+	var remote urpc.RemoteError
+	if !errors.As(err, &remote) {
+		// The sandbox gave no answer of its own: it may have gone, which
+		// 128 lets the exec's caller find out.
+		return 128
+	}
+	var userErr *runsccmd.ExecUserError
+	if errors.As(err, &userErr) {
+		return 1
+	}
+	var startErr *runsccmd.ExecStartError
+	if !errors.As(err, &startErr) {
+		return 128
+	}
+	// Docker's daemon looks at the runtime's message, as here at the
+	// Sentry's.
+	message := strings.ToLower(remote.Message)
+	switch {
+	case strings.Contains(message, "permission denied"), strings.Contains(message, "not a directory"):
+		return 126
+	case strings.Contains(message, "executable file not found"), strings.Contains(message, "no such file or directory"):
+		return 127
+	}
+	return 128
 }
 
 func runEmbeddedExec(runtimeArgs, execArgs []string, detach bool, stdin io.Reader, stdout, stderr io.Writer, execFile *os.File) (unix.WaitStatus, error) {

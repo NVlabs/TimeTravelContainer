@@ -394,7 +394,7 @@ func (ex *Exec) resolveExecUser(c *container.Container) error {
 		AllowStoppedContainer: ex.allowStoppedSandbox,
 	})
 	if err != nil {
-		return err
+		return &ExecUserError{Err: err}
 	}
 	if !ok {
 		// The sandbox's build resolves no names; it is given the IDs, as
@@ -455,7 +455,7 @@ func (ex *Exec) run(conf *config.Config, c *container.Container, e *controlapi.E
 	// Start the new process and get its pid.
 	pid, err := c.Execute(conf, e)
 	if err != nil {
-		return 0, fmt.Errorf("executing processes for container: %v", err)
+		return 0, &ExecStartError{Err: fmt.Errorf("executing processes for container: %w", err)}
 	}
 
 	var consoleOutput <-chan error
@@ -789,6 +789,11 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 
 	cwd := p.Cwd
 	if ex.cwd != "" {
+		// As a process's must be by the OCI runtime specification, and as
+		// runc's exec refuses another.
+		if !filepath.IsAbs(ex.cwd) {
+			return nil, fmt.Errorf("working directory %q: %w", ex.cwd, errRelativeWorkingDirectory)
+		}
 		cwd = ex.cwd
 	}
 
@@ -836,6 +841,41 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		NoNewPrivileges:  p.NoNewPrivileges,
 		SupportTTYs:      true,
 	}, nil
+}
+
+// errRelativeWorkingDirectory is the error of an exec whose --cwd is relative.
+var errRelativeWorkingDirectory = errors.New("not an absolute path")
+
+// ExecStartError is the error of an exec whose process the sandbox did not
+// start.
+type ExecStartError struct {
+	Err error
+}
+
+// Error implements error.Error.
+func (e *ExecStartError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the error of the start.
+func (e *ExecStartError) Unwrap() error {
+	return e.Err
+}
+
+// ExecUserError is the error of an exec whose user or groups, which
+// --resolve-user and --group-add name, the sandbox did not resolve.
+type ExecUserError struct {
+	Err error
+}
+
+// Error implements error.Error.
+func (e *ExecUserError) Error() string {
+	return e.Err.Error()
+}
+
+// Unwrap returns the error of the resolution.
+func (e *ExecUserError) Unwrap() error {
+	return e.Err
 }
 
 // execBaseProcess returns the process of spec, a container's, that an exec's
