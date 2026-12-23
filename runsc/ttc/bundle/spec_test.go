@@ -1535,7 +1535,7 @@ func TestSeedCopiedHostMountKeepsModesAndTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uid, gid := hostFileOwner(toolInfo)
+	uid, gid := hostFileGuestOwner(toolInfo)
 	if err := fileRepository.InitializeRootRegular(filetree.UnixMode(toolInfo.Mode()), uid, gid); err != nil {
 		t.Fatal(err)
 	}
@@ -1548,6 +1548,56 @@ func TestSeedCopiedHostMountKeepsModesAndTimes(t *testing.T) {
 	}
 	if root.Mode != 04755 || root.AtimeNsec != atime.UnixNano() {
 		t.Errorf("the file's root: mode %#o atime %d, want %#o %d", root.Mode, root.AtimeNsec, 04755, atime.UnixNano())
+	}
+}
+
+// The user and group that run a daemon which is not root are its containers'
+// root: a host bind copied into a volume shows their files as root's, as a
+// bind of the host path itself does. A root daemon's files are root's anyway.
+func TestSeedCopiedHostMountGivesTheDaemonsFilesToRoot(t *testing.T) {
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	if err := os.Mkdir(filepath.Join(source, "dir"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(source, "dir", "file")
+	if err := os.WriteFile(file, []byte("the daemon user's"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.Create("owners")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCopiedHostMount(repository, source, info); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, "dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied, err := repository.Lookup(ttcvolume.MainBranch, dir, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, number := range map[string]uint64{".": ttcvolume.RootInode, "dir": dir, "dir/file": copied} {
+		inode, err := repository.Inode(ttcvolume.MainBranch, number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inode.UID != 0 || inode.GID != 0 {
+			t.Errorf("%s: owner %d:%d, want 0:0 (the host's %d:%d)", name, inode.UID, inode.GID, os.Getuid(), os.Getgid())
+		}
+	}
+	if uid, gid := hostFileGuestOwner(info); uid != 0 || gid != 0 {
+		t.Errorf("hostFileGuestOwner of the daemon's directory = %d:%d, want 0:0", uid, gid)
 	}
 }
 
@@ -1624,7 +1674,7 @@ func TestSeedCopiedHostMountDirectoryAndFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	uid, gid := hostFileOwner(fileInfo)
+	uid, gid := hostFileGuestOwner(fileInfo)
 	if err := fileRepository.InitializeRootRegular(uint32(fileInfo.Mode().Perm()), uid, gid); err != nil {
 		t.Fatal(err)
 	}

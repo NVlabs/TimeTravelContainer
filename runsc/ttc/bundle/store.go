@@ -2962,7 +2962,7 @@ func (s Store) resolveWritableHostMounts(containerDir string, opts *PrepareOptio
 		if err != nil {
 			return fmt.Errorf("creating persistent upper for host mount %q: %w", mount.Destination, err)
 		}
-		uid, gid := hostFileOwner(info)
+		uid, gid := hostFileGuestOwner(info)
 		if info.Mode().IsRegular() {
 			err = repository.InitializeRootRegular(filetree.UnixMode(info.Mode()), uid, gid)
 		}
@@ -2983,11 +2983,25 @@ func (s Store) resolveWritableHostMounts(containerDir string, opts *PrepareOptio
 	return nil
 }
 
-func hostFileOwner(info os.FileInfo) (uint32, uint32) {
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		return stat.Uid, stat.Gid
+// hostFileGuestOwner returns the owner that a container sees of the host file
+// that info describes, as it sees a host bind's: the user and group that run
+// a daemon which is not root are the container's root, as a rootless
+// sandbox's user namespace maps them, and as the gofer that no namespace maps
+// shows them (see TrustedRootOwnership of runsc/gofer/fs). A root daemon's
+// containers see the host's owners.
+func hostFileGuestOwner(info os.FileInfo) (uint32, uint32) {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0
 	}
-	return 0, 0
+	uid, gid := uint32(stat.Uid), uint32(stat.Gid)
+	if int(uid) == os.Getuid() || int(uid) == os.Geteuid() {
+		uid = 0
+	}
+	if int(gid) == os.Getgid() || int(gid) == os.Getegid() {
+		gid = 0
+	}
+	return uid, gid
 }
 
 // hostAccessTime returns the access time of the host file that info
@@ -3022,7 +3036,7 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 	if err != nil {
 		return err
 	}
-	root.UID, root.GID = hostFileOwner(rootInfo)
+	root.UID, root.GID = hostFileGuestOwner(rootInfo)
 	root.Mode = filetree.UnixMode(rootInfo.Mode())
 	root.AtimeNsec = hostAccessTime(rootInfo)
 	root.MtimeNsec = rootInfo.ModTime().UnixNano()
@@ -3053,7 +3067,7 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 			return fmt.Errorf("missing imported parent for %q", relative)
 		}
 		name := filepath.Base(relative)
-		uid, gid := hostFileOwner(info)
+		uid, gid := hostFileGuestOwner(info)
 		mode := filetree.UnixMode(info.Mode())
 		var ino uint64
 		switch {
@@ -3147,7 +3161,7 @@ func copyHostRegularIntoRepository(repository *ttcvolume.Repository, ino uint64,
 		return err
 	}
 	inode.Size = info.Size()
-	inode.UID, inode.GID = hostFileOwner(info)
+	inode.UID, inode.GID = hostFileGuestOwner(info)
 	inode.Mode = filetree.UnixMode(info.Mode())
 	inode.AtimeNsec = hostAccessTime(info)
 	inode.MtimeNsec = info.ModTime().UnixNano()
