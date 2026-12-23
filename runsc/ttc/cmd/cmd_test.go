@@ -4729,6 +4729,30 @@ func TestInspect(t *testing.T) {
 	}
 }
 
+// An exec in a branch that does not run says which, by the name it was
+// given, not by its family's ID.
+func TestExecRefusalNamesTheBranchAsGiven(t *testing.T) {
+	root := t.TempDir()
+	info := ttcbundle.ContainerInfo{
+		ID: strings.Repeat("ab", 32), Name: "web", State: "paused", BundleDir: t.TempDir(),
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "paused"}},
+	}
+	dir := filepath.Join(root, "containers", info.ID)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(dir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{dataRoot: root}
+	for _, target := range []selector{{container: "web", branch: "main"}, {container: "abab", branch: "main"}} {
+		_, err := b.exec(execRequest{target: target, args: []string{"true"}})
+		if want := fmt.Sprintf("cannot exec in branch %s: branch is paused", target); err == nil || err.Error() != want {
+			t.Errorf("exec in %s: %v, want %q", target, err, want)
+		}
+	}
+}
+
 // Inspect shows no runtime of a remote fork, which is no container of the
 // user's, and says it does not exist as it says of any other.
 func TestInspectOfAPhysicalRuntimeSaysItDoesNotExist(t *testing.T) {

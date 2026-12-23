@@ -10951,6 +10951,8 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 	if err != nil {
 		return 1, err
 	}
+	// A refusal names the branch as the user did, not by its family's ID.
+	given := request.target
 	request.target = resolved
 	if b.dataRoot != "" {
 		branch, err := persistentBranchInfo(info, request.target.branch)
@@ -10958,7 +10960,7 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 			return 1, err
 		}
 		if state := normalizeLifecycleState(branch.State); state != "running" {
-			return 1, fmt.Errorf("cannot exec in branch %s: branch is %s", request.target, state)
+			return 1, fmt.Errorf("cannot exec in branch %s: branch is %s", given, state)
 		}
 	}
 	if request.terminal && request.processPath == "" && !environmentHasKey(request.env, "TERM") {
