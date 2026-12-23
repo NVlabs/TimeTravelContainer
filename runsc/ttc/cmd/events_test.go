@@ -31,6 +31,13 @@ func TestCommandEventsClassifyManagerOperations(t *testing.T) {
 		{[]string{"container", "unpause", "demo@child"}, "branch", "resume", "demo@child"},
 		{[]string{"dehydrate", "demo@child"}, "branch", "dehydrate", "demo@child"},
 		{[]string{"run", "--name", "web", "nginx"}, "container", "run", "web"},
+		// A run that names no container has its image for its subject,
+		// not the value of an option before it.
+		{[]string{"run", "-d", "-e", "SECRET=value", "nginx"}, "container", "run", "nginx"},
+		{[]string{"create", "--label", "SECRET=value", "--", "nginx"}, "container", "create", "nginx"},
+		{[]string{"create", "--env", "SECRET=value", "-name", "web", "--name=box", "nginx", "--name", "guest"}, "container", "create", "box"},
+		{[]string{"run", "-e", "SECRET=value", "nginx", "sh", "--name", "guest"}, "container", "run", "nginx"},
+		{[]string{"run", "-e", "SECRET=value", "-name", "web", "nginx"}, "container", "run", "web"},
 		{[]string{"logs", "--tail", "10", "demo"}, "container", "logs", "demo"},
 	} {
 		events := commandEvents(test.args, 0)

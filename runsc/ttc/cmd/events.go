@@ -460,14 +460,29 @@ func forkPositionals(args []string) []string {
 
 func lifecycleTarget(command string, args []string) string {
 	if command == "run" || command == "create" {
+		// A run's subject is the name it gives its container, the last, as
+		// ttcd takes it, or else its image, past its options: the value of
+		// an option, such as -e's, is no subject, and may be a secret that
+		// the events log is not to keep.
+		name := ""
 		for i := 0; i < len(args); i++ {
-			if args[i] == "--name" && i+1 < len(args) {
-				return args[i+1]
+			arg := args[i]
+			if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+				break
 			}
-			if strings.HasPrefix(args[i], "--name=") {
-				return strings.TrimPrefix(args[i], "--name=")
+			option, value, inline := strings.Cut(arg, "=")
+			if !inline && protocol.RunOptionTakesValue(arg) && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			if option == "--name" || option == "-name" {
+				name = value
 			}
 		}
+		if name != "" {
+			return name
+		}
+		return firstCommandPositional(args, protocol.RunOptionTakesValue)
 	}
 	valueFlags := map[string]bool{
 		"--time": true, "-t": true, "--signal": true, "-s": true,
