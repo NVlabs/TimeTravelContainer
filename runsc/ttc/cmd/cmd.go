@@ -19622,7 +19622,17 @@ func (b *runtimeBackend) rehydrateCold(target selector, info ttcbundle.Container
 		return fmt.Errorf("preparing dehydration restore bundle: %w", err)
 	}
 	defer cleanupBundle()
-	configured := b.familyRunscArgs(info)
+	// The runtime runs with the flags with which its family's runtimes
+	// start. It had only the family's network flags: one of a family with
+	// NVIDIA GPUs restored without the driver interface ttcd chose for the
+	// host's driver, and failed where that was not the host's, and its forks
+	// did not checkpoint the GPUs' processes; one of a family with the
+	// virtual GPU lost it, and its applications found only Mesa's software
+	// renderer.
+	configured, err := b.configuredRunscArgsForBranch(info, branch)
+	if err != nil {
+		return err
+	}
 	configured, err = b.withRuntimeDiagnostics(configured, info.ID)
 	if err != nil {
 		return err

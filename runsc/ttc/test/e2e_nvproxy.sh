@@ -10,8 +10,9 @@
 # ends while new processes in the child use the GPU, and with
 # --nvproxy-fork=snapshot, whose children count on from the fork, those of
 # a paused source forked twice too, while a process that is not CUDA's holds
-# the driver's control device open; and dehydrations of a branch beside its
-# peers, after which new processes use the GPU.
+# the driver's control device open; and dehydrations, of a branch beside
+# its peers and of a family's last branch, which comes back in a new
+# runtime, after which new processes use the GPU.
 #
 # On KVM, where a family's CUDA processes map the GPU in the Sentry's address
 # space, at the addresses that CUDA picks alike in every process, so that the
@@ -208,6 +209,11 @@ check_gpu() {
 ttc dehydrate "$NAME@lost" >/dev/null
 ttc rehydrate "$NAME@lost" >/dev/null
 check_gpu "$NAME@lost" "in a branch rehydrated beside its peer"
+# So does the family's last branch, which comes back in a new runtime.
+ttc rm -f "$NAME@lost" >/dev/null
+ttc dehydrate "$NAME@main" >/dev/null
+ttc rehydrate "$NAME@main" >/dev/null
+check_gpu "$NAME@main" "in a branch rehydrated in a new runtime"
 ttc rm -f "$NAME" >/dev/null
 
 # A family with --nvproxy-fork=snapshot: a fork's children count on from the

@@ -167,6 +167,17 @@ esac
 [ "$(echo "$summary" | grep -c "deviceName *= $DEVICE")" = 1 ] ||
   fail "the virtual GPU is not one device: $summary"
 
+# The family's only branch, dehydrated, comes back in a new runtime, which
+# has the virtual GPU, as the family's runtimes do.
+ttc dehydrate "$NAME@main" >/dev/null
+ttc rehydrate "$NAME@main" >/dev/null
+summary=$(ttc exec "$NAME@main" vulkaninfo --summary 2>&1) ||
+  fail "vulkaninfo after a rehydration in a new runtime: $summary"
+case "$summary" in
+  *"$DEVICE"*) ;;
+  *) fail "a branch rehydrated in a new runtime has no virtual GPU: $summary" ;;
+esac
+
 # OpenGL ES renders on the GPU, by Zink. On macOS, where Zink has only
 # OpenGL 2.1 and OpenGL ES 2.0, applications opt in to it; elsewhere, the
 # daemon's configuration of Mesa has them use it.
