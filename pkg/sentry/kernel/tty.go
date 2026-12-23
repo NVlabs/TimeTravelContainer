@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
@@ -106,10 +109,10 @@ func (tty *TTY) SignalForegroundProcessGroup(info *linux.SignalInfo) {
 	}
 }
 
-// CheckChange checks that the calling tash is allowed to read, write, or
+// CheckChange checks that the calling task is allowed to read, write, or
 // change the state of the TTY.
 //
-// This corresponds to Linux drivers/tty/tty_io.c:tty_check_change().
+// This corresponds to Linux drivers/tty/tty_jobctrl.c:__tty_check_change().
 //
 // +checklocksexclude:tty.mu
 func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
@@ -124,17 +127,20 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 
 	tg := task.ThreadGroup()
 	pg := tg.ProcessGroup()
-	ttyTG := tty.ThreadGroup()
 
-	// If the session for the task is different than the session for the
-	// controlling TTY, then the change is allowed. Seems like a bad idea,
-	// but that's exactly what linux does.
-	if ttyTG == nil || tg.Session() != ttyTG.Session() {
+	// Job control only applies to the caller's own controlling terminal:
+	// any other TTY, even one that controls the caller's session (whose
+	// processes forked before the session acquired it don't have it), may
+	// be used freely. Seems like a bad idea, but that's exactly what Linux
+	// does (current->signal->tty != tty). So may a TTY without a
+	// foreground process group.
+	fgpg, err := tg.ForegroundProcessGroup(tty)
+	if err != nil || fgpg == nil {
 		return nil
 	}
 
 	// If we are the foreground process group, then the change is allowed.
-	if fgpg, _ := ttyTG.ForegroundProcessGroup(tty); pg == fgpg {
+	if pg == fgpg {
 		return nil
 	}
 

@@ -1961,6 +1961,26 @@ class JobControlTest : public ::testing::Test {
     return PosixError(wstatus, "process returned");
   }
 
+  // Runs fn in a new process group of the caller's session, in the
+  // background, and returns its wait status once it exits or stops. A process
+  // that stopped is then killed.
+  int RunInBackground(SubprocessCallback fn) {
+    pid_t pid = fork();
+    if (!pid) {
+      TEST_PCHECK(!setpgid(0, 0));
+      fn();
+      _exit(0);
+    }
+    int wstatus;
+    TEST_PCHECK(waitpid(pid, &wstatus, WUNTRACED) == pid);
+    if (WIFSTOPPED(wstatus)) {
+      TEST_PCHECK(!kill(pid, SIGKILL));
+      int ignored;
+      TEST_PCHECK(waitpid(pid, &ignored, 0) == pid);
+    }
+    return wstatus;
+  }
+
   // Master and replica ends of the PTY. Non-blocking.
   FileDescriptor master_;
   FileDescriptor replica_;
@@ -2630,6 +2650,195 @@ TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBlocked) {
     int wstatus;
     TEST_PCHECK(waitpid(grandchild, &wstatus, WSTOPPED) == grandchild);
     TEST_PCHECK(WSTOPSIG(wstatus) != SIGTTOU);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A background process group reading its controlling terminal is stopped with
+// SIGTTIN and reads nothing: the input stays for the foreground.
+TEST_F(JobControlTest, BackgroundReadSIGTTIN) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(WriteFd(master_.get(), "x\n", 2) == 2);
+
+    int wstatus = RunInBackground([=]() {
+      char buf[2];
+      // Doesn't return: the process stops, and is killed.
+      TEST_PCHECK(read(replica_.get(), buf, sizeof(buf)) < 0);
+    });
+    TEST_PCHECK(WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGTTIN);
+
+    char buf[2];
+    TEST_PCHECK(ReadFd(replica_.get(), buf, sizeof(buf)) == 2);
+    TEST_PCHECK(buf[0] == 'x');
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A background process group that ignores or blocks SIGTTIN can't be stopped:
+// reading its controlling terminal fails with EIO instead, and queues no
+// signal.
+TEST_F(JobControlTest, BackgroundReadSIGTTINIgnoredOrBlocked) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(WriteFd(master_.get(), "x\n", 2) == 2);
+
+    int wstatus = RunInBackground([=]() {
+      TEST_PCHECK(signal(SIGTTIN, SIG_IGN) != SIG_ERR);
+      char c;
+      TEST_PCHECK(read(replica_.get(), &c, 1) < 0 && errno == EIO);
+    });
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    wstatus = RunInBackground([=]() {
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGTTIN);
+      TEST_PCHECK(!sigprocmask(SIG_BLOCK, &set, nullptr));
+      char c;
+      TEST_PCHECK(read(replica_.get(), &c, 1) < 0 && errno == EIO);
+      TEST_PCHECK(!sigpending(&set));
+      TEST_PCHECK(!sigismember(&set, SIGTTIN));
+    });
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    char buf[2];
+    TEST_PCHECK(ReadFd(replica_.get(), buf, sizeof(buf)) == 2);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A background process group may write its controlling terminal unless TOSTOP
+// is set: then it is stopped with SIGTTOU, and writes nothing.
+TEST_F(JobControlTest, BackgroundWriteTOSTOP) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    int wstatus = RunInBackground(
+        [=]() { TEST_PCHECK(WriteFd(replica_.get(), "a", 1) == 1); });
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    struct termios t;
+    TEST_PCHECK(!tcgetattr(replica_.get(), &t));
+    t.c_lflag |= TOSTOP;
+    TEST_PCHECK(!tcsetattr(replica_.get(), TCSANOW, &t));
+    wstatus = RunInBackground(
+        [=]() { TEST_PCHECK(WriteFd(replica_.get(), "b", 1) < 0); });
+    TEST_PCHECK(WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGTTOU);
+
+    // Only the first write got through.
+    char buf[2];
+    TEST_PCHECK(read(master_.get(), buf, sizeof(buf)) == 1);
+    TEST_PCHECK(buf[0] == 'a');
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// A background process group setting its controlling terminal's termios, on
+// the replica or through the master, is stopped with SIGTTOU and changes
+// nothing; one that ignores SIGTTOU may set it.
+TEST_F(JobControlTest, BackgroundSetTermiosSIGTTOU) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    struct termios before;
+    TEST_PCHECK(!tcgetattr(replica_.get(), &before));
+    TEST_PCHECK(before.c_lflag & ECHO);
+
+    const std::vector<std::function<int(int)>> setters = {
+        [=](int fd) {
+          struct termios t = before;
+          t.c_lflag &= ~ECHO;
+          return tcsetattr(fd, TCSANOW, &t);
+        },
+        [](int fd) {
+          struct termio t;
+          if (ioctl(fd, TCGETA, &t) < 0) {
+            return -1;
+          }
+          t.c_lflag &= ~ECHO;
+          return ioctl(fd, TCSETA, &t);
+        },
+    };
+    for (const auto& setter : setters) {
+      for (int fd : {replica_.get(), master_.get()}) {
+        int wstatus = RunInBackground([=]() { TEST_PCHECK(setter(fd) < 0); });
+        TEST_PCHECK(WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGTTOU);
+        struct termios after;
+        TEST_PCHECK(!tcgetattr(replica_.get(), &after));
+        TEST_PCHECK(after.c_lflag & ECHO);
+      }
+    }
+
+    int wstatus = RunInBackground([=]() {
+      TEST_PCHECK(signal(SIGTTOU, SIG_IGN) != SIG_ERR);
+      TEST_PCHECK(!setters[0](replica_.get()));
+    });
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    struct termios after;
+    TEST_PCHECK(!tcgetattr(replica_.get(), &after));
+    TEST_PCHECK(!(after.c_lflag & ECHO));
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// So is one flushing, draining or sending a break on the replica, while the
+// master, which no session controls, allows it.
+TEST_F(JobControlTest, BackgroundFlushDrainBreakSIGTTOU) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    const std::vector<std::function<int(int)>> ops = {
+        [](int fd) { return tcflush(fd, TCIFLUSH); },
+        [](int fd) { return tcdrain(fd); },
+        [](int fd) { return tcsendbreak(fd, 0); },
+        [](int fd) { return ioctl(fd, TIOCCBRK); },
+    };
+    for (const auto& op : ops) {
+      int wstatus =
+          RunInBackground([=]() { TEST_PCHECK(op(replica_.get()) < 0); });
+      TEST_PCHECK(WIFSTOPPED(wstatus) && WSTOPSIG(wstatus) == SIGTTOU);
+      wstatus = RunInBackground([=]() { TEST_PCHECK(!op(master_.get())); });
+      TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    }
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// Job control only applies to a process's own controlling terminal: one of the
+// session that forked before the session acquired it doesn't have it, and may
+// read and change it from the background.
+TEST_F(JobControlTest, BackgroundWithoutControllingTerminal) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    int ready[2];
+    TEST_PCHECK(!pipe(ready));
+    pid_t grandchild = fork();
+    if (!grandchild) {
+      TEST_PCHECK(!setpgid(0, 0));
+      char c;
+      TEST_PCHECK(ReadFd(ready[0], &c, 1) == 1);
+      pid_t sid;
+      TEST_PCHECK(ioctl(replica_.get(), TIOCGSID, &sid) < 0 &&
+                  errno == ENOTTY);
+      char buf[2];
+      TEST_PCHECK(ReadFd(replica_.get(), buf, sizeof(buf)) == 2);
+      struct termios t;
+      TEST_PCHECK(!tcgetattr(replica_.get(), &t));
+      TEST_PCHECK(!tcsetattr(replica_.get(), TCSANOW, &t));
+      _exit(0);
+    }
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    TEST_PCHECK(tcgetpgrp(replica_.get()) == getpgid(0));
+    TEST_PCHECK(WriteFd(master_.get(), "x\n", 2) == 2);
+    TEST_PCHECK(WriteFd(ready[1], "g", 1) == 1);
+    int wstatus;
+    TEST_PCHECK(waitpid(grandchild, &wstatus, WUNTRACED) == grandchild);
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
   });
   ASSERT_NO_ERRNO(res);
 }

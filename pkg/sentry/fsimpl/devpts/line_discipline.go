@@ -178,6 +178,37 @@ const (
 	replicaEndpoint
 )
 
+// setsTermios returns whether the ioctl cmd sets the termios.
+func setsTermios(cmd uint32) bool {
+	switch cmd {
+	case linux.TCSETS, linux.TCSETSW, linux.TCSETSF,
+		linux.TCSETS2, linux.TCSETSW2, linux.TCSETSF2,
+		linux.TCSETA, linux.TCSETAW, linux.TCSETAF:
+		return true
+	}
+	return false
+}
+
+// changesTerminalState returns whether the ioctl cmd changes the state of the
+// terminal it is made on, which Linux checks with tty_check_change(): it sets
+// the termios, flushes a queue, sends a break or drains output.
+func changesTerminalState(cmd uint32) bool {
+	switch cmd {
+	case linux.TCFLSH, linux.TCSBRK, linux.TCSBRKP, linux.TIOCSBRK, linux.TIOCCBRK:
+		return true
+	}
+	return setsTermios(cmd)
+}
+
+// localModeEnabled returns whether the local mode flag is set in the termios.
+//
+// +checklocksexclude:l.termiosMu
+func (l *lineDiscipline) localModeEnabled(flag uint32) bool {
+	l.termiosMu.RLock()
+	defer l.termiosMu.RUnlock()
+	return l.termios.LEnabled(flag)
+}
+
 // getTermios gets the linux.Termios for the tty.
 //
 // +checklocksexclude:l.termiosMu

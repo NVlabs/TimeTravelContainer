@@ -193,7 +193,20 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, linuxerr.ENOTTY
 	}
 
-	switch cmd := args[1].Uint(); cmd {
+	cmd := args[1].Uint()
+	if setsTermios(cmd) {
+		// Setting the termios through the master sets the replica's,
+		// which a background process group of the session the replica
+		// controls may not do: it is stopped with SIGTTOU, as in Linux,
+		// whose set_termios() checks the replica (tty_mode_ioctl()'s
+		// real_tty). The master's other state is never a controlling
+		// terminal's, so changing it needs no check.
+		if err := mfd.t.replicaKTTY.CheckChange(ctx, linux.SIGTTOU); err != nil {
+			return 0, err
+		}
+	}
+
+	switch cmd {
 	case linux.FIONREAD: // linux.FIONREAD == linux.TIOCINQ
 		// Get the number of bytes in the output queue read buffer.
 		return 0, mfd.t.ld.outputQueueReadSize(t, io, args)

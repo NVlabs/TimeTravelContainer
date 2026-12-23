@@ -134,6 +134,14 @@ func (rfd *replicaFileDescription) Epollable() bool {
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (rfd *replicaFileDescription) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.ReadOptions) (int64, error) {
+	// A background process group reading its controlling terminal is
+	// stopped with SIGTTIN, or fails with EIO if it can't be, as in Linux
+	// (drivers/tty/n_tty.c:n_tty_read() => job_control()). Linux checks
+	// once per read; a blocked read here checks again whenever it wakes, as
+	// POSIX asks and the host TTY does.
+	if err := rfd.inode.t.replicaKTTY.CheckChange(ctx, linux.SIGTTIN); err != nil {
+		return 0, err
+	}
 	return rfd.inode.t.ld.inputQueueRead(ctx, dst)
 }
 
@@ -149,6 +157,13 @@ func (rfd *replicaFileDescription) ReadBlockEnd() {
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (rfd *replicaFileDescription) Write(ctx context.Context, src usermem.IOSequence, _ vfs.WriteOptions) (int64, error) {
+	// With TOSTOP set, a background process group writing its controlling
+	// terminal is stopped with SIGTTOU (drivers/tty/n_tty.c:n_tty_write()).
+	if rfd.inode.t.ld.localModeEnabled(linux.TOSTOP) {
+		if err := rfd.inode.t.replicaKTTY.CheckChange(ctx, linux.SIGTTOU); err != nil {
+			return 0, err
+		}
+	}
 	return rfd.inode.t.ld.outputQueueWrite(ctx, src)
 }
 
@@ -160,7 +175,18 @@ func (rfd *replicaFileDescription) Ioctl(ctx context.Context, io usermem.IO, sys
 		return 0, linuxerr.ENOTTY
 	}
 
-	switch cmd := args[1].Uint(); cmd {
+	cmd := args[1].Uint()
+	if changesTerminalState(cmd) {
+		// A background process group changing its controlling
+		// terminal's state is stopped with SIGTTOU, as in Linux:
+		// set_termios(), n_tty_ioctl_helper() (TCFLSH) and tty_ioctl()
+		// (breaks and drains) call tty_check_change() first.
+		if err := rfd.inode.t.replicaKTTY.CheckChange(ctx, linux.SIGTTOU); err != nil {
+			return 0, err
+		}
+	}
+
+	switch cmd {
 	case linux.FIONREAD: // linux.FIONREAD == linux.TIOCINQ
 		// Get the number of bytes in the input queue read buffer.
 		return 0, rfd.inode.t.ld.inputQueueReadSize(t, io, args)
