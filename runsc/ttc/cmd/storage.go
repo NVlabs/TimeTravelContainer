@@ -1142,6 +1142,13 @@ func (p *branchPublisher) Cleanup(intent ttcstorage.Intent) error {
 			}
 			origin := ttcsnapshot.SnapshotID(encodedOrigin)
 			provider, volatile, providerErr := p.authority.SnapshotProvider(encodedOrigin)
+			if errors.Is(providerErr, os.ErrNotExist) {
+				// Abandoned or retired, the origin has no handoff left to
+				// cancel. Failing here, a publication that named a dead
+				// origin could never be canceled: its branch could neither
+				// start nor be removed, nor its node stop.
+				continue
+			}
 			if providerErr != nil {
 				repository.Close()
 				return providerErr
@@ -1194,6 +1201,9 @@ func (p *branchPublisher) Cleanup(intent ttcstorage.Intent) error {
 			continue
 		}
 		provider, volatile, err := p.authority.SnapshotProvider(encodedOrigin)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -1220,10 +1230,10 @@ func (p *branchPublisher) Cleanup(intent ttcstorage.Intent) error {
 	if canceled && haveManifest && published.MemorySnapshot != 0 && p.graph != nil && p.graphShared != nil {
 		snapshot := ttcsnapshot.SnapshotID(published.MemorySnapshot)
 		provider, volatile, err := p.authority.SnapshotProvider(published.MemorySnapshot)
-		if err != nil {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		cancel := volatile && provider.NodeID == p.nodeID
+		cancel := err == nil && volatile && provider.NodeID == p.nodeID
 		if cancel {
 			var rollForward bool
 			if cancel, rollForward, err = p.canceledOriginHandoff(intent, snapshot); err != nil {
