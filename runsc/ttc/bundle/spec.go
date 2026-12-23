@@ -129,6 +129,10 @@ type SpecOptions struct {
 	RootfsUpperRepositoryPath string
 	RootfsUpperCopyMode       string
 	Ulimits                   []Ulimit
+	// OpenStdin keeps the init's standard input open (-i), for an
+	// attachment to write. Without it, and without a terminal, the init
+	// reads end of file at once, as Docker's reads /dev/null.
+	OpenStdin bool
 	// CgroupV2 mounts the container's own cgroup of gVisor's in-sandbox
 	// cgroup v2 (runsc --in-sandbox-cgroup=v2) read-only at /sys/fs/cgroup,
 	// in a cgroup namespace of its own, as Docker does on a cgroup v2 host.
@@ -782,6 +786,10 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		specutils.AnnotationTTCLiveForkEligible:     strconv.FormatBool(!opts.WaiveLiveFork),
 		specutils.ContainerdContainerNameAnnotation: opts.Name,
 		specutils.AnnotationTTCName:                 opts.Name,
+	}
+	if !opts.OpenStdin && !opts.Terminal {
+		// A terminal's input stays open, as Docker's does.
+		annotations[specutils.AnnotationTTCInternalConsoleStdin] = specutils.TTCInternalConsoleStdinClosed
 	}
 	var resources *specs.LinuxResources
 	if opts.PidsLimit != nil && *opts.PidsLimit > 0 {

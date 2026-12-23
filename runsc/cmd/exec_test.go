@@ -63,6 +63,23 @@ func TestUser(t *testing.T) {
 	}
 }
 
+func TestClosesInternalConsoleStdin(t *testing.T) {
+	for _, tc := range []struct {
+		ex   Exec
+		want bool
+	}{
+		{ex: Exec{detach: true}, want: true},
+		{ex: Exec{detach: true, internalConsoleStdin: true}},
+		{ex: Exec{detach: true, internalConsoleTerminal: true}},
+		{ex: Exec{}},
+		{ex: Exec{internalConsoleStdin: true}},
+	} {
+		if got := tc.ex.closesInternalConsoleStdin(); got != tc.want {
+			t.Errorf("detach %t, stdin %t, terminal %t: closes input %t, want %t", tc.ex.detach, tc.ex.internalConsoleStdin, tc.ex.internalConsoleTerminal, got, tc.want)
+		}
+	}
+}
+
 func TestCLIArgs(t *testing.T) {
 	testCases := []struct {
 		name     string

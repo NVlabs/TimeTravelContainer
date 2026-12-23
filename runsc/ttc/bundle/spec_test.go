@@ -1975,6 +1975,35 @@ func TestBuildSpecRecordsImmutableLiveForkEligibility(t *testing.T) {
 	}
 }
 
+// A container's init reads end of file from its standard input at once
+// unless the container keeps it open (-i) or has a terminal, as Docker's init
+// reads /dev/null.
+func TestBuildSpecClosesInputThatIsNotKeptOpen(t *testing.T) {
+	image := ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"cat"}}}
+	for _, tc := range []struct {
+		name      string
+		openStdin bool
+		terminal  bool
+		want      string
+	}{
+		{name: "neither", want: specutils.TTCInternalConsoleStdinClosed},
+		{name: "-i", openStdin: true},
+		{name: "-t", terminal: true},
+		{name: "-it", openStdin: true, terminal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir(), OpenStdin: tc.openStdin, Terminal: tc.terminal})
+			if err != nil {
+				t.Fatalf("BuildSpec: %v", err)
+			}
+			got, ok := spec.Annotations[specutils.AnnotationTTCInternalConsoleStdin]
+			if got != tc.want || ok != (tc.want != "") {
+				t.Fatalf("input annotation = %q (present %t), want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
 // A container made with cgroup v2 finds its own cgroup at /sys/fs/cgroup,
 // read-only and in a cgroup namespace of its own, as under Docker on a cgroup
 // v2 host, unless the user mounts something there.

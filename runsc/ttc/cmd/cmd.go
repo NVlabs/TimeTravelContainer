@@ -8765,6 +8765,7 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 			HostMounts:       request.hostMounts,
 			FilesystemMounts: request.filesystemMounts,
 			ManagedVolumes:   request.managedVolumes,
+			OpenStdin:        request.interactive,
 		},
 		Reference:               request.reference,
 		Image:                   image,
@@ -8773,7 +8774,6 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 		LogOptions:              request.logOptions,
 		ConsoleLogMaxBytes:      request.consoleLogMaxBytes,
 		ConsoleLogMaxFiles:      request.consoleLogMaxFiles,
-		OpenStdin:               request.interactive,
 		AutoRemove:              request.autoRemove,
 		StopTimeout:             &request.stopTimeout,
 		NetworkNAT:              request.networkNAT,
@@ -8947,6 +8947,7 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 			HostMounts:       request.hostMounts,
 			FilesystemMounts: request.filesystemMounts,
 			ManagedVolumes:   request.managedVolumes,
+			OpenStdin:        request.interactive,
 		},
 		Reference:          request.reference,
 		Image:              image,
@@ -8955,7 +8956,6 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 		LogOptions:         request.logOptions,
 		ConsoleLogMaxBytes: request.consoleLogMaxBytes,
 		ConsoleLogMaxFiles: request.consoleLogMaxFiles,
-		OpenStdin:          request.interactive,
 		AutoRemove:         request.autoRemove,
 		StopTimeout:        &request.stopTimeout,
 		NetworkNAT:         request.networkNAT,
@@ -9724,7 +9724,11 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 	args = append(args, "--internal-console", consoleID)
 	if request.detach {
 		args = append(args, "--detach")
-	} else if request.interactive {
+	}
+	if request.interactive {
+		// A detached session keeps its input open for an attachment only
+		// with -i; without it, its process reads end of file, as Docker's
+		// reads /dev/null.
 		args = append(args, "--internal-console-stdin")
 	}
 
@@ -10109,12 +10113,24 @@ func readConsoleWaitStatus(path string) (uint32, bool, error) {
 	return ttcconsole.ReadWaitStatus(path)
 }
 
+// forwardsAttachedInput reports whether an attachment that asks for input
+// (-i, or start -ai) forwards it. As Docker's attach, it forwards none to the
+// init of a container that does not keep its input open, which has read end
+// of file; a terminal's input, and an exec session's, are forwarded as asked.
+func forwardsAttachedInput(info ttcbundle.ContainerInfo, execID string, requested bool) bool {
+	if execID == "" && !info.OpenStdin && !info.Terminal {
+		return false
+	}
+	return requested
+}
+
 func (b *runtimeBackend) attach(request attachRequest) (status uint32, retErr error) {
 	// The branch's record, which resolving it read, has what attaching needs.
 	target, containerInfo, err := b.resolveSelector(request.target)
 	if err != nil {
 		return 0, err
 	}
+	request.stdin = forwardsAttachedInput(containerInfo, request.execID, request.stdin)
 	releaseClient, err := b.registerConsoleClient(target)
 	if err != nil {
 		return 0, err

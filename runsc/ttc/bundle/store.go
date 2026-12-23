@@ -582,7 +582,6 @@ type PrepareOptions struct {
 	LogOptions         map[string]string
 	ConsoleLogMaxBytes int64
 	ConsoleLogMaxFiles int
-	OpenStdin          bool
 	AutoRemove         bool
 	StopTimeout        *int
 	NetworkNAT         bool

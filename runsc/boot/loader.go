@@ -2374,7 +2374,18 @@ func (l *Loader) newInternalConsoleFDTable(info *containerInfo) (*kernel.FDTable
 		return nil, fmt.Errorf("internal console does not yet support donated file descriptors")
 	}
 	ctx := info.procArgs.NewContext(l.k)
-	return l.k.NewInternalConsoleFDTable(ctx, consoleID)
+	fdTable, err := l.k.NewInternalConsoleFDTable(ctx, consoleID)
+	if err != nil {
+		return nil, err
+	}
+	if info.spec.Annotations[specutils.AnnotationTTCInternalConsoleStdin] == specutils.TTCInternalConsoleStdinClosed {
+		if err := l.k.CloseInternalConsoleStdin(ctx, consoleID); err != nil {
+			fdTable.DecRef(ctx)
+			_ = l.k.RemoveInternalConsole(ctx, consoleID)
+			return nil, fmt.Errorf("closing internal console stdin: %w", err)
+		}
+	}
+	return fdTable, nil
 }
 
 // +checklocks:l.mu
@@ -2706,6 +2717,11 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		defer fdTable.DecRef(consoleCtx)
 		args.FDTable = fdTable
 		internalConsoleCreated = true
+		if args.InternalConsoleStdinClosed && !args.StdioIsPty {
+			if err := targetKernel.CloseInternalConsoleStdin(consoleCtx, args.InternalConsoleID); err != nil {
+				return 0, fmt.Errorf("closing internal exec console stdin: %w", err)
+			}
+		}
 	}
 	keepInternalConsole := false
 	defer func() {

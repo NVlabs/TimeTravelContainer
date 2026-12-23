@@ -92,6 +92,11 @@ type ExecArgs struct {
 	// imported host descriptors. Loader populates FDTable and, for a PTY, TTY.
 	InternalConsoleID string `json:"internal_console_id,omitempty"`
 
+	// InternalConsoleStdinClosed closes the input of a pipe console as it is
+	// made, before the process runs: the process reads end of file, as one
+	// given no input reads /dev/null.
+	InternalConsoleStdinClosed bool `json:"internal_console_stdin_closed,omitempty"`
+
 	// ConsoleRows and ConsoleCols set the internal PTY size before the exec
 	// process becomes runnable. Zero values select the 24x80 default.
 	ConsoleRows uint16 `json:"console_rows,omitempty"`

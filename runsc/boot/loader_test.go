@@ -413,6 +413,76 @@ func TestPreStartInternalTTYPushCapturesQuickExit(t *testing.T) {
 	}
 }
 
+// TestInternalConsoleStdinClosed verifies that a pipe console whose input is
+// not to be kept open, as the spec's annotation says of the init's and an
+// exec's arguments say of its own, gives the process end of file at once, as
+// /dev/null gives a Docker container that is not interactive.
+func TestInternalConsoleStdinClosed(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sh", "-c", "cat; echo init-read-eof; sleep 30"}
+	spec.Annotations = map[string]string{
+		InternalConsoleAnnotation:                   "init",
+		specutils.AnnotationTTCInternalConsoleStdin: specutils.TTCInternalConsoleStdinClosed,
+	}
+	conf := testConfig()
+	conf.DirectFS = false
+	l, cleanup, err := createLoaderWithGoferMountConf(conf, spec, specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay})
+	if err != nil {
+		t.Fatalf("creating loader: %v", err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	startResult := make(chan error, 1)
+	go func() { startResult <- <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatalf("running container: %v", err)
+	}
+	if err := <-startResult; err != nil {
+		t.Fatalf("start result: %v", err)
+	}
+	ctx := l.k.SupervisorContext()
+	stdinClosedTestOutput(t, l.k, ctx, "init", "init-read-eof\n")
+
+	const execConsoleID = "exec-console"
+	if _, err := l.executeAsync(&control.ExecArgs{ExecArgs: controlapi.ExecArgs{
+		BranchID:                   DefaultBranchID,
+		Filename:                   "/bin/sh",
+		Argv:                       []string{"/bin/sh", "-c", "cat; echo exec-read-eof; sleep 30"},
+		Envv:                       []string{"PATH=/bin:/usr/bin"},
+		WorkingDirectory:           "/",
+		KUID:                       auth.RootKUID,
+		KGID:                       auth.RootKGID,
+		ExecID:                     "exec-one",
+		InternalConsoleID:          execConsoleID,
+		InternalConsoleStdinClosed: true,
+		ContainerID:                l.sandboxID,
+	}}); err != nil {
+		t.Fatalf("executing process with closed input: %v", err)
+	}
+	stdinClosedTestOutput(t, l.k, ctx, execConsoleID, "exec-read-eof\n")
+}
+
+// stdinClosedTestOutput waits up to 20 seconds for want on the stdout of
+// console id.
+func stdinClosedTestOutput(t *testing.T, k *kernel.Kernel, ctx context.Context, id, want string) {
+	t.Helper()
+	var got []byte
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
+		data, _, wouldBlock, err := k.ReadInternalConsole(ctx, id, kernel.InternalConsoleStdout, 64)
+		if err != nil {
+			t.Fatalf("reading internal console %q: %v", id, err)
+		}
+		got = append(got, data...)
+		if string(got) == want {
+			return
+		}
+		if wouldBlock || len(data) == 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	t.Fatalf("internal console %q stdout: got %q, want %q: its process did not read end of file", id, got, want)
+}
+
 // TestRunInternalTTYLiveFork verifies that a terminal container uses a fully
 // Sentry-owned PTY and that live fork duplicates both endpoints and queued data.
 func TestRunInternalTTYLiveFork(t *testing.T) {

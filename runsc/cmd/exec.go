@@ -157,7 +157,7 @@ func (ex *Exec) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&ex.consoleSocket, "console-socket", "", "path to an AF_UNIX socket which will receive a file descriptor referencing the master end of the console's pseudoterminal")
 	f.StringVar(&ex.internalConsole, "internal-console", "", "Sentry-owned branch-local pipe or PTY console ID")
 	f.BoolVar(&ex.internalConsoleTerminal, "internal-console-terminal", false, "make --internal-console a PTY")
-	f.BoolVar(&ex.internalConsoleStdin, "internal-console-stdin", false, "forward stdin to --internal-console")
+	f.BoolVar(&ex.internalConsoleStdin, "internal-console-stdin", false, "forward stdin to --internal-console; with --detach, keep its input open for an attachment")
 	f.IntVar(&ex.internalConsoleRows, "internal-console-rows", 0, "initial internal PTY rows")
 	f.IntVar(&ex.internalConsoleCols, "internal-console-cols", 0, "initial internal PTY columns")
 	f.Var(&ex.passFDs, "pass-fd", "file descriptor passed to the container in M:N format, where M is the host and N is the guest descriptor (can be supplied multiple times)")
@@ -342,6 +342,7 @@ func (ex *Exec) prepare(conf *config.Config, f *flag.FlagSet) (*container.Contai
 		}
 		e.InternalConsoleID = ex.internalConsole
 		e.StdioIsPty = ex.internalConsoleTerminal
+		e.InternalConsoleStdinClosed = ex.closesInternalConsoleStdin()
 		if ex.internalConsoleRows < 0 || ex.internalConsoleRows > 1<<16-1 || ex.internalConsoleCols < 0 || ex.internalConsoleCols > 1<<16-1 {
 			return nil, nil, errors.New("--internal-console-rows and --internal-console-cols must fit in uint16")
 		}
@@ -358,6 +359,16 @@ func (ex *Exec) prepare(conf *config.Config, f *flag.FlagSet) (*container.Contai
 		return nil, nil, errors.New("branch exec with a host PTY is unsupported; use --internal-console")
 	}
 	return c, e, nil
+}
+
+// closesInternalConsoleStdin reports whether the internal console's input is
+// to be closed as it is made. A detached session takes input only if it is to
+// keep it open for an attachment (--internal-console-stdin); otherwise its
+// pipes give end of file, as /dev/null would. A terminal's input stays open,
+// and an attached exec's is closed once it has started, unless it forwards
+// some.
+func (ex *Exec) closesInternalConsoleStdin() bool {
+	return ex.detach && !ex.internalConsoleStdin && !ex.internalConsoleTerminal
 }
 
 // execManagedDetached creates a managed Sentry-owned session without leaving a

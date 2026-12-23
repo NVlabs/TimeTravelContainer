@@ -949,6 +949,11 @@ The session name, exit status, and bounded output log survive client
 disconnects, live fork, and dehydration. TTC supplies the supervision; the
 image does not need `tmux`, `screen`, or another process supervisor.
 
+As with Docker, standard input stays open only with `-i`: without it, a
+container's init and a detached exec read end of file at once, as from
+`/dev/null`, unless they have a terminal (`-t`), and `ttc attach -i` forwards
+no input to a container made without `-i` or `-t`.
+
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:
 

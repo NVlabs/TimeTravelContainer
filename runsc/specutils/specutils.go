@@ -120,6 +120,14 @@ const (
 	// here, while ContainerdContainerNameAnnotation keeps the name that the
 	// checkpoint knows its container by.
 	AnnotationTTCName = "dev.timetravelcontainer.name"
+	// AnnotationTTCInternalConsoleStdin, set to TTCInternalConsoleStdinClosed,
+	// closes the input of the init process's pipe console as it is made, so
+	// that the process reads end of file, as Docker's init reads /dev/null
+	// when the container does not keep its standard input open. Without it
+	// the input stays open for an attachment, as for the containers that
+	// earlier builds made.
+	AnnotationTTCInternalConsoleStdin = "dev.timetravelcontainer.internal-console-stdin"
+	TTCInternalConsoleStdinClosed     = "closed"
 
 	// TTCRootfsUpperSource is the reserved, guest-invisible source key for a
 	// container family's persistent writable rootfs upper repository.

@@ -2856,6 +2856,30 @@ func TestAttach(t *testing.T) {
 	}
 }
 
+// As Docker's attach, an attachment forwards no input to the init of a
+// container made without -i, which has read end of file, and forwards it to
+// one made with -i, to a terminal and to an exec session.
+func TestForwardsAttachedInput(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		info   ttcbundle.ContainerInfo
+		execID string
+		want   bool
+	}{
+		{name: "init without -i"},
+		{name: "init with -i", info: ttcbundle.ContainerInfo{OpenStdin: true}, want: true},
+		{name: "init with -t", info: ttcbundle.ContainerInfo{Terminal: true}, want: true},
+		{name: "exec session", execID: "exec-one", want: true},
+	} {
+		if got := forwardsAttachedInput(tc.info, tc.execID, true); got != tc.want {
+			t.Errorf("%s: forwards input %t, want %t", tc.name, got, tc.want)
+		}
+		if forwardsAttachedInput(tc.info, tc.execID, false) {
+			t.Errorf("%s: forwards input that was not asked for", tc.name)
+		}
+	}
+}
+
 func TestAttachStreamSelection(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -5716,6 +5740,50 @@ exit 2
 	}
 	if stdout.String() != "branch-output\n" {
 		t.Errorf("stdout=%q", stdout.String())
+	}
+}
+
+// A detached exec keeps its input open for an attachment only with -i;
+// without it, runsc is not asked to, and the process reads end of file, as
+// Docker's reads /dev/null.
+func TestRuntimeBackendDetachedExecKeepsInputOnlyWhenInteractive(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	// The fake ends the exec with 42 once it has checked the flags, before
+	// the daemon would look for the detached session.
+	script := `#!/bin/sh
+case " $* " in
+  *" --detach "*) ;;
+  *) echo "--detach missing: $*" >&2; exit 2 ;;
+esac
+case " $* " in
+  *" --internal-console-stdin "*) [ "$ZZG_WANT_STDIN" = 1 ] && exit 42 ;;
+  *) [ "$ZZG_WANT_STDIN" = 0 ] && exit 42 ;;
+esac
+echo "unexpected input flags: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake runsc: %v", err)
+	}
+	for _, interactive := range []bool{false, true} {
+		want := "0"
+		if interactive {
+			want = "1"
+		}
+		t.Setenv("ZZG_WANT_STDIN", want)
+		var stderr bytes.Buffer
+		b := &runtimeBackend{root: "/runtime", runsc: runsc, stderr: &stderr}
+		status, err := b.exec(execRequest{
+			target:      selector{container: "web", branch: "main"},
+			execID:      "exec-test",
+			args:        []string{"cat"},
+			detach:      true,
+			interactive: interactive,
+		})
+		if err != nil || status != 42 {
+			t.Errorf("detached exec, interactive %t: status=%d err=%v stderr=%q", interactive, status, err, stderr.String())
+		}
 	}
 }
 
