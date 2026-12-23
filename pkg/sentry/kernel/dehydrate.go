@@ -59,6 +59,11 @@ type DehydrationCapture struct {
 	owners       []*pgalloc.MemoryFile
 	consumed     bool
 	metadataFile *os.File
+	// devGofers are the captured Kernel's dev gofer clients, each held by
+	// the capture, for the Kernel that loads it in this Sentry: the devices
+	// they serve are the host's, which that Kernel's device files reopen,
+	// and the captured Kernel, released, may have been the last to hold them.
+	devGofers map[string]*devutil.GoferClient
 }
 
 // DurableDehydrationMemory describes one MemoryFile in a process-independent
@@ -115,6 +120,11 @@ type DurableDehydrationLoadOptions struct {
 	// not run yet, which gets none of the pages of its wipe-on-fork memory,
 	// as a child of fork(2) gets none (see Kernel.WipeOnForkPages).
 	WipeOnFork bool
+	// DevGofers, if not nil, is a Kernel of the Sentry that loads the branch,
+	// whose dev gofer clients the loaded Kernel holds, as a live fork's
+	// child holds its source's: its device files reopen the host's devices
+	// through them.
+	DevGofers *Kernel
 }
 
 // WithDehydrationFilesystemResources exposes an active branch's process-local
@@ -205,6 +215,8 @@ func (d *DehydrationCapture) Close() error {
 		mf.Destroy()
 	}
 	d.owners = nil
+	releaseDevGoferClients(d.devGofers)
+	d.devGofers = nil
 	if d.metadataFile != nil {
 		result = errors.Join(result, d.metadataFile.Close())
 		d.metadataFile = nil
@@ -664,6 +676,7 @@ func (k *Kernel) CaptureDehydration(ctx context.Context, opts DehydrationCapture
 		}
 		preserver.PreserveForDehydration()
 	}
+	image.devGofers = k.holdDevGofers()
 	return image, nil
 }
 
@@ -694,6 +707,12 @@ func LoadDehydration(ctx context.Context, p platform.Platform, image *Dehydratio
 	child := &Kernel{Platform: p}
 	child.SetMemoryFile(image.MemoryFile)
 	child.initRuntimeFields()
+	child.adoptDevGofers(holdDevGoferClients(image.devGofers))
+	defer func() {
+		if !ownersTransferred {
+			child.cleanupDevGofers()
+		}
+	}()
 	references := pgalloc.NewSparseReferenceTransaction()
 	loadCtx := context.WithValues(child.SupervisorContext(), map[any]any{
 		pgalloc.CtxMemoryFile:              image.MemoryFile,
@@ -892,6 +911,14 @@ func loadSparseDurableDehydration(ctx context.Context, p platform.Platform, imag
 	child := &Kernel{Platform: p}
 	child.SetMemoryFile(application)
 	child.initRuntimeFields()
+	if opts.DevGofers != nil {
+		child.inheritDevGofers(opts.DevGofers)
+	}
+	defer func() {
+		if !consumed {
+			child.cleanupDevGofers()
+		}
+	}()
 	private := make(map[checkpoint.ResourceID]*pgalloc.MemoryFile, len(memoryFiles)-1)
 	for resource, mf := range memoryFiles {
 		if resource.Ok() {

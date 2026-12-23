@@ -240,6 +240,9 @@ func (l *Loader) restoreDurableDehydration(args *DurableDehydrationRestoreArgs) 
 		ConfigureNetwork: func(k *kernel.Kernel, stack inet.Stack) error {
 			return l.configureNetworkWithArgs(k, stack, args.NetworkArgs)
 		},
+		// The bootstrap Kernel holds the container's dev gofer, which
+		// configureRestore connected.
+		DevGofers: l.k,
 	}
 	manifestData, readErr := io.ReadAll(payloadMemoryFiles[1])
 	if readErr != nil {
@@ -494,6 +497,7 @@ func (l *Loader) restoreDurableDehydrationPeer(args *DurableDehydrationRestoreAr
 			FilesystemResources: resources, ConfigureNetwork: func(k *kernel.Kernel, stack inet.Stack) error {
 				return l.configureNetworkWithArgs(k, stack, args.NetworkArgs)
 			},
+			DevGofers: source,
 		}
 		manifestData, err := io.ReadAll(args.FilePayload.Files[1])
 		if err != nil {

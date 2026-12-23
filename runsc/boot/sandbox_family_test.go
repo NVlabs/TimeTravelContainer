@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	gcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -31,8 +32,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/pkg/usermem"
+	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 )
 
 // pageRanges returns one MemoryFile's pages as the ranges a branch holds them
@@ -681,6 +684,103 @@ func TestSandboxFamilyDehydrateRehydrateForkedBranch(t *testing.T) {
 	}
 	if got := branchStateForTest(family.List(), "sleeping"); got != BranchRunning {
 		t.Fatalf("running state after second rehydration=%q, want %q", got, BranchRunning)
+	}
+}
+
+// startTestDevGofer serves dir as runsc's gofer serves a container's /dev,
+// and returns the Sentry's end of the connection.
+func startTestDevGofer(t *testing.T, dir string) int {
+	t.Helper()
+	sentrySocket, goferSocket, err := unet.SocketPair(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentryEnd, err := sentrySocket.Release()
+	if err != nil {
+		sentrySocket.Close()
+		goferSocket.Close()
+		t.Fatal(err)
+	}
+	server := lisafs.NewServer()
+	conn, err := server.CreateConnection(goferSocket, dir, fsgofer.ConnectionOpts(false), fsgofer.NewConnectionImpl(&fsgofer.Config{}))
+	if err != nil {
+		unix.Close(sentryEnd)
+		goferSocket.Close()
+		t.Fatal(err)
+	}
+	server.StartConnection(conn)
+	t.Cleanup(func() {
+		goferSocket.Close()
+		server.Wait()
+		server.Destroy()
+	})
+	return sentryEnd
+}
+
+// A rehydrated branch opens devices through its container's dev gofer, as
+// its Kernel did before the dehydration, even when that Kernel was the last
+// to hold the gofer. It had none: nvproxy's restore of a GPU file open
+// across the dehydration dereferenced the missing client, so the branch
+// could not be rehydrated, and without one open, no GPU was found in it.
+func TestSandboxFamilyRehydrationKeepsDevGofers(t *testing.T) {
+	devDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(devDir, "dev0"), []byte("device"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	parent.PipeMount().IncRef()
+	parent.SetHostMount(parent.PipeMount())
+	parent.Pause()
+	if err := parent.StartPaused(); err != nil {
+		t.Fatalf("StartPaused: %v", err)
+	}
+	parent.Unpause()
+	if err := parent.AddDevGofer("container", startTestDevGofer(t, devDir)); err != nil {
+		t.Fatalf("AddDevGofer: %v", err)
+	}
+	family := NewSandboxFamily(parent, SandboxFamilyOptions{LiveForkEligible: true})
+	defer func() {
+		family.DestroyNonLoaderBranches()
+		parent.Pause()
+		parent.Release()
+	}()
+	if _, err := family.Fork(&ForkBranchArgs{ID: "child", Paused: true}); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	// The child alone holds the gofer, so its Kernel's release at the
+	// dehydration releases the last Kernel that holds it.
+	parent.RemoveDevGofer("container")
+	metadata, err := os.CreateTemp(t.TempDir(), "dehydration-*.state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := family.Dehydrate("child", metadata); err != nil {
+		t.Fatalf("Dehydrate: %v", err)
+	}
+	if err := family.Rehydrate("child"); err != nil {
+		t.Fatalf("Rehydrate: %v", err)
+	}
+	family.mu.Lock()
+	restored := family.branches["child"].k
+	family.mu.Unlock()
+	client := restored.GetDevGoferClient("container")
+	if client == nil {
+		t.Fatal("the rehydrated Kernel has no dev gofer client")
+	}
+	fd, err := client.OpenAt(restored.SupervisorContext(), "dev0", unix.O_RDONLY)
+	if err != nil {
+		t.Fatalf("opening dev0 through the rehydrated Kernel's dev gofer: %v", err)
+	}
+	if fd >= 0 {
+		defer unix.Close(fd)
+		buf := make([]byte, 16)
+		n, err := unix.Pread(fd, buf, 0)
+		if err != nil || string(buf[:n]) != "device" {
+			t.Fatalf("dev0 reads %q, %v; want %q", buf[:n], err, "device")
+		}
 	}
 }
 

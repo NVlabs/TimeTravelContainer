@@ -902,13 +902,14 @@ NVIDIA RTX PRO 6000 Blackwell and its driver 590.08, a pre-release.*
 *   **B3, `--nvproxy-fork=device-lost`:** the child's NVIDIA files fail every
     call with `EIO`, and their mappings raise `SIGBUS`; a save leaves the
     driver's objects, the source's, out. What the child opens works: it
-    shares its source's connection to the device gofer. The source must
-    keep the pages that the GPU reads and writes by DMA, which the driver
-    pinned for it, in private and in shared anonymous memory: a fork had
-    them copied on the source's next write, after which the GPU wrote pages
-    that the source no longer had. The source now keeps them, and the
-    fork's children get copies, as Linux's fork does with pages pinned for
-    DMA.
+    shares its source's connection to the device gofer. So does what a
+    branch opens after a dehydration, rehydrated beside its peers or in a
+    new runtime: it holds that runtime's connection. The source must keep
+    the pages that the GPU reads and writes by DMA, which the driver pinned
+    for it, in private and in shared anonymous memory: a fork had them
+    copied on the source's next write, after which the GPU wrote pages that
+    the source no longer had. The source now keeps them, and the fork's
+    children get copies, as Linux's fork does with pages pinned for DMA.
 *   **B4, `--nvproxy-fork=snapshot`:** a fork checkpoints the family's CUDA
     processes with `ttc-cuda-checkpoint`, TTC's tool that calls CUDA's
     checkpoint API, which ttcd mounts into such containers. The resumes of

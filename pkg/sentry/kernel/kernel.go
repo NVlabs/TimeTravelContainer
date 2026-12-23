@@ -3142,21 +3142,62 @@ func releaseDevGofer(client *devutil.GoferClient) {
 	}
 }
 
+// holdDevGoferClients returns a copy of clients, dev gofer clients by
+// container name, each held for the caller, which releases them with
+// releaseDevGoferClients or gives them to a Kernel with adoptDevGofers.
+func holdDevGoferClients(clients map[string]*devutil.GoferClient) map[string]*devutil.GoferClient {
+	if len(clients) == 0 {
+		return nil
+	}
+	held := make(map[string]*devutil.GoferClient, len(clients))
+	for name, client := range clients {
+		holdDevGofer(client)
+		held[name] = client
+	}
+	return held
+}
+
+// releaseDevGoferClients releases the holds of holdDevGoferClients.
+func releaseDevGoferClients(clients map[string]*devutil.GoferClient) {
+	for _, client := range clients {
+		releaseDevGofer(client)
+	}
+}
+
+// holdDevGofers returns k's dev gofer clients, as holdDevGoferClients does.
+//
+// +checklocksexclude:k.devGofersMu
+func (k *Kernel) holdDevGofers() map[string]*devutil.GoferClient {
+	k.devGofersMu.Lock()
+	defer k.devGofersMu.Unlock()
+	return holdDevGoferClients(k.devGofers)
+}
+
+// adoptDevGofers makes clients, each held for k, k's dev gofer clients.
+//
+// +checklocksexclude:k.devGofersMu
+func (k *Kernel) adoptDevGofers(clients map[string]*devutil.GoferClient) {
+	if len(clients) == 0 {
+		return
+	}
+	k.devGofersMu.Lock()
+	defer k.devGofersMu.Unlock()
+	if k.devGofers == nil {
+		k.devGofers = make(map[string]*devutil.GoferClient, len(clients))
+	}
+	for name, client := range clients {
+		if old, ok := k.devGofers[name]; ok {
+			releaseDevGofer(old)
+		}
+		k.devGofers[name] = client
+	}
+}
+
 // inheritDevGofers has k hold source's dev gofer clients, as a live fork's
 // child in source's process does: the devices that they serve are the
 // host's, which the child opens as its source does.
 func (k *Kernel) inheritDevGofers(source *Kernel) {
-	source.devGofersMu.Lock()
-	defer source.devGofersMu.Unlock()
-	k.devGofersMu.Lock()
-	defer k.devGofersMu.Unlock()
-	for name, client := range source.devGofers {
-		if k.devGofers == nil {
-			k.devGofers = make(map[string]*devutil.GoferClient)
-		}
-		holdDevGofer(client)
-		k.devGofers[name] = client
-	}
+	k.adoptDevGofers(source.holdDevGofers())
 }
 
 // GetDevGoferClient implements

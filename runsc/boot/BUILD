@@ -362,14 +362,17 @@ go_test(
     args = ["--platform=systrap"],
     library = ":boot",
     deps = [
+        "//pkg/lisafs",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",
         "//pkg/ttcvolume",
+        "//pkg/unet",
         "//pkg/usermem",
         "//pkg/sentry/platform/systrap",
+        "//runsc/gofer/fs",
     ],
     # Systrap runs only on Linux.
     target_compatible_with = ["@platforms//os:linux"],

@@ -10,7 +10,8 @@
 # ends while new processes in the child use the GPU, and with
 # --nvproxy-fork=snapshot, whose children count on from the fork, those of
 # a paused source forked twice too, while a process that is not CUDA's holds
-# the driver's control device open.
+# the driver's control device open; and dehydrations of a branch beside its
+# peers, after which new processes use the GPU.
 #
 # On KVM, where a family's CUDA processes map the GPU in the Sentry's address
 # space, at the addresses that CUDA picks alike in every process, so that the
@@ -192,6 +193,21 @@ case "$source_log" in
   *"step 600 ok"*"cudaloop: done"*exit=0) ;;
   *) fail "the source's loop: $source_log" ;;
 esac
+
+# check_gpu CONTAINER@BRANCH WHAT checks that a new process uses the GPU.
+check_gpu() {
+  result=$(ttc exec "$1" /work/cudaloop -n 3 -i 0 2>&1) || fail "cudaloop $2: $result"
+  case "$result" in
+    *"step 3 ok"*"cudaloop: done"*) ;;
+    *) fail "cudaloop $2: $result" ;;
+  esac
+}
+
+# A branch dehydrated beside a live peer, and rehydrated in its Sentry, uses
+# the GPU as before.
+ttc dehydrate "$NAME@lost" >/dev/null
+ttc rehydrate "$NAME@lost" >/dev/null
+check_gpu "$NAME@lost" "in a branch rehydrated beside its peer"
 ttc rm -f "$NAME" >/dev/null
 
 # A family with --nvproxy-fork=snapshot: a fork's children count on from the
