@@ -250,6 +250,15 @@ func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.close()
+	// ConfigOf reads the configuration that the commit stored, which image
+	// inspect shows.
+	if got, err := ConfigOf(ctx, root, record.Info.Digest); err != nil || !reflect.DeepEqual(got.Config, committedConfig.Config) ||
+		got.Author != committedConfig.Author || len(got.History) != len(committedConfig.History) {
+		t.Fatalf("ConfigOf=(%+v, %v), want %+v", got, err, committedConfig)
+	}
+	if _, err := ConfigOf(ctx, root, "sha256:"+strings.Repeat("0", 64)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ConfigOf of an image not stored: %v, want ErrNotFound", err)
+	}
 
 	var archive bytes.Buffer
 	if err := Save(ctx, SaveOptions{Root: root, Archive: &archive, Images: []string{"session"}}); err != nil {

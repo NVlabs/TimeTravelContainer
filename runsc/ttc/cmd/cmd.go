@@ -36,6 +36,7 @@ import (
 	"text/template"
 	"time"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
@@ -3918,6 +3919,12 @@ func writeImageInspectFormat(w io.Writer, results []ImageInspectInfo, format str
 		if err := json.Unmarshal(data, &values); err != nil {
 			return err
 		}
+		// Docker evaluates a template on its typed result, so the fields
+		// that its JSON leaves out still read empty there: an image's
+		// `{{.Config.User}}` reads "" without one, and `{{.Config.Cmd}}`
+		// "[]", where the JSON's would read "<no value>".
+		values["Author"] = result.Author
+		values["Config"] = result.Config
 		var output bytes.Buffer
 		if err := tmpl.Execute(&output, values); err != nil {
 			return fmt.Errorf("executing image inspect format: %w", err)
@@ -6330,7 +6337,9 @@ type ImageCacheInfo struct {
 }
 
 // ImageInspectInfo follows Docker's top-level image inspection naming while
-// exposing TTC-specific root and container use explicitly.
+// exposing TTC-specific root and container use explicitly. Its Comment is
+// the comment of the image's last history entry, as Docker shows it: a
+// commit's message.
 type ImageInspectInfo struct {
 	ID           string             `json:"Id"`
 	RepoTags     []string           `json:"RepoTags"`
@@ -6344,13 +6353,37 @@ type ImageInspectInfo struct {
 	Materialized bool               `json:"Materialized"`
 	LocalCache   *ImageCacheInfo    `json:"LocalCache,omitempty"`
 	Containers   []string           `json:"Containers,omitempty"`
+	Author       string             `json:"Author,omitempty"`
+	Comment      string             `json:"Comment"`
 	Config       ImageInspectConfig `json:"Config"`
 }
 
-// ImageInspectConfig is the Docker-compatible inspect subset TTC currently
-// guarantees to round-trip when committing images.
+// ImageInspectConfig is an image's OCI configuration, which Docker's image
+// inspect shows as its Config.
 type ImageInspectConfig struct {
-	Labels map[string]string `json:"Labels,omitempty"`
+	User         string              `json:"User,omitempty"`
+	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
+	Env          []string            `json:"Env,omitempty"`
+	Entrypoint   []string            `json:"Entrypoint,omitempty"`
+	Cmd          []string            `json:"Cmd,omitempty"`
+	Volumes      map[string]struct{} `json:"Volumes,omitempty"`
+	WorkingDir   string              `json:"WorkingDir,omitempty"`
+	Labels       map[string]string   `json:"Labels,omitempty"`
+	StopSignal   string              `json:"StopSignal,omitempty"`
+}
+
+// withConfig sets what info shows of the image's configuration from config.
+func (info *ImageInspectInfo) withConfig(config ocispec.Image) {
+	info.Author = config.Author
+	info.Comment = ""
+	if n := len(config.History); n != 0 {
+		info.Comment = config.History[n-1].Comment
+	}
+	c := config.Config
+	info.Config = ImageInspectConfig{
+		User: c.User, ExposedPorts: c.ExposedPorts, Env: c.Env, Entrypoint: c.Entrypoint, Cmd: c.Cmd,
+		Volumes: c.Volumes, WorkingDir: c.WorkingDir, Labels: c.Labels, StopSignal: c.StopSignal,
+	}
 }
 
 // ImageRemoveResult describes Docker-compatible removal output.
@@ -8250,7 +8283,16 @@ func (b *runtimeBackend) inspectImage(identifier string) (ImageInspectInfo, erro
 	if err != nil {
 		return ImageInspectInfo{}, err
 	}
-	return inspectImageFromInventory(infos, identifier)
+	result, err := inspectImageFromInventory(infos, identifier)
+	if err != nil {
+		return ImageInspectInfo{}, err
+	}
+	config, err := ttcimages.ConfigOf(context.Background(), b.dataRoot, result.ID)
+	if err != nil {
+		return ImageInspectInfo{}, err
+	}
+	result.withConfig(config)
+	return result, nil
 }
 
 func (b *runtimeBackend) commit(target selector, reference string, options imageCommitOptions) (result ttcimages.Info, retErr error) {

@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -2082,6 +2083,70 @@ func TestImageInspectAndRemoveCommandRouting(t *testing.T) {
 	want := "Untagged: alpine:latest\nDeleted: " + digest + "\n"
 	if got := stdout.String(); got != want {
 		t.Errorf("rmi output=%q, want %q", got, want)
+	}
+}
+
+func TestImageInspectShowsTheImageConfig(t *testing.T) {
+	info := ImageInspectInfo{
+		ID:      "sha256:" + strings.Repeat("c", 64),
+		Comment: "stale",
+		Config:  ImageInspectConfig{Labels: map[string]string{"stale": "label"}},
+	}
+	info.withConfig(ocispec.Image{
+		Author: "someone",
+		Config: ocispec.ImageConfig{
+			User:         "123:45",
+			ExposedPorts: map[string]struct{}{"80/tcp": {}},
+			Env:          []string{"A=1"},
+			Cmd:          []string{"sh", "-c", "sleep 1"},
+			Volumes:      map[string]struct{}{"/data": {}},
+			WorkingDir:   "/srv",
+			Labels:       map[string]string{"team": "x"},
+			StopSignal:   "SIGUSR1",
+		},
+		History: []ocispec.History{{Comment: "base"}, {Comment: "hello"}},
+	})
+	bare := ImageInspectInfo{ID: "sha256:" + strings.Repeat("d", 64), Comment: "stale"}
+	bare.withConfig(ocispec.Image{})
+
+	// Fields that the JSON leaves out read empty, as Docker's typed ones do.
+	format := "{{.Config.User}}|{{json .Config.Cmd}}|{{.Config.Entrypoint}}|{{json .Config.Entrypoint}}|" +
+		"{{.Comment}}|{{.Author}}|{{.Config.Labels}}|{{.Config.WorkingDir}}|{{.Config.Volumes}}|" +
+		"{{.Config.ExposedPorts}}|{{.Config.Env}}|{{.Config.StopSignal}}|{{.Id}}"
+	var stdout bytes.Buffer
+	if err := writeImageInspectFormat(&stdout, []ImageInspectInfo{info, bare}, format); err != nil {
+		t.Fatalf("writeImageInspectFormat: %v", err)
+	}
+	want := `123:45|["sh","-c","sleep 1"]|[]|null|hello|someone|map[team:x]|/srv|map[/data:{}]|` +
+		`map[80/tcp:{}]|[A=1]|SIGUSR1|` + info.ID + "\n" +
+		`|null|[]|null|||map[]||map[]|map[]|[]||` + bare.ID + "\n"
+	if got := stdout.String(); got != want {
+		t.Errorf("formatted image inspect=\n%s\nwant\n%s", got, want)
+	}
+
+	// The JSON leaves them out, as Docker's does.
+	data, err := json.Marshal([]ImageInspectInfo{info, bare})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	wantConfig := map[string]any{
+		"User": "123:45", "ExposedPorts": map[string]any{"80/tcp": map[string]any{}},
+		"Env": []any{"A=1"}, "Cmd": []any{"sh", "-c", "sleep 1"},
+		"Volumes": map[string]any{"/data": map[string]any{}}, "WorkingDir": "/srv",
+		"Labels": map[string]any{"team": "x"}, "StopSignal": "SIGUSR1",
+	}
+	if got := decoded[0]["Config"]; !reflect.DeepEqual(got, wantConfig) {
+		t.Errorf("JSON Config=%v, want %v", got, wantConfig)
+	}
+	if decoded[0]["Author"] != "someone" || decoded[0]["Comment"] != "hello" {
+		t.Errorf("JSON Author=%v Comment=%v", decoded[0]["Author"], decoded[0]["Comment"])
+	}
+	if _, ok := decoded[1]["Author"]; ok || decoded[1]["Comment"] != "" || !reflect.DeepEqual(decoded[1]["Config"], map[string]any{}) {
+		t.Errorf("JSON of an image without a configuration: %s", data)
 	}
 }
 

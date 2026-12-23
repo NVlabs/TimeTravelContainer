@@ -1013,6 +1013,44 @@ func Resolve(infos []Info, identifier string) ([]Info, error) {
 	panic("unreachable")
 }
 
+// ConfigOf returns the configuration of the stored image whose digest is
+// digest, as its manifest for its platform gives it.
+func ConfigOf(ctx context.Context, root, digest string) (ocispec.Image, error) {
+	store, err := openNativeStore(root)
+	if err != nil {
+		return ocispec.Image{}, err
+	}
+	defer store.close()
+	var record imageRecord
+	found := false
+	for _, candidate := range store.catalog.Images {
+		if candidate.Info.Digest == digest {
+			record, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return ocispec.Image{}, fmt.Errorf("%w: %q", ErrNotFound, digest)
+	}
+	matcher, err := platformMatcher(record.Info.Platform)
+	if err != nil {
+		return ocispec.Image{}, err
+	}
+	manifest, err := containerdimages.Manifest(ctx, store.content, record.Target, matcher)
+	if err != nil {
+		return ocispec.Image{}, fmt.Errorf("resolving manifest of image %s: %w", digest, err)
+	}
+	data, err := content.ReadBlob(ctx, store.content, manifest.Config)
+	if err != nil {
+		return ocispec.Image{}, fmt.Errorf("reading config of image %s: %w", digest, err)
+	}
+	var config ocispec.Image
+	if err := json.Unmarshal(data, &config); err != nil {
+		return ocispec.Image{}, fmt.Errorf("decoding config of image %s: %w", digest, err)
+	}
+	return config, nil
+}
+
 // ContainerLeaseID returns the deterministic native content pin for a TTC family.
 func ContainerLeaseID(containerID string) string {
 	return "ttc-" + containerID
