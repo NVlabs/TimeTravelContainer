@@ -590,7 +590,7 @@ func runCommand(args []string, stdout, stderr io.Writer, backend backend) int {
 	case "port":
 		err = runPort(args[1:], stdout, stderr, backend)
 	case "volume":
-		err = runVolume(args[1:], stdout, backend)
+		err = runVolume(args[1:], stdout, stderr, backend)
 	case "completion":
 		err = runCompletion(args[1:], stdout)
 	case "_complete":
@@ -6676,7 +6676,7 @@ type clusterVolume struct {
 	Node   string `json:"node,omitempty"`
 }
 
-func runVolume(args []string, stdout io.Writer, b backend) error {
+func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 	volumes, ok := b.(volumeCommandBackend)
 	if !ok {
 		return errors.New("volume commands are not supported by this backend")
@@ -6789,13 +6789,15 @@ func runVolume(args []string, stdout io.Writer, b backend) error {
 		if fs.NArg() == 0 {
 			return errors.New("usage: ttc volume rm [--force] NAME [NAME...]")
 		}
-		for _, name := range fs.Args() {
+		// As Docker's does, it goes on to the next volume past one it could
+		// not remove.
+		return eachTarget(fs.Args(), stderr, func(name string) error {
 			if err := volumes.removeVolume(name, *force); err != nil {
 				return err
 			}
 			fmt.Fprintln(stdout, name)
-		}
-		return nil
+			return nil
+		})
 	default:
 		return fmt.Errorf("unknown volume command %q", args[0])
 	}
@@ -8918,10 +8920,14 @@ func (b *runtimeBackend) removeVolume(name string, force bool) error {
 	}
 	repository, err := manager.Open(name)
 	if err != nil {
-		if force && errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if force {
 			return nil
 		}
-		return err
+		// Which volume, which the manager's error did not say.
+		return fmt.Errorf("volume %q does not exist", name)
 	}
 	info := repository.Info()
 	repository.Close()

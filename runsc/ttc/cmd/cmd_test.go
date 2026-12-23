@@ -1713,21 +1713,52 @@ func (b *volumesBackend) volumeDriver() (string, error) { return "ttcvol", nil }
 func TestVolumeListJSON(t *testing.T) {
 	b := &volumesBackend{fakeBackend: &fakeBackend{}, volumes: []ttcvolume.VolumeInfo{{Name: "web"}, {Name: "db"}}}
 	var out bytes.Buffer
-	if err := runVolume([]string{"ls", "--json"}, &out, b); err != nil {
+	if err := runVolume([]string{"ls", "--json"}, &out, io.Discard, b); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := out.String(), `[{"name":"db","driver":"ttcvol"},{"name":"web","driver":"ttcvol"}]`+"\n"; got != want {
 		t.Errorf("volume ls --json = %q, want %q", got, want)
 	}
 	out.Reset()
-	if err := runVolume([]string{"ls"}, &out, b); err != nil {
+	if err := runVolume([]string{"ls"}, &out, io.Discard, b); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := out.String(), "DRIVER  VOLUME NAME\nttcvol  db\nttcvol  web\n"; got != want {
 		t.Errorf("volume ls = %q, want %q", got, want)
 	}
-	if err := runVolume([]string{"ls", "extra"}, &out, b); err == nil {
+	if err := runVolume([]string{"ls", "extra"}, &out, io.Discard, b); err == nil {
 		t.Error("volume ls accepted an argument")
+	}
+}
+
+// A volume rm of a volume that does not exist names it, and goes on to the
+// next, as Docker's does; with --force it is removed as it already is.
+func TestVolumeRemoveOfAMissingVolume(t *testing.T) {
+	root := t.TempDir()
+	b := &runtimeBackend{dataRoot: root, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	for _, name := range []string{"kept", "gone"} {
+		if _, err := b.createVolume(name); err != nil {
+			t.Fatalf("creating volume %s: %v", name, err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"volume", "rm", "nosuch", "gone", "other"}, &stdout, &stderr, b); status != 1 {
+		t.Errorf("volume rm status=%d, want 1", status)
+	}
+	if got, want := stdout.String(), "gone\n"; got != want {
+		t.Errorf("volume rm stdout=%q, want %q", got, want)
+	}
+	if got, want := stderr.String(), "ttc: volume \"nosuch\" does not exist\nttc: volume \"other\" does not exist\n"; got != want {
+		t.Errorf("volume rm stderr=%q, want %q", got, want)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if status := runCommand([]string{"volume", "rm", "-f", "nosuch"}, &stdout, &stderr, b); status != 0 || stdout.String() != "nosuch\n" || stderr.Len() != 0 {
+		t.Errorf("volume rm -f of a missing volume: status=%d, stdout=%q, stderr=%q", status, stdout.String(), stderr.String())
+	}
+	list, err := b.listVolumes()
+	if err != nil || len(list) != 1 || list[0].Name != "kept" {
+		t.Errorf("volumes left=(%+v, %v), want only kept", list, err)
 	}
 }
 
