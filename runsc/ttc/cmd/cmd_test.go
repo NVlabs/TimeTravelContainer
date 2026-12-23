@@ -2282,6 +2282,48 @@ func TestInspectConfigIsDockers(t *testing.T) {
 	}
 }
 
+// Inspect writes JSON as Docker's does: indented by four spaces, as one
+// compact array for --format json, and with <, > and & as they are.
+func TestInspectJSONIsDockers(t *testing.T) {
+	command := []string{"sh", "-c", "a > b && c"}
+	b := &fakeBackend{
+		inspectInfo:      InspectInfo{ID: "abc", Config: InspectConfig{Cmd: command}},
+		imageInspectInfo: ImageInspectInfo{ID: "sha256:abc", Config: ImageInspectConfig{Cmd: command}},
+	}
+	for _, test := range []struct {
+		args []string
+		want func(string) bool
+	}{
+		{args: []string{"inspect", "demo"}, want: func(out string) bool {
+			return strings.HasPrefix(out, "[\n    {\n        \"Id\": \"abc\",\n") && strings.Contains(out, `"a > b && c"`)
+		}},
+		{args: []string{"inspect", "--format", "json", "demo", "demo"}, want: func(out string) bool {
+			return strings.HasPrefix(out, `[{"Id":"abc",`) && strings.Count(out, "\n") == 1 &&
+				strings.Count(out, `"Id":"abc"`) == 2 && strings.Contains(out, `"a > b && c"`)
+		}},
+		{args: []string{"inspect", "-f", "{{json .Config.Cmd}}", "demo"}, want: func(out string) bool {
+			return out == `["sh","-c","a > b && c"]`+"\n"
+		}},
+		{args: []string{"image", "inspect", "alpine"}, want: func(out string) bool {
+			return strings.HasPrefix(out, "[\n    {\n        \"Id\": \"sha256:abc\",\n") && strings.Contains(out, `"a > b && c"`)
+		}},
+		{args: []string{"image", "inspect", "--format", "json", "alpine"}, want: func(out string) bool {
+			return strings.HasPrefix(out, `[{"Id":"sha256:abc",`) && strings.Count(out, "\n") == 1 && strings.Contains(out, `"a > b && c"`)
+		}},
+		{args: []string{"image", "inspect", "-f", "{{json .Config.Cmd}}", "alpine"}, want: func(out string) bool {
+			return out == `["sh","-c","a > b && c"]`+"\n"
+		}},
+	} {
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(test.args, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("%q status=%d, stderr=%q", test.args, status, stderr.String())
+		}
+		if !test.want(stdout.String()) {
+			t.Errorf("%q output=%q", test.args, stdout.String())
+		}
+	}
+}
+
 func TestImageInspectShowsTheImageConfig(t *testing.T) {
 	info := ImageInspectInfo{
 		ID:      "sha256:" + strings.Repeat("c", 64),

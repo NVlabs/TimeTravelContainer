@@ -3341,20 +3341,45 @@ func runInspect(args []string, stdout, stderr io.Writer, backend backend) error 
 	if *format != "" {
 		return writeInspectFormat(stdout, results, *format)
 	}
-	encoder := json.NewEncoder(stdout)
-	encoder.SetIndent("", "  ")
+	return writeInspectJSON(stdout, results)
+}
+
+// writeInspectJSON writes results as Docker's inspect does by default: an
+// array indented by four spaces, without <, > and & escaped as HTML.
+func writeInspectJSON(w io.Writer, results any) error {
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	encoder.SetIndent("", "    ")
 	return encoder.Encode(results)
+}
+
+// inspectJSON returns value's JSON as Docker's inspect gives it for
+// --format json and its templates' json: compact, without <, > and &
+// escaped as HTML.
+func inspectJSON(value any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte{'\n'}), nil
+}
+
+// writeInspectJSONLine writes results as Docker's inspect --format json
+// does: one compact array on a line.
+func writeInspectJSONLine(w io.Writer, results any) error {
+	data, err := inspectJSON(results)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "%s\n", data)
+	return err
 }
 
 func writeInspectFormat(w io.Writer, results []InspectInfo, format string) error {
 	if format == "json" {
-		encoder := json.NewEncoder(w)
-		for _, result := range results {
-			if err := encoder.Encode(result); err != nil {
-				return err
-			}
-		}
-		return nil
+		return writeInspectJSONLine(w, results)
 	}
 	tmpl, err := template.New("inspect").Funcs(template.FuncMap{
 		"json": func(value any) (string, error) {
@@ -3443,7 +3468,7 @@ func inspectTemplateValuesFor(result InspectInfo) inspectTemplateValues {
 func marshalInspectTemplateJSON(value any) ([]byte, error) {
 	values, ok := value.(inspectTemplateValues)
 	if !ok {
-		return json.Marshal(value)
+		return inspectJSON(value)
 	}
 	dockerValues := make(map[string]any, len(values)-1)
 	for key, item := range values {
@@ -3451,7 +3476,7 @@ func marshalInspectTemplateJSON(value any) ([]byte, error) {
 			dockerValues[key] = item
 		}
 	}
-	return json.Marshal(dockerValues)
+	return inspectJSON(dockerValues)
 }
 
 func runRemove(args []string, stdout, stderr io.Writer, backend backend) error {
@@ -3851,9 +3876,7 @@ func runImageInspect(args []string, stdout io.Writer, backend backend) error {
 		results = append(results, info)
 	}
 	if format == "" {
-		encoder := json.NewEncoder(stdout)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(results)
+		return writeInspectJSON(stdout, results)
 	}
 	return writeImageInspectFormat(stdout, results, format)
 }
@@ -3894,13 +3917,7 @@ func parseImageInspectArgs(args []string) (string, []string, error) {
 
 func writeImageInspectFormat(w io.Writer, results []ImageInspectInfo, format string) error {
 	if format == "json" {
-		encoder := json.NewEncoder(w)
-		for _, result := range results {
-			if err := encoder.Encode(result); err != nil {
-				return err
-			}
-		}
-		return nil
+		return writeInspectJSONLine(w, results)
 	}
 	tmpl, err := template.New("image-inspect").Funcs(template.FuncMap{
 		"json": func(value any) (string, error) {
@@ -6760,9 +6777,7 @@ func runVolume(args []string, stdout io.Writer, b backend) error {
 				"TTC": volumeInspectTTC(info, volumes),
 			})
 		}
-		encoder := json.NewEncoder(stdout)
-		encoder.SetIndent("", "  ")
-		return encoder.Encode(result)
+		return writeInspectJSON(stdout, result)
 	case "rm", "remove":
 		fs := flag.NewFlagSet("volume rm", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
