@@ -716,14 +716,29 @@ func awaitExit(pid int) {
 	}
 	pidfd := os.NewFile(uintptr(fd), "pidfd")
 	defer pidfd.Close()
+	awaitPidfd(pidfd)
+}
+
+// awaitPidfd waits in the poller until pidfd, a nonblocking pidfd that the
+// poller holds, is readable: until its process has exited. It asks the pidfd
+// whenever the poller wakes it, rather than count the wakeups: a process that
+// had exited as the poller took its pidfd made it ready then, and the poller
+// may have taken that readiness before the wait began, which forgets it. A
+// wait for a wakeup after that one would wait forever.
+func awaitPidfd(pidfd *os.File) {
 	conn, err := pidfd.SyscallConn()
 	if err != nil {
 		return
 	}
-	readable := false
-	_ = conn.Read(func(uintptr) bool {
-		exited := readable
-		readable = true
-		return exited
+	_ = conn.Read(func(fd uintptr) bool {
+		polled := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		for {
+			n, err := unix.Poll(polled, 0)
+			if err == unix.EINTR {
+				continue
+			}
+			// An error leaves the exit to the Wait that follows.
+			return err != nil || n > 0
+		}
 	})
 }

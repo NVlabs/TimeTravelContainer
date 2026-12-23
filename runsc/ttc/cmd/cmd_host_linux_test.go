@@ -56,6 +56,43 @@ func TestAwaitExitWaitsInThePoller(t *testing.T) {
 	}
 }
 
+// A wait for an exit that came before it began, whose readiness the poller
+// took as it took the pidfd, ends. The console followers of the daemon's
+// families, and their exec sidecars, which can exit at once, were awaited
+// forever, unreaped, and their families' exits went unobserved.
+func TestAwaitPidfdSeesAnEarlierExit(t *testing.T) {
+	child := exec.Command("true")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// The child exits, and stays to be waited for.
+	var info unix.Siginfo
+	if err := unix.Waitid(unix.P_PID, child.Process.Pid, &info, unix.WEXITED|unix.WNOWAIT, nil); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.PidfdOpen(child.Process.Pid, unix.PIDFD_NONBLOCK)
+	if err != nil {
+		t.Skipf("no pidfd that polls here: %v", err)
+	}
+	pidfd := os.NewFile(uintptr(fd), "pidfd")
+	defer pidfd.Close()
+	// Idle, the scheduler polls, and the poller takes the pidfd's readiness.
+	time.Sleep(50 * time.Millisecond)
+	done := make(chan struct{})
+	go func() {
+		awaitPidfd(pidfd)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait missed an exit that came before it began")
+	}
+	if err := child.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The daemon names its client, and with a shared access, admits the owner
 // without reading its groups.
 func TestCheckDaemonPeerNamesTheClient(t *testing.T) {
