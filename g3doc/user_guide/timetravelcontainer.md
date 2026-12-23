@@ -392,6 +392,10 @@ ttc tag alpine:3.20 mine/alpine:1
 ttc rmi alpine:3.20
 ```
 
+As Docker's, `ttc inspect NAME` shows the container that NAME names, else the
+image, else the volume; `--type container`, `--type image` and `--type volume`
+look for that type alone.
+
 Short names use Docker's familiar-name rules, so `alpine:3.20` resolves to
 `docker.io/library/alpine:3.20`. TTC reads authentication from
 `$DOCKER_CONFIG/config.json` or `$HOME/.docker/config.json`, including Docker

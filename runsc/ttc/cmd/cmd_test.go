@@ -4711,7 +4711,7 @@ func TestInspect(t *testing.T) {
 		t.Fatal("inspect accepted the removed --fork-check flag")
 	}
 
-	if status := runCommand([]string{"inspect", "--type", "image", "demo"}, &stdout, &stderr, b); status == 0 {
+	if status := runCommand([]string{"inspect", "--type", "network", "demo"}, &stdout, &stderr, b); status == 0 {
 		t.Fatal("inspect accepted unsupported object type")
 	}
 	if status := runCommand([]string{"inspect", "demo@main"}, &stdout, &stderr, b); status == 0 {
@@ -4771,16 +4771,21 @@ func writeImageInspectFormat(w io.Writer, images []ImageInspectInfo, format stri
 }
 
 // inspectTargetsBackend is a fakeBackend whose inspects find only the
-// containers and images it has.
+// containers, images and volumes it has, and fail as errs has it.
 type inspectTargetsBackend struct {
 	*fakeBackend
 	containers map[string]InspectInfo
 	images     map[string]ImageInspectInfo
+	volumes    []ttcvolume.VolumeInfo
+	errs       map[string]error
 }
 
 func (b *inspectTargetsBackend) inspect(name string) (InspectInfo, error) {
 	if info, ok := b.containers[name]; ok {
 		return info, nil
+	}
+	if err := b.errs["container "+name]; err != nil {
+		return InspectInfo{}, err
 	}
 	return InspectInfo{}, &ttcbundle.NotFoundError{Identifier: name}
 }
@@ -4789,7 +4794,118 @@ func (b *inspectTargetsBackend) inspectImage(identifier string) (ImageInspectInf
 	if info, ok := b.images[identifier]; ok {
 		return info, nil
 	}
+	if err := b.errs["image "+identifier]; err != nil {
+		return ImageInspectInfo{}, err
+	}
 	return ImageInspectInfo{}, fmt.Errorf("%w: %q", ttcimages.ErrNotFound, identifier)
+}
+
+func (b *inspectTargetsBackend) createVolume(name string) (ttcvolume.VolumeInfo, error) {
+	return ttcvolume.VolumeInfo{}, errors.New("not here")
+}
+
+func (b *inspectTargetsBackend) listVolumes() ([]ttcvolume.VolumeInfo, error) {
+	return b.volumes, b.errs["volumes"]
+}
+
+func (b *inspectTargetsBackend) removeVolume(name string, force bool) error {
+	return errors.New("not here")
+}
+
+func (b *inspectTargetsBackend) volumeDriver() (string, error) {
+	return "ttc-full-copy", nil
+}
+
+// As Docker's, an inspect of no type finds a container, else an image, else
+// a volume, and one of a type finds an object of that type alone.
+func TestInspectFindsObjectsOfEachType(t *testing.T) {
+	b := &inspectTargetsBackend{
+		fakeBackend: &fakeBackend{},
+		containers: map[string]InspectInfo{
+			"web": {ID: "web-id", Name: "/web"},
+			"db":  {ID: "db-id", Name: "/db"},
+		},
+		images: map[string]ImageInspectInfo{
+			"alpine":           {ID: "sha256:a1", OS: "linux"},
+			"alpine@sha256:a1": {ID: "sha256:a1", OS: "linux"},
+			"web":              {ID: "sha256:w1", OS: "linux"},
+			"data":             {ID: "sha256:d1", OS: "linux"},
+		},
+		volumes: []ttcvolume.VolumeInfo{
+			{ID: "vol-1", Name: "data"}, {ID: "vol-2", Name: "web"}, {ID: "vol-3", Name: "cache"},
+		},
+		errs: map[string]error{
+			"container odd": errors.New(`container name "odd" is ambiguous`),
+			"image odd":     errors.New("not to be looked for"),
+			"image broken":  errors.New("reading the image catalog: I/O error"),
+		},
+	}
+	for _, test := range []struct {
+		args           []string
+		stdout, stderr string
+	}{
+		{args: []string{"inspect", "-f", "{{.Id}}", "web", "db"}, stdout: "web-id\ndb-id\n"},
+		{args: []string{"inspect", "-f", "{{.Id}} {{.Os}}", "alpine", "alpine@sha256:a1"}, stdout: "sha256:a1 linux\nsha256:a1 linux\n"},
+		{args: []string{"inspect", "-f", "{{.Name}} {{.Driver}}", "cache", "vol-3"}, stdout: "cache ttc-full-copy\ncache ttc-full-copy\n"},
+		// A container comes before an image, and an image before a volume.
+		{args: []string{"inspect", "-f", "{{.Id}}", "data"}, stdout: "sha256:d1\n"},
+		{args: []string{"inspect", "--type", "container", "-f", "{{.Id}}", "web"}, stdout: "web-id\n"},
+		{args: []string{"inspect", "--type", "image", "-f", "{{.Id}}", "web"}, stdout: "sha256:w1\n"},
+		{args: []string{"inspect", "--type", "volume", "-f", "{{.Name}} {{.TTC.ID}}", "web"}, stdout: "web vol-2\n"},
+		{args: []string{"inspect", "--type=volume", "-f", "{{.Name}}", "data"}, stdout: "data\n"},
+		// What a type does not have is not found, whatever another has.
+		{args: []string{"inspect", "--type", "container", "-f", "{{.Id}}", "alpine", "cache"}, stdout: "\n", stderr: "ttc: container \"alpine\" does not exist\nttc: container \"cache\" does not exist\n"},
+		{args: []string{"inspect", "--type", "image", "-f", "{{.Id}}", "db", "cache"}, stdout: "\n", stderr: "ttc: image not found: \"db\"\nttc: image not found: \"cache\"\n"},
+		{args: []string{"inspect", "--type", "volume", "-f", "{{.Name}}", "db", "alpine"}, stdout: "\n", stderr: "ttc: volume \"db\" does not exist\nttc: volume \"alpine\" does not exist\n"},
+		{args: []string{"inspect", "-f", "{{.Id}}", "nosuch", "web"}, stdout: "web-id\n", stderr: "ttc: no such object: nosuch\n"},
+		{args: []string{"inspect", "nosuch"}, stdout: "[]\n", stderr: "ttc: no such object: nosuch\n"},
+		// A failure but a container's or an image's absence is the
+		// object's.
+		{args: []string{"inspect", "-f", "{{.Id}}", "odd", "broken", "web"}, stdout: "web-id\n", stderr: "ttc: container name \"odd\" is ambiguous\nttc: reading the image catalog: I/O error\n"},
+		// A branch's selector names no object, but a digest reference
+		// names an image.
+		{args: []string{"inspect", "-f", "{{.Id}}", "web@main", "nosuch@sha256:a1"}, stdout: "\n", stderr: "ttc: inspect accepts container families, not branch selector \"web@main\"\nttc: no such object: nosuch@sha256:a1\n"},
+		{args: []string{"inspect", "--type", "container", "alpine@sha256:a1"}, stdout: "[]\n", stderr: "ttc: inspect accepts container families, not branch selector \"alpine@sha256:a1\"\n"},
+		{args: []string{"inspect", "--type", "bogus", "web"}, stderr: "ttc: inspect type \"bogus\" is not supported; use container, image or volume\n"},
+		// container inspect inspects containers alone.
+		{args: []string{"container", "inspect", "-f", "{{.Id}}", "web", "alpine"}, stdout: "web-id\n", stderr: "ttc: container \"alpine\" does not exist\n"},
+		{args: []string{"container", "inspect", "--type", "image", "alpine"}, stderr: "ttc: container inspect inspects containers alone, not type \"image\"\n"},
+	} {
+		var stdout, stderr bytes.Buffer
+		status := runCommand(test.args, &stdout, &stderr, b)
+		if wantStatus := map[bool]int{false: 0, true: 1}[test.stderr != ""]; status != wantStatus || stdout.String() != test.stdout || stderr.String() != test.stderr {
+			t.Errorf("%q: status=%d, stdout=%q, stderr=%q; want %d, %q, %q", test.args, status, stdout.String(), stderr.String(), wantStatus, test.stdout, test.stderr)
+		}
+	}
+
+	// Its JSON has each object as its own inspect shows it.
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"inspect", "web", "alpine", "cache"}, &stdout, &stderr, b); status != 0 {
+		t.Fatalf("inspect of each type: status=%d, stderr=%q", status, stderr.String())
+	}
+	var found []map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &found); err != nil || len(found) != 3 {
+		t.Fatalf("inspect of each type: %q, %v", stdout.String(), err)
+	}
+	if found[0]["Id"] != "web-id" || found[1]["Id"] != "sha256:a1" || found[2]["Name"] != "cache" || found[2]["Scope"] != "local" {
+		t.Errorf("inspect of each type: %v", found)
+	}
+
+	// Its completion offers the volumes too.
+	stdout.Reset()
+	stderr.Reset()
+	if status := runCommand([]string{"_complete", "inspect", ""}, &stdout, &stderr, b); status != 0 || !slices.Contains(strings.Fields(stdout.String()), "cache") {
+		t.Errorf("inspect completion: status=%d, %q, want the volumes", status, stdout.String())
+	}
+
+	// A backend without volumes finds none, but says so to an inspect of
+	// them.
+	plain := &fakeBackend{err: &ttcbundle.NotFoundError{Identifier: "x"}}
+	stdout.Reset()
+	stderr.Reset()
+	if status := runCommand([]string{"inspect", "--type", "volume", "x"}, &stdout, &stderr, plain); status != 1 || stderr.String() != "ttc: volume commands are not supported by this backend\n" {
+		t.Errorf("volume inspect of a backend without volumes: status=%d, stderr=%q", status, stderr.String())
+	}
 }
 
 // As Docker's, an inspect shows the objects it finds, then says which it
@@ -4806,7 +4922,7 @@ func TestInspectShowsWhatItFindsAndReportsTheRest(t *testing.T) {
 	missing := func(names ...string) string {
 		var lines strings.Builder
 		for _, name := range names {
-			fmt.Fprintf(&lines, "ttc: container %q does not exist\n", name)
+			fmt.Fprintf(&lines, "ttc: no such object: %s\n", name)
 		}
 		return lines.String()
 	}
@@ -9531,6 +9647,8 @@ func TestDynamicCompletionUsesTTCObjects(t *testing.T) {
 		{args: []string{"_complete", "cp", "demo@"}, want: []string{"demo@child", "demo@main"}, notWant: "demo@old"},
 		{args: []string{"_complete", "rm", ""}, want: []string{"-f", "--force", "demo", "demo@child", "demo@main"}, notWant: "demo@old"},
 		{args: []string{"_complete", "image", "inspect", "docker"}, want: []string{"docker.io/library/alpine:3.20"}},
+		{args: []string{"_complete", "inspect", ""}, want: []string{"demo", "docker.io/library/alpine:3.20"}, notWant: "demo@main"},
+		{args: []string{"_complete", "container", "inspect", ""}, want: []string{"demo"}, notWant: "docker.io/library/alpine:3.20"},
 		{args: []string{"_complete", "exec", "wait", "demo@main", "exec-"}, want: []string{"exec-123"}},
 	}
 	for _, test := range tests {

@@ -824,7 +824,7 @@ func runContainerNamespace(args []string, stdout, stderr io.Writer, backend back
 	case "exec":
 		return runExec(args[1:], stdout, stderr, backend)
 	case "inspect":
-		return runInspect(args[1:], stdout, stderr, backend)
+		return runContainerInspect(args[1:], stdout, stderr, backend)
 	case "rm":
 		return runRemove(args[1:], stdout, stderr, backend)
 	case "ls", "ps":
@@ -3388,38 +3388,144 @@ type InspectInfo struct {
 }
 
 func runInspect(args []string, stdout, stderr io.Writer, backend backend) error {
-	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	return inspectObjects("inspect", "", args, stdout, stderr, backend)
+}
+
+// runContainerInspect is container inspect, of containers alone.
+func runContainerInspect(args []string, stdout, stderr io.Writer, backend backend) error {
+	return inspectObjects("container inspect", "container", args, stdout, stderr, backend)
+}
+
+// inspectObjects inspects the objects that args name, as command, of kind
+// unless its --type names one: as Docker's inspect, a container, image or
+// volume, or, of no kind, a container, else an image, else a volume.
+func inspectObjects(command, kind string, args []string, stdout, stderr io.Writer, backend backend) error {
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	format := fs.String("format", "", "format output using a Go template or 'json'")
 	fs.StringVar(format, "f", "", "format output using a Go template or 'json'")
-	objectType := fs.String("type", "container", "inspect object type (container only)")
+	objectType := fs.String("type", kind, "inspect only objects of this type: container, image or volume")
 	names, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if *objectType != "container" {
-		return fmt.Errorf("inspect type %q is not supported; use 'container'", *objectType)
+	switch {
+	case kind != "" && *objectType != kind:
+		return fmt.Errorf("%s inspects %ss alone, not type %q", command, kind, *objectType)
+	case *objectType != "" && *objectType != "container" && *objectType != "image" && *objectType != "volume":
+		return fmt.Errorf("inspect type %q is not supported; use container, image or volume", *objectType)
 	}
 	if len(names) == 0 {
-		return errors.New("usage: ttc inspect [--format TEMPLATE] CONTAINER [CONTAINER...]")
+		if kind != "" {
+			return fmt.Errorf("usage: ttc %s [--format TEMPLATE] CONTAINER [CONTAINER...]", command)
+		}
+		return errors.New("usage: ttc inspect [--format TEMPLATE] [--type container|image|volume] NAME|ID [NAME|ID...]")
 	}
-	inspector, err := newInspectWriter("inspect", *format)
+	inspector, err := newInspectWriter(command, *format)
 	if err != nil {
 		return err
 	}
+	volumes := volumeFinder{backend: backend}
 	for _, name := range names {
-		if strings.Contains(name, "@") {
-			inspector.fail(fmt.Errorf("inspect accepts container families, not branch selector %q", name))
-			continue
-		}
-		info, err := backend.inspect(name)
-		if err != nil {
+		if err := inspectObject(inspector, backend, &volumes, *objectType, name); err != nil {
 			inspector.fail(err)
-			continue
 		}
-		inspector.addContainer(info)
 	}
 	return inspector.flush(stdout, stderr)
+}
+
+// inspectObject adds to inspector the object of kind that name names, or,
+// of no kind, the container, else the image, else the volume, as Docker's
+// inspect finds one of no type.
+func inspectObject(inspector *inspectWriter, backend backend, volumes *volumeFinder, kind, name string) error {
+	if at := strings.LastIndexByte(name, '@'); at >= 0 {
+		// A branch's selector names no object, as a digest reference names
+		// an image.
+		if kind == "container" || kind == "" && !strings.Contains(name[at+1:], ":") {
+			return fmt.Errorf("inspect accepts container families, not branch selector %q", name)
+		}
+	} else if kind == "" || kind == "container" {
+		info, err := backend.inspect(name)
+		if err == nil {
+			inspector.addContainer(info)
+			return nil
+		}
+		if kind != "" || !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if kind == "" || kind == "image" {
+		info, err := backend.inspectImage(name)
+		if err == nil {
+			inspector.addImage(info)
+			return nil
+		}
+		if kind != "" || !errors.Is(err, ttcimages.ErrNotFound) {
+			return err
+		}
+	}
+	volume, found, err := volumes.find(name, kind == "volume")
+	switch {
+	case err != nil:
+		return err
+	case found:
+		inspector.addVolume(volume)
+		return nil
+	case kind == "volume":
+		return fmt.Errorf("volume %q does not exist", name)
+	}
+	return fmt.Errorf("no such object: %s", name)
+}
+
+// volumeFinder finds the volumes that an inspect names, from one listing of
+// them, made when it first looks for one.
+type volumeFinder struct {
+	backend backend
+	listed  bool
+	byName  map[string]volumeInspect
+	err     error
+}
+
+// find returns the volume that name or ID names, if there is one: of a
+// backend without volumes none, unless they are required.
+func (f *volumeFinder) find(name string, required bool) (volumeInspect, bool, error) {
+	volumes, ok := f.backend.(volumeCommandBackend)
+	if !ok {
+		if required {
+			return volumeInspect{}, false, errors.New("volume commands are not supported by this backend")
+		}
+		return volumeInspect{}, false, nil
+	}
+	if !f.listed {
+		f.listed = true
+		f.byName, f.err = volumeInspects(volumes)
+	}
+	volume, found := f.byName[name]
+	return volume, found, f.err
+}
+
+// volumeInspects returns volumes' inspect output by their names and IDs.
+func volumeInspects(volumes volumeCommandBackend) (map[string]volumeInspect, error) {
+	list, err := volumes.listVolumes()
+	if err != nil {
+		return nil, err
+	}
+	driver, err := volumes.volumeDriver()
+	if err != nil {
+		return nil, err
+	}
+	byName := make(map[string]volumeInspect, 2*len(list))
+	for _, info := range list {
+		volume := volumeInspect{
+			CreatedAt: info.CreatedAt, Driver: driver,
+			Labels: map[string]string{}, Name: info.Name,
+			Options: map[string]string{}, Scope: "local",
+			TTC: volumeInspectTTC(info, volumes),
+		}
+		byName[info.Name] = volume
+		byName[info.ID] = volume
+	}
+	return byName, nil
 }
 
 // inspectWriter writes what an inspect finds as Docker's inspect does: the
@@ -3478,6 +3584,11 @@ func (w *inspectWriter) addContainer(info InspectInfo) {
 // addImage adds an image found.
 func (w *inspectWriter) addImage(info ImageInspectInfo) {
 	w.add(info, func() (any, error) { return imageInspectTemplateValues(info) })
+}
+
+// addVolume adds a volume found.
+func (w *inspectWriter) addVolume(volume volumeInspect) {
+	w.add(volume, func() (any, error) { return volume, nil })
 }
 
 // fail adds a failure, of an object not found.
@@ -7526,32 +7637,17 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		if err != nil {
 			return err
 		}
-		list, err := volumes.listVolumes()
+		byName, err := volumeInspects(volumes)
 		if err != nil {
 			return err
-		}
-		driver, err := volumes.volumeDriver()
-		if err != nil {
-			return err
-		}
-		byName := make(map[string]ttcvolume.VolumeInfo, len(list))
-		for _, info := range list {
-			byName[info.Name] = info
-			byName[info.ID] = info
 		}
 		for _, name := range names {
-			info, ok := byName[name]
+			volume, ok := byName[name]
 			if !ok {
 				inspector.fail(fmt.Errorf("volume %q does not exist", name))
 				continue
 			}
-			volume := volumeInspect{
-				CreatedAt: info.CreatedAt, Driver: driver,
-				Labels: map[string]string{}, Name: info.Name,
-				Options: map[string]string{}, Scope: "local",
-				TTC: volumeInspectTTC(info, volumes),
-			}
-			inspector.add(volume, func() (any, error) { return volume, nil })
+			inspector.addVolume(volume)
 		}
 		return inspector.flush(stdout, stderr)
 	case "rm", "remove":

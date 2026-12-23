@@ -862,10 +862,12 @@ By default show running and paused branches. Options: --all (all states),
 --quiet (selectors only), --size, --no-trunc, --filter KEY=VALUE (repeatable),
 --format TEMPLATE|json, --latest, and --last N. All are disabled by default;
 --last defaults to -1 (no count limit).`,
-	"inspect": `Usage: ttc inspect [--format TEMPLATE|json] [--type container] CONTAINER...
+	"inspect": `Usage: ttc inspect [--format TEMPLATE|json] [--type container|image|volume] NAME|ID...
 
-Inspect whole families; branch selectors are rejected. The default is indented
-JSON for all requested containers.`,
+Inspect container families, images and volumes. Without --type, each name is
+looked up as a container, then an image, then a volume, as Docker's inspect
+does; branch selectors are rejected. The default is indented JSON for all the
+objects found.`,
 	"top":   "Usage: ttc top [--json] CONTAINER@BRANCH [PS OPTIONS]\n\n--json defaults to false; remaining arguments are guest ps options.",
 	"stats": "Usage: ttc stats [--json] CONTAINER@BRANCH\n\nShow branch and family private/shared resource accounting; --json defaults to false.",
 	"diff":  "Usage: ttc diff [--json] CONTAINER@BRANCH\n\nShow writable-layer changes against the branch base; --json defaults to false.",

@@ -242,7 +242,26 @@ func completionCandidates(words []string, backend backend) ([]string, error) {
 	case "rmi", "tag":
 		return imageCompletionCandidates(backend)
 	case "inspect":
-		return familyCompletionCandidates(backend, false, true)
+		candidates, err := familyCompletionCandidates(backend, false, true)
+		if err != nil || words[0] == "container" {
+			return candidates, err
+		}
+		// An inspect of no type finds images and volumes too.
+		images, err := imageCompletionCandidates(backend)
+		if err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, images...)
+		if volumes, ok := backend.(volumeCommandBackend); ok {
+			list, err := volumes.listVolumes()
+			if err != nil {
+				return nil, err
+			}
+			for _, volume := range list {
+				candidates = append(candidates, volume.Name)
+			}
+		}
+		return candidates, nil
 	case "start", "restart", "attach", "logs", "pause", "resume", "rehydrate", "kill", "wait", "top", "diff":
 		return familyCompletionCandidates(backend, true, true)
 	case "rm":
