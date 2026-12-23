@@ -149,10 +149,14 @@ func (k *Kernel) WithDehydrationFilesystemResources(ctx context.Context, targetB
 			vfs.CtxLiveForkChildBranchID:       targetBranch,
 			vfs.CtxLiveForkBranchesPrepared:    true,
 		})
-		if err := k.vfs.PrepareSave(saveCtx, vfs.PrepareSaveOptions{}); err != nil {
+		// The branch loads from its own image, devices included: the
+		// peer's devices are neither saved nor passed on. Prepared, a GPU
+		// refused, for want of cuda-checkpoint, a peer whose processes
+		// used it, or snapshotted it for nothing.
+		if err := k.vfs.PrepareSaveFilesystems(saveCtx, vfs.PrepareSaveOptions{}); err != nil {
 			return fmt.Errorf("preparing filesystem resources for dehydration peer restore: %w", err)
 		}
-		defer k.vfs.BeforeResume(saveCtx)
+		defer k.vfs.BeforeResumeFilesystems(saveCtx)
 		return load(resources)
 	})
 }

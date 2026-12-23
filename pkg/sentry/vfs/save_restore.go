@@ -266,25 +266,10 @@ type FilesystemImplReleaseCachesExtension interface {
 	ReleaseCachesBeforeSave(ctx context.Context)
 }
 
-// PrepareSave prepares all filesystems for serialization.
+// PrepareSave prepares all filesystems for serialization, then the devices.
 func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveOptions) error {
-	fss := vfs.GetFilesystems()
-	defer func() {
-		for _, fs := range fss {
-			fs.DecRef(ctx)
-		}
-	}()
-	for _, fs := range fss {
-		if ext, ok := fs.impl.(FilesystemImplReleaseCachesExtension); ok {
-			ext.ReleaseCachesBeforeSave(ctx)
-		}
-	}
-	for _, fs := range fss {
-		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
-			if err := ext.PrepareSave(ctx, opts); err != nil {
-				return err
-			}
-		}
+	if err := vfs.PrepareSaveFilesystems(ctx, opts); err != nil {
+		return err
 	}
 	// Devices prepare last: what they prepare, such as a GPU's snapshot, is
 	// wasted if a filesystem fails.
@@ -304,6 +289,35 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 	return nil
 }
 
+// PrepareSaveFilesystems prepares the filesystems as PrepareSave does, and
+// not the devices, for what takes the filesystems' resources and nothing of
+// the devices: a branch loaded from its own image beside a peer uses the
+// peer's filesystem handles, but neither saves the peer's devices nor
+// restores what they would prepare. A GPU's preparation would refuse the
+// peer's GPU state for want of a checkpoint that nothing needs, or snapshot
+// it for nothing. BeforeResumeFilesystems undoes it.
+func (vfs *VirtualFilesystem) PrepareSaveFilesystems(ctx context.Context, opts PrepareSaveOptions) error {
+	fss := vfs.GetFilesystems()
+	defer func() {
+		for _, fs := range fss {
+			fs.DecRef(ctx)
+		}
+	}()
+	for _, fs := range fss {
+		if ext, ok := fs.impl.(FilesystemImplReleaseCachesExtension); ok {
+			ext.ReleaseCachesBeforeSave(ctx)
+		}
+	}
+	for _, fs := range fss {
+		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
+			if err := ext.PrepareSave(ctx, opts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // PrepareSaveOptions contains options to
 // VirtualFilesystem.PrepareSave() and
 // FilesystemImplSaveRestoreExtension.PrepareSave().
@@ -317,14 +331,20 @@ type PrepareSaveOptions struct {
 // BeforeResume is called before the kernel is resumed after save and allows
 // filesystems and devices to clean up S/R state.
 func (vfs *VirtualFilesystem) BeforeResume(ctx context.Context) {
+	vfs.BeforeResumeFilesystems(ctx)
+	for _, dev := range vfs.saveRestoreDevices() {
+		dev.BeforeResume(ctx)
+	}
+}
+
+// BeforeResumeFilesystems is BeforeResume of the filesystems alone, which
+// undoes PrepareSaveFilesystems.
+func (vfs *VirtualFilesystem) BeforeResumeFilesystems(ctx context.Context) {
 	for _, fs := range vfs.GetFilesystems() {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			ext.BeforeResume(ctx)
 		}
 		fs.DecRef(ctx)
-	}
-	for _, dev := range vfs.saveRestoreDevices() {
-		dev.BeforeResume(ctx)
 	}
 }
 

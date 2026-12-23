@@ -227,6 +227,7 @@ go_test(
         "options_state_test.go",
         "permissions_test.go",
         "posix_acl_test.go",
+        "save_restore_test.go",
     ],
     embed = [":vfs"],
     deps = [
