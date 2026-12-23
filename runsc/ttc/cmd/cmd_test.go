@@ -4077,6 +4077,46 @@ func TestStopTimeoutOverride(t *testing.T) {
 	}
 }
 
+func TestStopAndRestartSignalOverride(t *testing.T) {
+	timeout := 3
+	newBackend := func() *fakeBackend {
+		return &fakeBackend{inspectInfo: InspectInfo{
+			Config:     InspectConfig{StopSignal: "SIGQUIT"},
+			HostConfig: InspectHostConfig{StopTimeout: &timeout},
+			TTC:        TTCInspectInfo{Branches: []InspectBranch{{Metadata: Branch{ID: "main", State: "running"}}}},
+		}}
+	}
+	// -s/--signal sends its signal in place of the container's stop
+	// signal, as Docker's stop and restart do.
+	for _, test := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"stop", "-s", "USR1", "web@main"}, 10},
+		{[]string{"stop", "--signal=SIGHUP", "web"}, 1},
+		{[]string{"stop", "--signal", "2", "-t", "1", "web@main"}, 2},
+		{[]string{"stop", "--signal", "", "web@main"}, 3},
+		{[]string{"restart", "--signal", "USR2", "web"}, 12},
+		{[]string{"restart", "-s", "HUP", "-t", "1", "web@main"}, 1},
+	} {
+		b := newBackend()
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(test.args, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("%q: status=%d, stderr=%q", test.args, status, stderr.String())
+		}
+		if len(b.signals) != 1 || b.signals[0].signal != test.want || b.signals[0].target != (selector{container: "web", branch: "main"}) {
+			t.Errorf("%q: signal calls=%+v, want %d only", test.args, b.signals, test.want)
+		}
+	}
+	for _, args := range [][]string{{"stop", "-s", "NOSUCH", "web@main"}, {"restart", "--signal", "0", "web@main"}} {
+		b := newBackend()
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(args, &stdout, &stderr, b); status == 0 || !strings.Contains(stderr.String(), "unknown signal") || len(b.signals) != 0 {
+			t.Errorf("%q: status=%d, stderr=%q, signals=%+v", args, status, stderr.String(), b.signals)
+		}
+	}
+}
+
 func TestWaitPrintsDockerExitCodesInArgumentOrder(t *testing.T) {
 	main := selector{container: "web", branch: "main"}
 	child := selector{container: "web", branch: "child"}
@@ -9289,6 +9329,7 @@ func TestParseDistributedFamilyMutation(t *testing.T) {
 		{args: []string{"stop", "--time", "2", "demo", "peer@main"}, prefix: []string{"stop", "--time", "2"}, targets: []string{"demo", "peer@main"}, handle: true},
 		{args: []string{"dehydrate", "demo"}, prefix: []string{"dehydrate"}, targets: []string{"demo"}, handle: true},
 		{args: []string{"stop", "demo@main"}, prefix: []string{"stop"}, targets: []string{"demo@main"}, handle: true},
+		{args: []string{"stop", "-s", "USR1", "--signal=HUP", "-t", "1", "demo"}, prefix: []string{"stop", "-s", "USR1", "--signal=HUP", "-t", "1"}, targets: []string{"demo"}, handle: true},
 		{args: []string{"pause", "demo"}, handle: false},
 		{args: []string{"rm", "--unknown", "demo"}, handle: false},
 	} {

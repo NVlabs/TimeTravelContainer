@@ -3090,10 +3090,11 @@ func parseDistributedFamilyMutation(args []string) (distributedFamilyMutation, b
 				force = true
 			}
 		case "stop":
-			if strings.HasPrefix(arg, "--time=") || strings.HasPrefix(arg, "--timeout=") || strings.HasPrefix(arg, "-t=") {
+			if strings.HasPrefix(arg, "--time=") || strings.HasPrefix(arg, "--timeout=") || strings.HasPrefix(arg, "-t=") ||
+				strings.HasPrefix(arg, "--signal=") || strings.HasPrefix(arg, "-s=") {
 				break
 			}
-			if arg != "--time" && arg != "--timeout" && arg != "-t" {
+			if arg != "--time" && arg != "--timeout" && arg != "-t" && arg != "--signal" && arg != "-s" {
 				return distributedFamilyMutation{}, false
 			}
 			i++

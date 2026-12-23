@@ -986,6 +986,10 @@ missing or may not run, and otherwise with 125, and `ttc create` fails with
 125 when its options are not valid, so that neither failure reads as the
 container's own exit status.
 
+`ttc stop` and `ttc restart` take Docker's `-s`/`--signal SIGNAL`, a name
+such as `USR1` or a number, which they send in place of the container's stop
+signal before the timeout's `SIGKILL`.
+
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:
 

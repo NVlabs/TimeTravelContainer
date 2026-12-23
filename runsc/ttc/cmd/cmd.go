@@ -5330,6 +5330,21 @@ func runKill(args []string, stdout, stderr io.Writer, backend backend) error {
 	})
 }
 
+// stopSignalOption defines stop's and restart's -s/--signal in fs, the
+// signal to send in place of a container's stop signal, as Docker's have it.
+// What it returns gives, once fs is parsed, the signal, or 0 for none.
+func stopSignalOption(fs *flag.FlagSet) func() (int, error) {
+	var name string
+	fs.StringVar(&name, "signal", "", "signal to send in place of the container's stop signal")
+	fs.StringVar(&name, "s", "", "signal to send in place of the container's stop signal")
+	return func() (int, error) {
+		if name == "" {
+			return 0, nil
+		}
+		return parseSignal(name)
+	}
+}
+
 func runStop(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs := flag.NewFlagSet("stop", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -5337,15 +5352,20 @@ func runStop(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs.IntVar(&timeout, "time", ttcbundle.DefaultStopTimeoutSeconds, "seconds to wait for graceful termination; -1 waits forever")
 	fs.IntVar(&timeout, "timeout", ttcbundle.DefaultStopTimeoutSeconds, "seconds to wait for graceful termination; -1 waits forever")
 	fs.IntVar(&timeout, "t", ttcbundle.DefaultStopTimeoutSeconds, "seconds to wait for graceful termination; -1 waits forever")
+	signalOption := stopSignalOption(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return errors.New("usage: ttc stop [--time SECONDS] (CONTAINER|CONTAINER@BRANCH) [TARGET...]")
+		return errors.New("usage: ttc stop [--time SECONDS] [--signal SIGNAL] (CONTAINER|CONTAINER@BRANCH) [TARGET...]")
 	}
 	timeoutSet := flagWasSet(fs, "time") || flagWasSet(fs, "timeout") || flagWasSet(fs, "t")
 	if timeoutSet && timeout < -1 {
 		return errors.New("stop timeout must be -1 or greater")
+	}
+	signalOverride, err := signalOption()
+	if err != nil {
+		return err
 	}
 	// Every target is resolved first: the running branches of all are sent
 	// their stop signals before any is waited for, as docker stop's
@@ -5367,6 +5387,9 @@ func runStop(args []string, stdout, stderr io.Writer, backend backend) error {
 		}
 		if timeoutSet {
 			stopTimeout = timeout
+		}
+		if signalOverride != 0 {
+			stopSignal = signalOverride
 		}
 		group := stopGroup{signal: stopSignal, timeoutSeconds: stopTimeout, stopped: func() { fmt.Fprintln(stdout, value) }}
 		for _, target := range targets {
@@ -5840,15 +5863,20 @@ func runRestart(args []string, stdout, stderr io.Writer, backend backend) error 
 	// Docker/TTC's historical --force spelling as an explicit acknowledgement
 	// of that behavior.
 	fs.Bool("force", false, "force termination after the graceful timeout")
+	signalOption := stopSignalOption(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return errors.New("usage: ttc restart [--force] [--time SECONDS] (CONTAINER|CONTAINER@BRANCH) [(CONTAINER|CONTAINER@BRANCH)...]")
+		return errors.New("usage: ttc restart [--force] [--time SECONDS] [--signal SIGNAL] (CONTAINER|CONTAINER@BRANCH) [(CONTAINER|CONTAINER@BRANCH)...]")
 	}
 	timeoutSet := flagWasSet(fs, "time") || flagWasSet(fs, "timeout") || flagWasSet(fs, "t")
 	if timeoutSet && timeout < -1 {
 		return errors.New("restart timeout must be -1 or greater")
+	}
+	signalOverride, err := signalOption()
+	if err != nil {
+		return err
 	}
 	return eachTarget(fs.Args(), stderr, func(value string) error {
 		selected, err := parseSelectorOrMain(value)
@@ -5863,6 +5891,9 @@ func runRestart(args []string, stdout, stderr io.Writer, backend backend) error 
 		stopSignal, stopTimeout, err := stopPolicy(info)
 		if err != nil {
 			return err
+		}
+		if signalOverride != 0 {
+			stopSignal = signalOverride
 		}
 		if timeoutSet {
 			stopTimeout = timeout

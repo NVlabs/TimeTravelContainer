@@ -734,15 +734,17 @@ as 'ttc run' except --detach and --node. Defaults include --pull=missing,
 Start an exited branch. In cluster mode, omit --node to let the scheduler pick
 a compute node. --attach defaults to false; --interactive requires --attach,
 and attaching accepts exactly one branch.`,
-	"stop": `Usage: ttc stop [-t|--time|--timeout SECONDS] TARGET...
+	"stop": `Usage: ttc stop [-t|--time|--timeout SECONDS] [-s|--signal SIGNAL] TARGET...
 
 TARGET may be a family or CONTAINER@BRANCH. The timeout defaults to the
-container stop policy (normally 10 seconds); -1 waits forever.`,
-	"restart": `Usage: ttc restart [-t|--time|--timeout SECONDS] (CONTAINER|CONTAINER@BRANCH)...
+container stop policy (normally 10 seconds); -1 waits forever. --signal sends
+SIGNAL, a name such as USR1 or a number, in place of the container's stop
+signal (default: the stop policy's).`,
+	"restart": `Usage: ttc restart [-t|--time|--timeout SECONDS] [-s|--signal SIGNAL] (CONTAINER|CONTAINER@BRANCH)...
 
-Restart branches using their configured stop signal; a CONTAINER alone names
-its main branch. The timeout defaults to the container stop policy (normally
-10 seconds); -1 waits forever.`,
+Restart branches using their configured stop signal, or --signal's; a
+CONTAINER alone names its main branch. The timeout defaults to the container
+stop policy (normally 10 seconds); -1 waits forever.`,
 	"rm": `Usage: ttc rm [-f|--force] [-v|--volumes] TARGET...
 
 Without --force (default), running branches are rejected; with it, a TARGET
