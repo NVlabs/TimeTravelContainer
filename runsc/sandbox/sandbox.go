@@ -981,6 +981,28 @@ func (s *Sandbox) Execute(conf *config.Config, args *controlapi.ExecArgs) (int32
 	return pid, nil
 }
 
+// ResolveExecUser resolves, as Docker does, the user and groups that an exec
+// in a container names, in the container's /etc/passwd and /etc/group (see
+// boot.ResolveExecUserArgs). It returns false, and resolves nothing, if the
+// Sentry is of a build without the call, which a newer runtime may run
+// beside.
+func (s *Sandbox) ResolveExecUser(args *boot.ResolveExecUserArgs) (specutils.ExecUser, bool, error) {
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return specutils.ExecUser{}, false, err
+	}
+	defer conn.Close()
+	var resolved specutils.ExecUser
+	err = conn.Call(boot.ContMgrResolveExecUser, args, &resolved)
+	if remote := (urpc.RemoteError{}); errors.As(err, &remote) && remote.Message == urpc.ErrUnknownMethod.Error() {
+		return specutils.ExecUser{}, false, nil
+	}
+	if err != nil {
+		return specutils.ExecUser{}, false, err
+	}
+	return resolved, true, nil
+}
+
 // Event retrieves stats about the sandbox such as memory and CPU utilization.
 func (s *Sandbox) Event(cid string) (*sentryapi.EventOut, error) {
 	log.Debugf("Getting events for container %q in sandbox %q", cid, s.ID)

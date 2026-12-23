@@ -8,6 +8,7 @@ package(
 go_library(
     name = "user",
     srcs = [
+        "accounts.go",
         "path.go",
         "user.go",
     ],
@@ -31,7 +32,10 @@ go_library(
 go_test(
     name = "user_test",
     size = "small",
-    srcs = ["user_test.go"],
+    srcs = [
+        "accounts_test.go",
+        "user_test.go",
+    ],
     embed = [":user"],
     deps = [
         "//pkg/abi/linux",

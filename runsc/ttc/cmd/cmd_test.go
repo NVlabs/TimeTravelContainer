@@ -5708,7 +5708,7 @@ if [ "$1" = "--root" ] && [ "$2" = "/runtime" ] &&
    [ "$9" = "--internal-console" ] && [ "${10}" = "ttc-exec-test" ] &&
    [ "${11}" = "--env" ] && [ "${12}" = "A=1" ] &&
    [ "${13}" = "--cwd" ] && [ "${14}" = "/work" ] &&
-   [ "${15}" = "--user" ] && [ "${16}" = "123:456" ] &&
+   [ "${15}" = "--resolve-user" ] && [ "${16}" = "123:456" ] &&
    [ "${17}" = "--additional-gids" ] && [ "${18}" = "12" ] &&
    [ "${19}" = "--additional-gids" ] && [ "${20}" = "34" ] &&
    [ "${21}" = "--cap" ] && [ "${22}" = "CAP_CHOWN" ] &&
@@ -5740,6 +5740,24 @@ exit 2
 	}
 	if stdout.String() != "branch-output\n" {
 		t.Errorf("stdout=%q", stdout.String())
+	}
+}
+
+func TestExecUserArgs(t *testing.T) {
+	for _, tc := range []struct {
+		user     string
+		groupAdd []string
+		want     []string
+	}{
+		// Without -u, the exec has the container's user and groups, which
+		// have its --group-add already.
+		{user: "", groupAdd: []string{"wheel"}, want: nil},
+		{user: "nobody", want: []string{"--resolve-user", "nobody"}},
+		{user: "1234:wheel", groupAdd: []string{"wheel", "4242"}, want: []string{"--resolve-user", "1234:wheel", "--group-add", "wheel", "--group-add", "4242"}},
+	} {
+		if got := execUserArgs(tc.user, tc.groupAdd); !slices.Equal(got, tc.want) {
+			t.Errorf("execUserArgs(%q, %q) = %q, want %q", tc.user, tc.groupAdd, got, tc.want)
+		}
 	}
 }
 

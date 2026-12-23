@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func TestUser(t *testing.T) {
@@ -222,6 +223,63 @@ func TestCLIArgs(t *testing.T) {
 				KUID:             0,
 				KGID:             1000,
 				ExtraKGIDs:       []auth.KGID{},
+				Capabilities: &auth.TaskCapabilities{
+					BoundingCaps:  auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),
+					EffectiveCaps: auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),
+					PermittedCaps: auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),
+				},
+				SupportTTYs: true,
+			},
+		},
+		{
+			// docker exec -u 1234:5678 in a root container.
+			name: "resolved user replaces the container's",
+			ex: Exec{
+				resolvedUser: &specutils.ExecUser{UID: 1234, GID: 5678, AdditionalGIDs: []uint32{5678}},
+				extraKGIDs:   []string{"9"},
+			},
+			spec: specs.Process{
+				User: specs.User{UID: 0, GID: 0, AdditionalGids: []uint32{0, 1, 10}},
+				Capabilities: &specs.LinuxCapabilities{
+					Bounding:  []string{"CAP_DAC_OVERRIDE", "CAP_SETUID"},
+					Effective: []string{"CAP_DAC_OVERRIDE", "CAP_SETUID"},
+					Permitted: []string{"CAP_DAC_OVERRIDE", "CAP_SETUID"},
+				},
+				Cwd: "/",
+			},
+			argv: []string{"id"},
+			expected: controlapi.ExecArgs{
+				Argv:             []string{"id"},
+				WorkingDirectory: "/",
+				KUID:             1234,
+				KGID:             5678,
+				ExtraKGIDs:       []auth.KGID{5678, 9},
+				Capabilities: &auth.TaskCapabilities{
+					BoundingCaps: auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),
+				},
+				SupportTTYs: true,
+			},
+		},
+		{
+			// docker exec -u root in a non-root container.
+			name: "resolved root user in a non-root container",
+			ex: Exec{
+				resolvedUser: &specutils.ExecUser{UID: 0, GID: 0, AdditionalGIDs: []uint32{0, 1}},
+			},
+			spec: specs.Process{
+				User: specs.User{UID: 1000, GID: 1000, AdditionalGids: []uint32{1000, 20}},
+				Capabilities: &specs.LinuxCapabilities{
+					Bounding: []string{"CAP_DAC_OVERRIDE", "CAP_SETUID"},
+				},
+				Cwd: "/",
+			},
+			argv: []string{"id"},
+			expected: controlapi.ExecArgs{
+				Argv:             []string{"id"},
+				WorkingDirectory: "/",
+				KUID:             0,
+				KGID:             0,
+				ExtraKGIDs:       []auth.KGID{0, 1},
 				Capabilities: &auth.TaskCapabilities{
 					BoundingCaps:  auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),
 					EffectiveCaps: auth.CapabilitySetOfMany([]linux.Capability{linux.CAP_DAC_OVERRIDE, linux.CAP_SETUID}),

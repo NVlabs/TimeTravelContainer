@@ -21,6 +21,7 @@ package boot
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"runtime"
@@ -2828,6 +2829,38 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		}()
 	}
 	return tgid, nil
+}
+
+// resolveExecUser resolves args.User and args.GroupAdd in the files of the
+// container that an exec would run in.
+func (l *Loader) resolveExecUser(args *ResolveExecUserArgs) (specutils.ExecUser, error) {
+	branchID := args.BranchID
+	if branchID == "" {
+		branchID = l.family.LoaderBranchID()
+	}
+	branch, done, err := l.family.beginControl(branchID)
+	if err != nil {
+		return specutils.ExecUser{}, err
+	}
+	defer done()
+	target := &control.ExecArgs{}
+	target.ContainerID = args.ContainerID
+	target.AllowStoppedContainer = args.AllowStoppedContainer
+	l.mu.Lock()
+	tg, _, err := l.execTargetLocked(branch.k, target)
+	l.mu.Unlock()
+	if err != nil {
+		return specutils.ExecUser{}, err
+	}
+	mntns := tg.Leader().MountNamespace()
+	if mntns == nil || !mntns.TryIncRef() {
+		return specutils.ExecUser{}, fmt.Errorf("container %q has stopped", args.ContainerID)
+	}
+	ctx := branch.k.SupervisorContext()
+	defer mntns.DecRef(ctx)
+	return specutils.ResolveExecUser(args.User, args.GroupAdd, func(name string) (io.ReadCloser, error) {
+		return user.OpenAccountsFile(ctx, mntns, name), nil
+	})
 }
 
 // execTargetLocked returns the thread group of the container that args

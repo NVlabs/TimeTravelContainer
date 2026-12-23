@@ -462,6 +462,64 @@ func TestInternalConsoleStdinClosed(t *testing.T) {
 	stdinClosedTestOutput(t, l.k, ctx, execConsoleID, "exec-read-eof\n")
 }
 
+// TestResolveExecUser resolves exec users in a container whose root is the
+// host's, as the host's account files resolve them.
+func TestResolveExecUser(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sh", "-c", "sleep 30"}
+	conf := testConfig()
+	conf.DirectFS = false
+	l, cleanup, err := createLoaderWithGoferMountConf(conf, spec, specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay})
+	if err != nil {
+		t.Fatalf("creating loader: %v", err)
+	}
+	defer cleanup()
+	defer l.Destroy()
+	startResult := make(chan error, 1)
+	go func() { startResult <- <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatalf("running container: %v", err)
+	}
+	if err := <-startResult; err != nil {
+		t.Fatalf("start result: %v", err)
+	}
+	hostAccounts := func(name string) (io.ReadCloser, error) {
+		file, err := os.Open(name)
+		if err != nil {
+			return nil, nil
+		}
+		return file, nil
+	}
+	for _, tc := range []struct {
+		user     string
+		groupAdd []string
+	}{
+		{user: "root"},
+		{user: "0:root", groupAdd: []string{"root", "4242"}},
+		{user: "1234"},
+		{user: "1234:5678"},
+		{user: "zzg-no-such-user"},
+		{user: "root:zzg-no-such-group"},
+		{user: "root", groupAdd: []string{"zzg-no-such-group"}},
+	} {
+		want, wantErr := specutils.ResolveExecUser(tc.user, tc.groupAdd, hostAccounts)
+		got, err := l.resolveExecUser(&ResolveExecUserArgs{BranchID: DefaultBranchID, ContainerID: l.sandboxID, User: tc.user, GroupAdd: tc.groupAdd})
+		if (err == nil) != (wantErr == nil) {
+			t.Errorf("resolveExecUser(%q, %q) = (%+v, %v), want (%+v, %v)", tc.user, tc.groupAdd, got, err, want, wantErr)
+			continue
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("resolveExecUser(%q, %q): diff (-want +got):\n%s", tc.user, tc.groupAdd, diff)
+		}
+	}
+	if _, err := l.resolveExecUser(&ResolveExecUserArgs{BranchID: DefaultBranchID, ContainerID: "zzg-no-such-container", User: "root"}); err == nil {
+		t.Errorf("resolveExecUser in a container that does not exist succeeded")
+	}
+	// The init may still be loading: it exits before the loader is destroyed.
+	l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	l.k.WaitExited()
+}
+
 // stdinClosedTestOutput waits up to 20 seconds for want on the stdout of
 // console id.
 func stdinClosedTestOutput(t *testing.T, k *kernel.Kernel, ctx context.Context, id, want string) {

@@ -954,6 +954,15 @@ container's init and a detached exec read end of file at once, as from
 `/dev/null`, unless they have a terminal (`-t`), and `ttc attach -i` forwards
 no input to a container made without `-i` or `-t`.
 
+`-u`/`--user` names a user by name or UID, optionally followed by `:` and a
+group by name or GID, as Docker's does: `ttc run` resolves it in the image's
+`/etc/passwd` and `/etc/group`, and `ttc exec` in the container's own, so it
+finds a user that the container has added. A UID or GID without an entry stands
+for itself; a name without one is an error. The process's supplementary groups
+are its group, then, unless a group is named, the groups that list the user,
+then the container's `--group-add` groups. An exec without `-u` runs as the
+container's process does, with its groups.
+
 For REPL automation, inspect one named PTY synchronously or stream complete
 JSON observations with heartbeat delivery:
 

@@ -220,6 +220,10 @@ const (
 	// ContMgrExecSignal signals a managed exec session.
 	ContMgrExecSignal = "containerManager.ExecSignal"
 
+	// ContMgrResolveExecUser resolves, in a container's /etc/passwd and
+	// /etc/group, the user and groups of an exec.
+	ContMgrResolveExecUser = "containerManager.ResolveExecUser"
+
 	// ContMgrConsolePush has the Sentry push a process's console to a file.
 	ContMgrConsolePush = "containerManager.ConsolePush"
 
@@ -593,6 +597,36 @@ func (cm *containerManager) ExecuteAsync(args *control.ExecArgs, pid *int32) err
 		return err
 	}
 	*pid = int32(tgid)
+	return nil
+}
+
+// ResolveExecUserArgs names the user and groups of an exec in a container.
+type ResolveExecUserArgs struct {
+	// BranchID is the branch whose files of the container are read; empty
+	// means the loader's branch.
+	BranchID string
+	// ContainerID is the container.
+	ContainerID string
+	// User is a user name or UID, optionally followed by ":" and a group name
+	// or GID.
+	User string
+	// GroupAdd are further groups, by name or GID.
+	GroupAdd []string
+	// AllowStoppedContainer reads the files of a container whose init has
+	// exited, as control.ExecArgs.AllowStoppedContainer execs in it.
+	AllowStoppedContainer bool
+}
+
+// ResolveExecUser resolves, as Docker does, the user and groups that an exec
+// in a container names, in the container's /etc/passwd and /etc/group (see
+// specutils.ResolveExecUser).
+func (cm *containerManager) ResolveExecUser(args *ResolveExecUserArgs, out *specutils.ExecUser) error {
+	syscallsEnd()
+	resolved, err := cm.l.resolveExecUser(args)
+	if err != nil {
+		return err
+	}
+	*out = resolved
 	return nil
 }
 

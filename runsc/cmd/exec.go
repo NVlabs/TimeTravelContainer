@@ -55,7 +55,15 @@ type Exec struct {
 	cwd string
 	env stringSlice
 	// user contains the UID and GID with which to run the new process.
-	user            user
+	user user
+	// resolveUser is a user, by name or UID and optionally with a group by
+	// name or GID, to resolve in the container's /etc/passwd and /etc/group,
+	// as Docker resolves its exec's -u; groupAdd are further groups of the
+	// process, as the container's --group-add gives them.
+	resolveUser string
+	groupAdd    stringSlice
+	// resolvedUser is what resolveUser and groupAdd resolved to, if resolved.
+	resolvedUser    *specutils.ExecUser
 	extraKGIDs      stringSlice
 	caps            stringSlice
 	branch          string
@@ -145,6 +153,8 @@ func (ex *Exec) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&ex.cwd, "cwd", "", "current working directory")
 	f.Var(&ex.env, "env", "set environment variables (e.g. '-env PATH=/bin -env TERM=xterm')")
 	f.Var(&ex.user, "user", "UID (format: <uid>[:<gid>])")
+	f.StringVar(&ex.resolveUser, "resolve-user", "", "user name or UID, optionally with :group name or GID, resolved in the container's /etc/passwd and /etc/group as Docker's exec -u resolves it; its groups replace the container's")
+	f.Var(&ex.groupAdd, "group-add", "with --resolve-user, a further group by name or GID (can be supplied multiple times)")
 	f.Var(&ex.extraKGIDs, "additional-gids", "additional gids")
 	f.Var(&ex.caps, "cap", "add a capability to the bounding set for the process")
 	f.StringVar(&ex.branch, "branch", boot.DefaultBranchID, "TimeTravel branch in which to execute")
@@ -318,6 +328,11 @@ func (ex *Exec) prepare(conf *config.Config, f *flag.FlagSet) (*container.Contai
 		return nil, nil, fmt.Errorf("cannot exec in %q: it is a sandbox booted without a root container; exec into its containers by their own IDs instead", c.ID)
 	}
 
+	if ex.resolveUser != "" || len(ex.groupAdd) != 0 {
+		if err := ex.resolveExecUser(c); err != nil {
+			return nil, nil, err
+		}
+	}
 	e, err := ex.parseArgs(f, c.Spec.Process, conf.EnableRaw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing process spec: %v", err)
@@ -359,6 +374,38 @@ func (ex *Exec) prepare(conf *config.Config, f *flag.FlagSet) (*container.Contai
 		return nil, nil, errors.New("branch exec with a host PTY is unsupported; use --internal-console")
 	}
 	return c, e, nil
+}
+
+// resolveExecUser resolves --resolve-user and --group-add in the container's
+// files, as Docker resolves its exec's -u with its container's --group-add.
+func (ex *Exec) resolveExecUser(c *container.Container) error {
+	switch {
+	case ex.resolveUser == "":
+		return errors.New("--group-add requires --resolve-user")
+	case ex.user.kuidSet:
+		return errors.New("--user and --resolve-user cannot be combined")
+	case ex.processPath != "":
+		return errors.New("--resolve-user cannot be combined with --process")
+	}
+	resolved, ok, err := c.ResolveExecUser(&boot.ResolveExecUserArgs{
+		BranchID:              ex.branch,
+		User:                  ex.resolveUser,
+		GroupAdd:              ex.groupAdd,
+		AllowStoppedContainer: ex.allowStoppedSandbox,
+	})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// The sandbox's build resolves no names; it is given the IDs, as
+		// --user gives them.
+		if err := ex.user.Set(ex.resolveUser); err != nil {
+			return fmt.Errorf("resolving user %q: the sandbox's runtime resolves only numeric IDs: %w", ex.resolveUser, err)
+		}
+		return nil
+	}
+	ex.resolvedUser = &resolved
+	return nil
 }
 
 // closesInternalConsoleStdin reports whether the internal console's input is
@@ -723,8 +770,13 @@ func (ex *Exec) parseArgs(f *flag.FlagSet, p *specs.Process, enableRaw bool) (*c
 }
 
 func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*controlapi.ExecArgs, error) {
-	extraKGIDs := make([]auth.KGID, 0, len(p.User.AdditionalGids)+len(ex.extraKGIDs))
-	for _, kgid := range p.User.AdditionalGids {
+	additionalGIDs := p.User.AdditionalGids
+	if ex.resolvedUser != nil {
+		// A resolved user's groups replace the container's, as Docker's.
+		additionalGIDs = ex.resolvedUser.AdditionalGIDs
+	}
+	extraKGIDs := make([]auth.KGID, 0, len(additionalGIDs)+len(ex.extraKGIDs))
+	for _, kgid := range additionalGIDs {
 		extraKGIDs = append(extraKGIDs, auth.KGID(kgid))
 	}
 	for _, s := range ex.extraKGIDs {
@@ -752,8 +804,13 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		kgid = ex.user.kgid
 	}
 
+	if ex.resolvedUser != nil {
+		kuid = auth.KUID(ex.resolvedUser.UID)
+		kgid = auth.KGID(ex.resolvedUser.GID)
+	}
+
 	capProcess := p
-	if ex.user.kuidSet {
+	if ex.user.kuidSet || ex.resolvedUser != nil {
 		copied := *p
 		copied.Capabilities = capabilitiesForUserTransition(p.Capabilities, p.User.UID, uint32(kuid))
 		capProcess = &copied

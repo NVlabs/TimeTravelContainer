@@ -2959,6 +2959,21 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	return nil
 }
 
+// execUserArgs are runsc exec's flags for an exec's user, if it names one:
+// the user, with the container's --group-add, resolves in the container's
+// /etc/passwd and /etc/group, as Docker's exec -u does. Without one, the
+// exec runs as the container's process does, with its groups.
+func execUserArgs(user string, groupAdd []string) []string {
+	if user == "" {
+		return nil
+	}
+	args := []string{"--resolve-user", user}
+	for _, group := range groupAdd {
+		args = append(args, "--group-add", group)
+	}
+	return args
+}
+
 func loadExecProcess(name string) (string, bool, error) {
 	abs, err := filepath.Abs(name)
 	if err != nil {
@@ -9738,9 +9753,7 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 	if request.cwd != "" {
 		args = append(args, "--cwd", request.cwd)
 	}
-	if request.user != "" {
-		args = append(args, "--user", request.user)
-	}
+	args = append(args, execUserArgs(request.user, info.GroupAdd)...)
 	for _, gid := range request.additionalGIDs {
 		args = append(args, "--additional-gids", gid)
 	}

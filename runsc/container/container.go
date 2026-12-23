@@ -791,6 +791,19 @@ func (c *Container) Execute(conf *config.Config, args *controlapi.ExecArgs) (int
 	return c.Sandbox.Execute(conf, args)
 }
 
+// ResolveExecUser resolves, in the container's files, the user and groups
+// that an exec in it names (see boot.ResolveExecUserArgs). It returns false,
+// having resolved nothing, if the sandbox's build cannot.
+func (c *Container) ResolveExecUser(args *boot.ResolveExecUserArgs) (specutils.ExecUser, bool, error) {
+	if !args.AllowStoppedContainer {
+		if err := c.requireStatus("execute in", Created, Running); err != nil {
+			return specutils.ExecUser{}, false, err
+		}
+	}
+	args.ContainerID = c.ID
+	return c.Sandbox.ResolveExecUser(args)
+}
+
 // Event returns events for the container.
 func (c *Container) Event() (*sentryapi.EventOut, error) {
 	log.Debugf("Getting events for container, cid: %s", c.ID)
