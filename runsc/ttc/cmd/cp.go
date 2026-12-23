@@ -925,6 +925,10 @@ type copyExtractionPlan struct {
 	defaultUID     int
 	defaultGID     int
 	directoryQueue []copyDirectoryMetadata
+	// madeRoot says that a copy of a directory's contents made rootTarget,
+	// which then takes the source directory's metadata, as with Docker's
+	// cp; a directory that was there keeps its own.
+	madeRoot bool
 }
 
 type copyDirectoryMetadata struct {
@@ -996,6 +1000,7 @@ func newCopyExtractionPlan(first *tar.Header, destination string, preserveOwner,
 			if err := os.Mkdir(destination, 0700); err != nil {
 				return nil, err
 			}
+			plan.madeRoot = true
 		}
 		plan.boundary = destination
 		plan.rootTarget = destination
@@ -1185,6 +1190,9 @@ func (p *copyExtractionPlan) extractEntry(reader *tar.Reader, header *tar.Header
 		return err
 	}
 	if first && p.skipRoot {
+		if p.madeRoot && header.Typeflag == tar.TypeDir {
+			p.directoryQueue = append(p.directoryQueue, copyDirectoryMetadata{path: target, header: *header})
+		}
 		return nil
 	}
 	if err := rejectCopySymlinkAncestor(p.boundary, target); err != nil {

@@ -331,6 +331,10 @@ type extractionPlan struct {
 	defaultUID     int
 	defaultGID     int
 	directoryQueue []directoryMetadata
+	// madeRoot says that a copy of a directory's contents made rootTarget,
+	// which then takes the source directory's metadata, as with Docker's
+	// cp; a directory that was there keeps its own.
+	madeRoot bool
 }
 
 type directoryMetadata struct {
@@ -395,6 +399,7 @@ func newExtractionPlan(first *tar.Header, destination string, preserveOwner, raw
 			if err := os.Mkdir(destination, 0700); err != nil {
 				return nil, err
 			}
+			plan.madeRoot = true
 		}
 		plan.boundary, plan.rootTarget, plan.skipRoot = destination, destination, true
 	case sourceDirectory:
@@ -582,6 +587,9 @@ func (p *extractionPlan) extractEntry(reader *tar.Reader, header *tar.Header, fi
 		return err
 	}
 	if first && p.skipRoot {
+		if p.madeRoot && header.Typeflag == tar.TypeDir {
+			p.directoryQueue = append(p.directoryQueue, directoryMetadata{path: target, header: *header})
+		}
 		return nil
 	}
 	if err := rejectSymlinkAncestor(p.boundary, target); err != nil {

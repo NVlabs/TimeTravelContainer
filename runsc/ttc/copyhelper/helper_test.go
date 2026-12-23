@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sparsefile"
@@ -479,6 +480,60 @@ func TestSourceSlashFollowsLink(t *testing.T) {
 	for _, source := range []string{"/flink/", "/flink/."} {
 		if err := WriteArchive(root+source, false, false, io.Discard); !errors.Is(err, syscall.ENOTDIR) {
 			t.Errorf("WriteArchive(%q) = %v, want ENOTDIR", source, err)
+		}
+	}
+}
+
+// A copy of a directory's contents that makes its destination gives it the
+// source directory's mode and times, as Docker's cp does, where a destination
+// that was there keeps its own.
+func TestContentsCopyMetadata(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "src")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "f"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := os.Chmod(source, 0751); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(source, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	have := filepath.Join(root, "have")
+	if err := os.Mkdir(have, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(have, 0710); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		destination string
+		mode        os.FileMode
+		stamped     bool
+	}{
+		{filepath.Join(root, "made"), 0751, true},
+		{have, 0710, false},
+	} {
+		var archive bytes.Buffer
+		if err := WriteArchive(source+"/.", false, false, &archive); err != nil {
+			t.Fatal(err)
+		}
+		if err := ExtractArchive(&archive, test.destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+			t.Fatalf("copying to %q: %v", test.destination, err)
+		}
+		info, err := os.Stat(test.destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != test.mode || info.ModTime().Equal(stamp) != test.stamped {
+			t.Errorf("%s: mode %v, mtime %v; want mode %v, the source's mtime: %t", test.destination, info.Mode().Perm(), info.ModTime(), test.mode, test.stamped)
+		}
+		if data, err := os.ReadFile(filepath.Join(test.destination, "f")); err != nil || string(data) != "data" {
+			t.Errorf("%s/f holds %q, %v", test.destination, data, err)
 		}
 	}
 }
