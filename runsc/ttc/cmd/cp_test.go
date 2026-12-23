@@ -164,6 +164,19 @@ func TestParseCopyCommandArgs(t *testing.T) {
 	if _, _, _, err := parseCopyCommandArgs([]string{"--bogus", "a", "b"}); err == nil {
 		t.Fatal("unknown option unexpectedly accepted")
 	}
+	// An empty operand, as Docker's cp refuses it.
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"", "demo@main:/x"}, "source can not be empty"},
+		{[]string{"-a", "", "demo@main:/x"}, "source can not be empty"},
+		{[]string{"demo@main:/x", ""}, "destination can not be empty"},
+	} {
+		if _, _, _, err := parseCopyCommandArgs(test.args); err == nil || err.Error() != test.want {
+			t.Errorf("parseCopyCommandArgs(%q) = %v, want the error %q", test.args, err, test.want)
+		}
+	}
 }
 
 func TestSplitCopyContainerEndpoint(t *testing.T) {

@@ -474,6 +474,24 @@ func TestNormalizeCopyContents(t *testing.T) {
 	}
 }
 
+// An empty host operand of ttc cp, as a script's unset variable gives one,
+// is refused, as Docker's cp refuses it, and not taken for the working
+// directory.
+func TestNormalizeCopyRefusesEmptyOperand(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"cp", "", "demo@main:/app"}, "source can not be empty"},
+		{[]string{"cp", "-a", "--", "", "demo@main:/app"}, "source can not be empty"},
+		{[]string{"cp", "demo@main:/app", ""}, "destination can not be empty"},
+	} {
+		if got, err := normalizeHostPaths(test.args); err == nil || err.Error() != test.want {
+			t.Errorf("normalizeHostPaths(%q) = %q, %v; want the error %q", test.args, got, err, test.want)
+		}
+	}
+}
+
 // An image load's or save's regular file is opened by the client and passed
 // to the daemon.
 func TestPrepareImageArchiveIOPassesRegularFiles(t *testing.T) {

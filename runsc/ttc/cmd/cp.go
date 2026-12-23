@@ -135,6 +135,14 @@ func parseCopyCommandArgs(args []string) (copyCommandOptions, string, string, er
 	if len(args)-index != 2 {
 		return copyCommandOptions{}, "", "", errors.New("usage: ttc cp [-a|--archive] [-L|--follow-link] SRC_PATH DEST_PATH")
 	}
+	// As Docker's cp refuses them: an empty host path would name the
+	// working directory.
+	if args[index] == "" {
+		return copyCommandOptions{}, "", "", errors.New("source can not be empty")
+	}
+	if args[index+1] == "" {
+		return copyCommandOptions{}, "", "", errors.New("destination can not be empty")
+	}
 	return opts, args[index], args[index+1], nil
 }
 

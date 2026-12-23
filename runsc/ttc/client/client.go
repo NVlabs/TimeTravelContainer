@@ -1536,6 +1536,14 @@ func normalizeHostPaths(args []string) ([]string, error) {
 			if firstContainer {
 				host = operands[1]
 			}
+			// As Docker's cp refuses it: made absolute, an empty path would
+			// name the working directory, which the copy would take whole.
+			if result[host] == "" && host == operands[0] {
+				return nil, errors.New("source can not be empty")
+			}
+			if result[host] == "" {
+				return nil, errors.New("destination can not be empty")
+			}
 			if result[host] != "-" {
 				// 'DIR/.', and '.', copy the directory's contents.
 				absolute, err := copyhelper.AbsoluteOperand(result[host])
