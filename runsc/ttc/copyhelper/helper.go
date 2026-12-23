@@ -342,22 +342,49 @@ type directoryMetadata struct {
 	header tar.Header
 }
 
+// FinalTarget returns name, or, if it is a symbolic link, the path that it
+// leads to, through as many links as path resolution follows, whether that
+// path exists or not: a copy to a link writes through it, as Docker's cp and
+// cp(1) do. A relative link is read from the directory that holds it.
+func FinalTarget(name string) (string, error) {
+	for range 40 {
+		info, err := os.Lstat(name)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			return name, nil
+		}
+		link, err := os.Readlink(name)
+		if err != nil {
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			parent, err := filepath.EvalSymlinks(filepath.Dir(name))
+			if err != nil {
+				return "", err
+			}
+			link = filepath.Join(parent, link)
+		}
+		name = filepath.Clean(link)
+	}
+	return "", syscall.ELOOP
+}
+
 func destinationStat(name string) (string, os.FileInfo, error) {
 	info, err := os.Stat(name)
-	if err == nil {
-		if info.IsDir() {
-			resolved, resolveErr := filepath.EvalSymlinks(name)
-			if resolveErr != nil {
-				return "", nil, resolveErr
-			}
-			return resolved, info, nil
+	if err == nil && info.IsDir() {
+		resolved, resolveErr := filepath.EvalSymlinks(name)
+		if resolveErr != nil {
+			return "", nil, resolveErr
 		}
-		return filepath.Clean(name), info, nil
+		return resolved, info, nil
 	}
-	if !os.IsNotExist(err) {
+	if err != nil && !os.IsNotExist(err) {
 		return "", nil, err
 	}
-	return filepath.Clean(name), nil, nil
+	target, targetErr := FinalTarget(filepath.Clean(name))
+	if targetErr != nil {
+		return "", nil, targetErr
+	}
+	return target, info, nil
 }
 
 func newExtractionPlan(first *tar.Header, destination string, preserveOwner, raw bool, defaultUID, defaultGID int) (*extractionPlan, error) {

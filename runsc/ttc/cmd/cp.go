@@ -938,20 +938,22 @@ type copyDirectoryMetadata struct {
 
 func destinationStat(name string) (string, os.FileInfo, error) {
 	info, err := os.Stat(name)
-	if err == nil {
-		if info.IsDir() {
-			resolved, resolveErr := filepath.EvalSymlinks(name)
-			if resolveErr != nil {
-				return "", nil, resolveErr
-			}
-			return resolved, info, nil
+	if err == nil && info.IsDir() {
+		resolved, resolveErr := filepath.EvalSymlinks(name)
+		if resolveErr != nil {
+			return "", nil, resolveErr
 		}
-		return filepath.Clean(name), info, nil
+		return resolved, info, nil
 	}
-	if !os.IsNotExist(err) {
+	if err != nil && !os.IsNotExist(err) {
 		return "", nil, err
 	}
-	return filepath.Clean(name), nil, nil
+	// A copy to a link writes through it, to the file that it leads to.
+	target, targetErr := copyhelper.FinalTarget(filepath.Clean(name))
+	if targetErr != nil {
+		return "", nil, targetErr
+	}
+	return target, info, nil
 }
 
 func newCopyExtractionPlan(first *tar.Header, destination string, preserveOwner, raw bool, defaultUID, defaultGID int) (*copyExtractionPlan, error) {

@@ -396,6 +396,48 @@ func TestCopyContentsMetadata(t *testing.T) {
 	}
 }
 
+// A copy to a host destination that is a symbolic link writes through it, as
+// Docker's cp and cp(1) do: the link stays, the file that it leads to, through
+// a chain of links or a relative one, gets the copy, and a dangling link's
+// file is made.
+func TestCopyToLinkWritesThrough(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, data string) {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("src", "new")
+	for link, target := range map[string]string{
+		"abs":   filepath.Join(root, "tgt"),
+		"rel":   "tgt",
+		"chain": "rel",
+		"dang":  filepath.Join(root, "made"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []struct{ link, target string }{
+		{"abs", "tgt"}, {"rel", "tgt"}, {"chain", "tgt"}, {"dang", "made"},
+	} {
+		write("tgt", "orig")
+		var archive bytes.Buffer
+		if err := writeCopyArchive(filepath.Join(root, "src"), false, &archive); err != nil {
+			t.Fatal(err)
+		}
+		if err := extractCopyArchive(&archive, filepath.Join(root, test.link), false, os.Geteuid(), os.Getegid(), false); err != nil {
+			t.Fatalf("copying to %q: %v", test.link, err)
+		}
+		if info, err := os.Lstat(filepath.Join(root, test.link)); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("after a copy to %q, it is no link: %v", test.link, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(root, test.target)); err != nil || string(data) != "new" {
+			t.Errorf("after a copy to %q, %s holds %q, %v", test.link, test.target, data, err)
+		}
+	}
+}
+
 // The host side of ttc cp reads a trailing '/' as Docker's cp does: a source
 // that ends in '/' or '/.' names the directory that a link at its end leads
 // to, and a destination that ends in '/' must exist for a file, while a
