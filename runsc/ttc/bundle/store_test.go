@@ -927,6 +927,10 @@ func TestLoadContainerByNameFollowsRemovalAndReuse(t *testing.T) {
 	if _, err := store.LoadContainer("nothing"); !errors.As(err, &notFound) || notFound.Identifier != "nothing" || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("LoadContainer(%q) = %v, want a NotFoundError", "nothing", err)
 	}
+	// It says so once, without os.ErrNotExist's words after its own.
+	if got, want := notFound.Error(), `container "nothing" does not exist`; got != want {
+		t.Errorf("NotFoundError says %q, want %q", got, want)
+	}
 }
 
 // A name that resolved once resolves by its hint without a look for a record

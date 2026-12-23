@@ -24,6 +24,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"text/template"
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -4718,6 +4719,155 @@ func TestInspect(t *testing.T) {
 	}
 	if status := runCommand([]string{"inspect", "--format", "{{", "demo"}, &stdout, &stderr, b); status == 0 {
 		t.Fatal("inspect accepted invalid template")
+	}
+}
+
+// Inspect shows no runtime of a remote fork, which is no container of the
+// user's, and says it does not exist as it says of any other.
+func TestInspectOfAPhysicalRuntimeSaysItDoesNotExist(t *testing.T) {
+	root := t.TempDir()
+	info := ttcbundle.ContainerInfo{
+		ID: "fork-run", Name: "fork-run", State: "running", BundleDir: t.TempDir(),
+		DistributedFamilyID: "family", DistributedPhysicalRuntime: true,
+	}
+	dir := filepath.Join(root, "containers", info.ID)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(dir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{dataRoot: root}
+	_, err := b.inspect("fork-run")
+	var notFound *ttcbundle.NotFoundError
+	if !errors.As(err, &notFound) || err.Error() != `container "fork-run" does not exist` || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("inspect of a physical runtime: %v, want that it does not exist", err)
+	}
+}
+
+// writeInspectFormat writes containers as inspect --format writes them.
+func writeInspectFormat(w io.Writer, containers []InspectInfo, format string) error {
+	inspector, err := newInspectWriter("inspect", format)
+	if err != nil {
+		return err
+	}
+	for _, info := range containers {
+		inspector.addContainer(info)
+	}
+	return inspector.flush(w, io.Discard)
+}
+
+// writeImageInspectFormat writes images as image inspect --format writes
+// them.
+func writeImageInspectFormat(w io.Writer, images []ImageInspectInfo, format string) error {
+	inspector, err := newInspectWriter("image inspect", format)
+	if err != nil {
+		return err
+	}
+	for _, info := range images {
+		inspector.addImage(info)
+	}
+	return inspector.flush(w, io.Discard)
+}
+
+// inspectTargetsBackend is a fakeBackend whose inspects find only the
+// containers and images it has.
+type inspectTargetsBackend struct {
+	*fakeBackend
+	containers map[string]InspectInfo
+	images     map[string]ImageInspectInfo
+}
+
+func (b *inspectTargetsBackend) inspect(name string) (InspectInfo, error) {
+	if info, ok := b.containers[name]; ok {
+		return info, nil
+	}
+	return InspectInfo{}, &ttcbundle.NotFoundError{Identifier: name}
+}
+
+func (b *inspectTargetsBackend) inspectImage(identifier string) (ImageInspectInfo, error) {
+	if info, ok := b.images[identifier]; ok {
+		return info, nil
+	}
+	return ImageInspectInfo{}, fmt.Errorf("%w: %q", ttcimages.ErrNotFound, identifier)
+}
+
+// As Docker's, an inspect shows the objects it finds, then says which it
+// does not find and which its format fails on, and fails.
+func TestInspectShowsWhatItFindsAndReportsTheRest(t *testing.T) {
+	b := &inspectTargetsBackend{
+		fakeBackend: &fakeBackend{},
+		containers: map[string]InspectInfo{
+			"web": {ID: "web-id", Name: "/web", State: InspectState{Status: "running", Running: true}},
+			"db":  {ID: "db-id", Name: "/db", State: InspectState{Status: "exited"}},
+		},
+		images: map[string]ImageInspectInfo{"alpine": {ID: "sha256:a1", RepoTags: []string{"alpine:3.20"}}},
+	}
+	missing := func(names ...string) string {
+		var lines strings.Builder
+		for _, name := range names {
+			fmt.Fprintf(&lines, "ttc: container %q does not exist\n", name)
+		}
+		return lines.String()
+	}
+	// formatFailure is the failure of format on an object, by its template
+	// values.
+	formatFailure := func(command, format string, values any) string {
+		t.Helper()
+		tmpl := template.Must(template.New(command).Funcs(dockerTemplateFuncs()).Parse(format))
+		err := tmpl.Execute(io.Discard, values)
+		if err == nil {
+			t.Fatalf("format %q does not fail", format)
+		}
+		return fmt.Sprintf("ttc: executing %s format: %v\n", command, err)
+	}
+	failsOnDB := `{{if eq .Name "/web"}}{{.Name}}{{else}}{{.State.Nosuch}}{{end}}`
+	dbFailure := formatFailure("inspect", failsOnDB, inspectTemplateValuesFor(b.containers["db"]))
+	imageValues, err := imageInspectTemplateValues(b.images["alpine"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	imageFailure := formatFailure("image inspect", "{{index .RepoTags 1}}", imageValues)
+	for _, test := range []struct {
+		args           []string
+		stdout, stderr string
+		status         int
+	}{
+		{args: []string{"inspect", "nosuch"}, stdout: "[]\n", stderr: missing("nosuch"), status: 1},
+		{args: []string{"inspect", "--format", "json", "nosuch"}, stdout: "[]\n", stderr: missing("nosuch"), status: 1},
+		{args: []string{"inspect", "-f", "{{.Name}}", "nosuch", "gone"}, stdout: "\n", stderr: missing("nosuch", "gone"), status: 1},
+		{args: []string{"inspect", "-f", "{{.State.Status}}", "web", "nosuch", "db"}, stdout: "running\nexited\n", stderr: missing("nosuch"), status: 1},
+		{args: []string{"inspect", "-f", "{{.ID}}", "nosuch", "web", "gone"}, stdout: "web-id\n", stderr: missing("nosuch", "gone"), status: 1},
+		{args: []string{"inspect", "--format", "json", "web", "nosuch"}, stdout: "[{\"Id\":\"web-id\",", stderr: missing("nosuch"), status: 1},
+		// Each object's output ends with a newline of its own.
+		{args: []string{"inspect", "-f", `{{.Name}}{{"\n"}}`, "web", "db"}, stdout: "/web\n\n/db\n\n"},
+		{args: []string{"inspect", "-f", "{{if false}}x{{end}}", "web", "db"}, stdout: "\n\n"},
+		// The format failing on one does not keep the others from being shown.
+		{args: []string{"inspect", "-f", failsOnDB, "db", "nosuch", "web"}, stdout: "/web\n", stderr: dbFailure + missing("nosuch"), status: 1},
+		{args: []string{"inspect", "-f", failsOnDB, "db"}, stdout: "\n", stderr: dbFailure, status: 1},
+		{args: []string{"inspect", "web@main", "db", "-f", "{{.Name}}"}, stdout: "/db\n", stderr: "ttc: inspect accepts container families, not branch selector \"web@main\"\n", status: 1},
+		{args: []string{"inspect", "web", "-f", "{{.Name}}", "--", "db"}, stdout: "/web\n/db\n"},
+		{args: []string{"image", "inspect", "nosuch", "alpine", "gone"}, stdout: "[\n    {\n        \"Id\": \"sha256:a1\",", stderr: "ttc: image not found: \"nosuch\"\nttc: image not found: \"gone\"\n", status: 1},
+		{args: []string{"image", "inspect", "-f", "{{.Id}}", "nosuch", "alpine"}, stdout: "sha256:a1\n", stderr: "ttc: image not found: \"nosuch\"\n", status: 1},
+		{args: []string{"image", "inspect", "-f", "{{.Id}}", "nosuch"}, stdout: "\n", stderr: "ttc: image not found: \"nosuch\"\n", status: 1},
+		{args: []string{"image", "inspect", "-f", "{{.Id}}{{\"\\n\"}}", "alpine"}, stdout: "sha256:a1\n\n"},
+		{args: []string{"image", "inspect", "-f", "{{index .RepoTags 1}}", "alpine", "nosuch"}, stdout: "\n", stderr: imageFailure + "ttc: image not found: \"nosuch\"\n", status: 1},
+	} {
+		var stdout, stderr bytes.Buffer
+		status := runCommand(test.args, &stdout, &stderr, b)
+		if status != test.status || !strings.HasPrefix(stdout.String(), test.stdout) || stderr.String() != test.stderr {
+			t.Errorf("%q: status=%d, stdout=%q, stderr=%q; want %d, %q..., %q", test.args, status, stdout.String(), stderr.String(), test.status, test.stdout, test.stderr)
+		}
+		if test.stdout == "[]\n" || !strings.HasPrefix(test.stdout, "[") {
+			if stdout.String() != test.stdout {
+				t.Errorf("%q: stdout=%q, want %q", test.args, stdout.String(), test.stdout)
+			}
+			continue
+		}
+		var found []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &found); err != nil || len(found) != 1 {
+			t.Errorf("%q: stdout=%q holds %d objects (%v), want 1", test.args, stdout.String(), len(found), err)
+		}
 	}
 }
 

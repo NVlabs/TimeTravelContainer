@@ -3654,7 +3654,7 @@ func samePortBinding(a, b PortBinding) bool {
 
 // NotFoundError is the error of a lookup of a container that does not
 // exist: none has the name or ID looked for, or an ID it is a prefix of. It
-// is os.ErrNotExist.
+// is os.ErrNotExist, whose words its own say already.
 type NotFoundError struct {
 	// Identifier is the name, ID or ID prefix looked for.
 	Identifier string
@@ -3662,7 +3662,7 @@ type NotFoundError struct {
 
 // Error implements error.Error.
 func (e *NotFoundError) Error() string {
-	return fmt.Sprintf("container %q does not exist: %v", e.Identifier, os.ErrNotExist)
+	return fmt.Sprintf("container %q does not exist", e.Identifier)
 }
 
 // Unwrap returns os.ErrNotExist.

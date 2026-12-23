@@ -3282,6 +3282,11 @@ func distributedTargetGone(err error) bool {
 		return false
 	}
 	message := err.Error()
+	// A node's answer carries a ttcbundle.NotFoundError as its words, which
+	// said "file does not exist" too once.
+	if i := strings.Index(message, `container "`); i >= 0 && strings.Contains(message[i:], `" does not exist`) {
+		return true
+	}
 	return strings.Contains(message, "target branch is unavailable") ||
 		strings.Contains(message, "file does not exist") || strings.Contains(message, "no such file or directory")
 }

@@ -3393,30 +3393,124 @@ func runInspect(args []string, stdout, stderr io.Writer, backend backend) error 
 	format := fs.String("format", "", "format output using a Go template or 'json'")
 	fs.StringVar(format, "f", "", "format output using a Go template or 'json'")
 	objectType := fs.String("type", "container", "inspect object type (container only)")
-	if err := fs.Parse(args); err != nil {
+	names, err := parseInterspersed(fs, args)
+	if err != nil {
 		return err
 	}
 	if *objectType != "container" {
 		return fmt.Errorf("inspect type %q is not supported; use 'container'", *objectType)
 	}
-	if fs.NArg() == 0 {
+	if len(names) == 0 {
 		return errors.New("usage: ttc inspect [--format TEMPLATE] CONTAINER [CONTAINER...]")
 	}
-	results := make([]InspectInfo, 0, fs.NArg())
-	for _, name := range fs.Args() {
+	inspector, err := newInspectWriter("inspect", *format)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
 		if strings.Contains(name, "@") {
-			return fmt.Errorf("inspect accepts container families, not branch selector %q", name)
+			inspector.fail(fmt.Errorf("inspect accepts container families, not branch selector %q", name))
+			continue
 		}
 		info, err := backend.inspect(name)
 		if err != nil {
-			return err
+			inspector.fail(err)
+			continue
 		}
-		results = append(results, info)
+		inspector.addContainer(info)
 	}
-	if *format != "" {
-		return writeInspectFormat(stdout, results, *format)
+	return inspector.flush(stdout, stderr)
+}
+
+// inspectWriter writes what an inspect finds as Docker's inspect does: the
+// objects it finds, as JSON or by a template, then its failures, of an
+// object it does not find or of the template on one.
+type inspectWriter struct {
+	format    string
+	tmpl      *template.Template
+	found     []any
+	formatted bytes.Buffer
+	failures  []error
+}
+
+// newInspectWriter returns the inspectWriter of command's format: as
+// Docker's, a JSON array indented by four spaces for none, one on a line for
+// "json", and else a template that command parses.
+func newInspectWriter(command, format string) (*inspectWriter, error) {
+	w := &inspectWriter{format: format, found: []any{}}
+	if format == "" || format == "json" {
+		return w, nil
 	}
-	return writeInspectJSON(stdout, results)
+	tmpl, err := template.New(command).Funcs(dockerTemplateFuncs()).Parse(format)
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s format: %w", command, err)
+	}
+	w.tmpl = tmpl
+	return w, nil
+}
+
+// add adds an object found: value, as JSON shows it, and the data that a
+// template is to format it from.
+func (w *inspectWriter) add(value any, data func() (any, error)) {
+	if w.tmpl == nil {
+		w.found = append(w.found, value)
+		return
+	}
+	values, err := data()
+	if err == nil {
+		var output bytes.Buffer
+		if err = w.tmpl.Execute(&output, values); err == nil {
+			// As Docker's, each object's ends with a newline of its own.
+			w.formatted.Write(output.Bytes())
+			w.formatted.WriteByte('\n')
+			return
+		}
+		err = fmt.Errorf("executing %s format: %w", w.tmpl.Name(), err)
+	}
+	w.failures = append(w.failures, err)
+}
+
+// addContainer adds a container found.
+func (w *inspectWriter) addContainer(info InspectInfo) {
+	w.add(info, func() (any, error) { return inspectTemplateValuesFor(info), nil })
+}
+
+// addImage adds an image found.
+func (w *inspectWriter) addImage(info ImageInspectInfo) {
+	w.add(info, func() (any, error) { return imageInspectTemplateValues(info) })
+}
+
+// fail adds a failure, of an object not found.
+func (w *inspectWriter) fail(err error) {
+	w.failures = append(w.failures, err)
+}
+
+// flush writes what the inspect found, then each failure but the last to
+// stderr, and returns the last.
+func (w *inspectWriter) flush(stdout, stderr io.Writer) error {
+	var err error
+	switch {
+	case w.tmpl != nil:
+		// Docker's shows an empty line for none.
+		if w.formatted.Len() == 0 {
+			w.formatted.WriteByte('\n')
+		}
+		_, err = w.formatted.WriteTo(stdout)
+	case w.format == "json":
+		err = writeInspectJSONLine(stdout, w.found)
+	default:
+		err = writeInspectJSON(stdout, w.found)
+	}
+	if err != nil {
+		return err
+	}
+	for i, failure := range w.failures {
+		if i == len(w.failures)-1 {
+			return failure
+		}
+		reportTargetError(stderr, failure)
+	}
+	return nil
 }
 
 // writeInspectJSON writes results as Docker's inspect does by default: an
@@ -3450,38 +3544,6 @@ func writeInspectJSONLine(w io.Writer, results any) error {
 	}
 	_, err = fmt.Fprintf(w, "%s\n", data)
 	return err
-}
-
-func writeInspectFormat(w io.Writer, results []InspectInfo, format string) error {
-	if format == "json" {
-		return writeInspectJSONLine(w, results)
-	}
-	tmpl, err := template.New("inspect").Funcs(template.FuncMap{
-		"json": func(value any) (string, error) {
-			data, err := marshalInspectTemplateJSON(value)
-			return string(data), err
-		},
-		"join":  strings.Join,
-		"lower": strings.ToLower,
-		"split": strings.Split,
-		"upper": strings.ToUpper,
-	}).Parse(format)
-	if err != nil {
-		return fmt.Errorf("parsing inspect format: %w", err)
-	}
-	for _, result := range results {
-		var output bytes.Buffer
-		if err := tmpl.Execute(&output, inspectTemplateValuesFor(result)); err != nil {
-			return fmt.Errorf("executing inspect format: %w", err)
-		}
-		if output.Len() == 0 || output.Bytes()[output.Len()-1] != '\n' {
-			output.WriteByte('\n')
-		}
-		if _, err := io.Copy(w, &output); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 type inspectTemplateValues map[string]any
@@ -3540,6 +3602,8 @@ func inspectTemplateValuesFor(result InspectInfo) inspectTemplateValues {
 	}
 }
 
+// marshalInspectTemplateJSON is inspectJSON of value, but of a container's
+// template values without the ID that its templates take besides Docker's Id.
 func marshalInspectTemplateJSON(value any) ([]byte, error) {
 	values, ok := value.(inspectTemplateValues)
 	if !ok {
@@ -3876,7 +3940,7 @@ func runImage(args []string, stdout, stderr io.Writer, backend backend) error {
 	case "save":
 		return runImageSave(args[1:], stdout, stderr, backend)
 	case "inspect":
-		return runImageInspect(args[1:], stdout, backend)
+		return runImageInspect(args[1:], stdout, stderr, backend)
 	case "tag":
 		return runImageTag(args[1:], stderr, backend)
 	case "rm", "remove":
@@ -4128,7 +4192,7 @@ func imageReferenceMatches(pattern, reference string) bool {
 	return false
 }
 
-func runImageInspect(args []string, stdout io.Writer, backend backend) error {
+func runImageInspect(args []string, stdout, stderr io.Writer, backend backend) error {
 	format, identifiers, err := parseImageInspectArgs(args)
 	if err != nil {
 		return err
@@ -4136,18 +4200,19 @@ func runImageInspect(args []string, stdout io.Writer, backend backend) error {
 	if len(identifiers) == 0 {
 		return errors.New("usage: ttc image inspect [--format TEMPLATE] IMAGE [IMAGE...]")
 	}
-	results := make([]ImageInspectInfo, 0, len(identifiers))
+	inspector, err := newInspectWriter("image inspect", format)
+	if err != nil {
+		return err
+	}
 	for _, identifier := range identifiers {
 		info, err := backend.inspectImage(identifier)
 		if err != nil {
-			return err
+			inspector.fail(err)
+			continue
 		}
-		results = append(results, info)
+		inspector.addImage(info)
 	}
-	if format == "" {
-		return writeInspectJSON(stdout, results)
-	}
-	return writeImageInspectFormat(stdout, results, format)
+	return inspector.flush(stdout, stderr)
 }
 
 func parseImageInspectArgs(args []string) (string, []string, error) {
@@ -4184,47 +4249,24 @@ func parseImageInspectArgs(args []string) (string, []string, error) {
 	return format, identifiers, nil
 }
 
-func writeImageInspectFormat(w io.Writer, results []ImageInspectInfo, format string) error {
-	if format == "json" {
-		return writeInspectJSONLine(w, results)
-	}
-	tmpl, err := template.New("image-inspect").Funcs(template.FuncMap{
-		"json": func(value any) (string, error) {
-			data, err := marshalInspectTemplateJSON(value)
-			return string(data), err
-		},
-		"join": strings.Join, "lower": strings.ToLower, "split": strings.Split, "upper": strings.ToUpper,
-	}).Parse(format)
+// imageInspectTemplateValues is the data that an image inspect's template
+// formats result from.
+func imageInspectTemplateValues(result ImageInspectInfo) (any, error) {
+	data, err := json.Marshal(result)
 	if err != nil {
-		return fmt.Errorf("parsing image inspect format: %w", err)
+		return nil, err
 	}
-	for _, result := range results {
-		data, err := json.Marshal(result)
-		if err != nil {
-			return err
-		}
-		var values map[string]any
-		if err := json.Unmarshal(data, &values); err != nil {
-			return err
-		}
-		// Docker evaluates a template on its typed result, so the fields
-		// that its JSON leaves out still read empty there: an image's
-		// `{{.Config.User}}` reads "" without one, and `{{.Config.Cmd}}`
-		// "[]", where the JSON's would read "<no value>".
-		values["Author"] = result.Author
-		values["Config"] = result.Config
-		var output bytes.Buffer
-		if err := tmpl.Execute(&output, values); err != nil {
-			return fmt.Errorf("executing image inspect format: %w", err)
-		}
-		if output.Len() == 0 || output.Bytes()[output.Len()-1] != '\n' {
-			output.WriteByte('\n')
-		}
-		if _, err := io.Copy(w, &output); err != nil {
-			return err
-		}
+	var values map[string]any
+	if err := json.Unmarshal(data, &values); err != nil {
+		return nil, err
 	}
-	return nil
+	// Docker evaluates a template on its typed result, so the fields that
+	// its JSON leaves out still read empty there: an image's
+	// `{{.Config.User}}` reads "" without one, and `{{.Config.Cmd}}` "[]",
+	// where the JSON's would read "<no value>".
+	values["Author"] = result.Author
+	values["Config"] = result.Config
+	return values, nil
 }
 
 // runImageTag names an image by another reference, as Docker's tag does.
@@ -5322,7 +5364,7 @@ func writeDockerFormat(w io.Writer, name, format, fallback string, header any, r
 func dockerTemplateFuncs() template.FuncMap {
 	return template.FuncMap{
 		"json": func(value any) (string, error) {
-			data, err := inspectJSON(value)
+			data, err := marshalInspectTemplateJSON(value)
 			return string(data), err
 		},
 		"join":  strings.Join,
@@ -7480,12 +7522,9 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		if err != nil || len(names) == 0 {
 			return errors.New("usage: ttc volume inspect [--format TEMPLATE] NAME [NAME...]")
 		}
-		var tmpl *template.Template
-		if *format != "" && *format != "json" {
-			var err error
-			if tmpl, err = template.New("volume inspect").Funcs(dockerTemplateFuncs()).Parse(*format); err != nil {
-				return fmt.Errorf("parsing volume inspect format: %w", err)
-			}
+		inspector, err := newInspectWriter("volume inspect", *format)
+		if err != nil {
+			return err
 		}
 		list, err := volumes.listVolumes()
 		if err != nil {
@@ -7500,15 +7539,10 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 			byName[info.Name] = info
 			byName[info.ID] = info
 		}
-		// As Docker's, it shows the volumes it finds and its format can show,
-		// and then says which it does not find and which the format fails.
-		result := make([]volumeInspect, 0, len(names))
-		var formatted bytes.Buffer
-		var failures []error
 		for _, name := range names {
 			info, ok := byName[name]
 			if !ok {
-				failures = append(failures, fmt.Errorf("volume %q does not exist", name))
+				inspector.fail(fmt.Errorf("volume %q does not exist", name))
 				continue
 			}
 			volume := volumeInspect{
@@ -7517,40 +7551,9 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 				Options: map[string]string{}, Scope: "local",
 				TTC: volumeInspectTTC(info, volumes),
 			}
-			if tmpl == nil {
-				result = append(result, volume)
-				continue
-			}
-			var output bytes.Buffer
-			if err := tmpl.Execute(&output, volume); err != nil {
-				failures = append(failures, fmt.Errorf("executing volume inspect format: %w", err))
-				continue
-			}
-			formatted.Write(output.Bytes())
-			formatted.WriteByte('\n')
+			inspector.add(volume, func() (any, error) { return volume, nil })
 		}
-		switch {
-		case tmpl != nil:
-			// Docker's shows an empty line for none.
-			if formatted.Len() == 0 {
-				formatted.WriteByte('\n')
-			}
-			_, err = formatted.WriteTo(stdout)
-		case *format == "json":
-			err = writeInspectJSONLine(stdout, result)
-		default:
-			err = writeInspectJSON(stdout, result)
-		}
-		if err != nil {
-			return err
-		}
-		for i, err := range failures {
-			if i == len(failures)-1 {
-				return err
-			}
-			reportTargetError(stderr, err)
-		}
-		return nil
+		return inspector.flush(stdout, stderr)
 	case "rm", "remove":
 		fs := flag.NewFlagSet("volume rm", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -12637,7 +12640,7 @@ func (b *runtimeBackend) inspectFamily(name string, all bool) (InspectInfo, erro
 		return InspectInfo{}, err
 	}
 	if containerInfo.IsDistributedPhysicalRuntime() {
-		return InspectInfo{}, fmt.Errorf("container %q does not exist: %w", name, os.ErrNotExist)
+		return InspectInfo{}, &ttcbundle.NotFoundError{Identifier: name}
 	}
 	b.resolvedFamilies.resolved(name, containerInfo)
 	spec, err := store.LoadSpecOf(containerInfo)

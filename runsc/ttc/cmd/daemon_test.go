@@ -581,6 +581,10 @@ func TestDistributedTargetGone(t *testing.T) {
 	}{
 		{err: errors.New(`cluster peer: distributed fork transaction "fork-1" target branch is unavailable`), want: true},
 		{err: errors.New("cluster peer: loading container: file does not exist"), want: true},
+		{err: errors.New(`cluster peer: container "4f0c" does not exist`), want: true},
+		{err: errors.New(`cluster peer: container "4f0c" does not exist: file does not exist`), want: true},
+		{err: errors.New(`cluster peer: container "4f0c" is running`)},
+		{err: errors.New(`cluster peer: branch "main" does not exist`)},
 		{err: errors.New("distributed memory drain failed: remote page server: I/O error")},
 		{err: errors.New("cluster peer: distributed memory drain is still in progress")},
 	} {
