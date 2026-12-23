@@ -2964,7 +2964,7 @@ func (s Store) resolveWritableHostMounts(containerDir string, opts *PrepareOptio
 		}
 		uid, gid := hostFileOwner(info)
 		if info.Mode().IsRegular() {
-			err = repository.InitializeRootRegular(uint32(info.Mode().Perm()), uid, gid)
+			err = repository.InitializeRootRegular(filetree.UnixMode(info.Mode()), uid, gid)
 		}
 		if err == nil && mount.Copy {
 			err = seedCopiedHostMount(repository, resolved, info)
@@ -2990,6 +2990,27 @@ func hostFileOwner(info os.FileInfo) (uint32, uint32) {
 	return 0, 0
 }
 
+// hostAccessTime returns the access time of the host file that info
+// describes, in nanoseconds since the epoch, or its modification time where
+// info does not hold one.
+func hostAccessTime(info os.FileInfo) int64 {
+	if atime := filetree.AccessTime(info); !atime.IsZero() {
+		return atime.UnixNano()
+	}
+	return info.ModTime().UnixNano()
+}
+
+// imageFileMode returns the permission and special bits that a container
+// sees of name, a path of the image root whose host file info describes.
+// Where preparing the root made a host file more permissive, so that the
+// gofer may read it, the root's ownership manifest holds the image's mode.
+func imageFileMode(manifest *ownership.Manifest, name string, info os.FileInfo) uint32 {
+	if mode, ok := manifest.LookupMode(filepath.ToSlash(name)); ok {
+		return mode & 07777
+	}
+	return filetree.UnixMode(info.Mode())
+}
+
 func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, rootInfo os.FileInfo) error {
 	if rootInfo.Mode().IsRegular() {
 		return copyHostRegularIntoRepository(repository, ttcvolume.RootInode, sourceRoot, rootInfo)
@@ -3002,8 +3023,8 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 		return err
 	}
 	root.UID, root.GID = hostFileOwner(rootInfo)
-	root.Mode = uint32(rootInfo.Mode().Perm())
-	root.AtimeNsec = rootInfo.ModTime().UnixNano()
+	root.Mode = filetree.UnixMode(rootInfo.Mode())
+	root.AtimeNsec = hostAccessTime(rootInfo)
 	root.MtimeNsec = rootInfo.ModTime().UnixNano()
 	root.CtimeNsec = rootInfo.ModTime().UnixNano()
 	root.Xattrs, err = readHostXattrs(sourceRoot)
@@ -3033,7 +3054,7 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 		}
 		name := filepath.Base(relative)
 		uid, gid := hostFileOwner(info)
-		mode := uint32(info.Mode().Perm())
+		mode := filetree.UnixMode(info.Mode())
 		var ino uint64
 		switch {
 		case info.IsDir():
@@ -3075,7 +3096,7 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 		if err != nil {
 			return err
 		}
-		inode.AtimeNsec = info.ModTime().UnixNano()
+		inode.AtimeNsec = hostAccessTime(info)
 		inode.MtimeNsec = info.ModTime().UnixNano()
 		inode.CtimeNsec = info.ModTime().UnixNano()
 		inode.Xattrs, err = readHostXattrs(hostPath)
@@ -3127,8 +3148,8 @@ func copyHostRegularIntoRepository(repository *ttcvolume.Repository, ino uint64,
 	}
 	inode.Size = info.Size()
 	inode.UID, inode.GID = hostFileOwner(info)
-	inode.Mode = uint32(info.Mode().Perm())
-	inode.AtimeNsec = info.ModTime().UnixNano()
+	inode.Mode = filetree.UnixMode(info.Mode())
+	inode.AtimeNsec = hostAccessTime(info)
 	inode.MtimeNsec = info.ModTime().UnixNano()
 	inode.CtimeNsec = info.ModTime().UnixNano()
 	inode.Xattrs, err = readHostXattrs(sourcePath)
@@ -3198,11 +3219,11 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 	if err != nil {
 		return err
 	}
-	root.Mode = uint32(rootInfo.Mode().Perm())
+	root.Mode = imageFileMode(manifest, relativeDestination, rootInfo)
 	if owner, ok := manifest.Lookup(filepath.ToSlash(relativeDestination)); ok {
 		root.UID, root.GID = owner.UID, owner.GID
 	}
-	root.AtimeNsec = rootInfo.ModTime().UnixNano()
+	root.AtimeNsec = hostAccessTime(rootInfo)
 	root.MtimeNsec = rootInfo.ModTime().UnixNano()
 	root.CtimeNsec = rootInfo.ModTime().UnixNano()
 	root.Xattrs, err = readImageXattrs(sourceRoot, manifest, filepath.ToSlash(relativeDestination))
@@ -3243,7 +3264,7 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 			}
 		}
 		owner, _ := manifest.Lookup(filepath.ToSlash(imageRelative))
-		mode := uint32(info.Mode().Perm())
+		mode := imageFileMode(manifest, imageRelative, info)
 
 		var ino uint64
 		switch {
@@ -3305,7 +3326,7 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 			return err
 		}
 		inode.Size = info.Size()
-		inode.AtimeNsec = info.ModTime().UnixNano()
+		inode.AtimeNsec = hostAccessTime(info)
 		inode.MtimeNsec = info.ModTime().UnixNano()
 		inode.CtimeNsec = info.ModTime().UnixNano()
 		inode.Xattrs, err = readImageXattrs(hostPath, manifest, filepath.ToSlash(imageRelative))

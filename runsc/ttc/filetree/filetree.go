@@ -75,6 +75,30 @@ func Of(path string, info fs.FileInfo) (File, error) {
 	}, nil
 }
 
+// AccessTime returns the access time that info, of a host file, holds, or
+// the zero time if info does not hold one.
+func AccessTime(info fs.FileInfo) time.Time {
+	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
+		return accessTime(stat)
+	}
+	return time.Time{}
+}
+
+// UnixMode returns the Unix permission and special bits of mode.
+func UnixMode(mode fs.FileMode) uint32 {
+	bits := uint32(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		bits |= unix.S_ISUID
+	}
+	if mode&fs.ModeSetgid != 0 {
+		bits |= unix.S_ISGID
+	}
+	if mode&fs.ModeSticky != 0 {
+		bits |= unix.S_ISVTX
+	}
+	return bits
+}
+
 // unsupported returns whether err says that a file system keeps no extended
 // attributes, or none of a name's namespace.
 func unsupported(err error) bool {

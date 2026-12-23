@@ -1385,6 +1385,172 @@ func TestSeedManagedVolumeFillsSharedPackPlaceholders(t *testing.T) {
 	}
 }
 
+// A new volume at an image path keeps the special bits of the image's modes
+// there (a sticky /tmp above all), the modes that the image root's manifest
+// holds where the host files are more permissive, and the files' access
+// times.
+func TestSeedManagedVolumeKeepsImageModes(t *testing.T) {
+	rootfs := t.TempDir()
+	tmp := filepath.Join(rootfs, "tmp")
+	shared := filepath.Join(tmp, "shared")
+	if err := os.MkdirAll(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(tmp, "tool")
+	secret := filepath.Join(tmp, "secret")
+	for _, name := range []string{tool, secret} {
+		if err := os.WriteFile(name, []byte("image file"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, mode := range map[string]os.FileMode{
+		tmp:    0777 | os.ModeSticky,
+		shared: 0775 | os.ModeSetgid,
+		tool:   0755 | os.ModeSetuid,
+		secret: 0400,
+	} {
+		if err := os.Chmod(name, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	atime := time.Date(2002, 3, 4, 5, 6, 7, 500, time.UTC)
+	mtime := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(tool, atime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	// Preparing the root made the image's 0000 file readable to the gofer.
+	manifest.Modes["tmp/secret"] = 0
+
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.Create("modes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	if err := seedManagedVolume(repository, rootfs, "/tmp", manifest); err != nil {
+		t.Fatal(err)
+	}
+	inode := func(name string) ttcvolume.Inode {
+		t.Helper()
+		number := ttcvolume.RootInode
+		if name != "." {
+			if number, err = repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := repository.Inode(ttcvolume.MainBranch, number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	for name, want := range map[string]uint32{".": 01777, "shared": 02775, "tool": 04755, "secret": 0} {
+		if got := inode(name).Mode; got != want {
+			t.Errorf("%s: mode %#o, want %#o", name, got, want)
+		}
+	}
+	if got := inode("tool"); got.AtimeNsec != atime.UnixNano() || got.MtimeNsec != mtime.UnixNano() {
+		t.Errorf("tool: atime %d mtime %d, want %d %d", got.AtimeNsec, got.MtimeNsec, atime.UnixNano(), mtime.UnixNano())
+	}
+}
+
+// A host bind copied into a volume keeps the special bits of its files' modes
+// and their access times, as one of a directory and as one of a file.
+func TestSeedCopiedHostMountKeepsModesAndTimes(t *testing.T) {
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	shared := filepath.Join(source, "shared")
+	if err := os.Mkdir(shared, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(source, "tool")
+	if err := os.WriteFile(tool, []byte("host file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{
+		source: 0777 | os.ModeSticky,
+		shared: 0775 | os.ModeSetgid,
+		tool:   0755 | os.ModeSetuid,
+	} {
+		if err := os.Chmod(name, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	atime := time.Date(2002, 3, 4, 5, 6, 7, 500, time.UTC)
+	mtime := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if err := os.Chtimes(tool, atime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.Create("modes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCopiedHostMount(repository, source, info); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]uint32{".": 01777, "shared": 02775, "tool": 04755} {
+		number := ttcvolume.RootInode
+		if name != "." {
+			if number, err = repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := repository.Inode(ttcvolume.MainBranch, number)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mode != want {
+			t.Errorf("%s: mode %#o, want %#o", name, got.Mode, want)
+		}
+		if name == "tool" && (got.AtimeNsec != atime.UnixNano() || got.MtimeNsec != mtime.UnixNano()) {
+			t.Errorf("tool: atime %d mtime %d, want %d %d", got.AtimeNsec, got.MtimeNsec, atime.UnixNano(), mtime.UnixNano())
+		}
+	}
+
+	// A bind of the file alone, which PrepareHostMounts makes the
+	// volume's root.
+	fileRepository, err := manager.Create("file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fileRepository.Close()
+	// The copy above read the file, which may have made its access time now.
+	if err := os.Chtimes(tool, atime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	toolInfo, err := os.Stat(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := hostFileOwner(toolInfo)
+	if err := fileRepository.InitializeRootRegular(filetree.UnixMode(toolInfo.Mode()), uid, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCopiedHostMount(fileRepository, tool, toolInfo); err != nil {
+		t.Fatal(err)
+	}
+	root, err := fileRepository.Inode(ttcvolume.MainBranch, ttcvolume.RootInode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Mode != 04755 || root.AtimeNsec != atime.UnixNano() {
+		t.Errorf("the file's root: mode %#o atime %d, want %#o %d", root.Mode, root.AtimeNsec, 04755, atime.UnixNano())
+	}
+}
+
 // commonPrefix returns the length of the prefix that a and b share.
 func commonPrefix(a, b []byte) int {
 	n := 0
