@@ -141,6 +141,125 @@ func (b *runtimeBackend) reconcileInterruptedStandaloneLifecycles() (bool, error
 	return complete, nil
 }
 
+// reconcileUnrecordedRuntimeBranches repairs the branches of a live standalone
+// Sentry that an abrupt ttcd exit left unlike their records. A fork makes its
+// branches in the Sentry before ttcd records them, as a checkpoint makes its
+// hidden copy, and a rename renames the Sentry's branch before its record:
+// ttcd killed in between left a branch that ps listed as running, that exec
+// and rm could not find ("branch does not exist"), and whose name a fork could
+// not take ("already exists"), until the whole family was removed. The record
+// decides. A branch the Sentry renamed takes its recorded name back: it is
+// known by its filesystem branch, which a rename keeps and a fork makes anew.
+// A branch no record names is destroyed, and its filesystems and artifacts
+// reclaimed, as a fork that fails to record its branches does. A branch a
+// command here is making is its own, and so is a family a long operation
+// works on. A cluster node's runtimes are cleanupNonOwnedRuntimeBranches'.
+func (b *runtimeBackend) reconcileUnrecordedRuntimeBranches() error {
+	if b == nil || b.dataRoot == "" || b.nodeID != "" {
+		return nil
+	}
+	store := b.containerStore()
+	records, err := store.ListContainers()
+	if err != nil {
+		return err
+	}
+	if len(records) == 0 {
+		return nil
+	}
+	recordByID := make(map[string]ttcbundle.ContainerInfo, len(records))
+	for _, info := range records {
+		recordByID[info.ID] = info
+	}
+	runtimes, err := b.listRuntimeFamilies()
+	if err != nil {
+		return err
+	}
+	var result error
+	for _, runtime := range runtimes {
+		// A runtime that could not list its branches may run any.
+		if runtime.Error != "" {
+			continue
+		}
+		if _, busy := b.operations.lookup(runtime.ID); busy {
+			continue
+		}
+		// A runtime without a record is removed as such: see
+		// removeOrphanRuntime.
+		info, ok := recordByID[runtime.ID]
+		if !ok {
+			continue
+		}
+		unrecorded := make(map[string]bool)
+		for _, branch := range runtime.Branches {
+			if _, err := persistentBranchInfo(info, branch.ID); err != nil && !b.operations.beingMade(runtime.ID, branch.ID) {
+				unrecorded[branch.ID] = true
+			}
+		}
+		if len(unrecorded) == 0 {
+			continue
+		}
+		branches, err := b.runtimeBranches(info.ID)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("listing the branches of %s: %w", info.Name, err))
+			continue
+		}
+		present := make(map[string]bool, len(branches))
+		for _, branch := range branches {
+			present[branch.ID] = true
+		}
+		recorded := make(map[string]bool, len(info.Branches))
+		for _, branch := range info.Branches {
+			recorded[branch.FilesystemBranch] = true
+		}
+		for _, branch := range branches {
+			if !unrecorded[branch.ID] {
+				continue
+			}
+			if name := renamedRuntimeBranch(info, branch, present); name != "" {
+				if _, err := b.command("timetravel", info.ID, "rename", branch.ID, name); err != nil {
+					result = errors.Join(result, fmt.Errorf("restoring the recorded name of %s@%s: %w", info.Name, name, err))
+					continue
+				}
+				present[name] = true
+				continue
+			}
+			if _, err := b.command("timetravel", info.ID, "destroy-reclaim", branch.ID); err != nil {
+				result = errors.Join(result, fmt.Errorf("destroying unrecorded branch %s@%s: %w", info.Name, branch.ID, err))
+				continue
+			}
+			// A fork's filesystem branch is its own. One a record names is
+			// that branch's, and none would be every branch's: see
+			// MemoryBranchKey.
+			if branch.FilesystemBranch == "" || recorded[branch.FilesystemBranch] {
+				continue
+			}
+			record := ttcbundle.BranchInfo{ID: branch.ID, FilesystemBranch: branch.FilesystemBranch}
+			if err := store.RemoveBranchFilesystems(info.ID, record); err != nil {
+				result = errors.Join(result, fmt.Errorf("reclaiming the filesystems of unrecorded branch %s@%s: %w", info.Name, branch.ID, err))
+			}
+			if err := store.RemoveBranchArtifacts(info.ID, record); err != nil {
+				result = errors.Join(result, fmt.Errorf("removing the artifacts of unrecorded branch %s@%s: %w", info.Name, branch.ID, err))
+			}
+		}
+	}
+	return result
+}
+
+// renamedRuntimeBranch returns the recorded name of runtime, a branch of
+// info's Sentry that no record names, if a rename left it under its new name
+// before its record took it: the recorded branch of the same filesystem
+// branch, which the Sentry holds under no name of its own. It is "" for any
+// other branch, as for one without a filesystem branch, which every record
+// names.
+func renamedRuntimeBranch(info ttcbundle.ContainerInfo, runtime runscBranchInfo, present map[string]bool) string {
+	for _, branch := range info.Branches {
+		if branch.FilesystemBranch == runtime.FilesystemBranch && !present[branch.ID] {
+			return branch.ID
+		}
+	}
+	return ""
+}
+
 func (b *runtimeBackend) runtimeBranchState(target selector) (string, error) {
 	branches, err := b.runtimeBranches(target.container)
 	if err != nil {

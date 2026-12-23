@@ -8207,6 +8207,192 @@ func TestReconcileLeavesALongOperationsDehydrationAlone(t *testing.T) {
 	}
 }
 
+// ttcd killed after the Sentry made or renamed a branch, but before its record
+// did, left the branch running unrecorded: exec and rm could not find it, and
+// a fork could not take its name. Reconciliation gives a renamed branch, main
+// too, its recorded name back, and destroys the rest but a branch being made.
+// It reclaims no filesystem branch a record names, nor an empty one, which
+// would be every branch's, and passes over a runtime it cannot list.
+func TestReconcileUnrecordedRuntimeBranches(t *testing.T) {
+	fixture := func(t *testing.T) (*runtimeBackend, string, string) {
+		dir := t.TempDir()
+		runsc := filepath.Join(dir, "runsc")
+		script := `#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+case "$3" in
+list)
+	printf '[{"id":"web","pid":%s,"status":"running"},{"id":"wedged","pid":%s,"status":"running"},{"id":"orphan","pid":%s,"status":"running"}]\n' "$PPID" "$PPID" "$PPID"
+	;;
+timetravel)
+	case "$5" in
+	branches)
+		# orphan, which has no record, runs web's branches.
+		if [ "$4" = wedged ]; then
+			echo "$4 does not answer" >&2
+			exit 1
+		fi
+		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"}]\n'
+		;;
+	rename|destroy-reclaim)
+		echo "$4 $5 $6 $7" >> "$0.log"
+		;;
+	*)
+		echo "unexpected timetravel command: $*" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`
+		if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		dataRoot := filepath.Join(dir, "data")
+		// web's root filesystem repository, of its branches' filesystem
+		// branches.
+		upper := filepath.Join(dataRoot, "containers", "web", "rootfs-upper")
+		if err := os.MkdirAll(filepath.Dir(upper), 0700); err != nil {
+			t.Fatal(err)
+		}
+		manager, err := ttcvolume.OpenManager(dataRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		repository, err := manager.CreatePrivate(upper, "rootfs-upper")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, branch := range []string{"b-old", "b-f4", "b-ck", "b-mk"} {
+			if err := repository.Fork(ttcvolume.MainBranch, branch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+		repositories, err := json.Marshal([]specutils.TTCVolumeRepository{{
+			Source: specutils.TTCRootfsUpperSource, Path: upper, Branch: ttcvolume.MainBranch,
+			CopyMode: string(ttcvolume.CopyModeFull), Private: true,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		webConfig, err := json.Marshal(map[string]any{"annotations": map[string]string{specutils.AnnotationTTCVolumeRepositories: string(repositories)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, info := range []ttcbundle.ContainerInfo{
+			{ID: "web", Name: "web", State: "running", Branches: []ttcbundle.BranchInfo{
+				{ID: "main", FilesystemBranch: "main", State: "running"},
+				{ID: "old", FilesystemBranch: "b-old", State: "running"},
+				{ID: "gone", FilesystemBranch: "b-gone", State: "exited"},
+			}},
+			// A runtime that cannot list its branches is shown its main alone,
+			// which this one's record names no more.
+			{ID: "wedged", Name: "wedged", State: "running", Branches: []ttcbundle.BranchInfo{
+				{ID: "m1", FilesystemBranch: "main", State: "running"},
+			}},
+		} {
+			containerDir := filepath.Join(dataRoot, "containers", info.ID)
+			info.BundleDir = filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			config := []byte("{}\n")
+			if info.ID == "web" {
+				config = webConfig
+			}
+			if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), config, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+				t.Fatal(err)
+			}
+		}
+		containerDir := filepath.Join(dataRoot, "containers", "web")
+		for _, branch := range []ttcbundle.BranchInfo{{ID: "main", FilesystemBranch: "main"}, {ID: "f4", FilesystemBranch: "b-f4"}} {
+			if err := os.MkdirAll(filepath.Join(containerDir, "memory", "active", ttcbundle.MemoryBranchKey(branch)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(containerDir, "console"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(containerDir, "console", branch.ID+".log"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var operations familyOperations
+		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
+		t.Cleanup(b.beginMaking("web", "mk"))
+		return b, runsc, containerDir
+	}
+	actions := func(runsc string) []string {
+		data, err := os.ReadFile(runsc + ".log")
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Fields(string(data))
+	}
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	t.Run("repairs", func(t *testing.T) {
+		b, runsc, containerDir := fixture(t)
+		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
+			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		}
+		want := strings.Fields("web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
+		if got := actions(runsc); !slices.Equal(got, want) {
+			t.Errorf("runtime actions %q, want %q", got, want)
+		}
+		if exists(filepath.Join(containerDir, "console", "f4.log")) || exists(filepath.Join(containerDir, "memory", "active", ttcbundle.MemoryBranchKey(ttcbundle.BranchInfo{FilesystemBranch: "b-f4"}))) {
+			t.Error("the destroyed fork's artifacts remain")
+		}
+		if !exists(filepath.Join(containerDir, "console", "main.log")) || !exists(filepath.Join(containerDir, "memory", "active", ttcbundle.MemoryBranchKey(ttcbundle.BranchInfo{FilesystemBranch: "main"}))) {
+			t.Error("main's artifacts were removed")
+		}
+		for branch, want := range map[string]bool{"main": true, "b-old": true, "b-mk": true, "b-f4": false, "b-ck": false} {
+			if got := exists(filepath.Join(containerDir, "rootfs-upper", "branches", branch+".json")); got != want {
+				t.Errorf("filesystem branch %s exists=%v, want %v", branch, got, want)
+			}
+		}
+	})
+	t.Run("busy family", func(t *testing.T) {
+		b, runsc, _ := fixture(t)
+		if err := b.operations.begin(&familyOperation{id: "web", name: "web", longOperation: longOperation{branch: "main", state: "checkpointing", shown: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
+			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		}
+		if got := actions(runsc); len(got) != 0 {
+			t.Errorf("runtime actions %q on a family a long operation works on", got)
+		}
+	})
+	t.Run("cluster node", func(t *testing.T) {
+		b, runsc, _ := fixture(t)
+		b.nodeID = "n1"
+		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
+			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		}
+		if got := actions(runsc); len(got) != 0 {
+			t.Errorf("runtime actions %q on a cluster node", got)
+		}
+	})
+}
+
 func TestReconcileInterruptedStandaloneDehydrationCommitsCompleteCapture(t *testing.T) {
 	dir := t.TempDir()
 	runsc := filepath.Join(dir, "runsc")
