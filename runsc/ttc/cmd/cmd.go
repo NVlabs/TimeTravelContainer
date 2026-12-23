@@ -3391,10 +3391,13 @@ type InspectInfo struct {
 	Driver       string             `json:"Driver"`
 	Platform     string             `json:"Platform"`
 	GraphDriver  InspectGraphDriver `json:"GraphDriver"`
-	Config       InspectConfig      `json:"Config"`
-	HostConfig   InspectHostConfig  `json:"HostConfig"`
-	Mounts       []InspectMount     `json:"Mounts"`
-	TTC          TTCInspectInfo     `json:"TTC"`
+	// SizeRw and SizeRootFs are, as Docker's, an inspect --size's alone.
+	SizeRw     *int64            `json:"SizeRw,omitempty"`
+	SizeRootFs *int64            `json:"SizeRootFs,omitempty"`
+	Config     InspectConfig     `json:"Config"`
+	HostConfig InspectHostConfig `json:"HostConfig"`
+	Mounts     []InspectMount    `json:"Mounts"`
+	TTC        TTCInspectInfo    `json:"TTC"`
 }
 
 func runInspect(args []string, stdout, stderr io.Writer, backend backend) error {
@@ -3415,6 +3418,8 @@ func inspectObjects(command, kind string, args []string, stdout, stderr io.Write
 	format := fs.String("format", "", "format output using a Go template or 'json'")
 	fs.StringVar(format, "f", "", "format output using a Go template or 'json'")
 	objectType := fs.String("type", kind, "inspect only objects of this type: container, image or volume")
+	size := fs.Bool("size", false, "show a container's sizes, of its default branch")
+	fs.BoolVar(size, "s", false, "show a container's sizes, of its default branch")
 	names, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
@@ -3427,27 +3432,42 @@ func inspectObjects(command, kind string, args []string, stdout, stderr io.Write
 	}
 	if len(names) == 0 {
 		if kind != "" {
-			return fmt.Errorf("usage: ttc %s [--format TEMPLATE] CONTAINER [CONTAINER...]", command)
+			return fmt.Errorf("usage: ttc %s [--format TEMPLATE] [--size] CONTAINER [CONTAINER...]", command)
 		}
-		return errors.New("usage: ttc inspect [--format TEMPLATE] [--type container|image|volume] NAME|ID [NAME|ID...]")
+		return errors.New("usage: ttc inspect [--format TEMPLATE] [--size] [--type container|image|volume] NAME|ID [NAME|ID...]")
 	}
 	inspector, err := newInspectWriter(command, *format)
 	if err != nil {
 		return err
 	}
-	volumes := volumeFinder{backend: backend}
+	inspection := objectInspection{
+		inspector: inspector, backend: backend, volumes: volumeFinder{backend: backend},
+		kind: *objectType, size: *size, stderr: stderr,
+	}
 	for _, name := range names {
-		if err := inspectObject(inspector, backend, &volumes, *objectType, name); err != nil {
+		if err := inspection.inspect(name); err != nil {
 			inspector.fail(err)
 		}
 	}
 	return inspector.flush(stdout, stderr)
 }
 
-// inspectObject adds to inspector the object of kind that name names, or,
-// of no kind, the container, else the image, else the volume, as Docker's
+// objectInspection is an inspect's of the objects of kind, or of every
+// kind, with a container's sizes if size.
+type objectInspection struct {
+	inspector *inspectWriter
+	backend   backend
+	volumes   volumeFinder
+	kind      string
+	size      bool
+	stderr    io.Writer
+}
+
+// inspect adds the object of the inspection's kind that name names, or, of
+// no kind, the container, else the image, else the volume, as Docker's
 // inspect finds one of no type.
-func inspectObject(inspector *inspectWriter, backend backend, volumes *volumeFinder, kind, name string) error {
+func (o *objectInspection) inspect(name string) error {
+	kind := o.kind
 	if at := strings.LastIndexByte(name, '@'); at >= 0 {
 		// A branch's selector names no object, as a digest reference names
 		// an image.
@@ -3455,9 +3475,14 @@ func inspectObject(inspector *inspectWriter, backend backend, volumes *volumeFin
 			return fmt.Errorf("inspect accepts container families, not branch selector %q", name)
 		}
 	} else if kind == "" || kind == "container" {
-		info, err := backend.inspect(name)
+		info, err := o.backend.inspect(name)
 		if err == nil {
-			inspector.addContainer(info)
+			if o.size {
+				if err := inspectSizes(&info, name, o.backend); err != nil {
+					return err
+				}
+			}
+			o.inspector.addContainer(info)
 			return nil
 		}
 		if kind != "" || !errors.Is(err, os.ErrNotExist) {
@@ -3465,26 +3490,64 @@ func inspectObject(inspector *inspectWriter, backend backend, volumes *volumeFin
 		}
 	}
 	if kind == "" || kind == "image" {
-		info, err := backend.inspectImage(name)
+		info, err := o.backend.inspectImage(name)
 		if err == nil {
-			inspector.addImage(info)
+			o.sizeIgnored("image")
+			o.inspector.addImage(info)
 			return nil
 		}
 		if kind != "" || !errors.Is(err, ttcimages.ErrNotFound) {
 			return err
 		}
 	}
-	volume, found, err := volumes.find(name, kind == "volume")
+	volume, found, err := o.volumes.find(name, kind == "volume")
 	switch {
 	case err != nil:
 		return err
 	case found:
-		inspector.addVolume(volume)
+		o.sizeIgnored("volume")
+		o.inspector.addVolume(volume)
 		return nil
 	case kind == "volume":
 		return fmt.Errorf("volume %q does not exist", name)
 	}
 	return fmt.Errorf("no such object: %s", name)
+}
+
+// sizeIgnored warns, as Docker's inspect does, that an object of kind,
+// which is no container, has no sizes to show.
+func (o *objectInspection) sizeIgnored(kind string) {
+	if o.size {
+		fmt.Fprintf(o.stderr, "WARNING: --size ignored for %s\n", kind)
+	}
+}
+
+// inspectSizes gives info, the inspection of the container that name
+// names, Docker's SizeRw and SizeRootFs: those of its default branch,
+// which the rest of its state is of, as ps --size sizes a branch. A branch
+// that does not run has no SizeRw, which TTC cannot tell, nor has a
+// container without a default branch.
+func inspectSizes(info *InspectInfo, name string, backend backend) error {
+	row := psRow{
+		ID: name + "@" + defaultBranchID, Container: name, Branch: defaultBranchID,
+		State: info.State.Status, imageSize: info.TTC.Container.ImageSize,
+	}
+	if slices.ContainsFunc(info.TTC.Branches, func(branch InspectBranch) bool { return branch.Metadata.ID == defaultBranchID }) {
+		rows := []psRow{row}
+		if err := populatePsSizes(rows, backend); err != nil {
+			return err
+		}
+		row = rows[0]
+	} else {
+		row.SizeRootFS = uint64(max(row.imageSize, 0))
+	}
+	rootfs := int64(row.SizeRootFS)
+	info.SizeRootFs = &rootfs
+	if row.sizeKnown {
+		writable := int64(row.SizeRW)
+		info.SizeRw = &writable
+	}
+	return nil
 }
 
 // volumeFinder finds the volumes that an inspect names, from one listing of
@@ -3718,6 +3781,8 @@ func inspectTemplateValuesFor(result InspectInfo) inspectTemplateValues {
 		"Driver":       result.Driver,
 		"Platform":     result.Platform,
 		"GraphDriver":  result.GraphDriver,
+		"SizeRw":       result.SizeRw,
+		"SizeRootFs":   result.SizeRootFs,
 		"Config":       result.Config,
 		"HostConfig":   inspectHostConfigTemplateValues(result.HostConfig),
 		"Mounts":       result.Mounts,
@@ -4939,6 +5004,8 @@ type psRow struct {
 	exitStatus *int
 	labels     map[string]string
 	header     bool
+	// sizeKnown is whether ps --size knows the branch's writable size.
+	sizeKnown bool
 }
 
 // MarshalJSON gives the row's JSON as Docker's formats give a row's, with
@@ -5193,7 +5260,7 @@ func populatePsSizes(rows []psRow, backend backend) error {
 		}
 		row.SizeRootFS = imageSize + writable[i]
 		if known[i] {
-			row.SizeRW = writable[i]
+			row.SizeRW, row.sizeKnown = writable[i], true
 			row.Size = fmt.Sprintf("%s (virtual %s)", formatImageSize(int64(writable[i])), formatImageSize(int64(row.SizeRootFS)))
 		} else {
 			row.Size = fmt.Sprintf("- (virtual %s)", formatImageSize(int64(imageSize)))

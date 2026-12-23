@@ -9301,7 +9301,8 @@ func daemonCommandNeedsMutationLock(args []string) bool {
 
 // daemonCommandListsInventory identifies the lifecycle readers that only list
 // and describe: they may run without the lifecycle lock, as long as they make
-// no repairs. `ps --size` is not one of them: sizing opens repositories.
+// no repairs. `ps --size` and `inspect --size` are not among them: sizing
+// opens repositories.
 func daemonCommandListsInventory(args []string) bool {
 	if len(args) != 0 && args[0] == "container" {
 		args = args[1:]
@@ -9310,9 +9311,9 @@ func daemonCommandListsInventory(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "ls", "inspect", "top", "_processes-local":
+	case "ls", "top", "_processes-local":
 		return true
-	case "ps":
+	case "ps", "inspect":
 		return !daemonCommandBoolFlag(args[1:], 's', "--size")
 	default:
 		return false

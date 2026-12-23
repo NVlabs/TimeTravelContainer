@@ -4776,6 +4776,96 @@ func TestInspectOfAPhysicalRuntimeSaysItDoesNotExist(t *testing.T) {
 	}
 }
 
+// As Docker's, inspect --size shows a container's SizeRw and SizeRootFs,
+// of its default branch, which the rest of its state is of, and warns that
+// other objects have none.
+func TestInspectSizeShowsTheDefaultBranchs(t *testing.T) {
+	family := func(name, state string, branches ...string) InspectInfo {
+		info := InspectInfo{
+			ID: name + "-id", Name: "/" + name, State: InspectState{Status: state},
+			TTC: TTCInspectInfo{Container: ttcbundle.ContainerInfo{ImageSize: 1000}},
+		}
+		for _, branch := range branches {
+			info.TTC.Branches = append(info.TTC.Branches, InspectBranch{Metadata: Branch{ID: branch, State: state}})
+		}
+		return info
+	}
+	b := &inspectTargetsBackend{
+		fakeBackend: &fakeBackend{rootfsSizes: map[selector]uint64{
+			{container: "web", branch: "main"}: 24, {container: "web", branch: "child"}: 99,
+		}},
+		containers: map[string]InspectInfo{
+			"web": family("web", "running", "main", "child"), "old": family("old", "exited", "main"),
+			"new": family("new", "created", "main"), "orphan": family("orphan", "running", "child"),
+		},
+		images:  map[string]ImageInspectInfo{"alpine": {ID: "sha256:a1"}},
+		volumes: []ttcvolume.VolumeInfo{{ID: "vol-1", Name: "data"}},
+	}
+	format := "{{.Name}} {{.SizeRw}} {{.SizeRootFs}}"
+	for _, test := range []struct {
+		args           []string
+		sizeErr        error
+		stdout, stderr string
+		sized          []selector
+	}{
+		{args: []string{"inspect", "-s", "-f", format, "web"}, stdout: "/web 24 1024\n", sized: []selector{{container: "web", branch: "main"}}},
+		{args: []string{"container", "inspect", "-f", format, "web", "--size"}, stdout: "/web 24 1024\n", sized: []selector{{container: "web", branch: "main"}}},
+		// TTC cannot tell the writable size of a branch that does not run.
+		{args: []string{"inspect", "-s", "-f", format, "old"}, stdout: "/old <nil> 1000\n"},
+		{args: []string{"inspect", "-s", "-f", format, "new"}, stdout: "/new 0 1000\n"},
+		{args: []string{"inspect", "-s", "-f", format, "orphan"}, stdout: "/orphan <nil> 1000\n"},
+		{args: []string{"inspect", "-f", format, "web"}, stdout: "/web <nil> <nil>\n"},
+		{args: []string{"inspect", "-s", "-f", "{{.Id}}", "alpine"}, stdout: "sha256:a1\n", stderr: "WARNING: --size ignored for image\n"},
+		{args: []string{"inspect", "-s", "-f", "{{.Name}}", "data"}, stdout: "data\n", stderr: "WARNING: --size ignored for volume\n"},
+		{args: []string{"inspect", "-f", "{{.Id}}", "alpine"}, stdout: "sha256:a1\n"},
+		// A container that cannot be sized is a failure, as one not found.
+		{args: []string{"inspect", "-s", "-f", format, "web", "old"}, sizeErr: errors.New("sizing failed"), stdout: "/old <nil> 1000\n", stderr: "ttc: getting size for web@main: sizing failed\n", sized: []selector{{container: "web", branch: "main"}}},
+	} {
+		b.sizeCalls, b.sizeErr = nil, test.sizeErr
+		var stdout, stderr bytes.Buffer
+		status := runCommand(test.args, &stdout, &stderr, b)
+		wantStatus := 0
+		if strings.HasPrefix(test.stderr, "ttc:") {
+			wantStatus = 1
+		}
+		if status != wantStatus || stdout.String() != test.stdout || stderr.String() != test.stderr || !reflect.DeepEqual(b.sizeCalls, test.sized) {
+			t.Errorf("%q: status=%d, stdout=%q, stderr=%q, sized %v; want %d, %q, %q, %v", test.args, status, stdout.String(), stderr.String(), b.sizeCalls, wantStatus, test.stdout, test.stderr, test.sized)
+		}
+	}
+
+	// Its JSON has them, and only then, as Docker's.
+	b.sizeErr = nil
+	for _, test := range []struct {
+		args []string
+		want map[string]any
+	}{
+		{args: []string{"inspect", "--size", "web", "old"}, want: map[string]any{"web-id": []any{24.0, 1024.0}, "old-id": []any{"absent", 1000.0}}},
+		{args: []string{"inspect", "web"}, want: map[string]any{"web-id": []any{"absent", "absent"}}},
+	} {
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(test.args, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("%q: status=%d, stderr=%q", test.args, status, stderr.String())
+		}
+		var found []map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &found); err != nil {
+			t.Fatalf("%q: %q, %v", test.args, stdout.String(), err)
+		}
+		got := map[string]any{}
+		for _, object := range found {
+			value := func(key string) any {
+				if value, ok := object[key]; ok {
+					return value
+				}
+				return "absent"
+			}
+			got[object["Id"].(string)] = []any{value("SizeRw"), value("SizeRootFs")}
+		}
+		if !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%q: sizes %v, want %v", test.args, got, test.want)
+		}
+	}
+}
+
 // Docker's formats' pad, truncate and title are TTC's formats' too.
 func TestDockerTemplateFuncsAreDockers(t *testing.T) {
 	for format, want := range map[string]string{
