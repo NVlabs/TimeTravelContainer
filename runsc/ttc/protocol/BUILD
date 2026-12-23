@@ -12,6 +12,7 @@ go_library(
     name = "protocol",
     srcs = [
         "layout.go",
+        "options.go",
         "protocol.go",
     ],
     visibility = [
@@ -23,6 +24,9 @@ go_library(
 go_test(
     name = "protocol_test",
     size = "small",
-    srcs = ["layout_test.go"],
+    srcs = [
+        "layout_test.go",
+        "options_test.go",
+    ],
     library = ":protocol",
 )

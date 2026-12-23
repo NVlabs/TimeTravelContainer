@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	ttcconsole "gvisor.dev/gvisor/runsc/ttc/console"
+	"gvisor.dev/gvisor/runsc/ttc/protocol"
 )
 
 const (
@@ -472,18 +473,14 @@ func lifecycleTarget(command string, args []string) string {
 		"--time": true, "-t": true, "--signal": true, "-s": true,
 		"--stop-timeout": true, "--condition": true,
 	}
-	return firstCommandPositional(args, valueFlags)
+	return firstCommandPositional(args, func(arg string) bool { return valueFlags[arg] })
 }
 
 func execTarget(args []string) string {
-	valueFlags := make(map[string]bool, len(execValueOptions))
-	for _, name := range execValueOptions {
-		valueFlags[name] = true
-	}
-	return firstCommandPositional(args, valueFlags)
+	return firstCommandPositional(args, protocol.ExecOptionTakesValue)
 }
 
-func firstCommandPositional(args []string, valueFlags map[string]bool) string {
+func firstCommandPositional(args []string, takesValue func(string) bool) string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
@@ -493,13 +490,13 @@ func firstCommandPositional(args []string, valueFlags map[string]bool) string {
 			return ""
 		}
 		if strings.HasPrefix(arg, "--") {
-			if !strings.Contains(arg, "=") && valueFlags[arg] {
+			if !strings.Contains(arg, "=") && takesValue(arg) {
 				i++
 			}
 			continue
 		}
 		if strings.HasPrefix(arg, "-") {
-			if valueFlags[arg] {
+			if takesValue(arg) {
 				i++
 			}
 			continue

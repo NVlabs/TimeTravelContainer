@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 	ttcconsole "gvisor.dev/gvisor/runsc/ttc/console"
 	ttcimages "gvisor.dev/gvisor/runsc/ttc/images"
+	"gvisor.dev/gvisor/runsc/ttc/protocol"
 	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
@@ -3478,6 +3479,65 @@ func TestExecFailsWithDockerStatuses(t *testing.T) {
 		}
 		if test.want != 0 && b.execRequest.target.container != "" {
 			t.Errorf("%q: reached the backend with %+v", test.args, b.execRequest)
+		}
+	}
+}
+
+// The options that ttc, ttcd's daemon and ttcd find a run's, a create's or an
+// exec's operands past are those that ttcd's flag sets of the commands take a
+// value for, as their help shows them, with run's --node, which ttcd's daemon
+// takes. ttc's own list missed --gfx-fork, whose value it took for the image.
+func TestValueOptionsAreTtcdsOptions(t *testing.T) {
+	for _, test := range []struct {
+		commands []string
+		options  []string
+		extra    []string
+	}{
+		{[]string{"run", "create"}, protocol.RunValueOptions, []string{"--node"}},
+		{[]string{"exec"}, protocol.ExecValueOptions, nil},
+	} {
+		listed := make(map[string]bool)
+		for _, option := range test.options {
+			if listed[option] {
+				t.Errorf("%s: %s is listed twice", test.commands, option)
+			}
+			listed[option] = true
+		}
+		for _, command := range test.commands {
+			var stdout, stderr bytes.Buffer
+			if status := runCommand([]string{command, "--help"}, &stdout, &stderr, &fakeBackend{}); status != 0 {
+				t.Fatalf("%s --help: status=%d, stderr=%q", command, status, stderr.String())
+			}
+			takes := make(map[string]bool)
+			for _, option := range test.extra {
+				takes[option] = true
+			}
+			// flag.PrintDefaults names the value of an option that takes
+			// one: "  -name string".
+			for _, line := range strings.Split(stderr.String(), "\n") {
+				fields := strings.Fields(strings.SplitN(line, "\t", 2)[0])
+				if !strings.HasPrefix(line, "  -") || len(fields) < 2 {
+					continue
+				}
+				if name := strings.TrimPrefix(fields[0], "-"); len(name) == 1 {
+					takes["-"+name] = true
+				} else {
+					takes["--"+name] = true
+				}
+			}
+			if len(takes) < 10 {
+				t.Fatalf("%s --help shows %d options that take a value: %q", command, len(takes), stderr.String())
+			}
+			for option := range takes {
+				if !listed[option] {
+					t.Errorf("%s takes a value for %s, which is not listed", command, option)
+				}
+			}
+			for option := range listed {
+				if !takes[option] {
+					t.Errorf("%s is listed, which %s takes no value for", option, command)
+				}
+			}
 		}
 	}
 }

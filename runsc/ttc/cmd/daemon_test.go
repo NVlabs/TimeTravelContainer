@@ -2669,6 +2669,7 @@ func TestExtractPlacementNode(t *testing.T) {
 		{name: "restore", args: []string{"restore", "--name", "copy", "--node", "node-b", "/tmp/state.ttc"}, want: []string{"restore", "--name", "copy", "/tmp/state.ttc"}, node: "node-b"},
 		{name: "guest argument", args: []string{"run", "alpine", "tool", "--node", "guest-value"}, want: []string{"run", "alpine", "tool", "--node", "guest-value"}},
 		{name: "explicit separator", args: []string{"run", "--node", "node-b", "alpine", "--", "--node", "guest-value"}, want: []string{"run", "alpine", "--", "--node", "guest-value"}, node: "node-b"},
+		{name: "after GPU options", args: []string{"run", "--gfx-fork", "snapshot", "--nvproxy-fork", "device-lost", "--node", "node-b", "alpine"}, want: []string{"run", "--gfx-fork", "snapshot", "--nvproxy-fork", "device-lost", "alpine"}, node: "node-b"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, node, err := extractPlacementNode(test.args)

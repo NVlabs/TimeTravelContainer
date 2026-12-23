@@ -16,25 +16,6 @@ import (
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
 )
 
-// runCreateValueFlags are the options of run and create that take a value.
-var runCreateValueFlags = map[string]bool{
-	"--name": true, "--pull": true, "--workdir": true, "-w": true,
-	"--user": true, "-u": true, "--hostname": true, "-h": true,
-	"--network": true, "--net": true, "--ip": true, "--mac-address": true,
-	"--interface-name": true,
-	"--publish":        true, "-p": true, "--add-host": true, "--dns": true,
-	"--dns-search": true, "--dns-option": true, "--dns-opt": true,
-	"--entrypoint": true, "--stop-signal": true, "--stop-timeout": true,
-	"--pids-limit": true, "--memory": true, "-m": true, "--memory-swap": true,
-	"--cpus": true, "--cpu-shares": true, "--cpu-period": true, "--cpu-quota": true,
-	"--shm-size": true, "--group-add": true, "--cap-add": true,
-	"--cap-drop": true, "--ulimit": true, "--env": true, "-e": true,
-	"--env-file": true, "--label": true, "-l": true, "--label-file": true,
-	"--volume": true, "-v": true, "--mount": true, "--tmpfs": true,
-	"--log-driver": true, "--log-opt": true, "--node": true, "--platform": true,
-	"--gfx-fork": true, "--nvproxy-fork": true,
-}
-
 // commandFailure is a failure of a command that ttc finds before it sends
 // the command to ttcd, with the status that Docker's CLI fails it with.
 type commandFailure struct {
@@ -62,11 +43,11 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 	if command >= len(args) {
 		return args, nil
 	}
-	valueFlags, labelFiles, status := runCreateValueFlags, true, 125
+	takesValue, labelFiles, status := protocol.RunOptionTakesValue, true, 125
 	switch args[command] {
 	case "run", "create":
 	case "exec":
-		valueFlags, labelFiles, status = execValueFlags, false, 1
+		takesValue, labelFiles, status = protocol.ExecOptionTakesValue, false, 1
 	default:
 		return args, nil
 	}
@@ -106,7 +87,7 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 			continue
 		}
 		options = append(options, arg)
-		if !inline && valueFlags[arg] && i+1 < len(args) {
+		if !inline && takesValue(arg) && i+1 < len(args) {
 			i++
 			options = append(options, args[i])
 		}

@@ -2010,7 +2010,7 @@ func runContainer(args []string, stdout, stderr io.Writer, backend backend) erro
 }
 
 func runContainerCommand(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "dit", "--name", "--pull", "--workdir", "-w", "--user", "-u", "--hostname", "-h", "--network", "--net", "--ip", "--mac-address", "--interface-name", "--publish", "-p", "--add-host", "--dns", "--dns-search", "--dns-option", "--dns-opt", "--entrypoint", "--stop-signal", "--stop-timeout", "--pids-limit", "--memory", "-m", "--memory-swap", "--cpus", "--cpu-shares", "--cpu-period", "--cpu-quota", "--shm-size", "--group-add", "--cap-add", "--cap-drop", "--ulimit", "--env", "-e", "--env-file", "--label", "-l", "--label-file", "--volume", "-v", "--mount", "--tmpfs", "--log-driver", "--log-opt", "--gfx-fork", "--nvproxy-fork")
+	args = expandCombinedShortBools(args, "dit", protocol.RunValueOptions...)
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "assign a container name")
@@ -2325,7 +2325,7 @@ func (e createFailure) Error() string { return e.err.Error() }
 func (e createFailure) Unwrap() error { return e.err }
 
 func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) error {
-	args = expandCombinedShortBools(args, "it", "--name", "--pull", "--workdir", "-w", "--user", "-u", "--hostname", "-h", "--network", "--net", "--ip", "--mac-address", "--interface-name", "--publish", "-p", "--add-host", "--dns", "--dns-search", "--dns-option", "--dns-opt", "--entrypoint", "--stop-signal", "--stop-timeout", "--pids-limit", "--memory", "-m", "--memory-swap", "--cpus", "--cpu-shares", "--cpu-period", "--cpu-quota", "--shm-size", "--group-add", "--cap-add", "--cap-drop", "--ulimit", "--env", "-e", "--env-file", "--label", "-l", "--label-file", "--volume", "-v", "--mount", "--tmpfs", "--log-driver", "--log-opt", "--gfx-fork", "--nvproxy-fork")
+	args = expandCombinedShortBools(args, "it", protocol.RunValueOptions...)
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	name := fs.String("name", "", "assign a container name")
@@ -2919,10 +2919,6 @@ func runLogs(args []string, stderr io.Writer, backend backend) error {
 	return nil
 }
 
-// execValueOptions are the options of exec that take the next argument as
-// their value.
-var execValueOptions = []string{"--workdir", "-w", "--user", "-u", "--env", "-e", "--env-file", "--additional-gids", "--cap", "--process", "--session"}
-
 func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	if len(args) != 0 {
 		switch args[0] {
@@ -2935,7 +2931,7 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 		}
 	}
 
-	args = expandCombinedShortBools(args, "dit", execValueOptions...)
+	args = expandCombinedShortBools(args, "dit", protocol.ExecValueOptions...)
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	detach := fs.Bool("detach", false, "run in the background")

@@ -683,6 +683,9 @@ func TestNormalizeEnvironmentImports(t *testing.T) {
 		{[]string{"exec", "demo@main", "env", "-e", "TTC_TEST_CLIENT_ENV"}, []string{"exec", "demo@main", "env", "-e", "TTC_TEST_CLIENT_ENV"}},
 		{[]string{"exec", "-w", "-e", "TTC_TEST_CLIENT_ENV", "true"}, []string{"exec", "-w", "-e", "TTC_TEST_CLIENT_ENV", "true"}},
 		{[]string{"exec", "--env-file", "vars", "-e", "TTC_TEST_CLIENT_ENV", "demo@main", "true"}, []string{"exec", "--env-file", "vars", "-e", "TTC_TEST_CLIENT_ENV=from-client", "demo@main", "true"}},
+		// Every option of ttcd's run that takes a value, as ttcd parses
+		// it, comes before the image.
+		{[]string{"run", "--gfx-fork", "snapshot", "--nvproxy-fork", "device-lost", "--interface-name", "eth1", "-name", "web", "-e", "TTC_TEST_CLIENT_ENV", "alpine"}, []string{"run", "--gfx-fork", "snapshot", "--nvproxy-fork", "device-lost", "--interface-name", "eth1", "-name", "web", "-e", "TTC_TEST_CLIENT_ENV=from-client", "alpine"}},
 	} {
 		if got := normalizeEnvironmentImports(test.args); !reflect.DeepEqual(got, test.want) {
 			t.Errorf("normalizeEnvironmentImports(%q)=%q, want %q", test.args, got, test.want)

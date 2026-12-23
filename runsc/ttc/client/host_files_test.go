@@ -55,6 +55,18 @@ func TestReadKeyValueFileOptions(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("expanded exec args=%q\nwant %q", got, want)
 	}
+	// Every option of ttcd's run that takes a value comes before the image,
+	// as ttcd parses it, with one dash or two.
+	got, err = readKeyValueFileOptions([]string{"run", "-name", "box", "--nvproxy-fork", "snapshot", "--env-file", env, "alpine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"run",
+		"--env", "A=1", "--env", "TTC_TEST_IMPORTED=from the client", "--env", "B=two words",
+		"-name", "box", "--nvproxy-fork", "snapshot", "alpine"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expanded args=%q\nwant %q", got, want)
+	}
 	unchanged := []string{"exec", "ls", "--json", "box@main"}
 	if got, err := readKeyValueFileOptions(unchanged); err != nil || !reflect.DeepEqual(got, unchanged) {
 		t.Fatalf("exec ls args=(%q, %v)", got, err)
