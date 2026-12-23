@@ -5859,6 +5859,41 @@ func (b *runtimeBackend) activeSparseMigrationSource(containerID, branchID strin
 	return false
 }
 
+// migrationSourceExited reports whether the source branch of an interrupted
+// migration, whose target is canceled, has exited, its processes or its
+// Sentry, which dies with its daemon or its host: it is exited in its
+// persistent state, and in its runtime, or has none. Its migration rolls back
+// to it exited, as a branch is whose Sentry died. A rollback that waited for
+// it to run again waited forever, and its branch stayed migrating.
+func migrationSourceExited(b *runtimeBackend, containerID, branchID, state, runtimeState string, runtimeErr error) bool {
+	if state != "exited" {
+		return false
+	}
+	if runtimeErr == nil {
+		return runtimeState == "exited"
+	}
+	families, err := b.listRuntimeFamiliesOf(containerID)
+	if err != nil {
+		return false
+	}
+	for _, family := range families {
+		if family.ID != containerID {
+			continue
+		}
+		// A runtime that runs, but could not list its branches, may
+		// still run the source.
+		if family.Error != "" {
+			return false
+		}
+		for _, branch := range family.Branches {
+			if branch.ID == branchID {
+				return normalizeLifecycleState(branch.State) == "exited"
+			}
+		}
+	}
+	return true
+}
+
 // recoverInterruptedMigrations reconciles durable migration intent after the
 // daemon that owned the cutover disappeared. It only acts after the exact
 // owner incarnation recorded by the transaction is no longer leased. The
@@ -6022,7 +6057,8 @@ func (b *runtimeBackend) recoverInterruptedMigrations() ([]selector, error) {
 				state = normalizeLifecycleState(branch.State)
 			}
 			runtimeState, runtimeErr = b.runtimeBranchLifecycle(info.ID, physicalBranch)
-			if state != string(placement.ResumeState) || runtimeErr != nil || runtimeState != string(placement.ResumeState) {
+			restored := state == string(placement.ResumeState) && runtimeErr == nil && runtimeState == string(placement.ResumeState)
+			if !restored && !migrationSourceExited(b, info.ID, physicalBranch, state, runtimeState, runtimeErr) {
 				result = errors.Join(result, fmt.Errorf("restored migration source %s has persistent state %q and runtime state %q, want %q: %v", target, state, runtimeState, placement.ResumeState, runtimeErr))
 				continue
 			}

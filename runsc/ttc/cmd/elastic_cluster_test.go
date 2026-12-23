@@ -3493,6 +3493,45 @@ func fakeImportRuntimeChanges(t *testing.T, runsc, mode string, run func() error
 	return changes, err
 }
 
+// The source of an interrupted migration whose Sentry died, with its daemon
+// or its host, has exited, and its migration rolls back to it so. The
+// rollback waited for it to run again, forever, and its branch stayed
+// migrating. A source that a runtime may still run has not exited.
+func TestMigrationSourceExited(t *testing.T) {
+	runsc := fakeImportRuntime(t)
+	b := &runtimeBackend{root: "/runtime", runsc: runsc}
+	gone := errors.New("loading container: file does not exist")
+	for _, test := range []struct {
+		mode         string
+		branch       string
+		state        string
+		runtimeState string
+		runtimeErr   error
+		want         bool
+	}{
+		{mode: "beside", branch: "fork-import", state: "running", runtimeState: "running"},
+		{mode: "beside", branch: "fork-import", state: "exited", runtimeState: "exited", want: true},
+		{mode: "beside", branch: "fork-import", state: "exited", runtimeState: "running"},
+		{mode: "absent", branch: "main", state: "running", runtimeErr: gone},
+		{mode: "absent", branch: "main", state: "exited", runtimeErr: gone, want: true},
+		{mode: "elsewhere", branch: "main", state: "exited", runtimeErr: gone, want: true},
+		{mode: "elsewhere", branch: "fork-import", state: "exited", runtimeErr: gone, want: true},
+		{mode: "beside", branch: "fork-import", state: "exited", runtimeErr: gone},
+		{mode: "unknown", branch: "fork-import", state: "exited", runtimeErr: gone},
+	} {
+		var got bool
+		if _, err := fakeImportRuntimeChanges(t, runsc, test.mode, func() error {
+			got = migrationSourceExited(b, "family", test.branch, test.state, test.runtimeState, test.runtimeErr)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got != test.want {
+			t.Errorf("%s: %s %s, runtime %q, %v: exited %t, want %t", test.mode, test.branch, test.state, test.runtimeState, test.runtimeErr, got, test.want)
+		}
+	}
+}
+
 // A canceled import, which its family's record never listed, goes from its
 // family's Sentry on the node alone. The Sentry runs the family's other
 // branches there: a cancel that took it for the import's own deleted it, and
