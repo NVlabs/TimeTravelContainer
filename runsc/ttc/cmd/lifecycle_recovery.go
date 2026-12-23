@@ -157,20 +157,24 @@ func (b *runtimeBackend) reconcileInterruptedStandaloneLifecycles() (bool, error
 // filesystem branch, which a rename keeps and a fork makes anew. A branch no
 // record names is destroyed, and its filesystems and artifacts reclaimed, as a
 // fork that fails to record its branches does. A branch the Sentry has paused
-// that its record runs is resumed. A branch a command here is making is its
+// that its record runs is resumed. A branch the Sentry runs that its record has
+// dehydrated is the exception, recorded as it runs: see
+// completeInterruptedRehydration. A branch a command here is making is its
 // own, and so is a family a long operation works on. A cluster node's runtimes
-// are cleanupNonOwnedRuntimeBranches'.
-func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
+// are cleanupNonOwnedRuntimeBranches'. It reports false while a long operation
+// works, or a rehydration's runsc, which outlives ttcd, does, for the daemon
+// to reconcile again.
+func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() (bool, error) {
 	if b == nil || b.dataRoot == "" || b.nodeID != "" {
-		return nil
+		return true, nil
 	}
 	store := b.containerStore()
 	records, err := store.ListContainers()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(records) == 0 {
-		return nil
+		return true, nil
 	}
 	recordByID := make(map[string]ttcbundle.ContainerInfo, len(records))
 	for _, info := range records {
@@ -178,8 +182,9 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
 	}
 	runtimes, err := b.listRuntimeFamilies()
 	if err != nil {
-		return err
+		return false, err
 	}
+	complete := true
 	var result error
 	for _, runtime := range runtimes {
 		// A runtime that could not list its branches may run any.
@@ -187,6 +192,7 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
 			continue
 		}
 		if _, busy := b.operations.lookup(runtime.ID); busy {
+			complete = false
 			continue
 		}
 		// A runtime without a record is removed as such: see
@@ -208,6 +214,16 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
 			if branch.State == "paused" && normalizeLifecycleState(recorded.State) == "running" {
 				if _, err := b.command("timetravel", info.ID, "resume", branch.ID); err != nil {
 					result = errors.Join(result, fmt.Errorf("resuming %s@%s, which its record runs: %w", info.Name, branch.ID, err))
+				}
+			}
+			if normalizeLifecycleState(recorded.State) != "dehydrated" {
+				continue
+			}
+			if branch.State == "rehydrating" {
+				complete = false
+			} else if rehydratedBranch(info, branch) {
+				if err := b.completeInterruptedRehydration(info, recorded, branch.State); err != nil {
+					result = errors.Join(result, fmt.Errorf("recording the rehydration of %s@%s: %w", info.Name, branch.ID, err))
 				}
 			}
 		}
@@ -258,7 +274,7 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
 			}
 		}
 	}
-	return result
+	return complete, result
 }
 
 // renamedRuntimeBranch returns the recorded name of runtime, a branch of
@@ -274,6 +290,46 @@ func renamedRuntimeBranch(info ttcbundle.ContainerInfo, runtime runscBranchInfo,
 		}
 	}
 	return ""
+}
+
+// rehydratedBranch reports whether runtime, a branch of info's Sentry that
+// info has dehydrated, is as a rehydration left it. A rehydration in a Sentry
+// that runs a branch of the family, from the capture the Sentry holds or from
+// the image, leaves the branch as it was captured, running or paused. One
+// that makes the family's runtime anew, for a family info has no live branch
+// of, restores the branch paused, then starts the runtime and runs the branch:
+// killed before that, it left a branch that has not run, or one without an
+// init process yet, and deleteRuntimeIfProcessFree removes the runtime, as the
+// image restores the branch as well.
+func rehydratedBranch(info ttcbundle.ContainerInfo, runtime Branch) bool {
+	if runtime.InitPID <= 0 {
+		return false
+	}
+	return runtime.State == "running" || (runtime.State == "paused" && !persistentFamilyProcessFree(info))
+}
+
+// completeInterruptedRehydration records branch, which its record has
+// dehydrated, in state, in which the Sentry runs it as a rehydration left it.
+// A rehydration runs its branch in the Sentry before ttcd records it: ttcd
+// killed in between left a branch that ps listed as running, that exec
+// refused as dehydrated and a second rehydration as running, until the family
+// was removed. The record cannot decide here. The Sentry consumed the capture
+// it held, and a branch restored from its image may have gone on from it, its
+// filesystems with it: made to run that image again, it would find them
+// changed under it. So the rehydration is completed as it would have been.
+func (b *runtimeBackend) completeInterruptedRehydration(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, state string) error {
+	store := b.containerStore()
+	// A restore from the image named the filesystems as its capture did:
+	// see CommitActiveRepositoryRestoreIDs.
+	if err := store.CommitActiveRepositoryRestoreIDsOf(info); err != nil {
+		return err
+	}
+	if err := store.RecordBranchActivation(info.ID, branch.ID, state, b.nodeID); err != nil {
+		return err
+	}
+	b.releaseConsumedStandaloneMemoryBacking(selector{container: info.ID, branch: branch.ID}, branch)
+	b.retainRehydrationPageSource(info.ID, branch, "")
+	return nil
 }
 
 // A command snapshots a branch's filesystems as branches of the family's

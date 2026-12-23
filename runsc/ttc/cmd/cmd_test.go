@@ -8226,7 +8226,7 @@ if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
 fi
 case "$3" in
 list)
-	printf '[{"id":"web","pid":%s,"status":"running"},{"id":"wedged","pid":%s,"status":"running"},{"id":"orphan","pid":%s,"status":"running"}]\n' "$PPID" "$PPID" "$PPID"
+	printf '[{"id":"web","pid":%s,"status":"running"},{"id":"wedged","pid":%s,"status":"running"},{"id":"orphan","pid":%s,"status":"running"},{"id":"cold","pid":%s,"status":"running"}]\n' "$PPID" "$PPID" "$PPID" "$PPID"
 	;;
 timetravel)
 	case "$5" in
@@ -8236,7 +8236,20 @@ timetravel)
 			echo "$4 does not answer" >&2
 			exit 1
 		fi
-		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"},{"ID":"held","FilesystemBranch":"b-held","State":"paused"},{"ID":"napping","FilesystemBranch":"b-nap","State":"paused"},{"ID":"mkp","FilesystemBranch":"b-mkp","State":"paused"},{"ID":"live","FilesystemBranch":"b-live","State":"running"}]\n'
+		# cold's runtime a rehydration made anew.
+		if [ "$4" = cold ]; then
+			printf '[{"ID":"main","FilesystemBranch":"main","State":"paused","InitPID":1},{"ID":"b2","FilesystemBranch":"b-2","State":"running","InitPID":1}]\n'
+			exit 0
+		fi
+		# rising's rehydration is done once settled.
+		rising='"State":"rehydrating"'
+		if [ -e "$0.settled" ]; then
+			rising='"State":"running","InitPID":1'
+		fi
+		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"},{"ID":"held","FilesystemBranch":"b-held","State":"paused","InitPID":1},{"ID":"napping","FilesystemBranch":"b-nap","State":"paused"},{"ID":"mkp","FilesystemBranch":"b-mkp","State":"paused"},{"ID":"live","FilesystemBranch":"b-live","State":"running"},{"ID":"risen","FilesystemBranch":"b-risen","State":"running","InitPID":1},{"ID":"woken","FilesystemBranch":"b-woken","State":"paused","InitPID":1},{"ID":"asleep","FilesystemBranch":"b-asleep","State":"dehydrated"},{"ID":"shell","FilesystemBranch":"b-shell","State":"running","InitState":"not-started"},{"ID":"rising","FilesystemBranch":"b-rising",%s}]\n' "$rising"
+		;;
+	page-load-status)
+		printf '{"done":true}\n'
 		;;
 	rename|destroy-reclaim|resume)
 		echo "$4 $5 $6 $7" >> "$0.log"
@@ -8299,6 +8312,21 @@ esac
 				{ID: "napping", FilesystemBranch: "b-nap", State: "paused"},
 				{ID: "mkp", FilesystemBranch: "b-mkp", State: "running"},
 				{ID: "live", FilesystemBranch: "b-live", State: "running"},
+				// The Sentry rehydrated these, from the capture it held and
+				// from the image, but ttcd recorded neither.
+				{ID: "risen", FilesystemBranch: "b-risen", State: "dehydrated", StorageState: ttcbundle.StorageResident},
+				{ID: "woken", FilesystemBranch: "b-woken", State: "dehydrated", StorageState: "local", SnapshotID: 7, ControlRoot: "memory/0000000000000007/control", ControlRootObject: "control"},
+				{ID: "asleep", FilesystemBranch: "b-asleep", State: "dehydrated", StorageState: "local"},
+				// A runtime made for shell, whose init process has not
+				// started, and one rehydrating rising still.
+				{ID: "shell", FilesystemBranch: "b-shell", State: "dehydrated", StorageState: "local"},
+				{ID: "rising", FilesystemBranch: "b-rising", State: "dehydrated", StorageState: ttcbundle.StorageResident},
+			}},
+			// The runtime a rehydration made anew restored main, but neither
+			// started nor ran it, and ran b2.
+			{ID: "cold", Name: "cold", State: "dehydrated", Branches: []ttcbundle.BranchInfo{
+				{ID: "main", FilesystemBranch: "main", State: "dehydrated", StorageState: "local"},
+				{ID: "b2", FilesystemBranch: "b-2", State: "dehydrated", StorageState: "local"},
 			}},
 			// A runtime that cannot list its branches is shown its main alone,
 			// which this one's record names no more.
@@ -8334,6 +8362,24 @@ esac
 				t.Fatal(err)
 			}
 		}
+		// The images of the dehydrated branches, and the repository
+		// identity the restore from woken's named its filesystem by.
+		for _, branch := range []string{"b-woken", "b-asleep"} {
+			image := filepath.Join(containerDir, "memory", "dehydrated", ttcbundle.MemoryBranchKey(ttcbundle.BranchInfo{FilesystemBranch: branch}))
+			if err := os.MkdirAll(image, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(image, "control.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restored, err := json.Marshal(map[string]map[string]string{specutils.TTCRootfsUpperSource: {"path": upper, "restore_id": "0123456789abcdef0123456789abcdef", "copy_mode": string(ttcvolume.CopyModeFull)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(containerDir, "repository-map.json"), restored, 0600); err != nil {
+			t.Fatal(err)
+		}
 		var operations familyOperations
 		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
 		t.Cleanup(b.beginMaking("web", "mk", "mkp"))
@@ -8353,11 +8399,26 @@ esac
 		_, err := os.Stat(path)
 		return err == nil
 	}
+	recorded := func(t *testing.T, b *runtimeBackend, container, branch string) ttcbundle.BranchInfo {
+		info, err := b.containerStore().LoadContainer(container)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorded, err := persistentBranchInfo(info, branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return recorded
+	}
 
 	t.Run("repairs", func(t *testing.T) {
 		b, runsc, containerDir := fixture(t)
-		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+		complete, err := b.reconcileRuntimeBranchesWithRecords()
+		if err != nil {
 			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
+		}
+		if complete {
+			t.Error("reconciliation is complete while rising rehydrates")
 		}
 		want := strings.Fields("web resume held web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
 		if got := actions(runsc); !slices.Equal(got, want) {
@@ -8374,27 +8435,88 @@ esac
 				t.Errorf("filesystem branch %s exists=%v, want %v", branch, got, want)
 			}
 		}
+		for branch, want := range map[string]string{"web@held": "running", "web@napping": "paused", "web@risen": "running", "web@woken": "paused", "web@asleep": "dehydrated", "web@shell": "dehydrated", "web@rising": "dehydrated", "cold@main": "dehydrated", "cold@b2": "running"} {
+			container, id, _ := strings.Cut(branch, "@")
+			if got := recorded(t, b, container, id); got.State != want {
+				t.Errorf("%s recorded %s, want %s", branch, got.State, want)
+			}
+		}
+		if got := recorded(t, b, "web", "risen"); got.StorageState != "local" {
+			t.Errorf("rehydrated risen's storage state is %q, want local", got.StorageState)
+		}
+		if got := recorded(t, b, "web", "woken"); got.ControlRoot != "" {
+			t.Errorf("rehydrated woken keeps its control state %q", got.ControlRoot)
+		}
+		for branch, want := range map[string]bool{"b-woken": false, "b-asleep": true} {
+			image := filepath.Join(containerDir, "memory", "dehydrated", ttcbundle.MemoryBranchKey(ttcbundle.BranchInfo{FilesystemBranch: branch}))
+			if got := exists(image); got != want {
+				t.Errorf("dehydration image of %s exists=%v, want %v", branch, got, want)
+			}
+		}
+		repository, err := ttcvolume.ReadRepositoryInfo(filepath.Join(containerDir, "rootfs-upper"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(containerDir, "repository-map.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mappings map[string]struct {
+			RestoreID string `json:"restore_id"`
+		}
+		if err := json.Unmarshal(data, &mappings); err != nil {
+			t.Fatal(err)
+		}
+		if got := mappings[specutils.TTCRootfsUpperSource].RestoreID; got != repository.ID {
+			t.Errorf("the root filesystem is restored as %q, want its own identity %q", got, repository.ID)
+		}
+	})
+	t.Run("rehydration settles", func(t *testing.T) {
+		b, runsc, _ := fixture(t)
+		if complete, err := b.reconcileRuntimeBranchesWithRecords(); err != nil || complete {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords while rising rehydrates: complete %v, error %v", complete, err)
+		}
+		if err := os.WriteFile(runsc+".settled", nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if complete, err := b.reconcileRuntimeBranchesWithRecords(); err != nil || !complete {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords once rising rehydrated: complete %v, error %v", complete, err)
+		}
+		if got := recorded(t, b, "web", "rising"); got.State != "running" {
+			t.Errorf("rising recorded %s once rehydrated, want running", got.State)
+		}
 	})
 	t.Run("busy family", func(t *testing.T) {
 		b, runsc, _ := fixture(t)
 		if err := b.operations.begin(&familyOperation{id: "web", name: "web", longOperation: longOperation{branch: "main", state: "checkpointing", shown: true}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+		complete, err := b.reconcileRuntimeBranchesWithRecords()
+		if err != nil {
 			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
+		}
+		if complete {
+			t.Error("reconciliation is complete while a long operation works")
 		}
 		if got := actions(runsc); len(got) != 0 {
 			t.Errorf("runtime actions %q on a family a long operation works on", got)
+		}
+		if got := recorded(t, b, "web", "risen"); got.State != "dehydrated" {
+			t.Errorf("risen recorded %s in a family a long operation works on", got.State)
 		}
 	})
 	t.Run("cluster node", func(t *testing.T) {
 		b, runsc, _ := fixture(t)
 		b.nodeID = "n1"
-		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
-			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
+		complete, err := b.reconcileRuntimeBranchesWithRecords()
+		if err != nil || !complete {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords: complete %v, error %v", complete, err)
 		}
 		if got := actions(runsc); len(got) != 0 {
 			t.Errorf("runtime actions %q on a cluster node", got)
+		}
+		if got := recorded(t, b, "web", "risen"); got.State != "dehydrated" {
+			t.Errorf("risen recorded %s on a cluster node", got.State)
 		}
 	})
 }
