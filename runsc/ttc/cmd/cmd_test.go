@@ -5002,6 +5002,7 @@ func TestInspectFindsObjectsOfEachType(t *testing.T) {
 		},
 		images: map[string]ImageInspectInfo{
 			"alpine":           {ID: "sha256:a1", OS: "linux"},
+			"alpine:3.20":      {ID: "sha256:a1", OS: "linux"},
 			"alpine@sha256:a1": {ID: "sha256:a1", OS: "linux"},
 			"web":              {ID: "sha256:w1", OS: "linux"},
 			"data":             {ID: "sha256:d1", OS: "linux"},
@@ -5013,6 +5014,9 @@ func TestInspectFindsObjectsOfEachType(t *testing.T) {
 			"container odd": errors.New(`container name "odd" is ambiguous`),
 			"image odd":     errors.New("not to be looked for"),
 			"image broken":  errors.New("reading the image catalog: I/O error"),
+			// The store's words for names no container can have.
+			"container alpine:3.20": &ttcbundle.InvalidNameError{Kind: "container", Name: "alpine:3.20"},
+			"container nosuch:1":    &ttcbundle.InvalidNameError{Kind: "container", Name: "nosuch:1"},
 		},
 	}
 	for _, test := range []struct {
@@ -5034,6 +5038,11 @@ func TestInspectFindsObjectsOfEachType(t *testing.T) {
 		{args: []string{"inspect", "--type", "volume", "-f", "{{.Name}}", "db", "alpine"}, stdout: "\n", stderr: "ttc: volume \"db\" does not exist\nttc: volume \"alpine\" does not exist\n"},
 		{args: []string{"inspect", "-f", "{{.Id}}", "nosuch", "web"}, stdout: "web-id\n", stderr: "ttc: no such object: nosuch\n"},
 		{args: []string{"inspect", "nosuch"}, stdout: "[]\n", stderr: "ttc: no such object: nosuch\n"},
+		// A name no container can have, an image's reference with its tag,
+		// is looked for among images and volumes, and a container inspect
+		// says why it names no container.
+		{args: []string{"inspect", "-f", "{{.Id}} {{.Os}}", "alpine:3.20", "nosuch:1"}, stdout: "sha256:a1 linux\n", stderr: "ttc: no such object: nosuch:1\n"},
+		{args: []string{"container", "inspect", "alpine:3.20"}, stdout: "[]\n", stderr: "ttc: invalid container name \"alpine:3.20\"\n"},
 		// A failure but a container's or an image's absence is the
 		// object's.
 		{args: []string{"inspect", "-f", "{{.Id}}", "odd", "broken", "web"}, stdout: "web-id\n", stderr: "ttc: container name \"odd\" is ambiguous\nttc: reading the image catalog: I/O error\n"},

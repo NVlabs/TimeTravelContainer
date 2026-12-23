@@ -3670,6 +3670,19 @@ func (e *NotFoundError) Unwrap() error {
 	return os.ErrNotExist
 }
 
+// InvalidNameError is the error of a name that no object of its kind can
+// have, such as a container's name with an image reference's colon, which
+// therefore names none.
+type InvalidNameError struct {
+	// Kind is the kind of object, such as "container", and Name the name.
+	Kind, Name string
+}
+
+// Error implements error.Error.
+func (e *InvalidNameError) Error() string {
+	return fmt.Sprintf("invalid %s name %q", e.Kind, e.Name)
+}
+
 // LoadContainer resolves an identifier as Docker's daemon does: a full ID,
 // then an exact name, then an ID that the identifier is the only container's
 // prefix of. A name may be given with the slash that Docker's API puts before
@@ -8358,7 +8371,7 @@ func validateObjectName(kind, name string) error {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || (i > 0 && strings.ContainsRune("_.-", r)) {
 			continue
 		}
-		return fmt.Errorf("invalid %s name %q", kind, name)
+		return &InvalidNameError{Kind: kind, Name: name}
 	}
 	return nil
 }

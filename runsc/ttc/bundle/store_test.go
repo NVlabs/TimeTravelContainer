@@ -931,6 +931,12 @@ func TestLoadContainerByNameFollowsRemovalAndReuse(t *testing.T) {
 	if got, want := notFound.Error(), `container "nothing" does not exist`; got != want {
 		t.Errorf("NotFoundError says %q, want %q", got, want)
 	}
+	// A name that no container can have, as an image's reference, is an
+	// InvalidNameError, which says so.
+	var invalid *InvalidNameError
+	if _, err := store.LoadContainer("alpine:3.20"); !errors.As(err, &invalid) || invalid.Name != "alpine:3.20" || err.Error() != `invalid container name "alpine:3.20"` {
+		t.Fatalf("LoadContainer(%q) = %v, want an InvalidNameError", "alpine:3.20", err)
+	}
 }
 
 // A name that resolved once resolves by its hint without a look for a record

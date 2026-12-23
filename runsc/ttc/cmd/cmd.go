@@ -3485,7 +3485,10 @@ func (o *objectInspection) inspect(name string) error {
 			o.inspector.addContainer(info)
 			return nil
 		}
-		if kind != "" || !errors.Is(err, os.ErrNotExist) {
+		// A name that no container can have, as an image's reference with
+		// its tag, names none either.
+		var invalid *ttcbundle.InvalidNameError
+		if kind != "" || !errors.Is(err, os.ErrNotExist) && !errors.As(err, &invalid) {
 			return err
 		}
 	}
