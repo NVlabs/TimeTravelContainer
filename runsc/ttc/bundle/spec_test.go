@@ -2004,6 +2004,48 @@ func TestBuildSpecClosesInputThatIsNotKeptOpen(t *testing.T) {
 	}
 }
 
+// An entrypoint of the run's drops the image's command, as Docker's does.
+func TestBuildSpecEntrypointOverrideDropsTheImagesCommand(t *testing.T) {
+	image := ocispec.Image{Config: ocispec.ImageConfig{Entrypoint: []string{"sh", "-c"}, Cmd: []string{"echo base"}}}
+	for _, tc := range []struct {
+		name           string
+		entrypoint     []string
+		args           []string
+		want           []string
+		wantEntrypoint string
+		wantCmd        string
+	}{
+		{name: "image", want: []string{"sh", "-c", "echo base"}, wantEntrypoint: `["sh","-c"]`, wantCmd: `["echo base"]`},
+		{name: "command", args: []string{"echo b"}, want: []string{"sh", "-c", "echo b"}, wantEntrypoint: `["sh","-c"]`, wantCmd: `["echo b"]`},
+		{name: "entrypoint", entrypoint: []string{"echo"}, want: []string{"echo"}, wantEntrypoint: `["echo"]`, wantCmd: "null"},
+		{name: "entrypoint and command", entrypoint: []string{"echo"}, args: []string{"hi"}, want: []string{"echo", "hi"}, wantEntrypoint: `["echo"]`, wantCmd: `["hi"]`},
+		{name: "empty entrypoint and command", entrypoint: []string{}, args: []string{"echo", "hi"}, want: []string{"echo", "hi"}, wantEntrypoint: "null", wantCmd: `["echo","hi"]`},
+		{name: "empty entrypoint", entrypoint: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir(), Entrypoint: tc.entrypoint, Args: tc.args})
+			if tc.want == nil {
+				if err == nil || err.Error() != "no command specified" {
+					t.Fatalf("BuildSpec=%v, want no command specified", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("BuildSpec: %v", err)
+			}
+			if !reflect.DeepEqual(spec.Process.Args, tc.want) {
+				t.Errorf("args=%q, want %q", spec.Process.Args, tc.want)
+			}
+			if got := spec.Annotations["dev.timetravelcontainer.config.entrypoint"]; got != tc.wantEntrypoint {
+				t.Errorf("entrypoint annotation=%s, want %s", got, tc.wantEntrypoint)
+			}
+			if got := spec.Annotations["dev.timetravelcontainer.config.cmd"]; got != tc.wantCmd {
+				t.Errorf("cmd annotation=%s, want %s", got, tc.wantCmd)
+			}
+		})
+	}
+}
+
 // A container made with cgroup v2 finds its own cgroup at /sys/fs/cgroup,
 // read-only and in a cgroup namespace of its own, as under Docker on a cgroup
 // v2 host, unless the user mounts something there.

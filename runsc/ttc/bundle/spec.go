@@ -601,17 +601,22 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := image.Config.Cmd
+	// An entrypoint of the run's, even an empty one, drops the image's
+	// command with the image's entrypoint, as Docker's does: `--entrypoint
+	// echo` runs echo alone.
+	entrypoint, cmd := image.Config.Entrypoint, image.Config.Cmd
+	if opts.Entrypoint != nil {
+		entrypoint, cmd = opts.Entrypoint, nil
+	}
 	if len(opts.Args) != 0 {
 		cmd = opts.Args
 	}
-	entrypoint := image.Config.Entrypoint
-	if opts.Entrypoint != nil {
-		entrypoint = opts.Entrypoint
+	if len(entrypoint) == 0 {
+		entrypoint = nil
 	}
 	args := append(append([]string(nil), entrypoint...), cmd...)
 	if len(args) == 0 {
-		return nil, fmt.Errorf("image and command override specify no command")
+		return nil, fmt.Errorf("no command specified")
 	}
 	hostname := opts.Hostname
 	if hostname == "" {
