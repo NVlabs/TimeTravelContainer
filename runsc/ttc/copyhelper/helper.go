@@ -98,6 +98,17 @@ func archiveRootName(source string) string {
 	return filepath.Base(clean)
 }
 
+// AbsoluteOperand returns name, the operand of a cp on the host, as an
+// absolute path that still copies a directory's contents where name does, as
+// Docker's cp tells it: by a last element of '.', as in 'DIR/.' or '.'.
+func AbsoluteOperand(name string) (string, error) {
+	absolute, err := filepath.Abs(name)
+	if err != nil || name == "" || filepath.Base(name) != "." {
+		return absolute, err
+	}
+	return strings.TrimSuffix(absolute, string(filepath.Separator)) + string(filepath.Separator) + ".", nil
+}
+
 func readXattrs(name string) (map[string]string, error) {
 	size, err := unix.Llistxattr(name, nil)
 	if err != nil {

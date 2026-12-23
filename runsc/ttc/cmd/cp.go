@@ -176,18 +176,11 @@ func absoluteCopyHostPath(name string) (string, error) {
 	if name == "-" {
 		return name, nil
 	}
-	contents := strings.HasSuffix(name, string(filepath.Separator)+".")
+	contents := name != "" && filepath.Base(name) == "."
 	trailingSlash := strings.HasSuffix(name, string(filepath.Separator)) && !contents
-	base := name
-	if contents {
-		base = strings.TrimSuffix(name, string(filepath.Separator)+".")
-	}
-	absolute, err := filepath.Abs(base)
+	absolute, err := copyhelper.AbsoluteOperand(name)
 	if err != nil {
 		return "", err
-	}
-	if contents {
-		return absolute + string(filepath.Separator) + ".", nil
 	}
 	if trailingSlash && absolute != string(filepath.Separator) {
 		return absolute + string(filepath.Separator), nil

@@ -390,6 +390,31 @@ func TestRejectsTraversalAndSymlinkAncestor(t *testing.T) {
 	}
 }
 
+// A host operand whose last element is '.' copies a directory's contents,
+// as Docker's cp does: made absolute, it still ends in '/.'.
+func TestAbsoluteOperand(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ name, want string }{
+		{".", cwd + "/."},
+		{"./", cwd + "/."},
+		{"dir/.", cwd + "/dir/."},
+		{"dir/./", cwd + "/dir/."},
+		{"./dir", cwd + "/dir"},
+		{"dir/..", cwd},
+		{"/", "/"},
+		{"/.", "/."},
+		{"/abs/dir/.", "/abs/dir/."},
+		{"", cwd},
+	} {
+		if got, err := AbsoluteOperand(test.name); err != nil || got != test.want {
+			t.Errorf("AbsoluteOperand(%q) = %q, %v; want %q", test.name, got, err, test.want)
+		}
+	}
+}
+
 func TestRunValidation(t *testing.T) {
 	var stderr bytes.Buffer
 	if status := Run(nil, bytes.NewReader(nil), &bytes.Buffer{}, &stderr); status != 2 {

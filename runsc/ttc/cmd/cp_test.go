@@ -315,6 +315,22 @@ func TestNormalizeCopyCommandArgsResolvesHostPath(t *testing.T) {
 	if args[len(args)-1] != "demo@main:/dest" {
 		t.Fatalf("container destination changed to %q", args[len(args)-1])
 	}
+	// '.' itself, as Docker's cp tells it, copies a directory's contents.
+	cwd := filepath.Dir(want)
+	for _, test := range []struct{ name, want string }{
+		{".", cwd + "/."},
+		{"local/./", want + "/."},
+		{"/.", "/."},
+		{"local/", want + "/"},
+	} {
+		args, err := normalizeCopyCommandArgs([]string{"cp", test.name, "demo@main:/dest"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := args[len(args)-2]; got != test.want {
+			t.Errorf("normalized %q = %q, want %q", test.name, got, test.want)
+		}
+	}
 }
 
 func TestCopyArchiveRoundTrip(t *testing.T) {

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"golang.org/x/term"
+	"gvisor.dev/gvisor/runsc/ttc/copyhelper"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
 	"gvisor.dev/gvisor/runsc/version"
 )
@@ -1536,7 +1537,12 @@ func normalizeHostPaths(args []string) ([]string, error) {
 				host = operands[1]
 			}
 			if result[host] != "-" {
-				return normalizeIndex(result, host)
+				// 'DIR/.', and '.', copy the directory's contents.
+				absolute, err := copyhelper.AbsoluteOperand(result[host])
+				if err != nil {
+					return nil, err
+				}
+				result[host] = absolute
 			}
 		}
 	}

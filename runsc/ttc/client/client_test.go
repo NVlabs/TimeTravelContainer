@@ -451,6 +451,26 @@ func TestNormalizeClientRelativePaths(t *testing.T) {
 	}
 }
 
+// ttc cp of 'DIR/.', or of '.', copies the directory's contents, as Docker's
+// does: the host operand that ttcd gets still ends in '/.'.
+func TestNormalizeCopyContents(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct{ args, want []string }{
+		{[]string{"cp", ".", "demo@main:/app"}, []string{"cp", cwd + "/.", "demo@main:/app"}},
+		{[]string{"cp", "-a", "src/.", "demo@main:/app"}, []string{"cp", "-a", cwd + "/src/.", "demo@main:/app"}},
+		{[]string{"cp", "--", "src/./", "demo@main:/app"}, []string{"cp", "--", cwd + "/src/.", "demo@main:/app"}},
+		{[]string{"cp", "demo@main:/app/.", "."}, []string{"cp", "demo@main:/app/.", cwd + "/."}},
+		{[]string{"cp", "src", "demo@main:/app"}, []string{"cp", cwd + "/src", "demo@main:/app"}},
+	} {
+		if got, err := normalizeHostPaths(test.args); err != nil || !reflect.DeepEqual(got, test.want) {
+			t.Errorf("normalizeHostPaths(%q) = %q, %v; want %q", test.args, got, err, test.want)
+		}
+	}
+}
+
 // An image load's or save's regular file is opened by the client and passed
 // to the daemon.
 func TestPrepareImageArchiveIOPassesRegularFiles(t *testing.T) {
