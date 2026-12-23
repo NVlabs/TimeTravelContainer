@@ -1705,6 +1705,129 @@ func commonPrefix(a, b []byte) int {
 	return n
 }
 
+// The copies into a volume of a host path bound :copy and of an image path
+// copy their FIFOs, Unix sockets and devices, as Docker's do.
+func TestSeedCopiesKeepSpecialFiles(t *testing.T) {
+	// A test cannot make a device other than an overlay's whiteout, the
+	// character device 0:0, which a kernel since 5.8 lets anyone make.
+	whiteouts := true
+	special := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mknod(filepath.Join(dir, "socket"), unix.S_IFSOCK|0750, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mknod(filepath.Join(dir, "device"), unix.S_IFCHR|0604, 0); err != nil {
+			t.Logf("making a whiteout: %v", err)
+			whiteouts = false
+		}
+		for name, mode := range map[string]os.FileMode{"fifo": 0640, "socket": 0750, "device": 0604} {
+			if name == "device" && !whiteouts {
+				continue
+			}
+			if err := os.Chmod(filepath.Join(dir, name), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check := func(t *testing.T, repository *ttcvolume.Repository) {
+		t.Helper()
+		for name, want := range map[string]ttcvolume.Inode{
+			"fifo":   {Type: "fifo", Mode: 0640},
+			"socket": {Type: "socket", Mode: 0750},
+			"device": {Type: "char", Mode: 0604},
+		} {
+			if name == "device" && !whiteouts {
+				continue
+			}
+			number, err := repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, name)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			inode, err := repository.Inode(ttcvolume.MainBranch, number)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if inode.Type != want.Type || inode.Mode != want.Mode || inode.DevMajor != 0 || inode.DevMinor != 0 {
+				t.Errorf("%s: %s %d:%d of mode %#o, want %s 0:0 of %#o", name, inode.Type, inode.DevMajor, inode.DevMinor, inode.Mode, want.Type, want.Mode)
+			}
+		}
+	}
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	source := t.TempDir()
+	special(t, source)
+	hostCopy, err := manager.Create("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostCopy.Close()
+	info, err := os.Stat(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := seedCopiedHostMount(hostCopy, source, info); err != nil {
+		t.Fatal(err)
+	}
+	check(t, hostCopy)
+
+	rootfs := t.TempDir()
+	if err := os.Mkdir(filepath.Join(rootfs, "data"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	special(t, filepath.Join(rootfs, "data"))
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	imageCopy, err := manager.Create("image")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer imageCopy.Close()
+	if err := seedManagedVolume(imageCopy, rootfs, "/data", manifest); err != nil {
+		t.Fatal(err)
+	}
+	check(t, imageCopy)
+
+	// A device copies with its numbers: /dev/null is character device 1:3.
+	devices, err := manager.Create("devices")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devices.Close()
+	null := mustLstat(t, "/dev/null")
+	if null.Mode().Type() != os.ModeDevice|os.ModeCharDevice {
+		t.Skipf("/dev/null is %s, not a character device", null.Mode().Type())
+	}
+	number, copied, err := copySpecialIntoRepository(devices, ttcvolume.RootInode, "null", null, 0666, 0, 0)
+	if err != nil || !copied {
+		t.Fatalf("copying /dev/null: %v, copied %t", err, copied)
+	}
+	inode, err := devices.Inode(ttcvolume.MainBranch, number)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inode.Type != "char" || inode.DevMajor != 1 || inode.DevMinor != 3 {
+		t.Errorf("/dev/null copies as %s %d:%d, want char 1:3", inode.Type, inode.DevMajor, inode.DevMinor)
+	}
+	if _, copied, err := copySpecialIntoRepository(devices, ttcvolume.RootInode, "directory", mustLstat(t, source), 0755, 0, 0); copied || err != nil {
+		t.Errorf("a directory copies as a special file: %v", err)
+	}
+}
+
+func mustLstat(t *testing.T, name string) os.FileInfo {
+	t.Helper()
+	info, err := os.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
 func TestSeedCopiedHostMountDirectoryAndFile(t *testing.T) {
 	manager, err := ttcvolume.OpenManager(t.TempDir())
 	if err != nil {

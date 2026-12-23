@@ -3005,6 +3005,37 @@ func hostFileGuestOwner(info os.FileInfo) (uint32, uint32) {
 	return uid, gid
 }
 
+// copySpecialIntoRepository makes name in parent a copy of the FIFO, Unix
+// socket or device that info describes, as Docker's copies into a volume
+// make them, and returns false for another type of file. A socket's copy is
+// unbound, as the file of a socket whose server has gone, and a device's
+// copy opens the sandbox's device of its numbers, as a device node that the
+// container makes does, never the host's device.
+func copySpecialIntoRepository(repository *ttcvolume.Repository, parent uint64, name string, info os.FileInfo, mode, uid, gid uint32) (uint64, bool, error) {
+	var kind string
+	var major, minor uint32
+	switch info.Mode().Type() {
+	case os.ModeNamedPipe:
+		kind = "fifo"
+	case os.ModeSocket:
+		kind = "socket"
+	case os.ModeDevice, os.ModeDevice | os.ModeCharDevice:
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return 0, false, nil
+		}
+		kind = "block"
+		if info.Mode()&os.ModeCharDevice != 0 {
+			kind = "char"
+		}
+		major, minor = unix.Major(uint64(stat.Rdev)), unix.Minor(uint64(stat.Rdev))
+	default:
+		return 0, false, nil
+	}
+	ino, err := repository.CreateSpecial(ttcvolume.MainBranch, parent, name, kind, mode, uid, gid, major, minor)
+	return ino, true, err
+}
+
 // copyHostData copies the data of source, a host file that info describes,
 // to destination, an empty data file of a volume, and leaves a hole of
 // destination wherever source has one.
@@ -3110,7 +3141,11 @@ func seedCopiedHostMount(repository *ttcvolume.Repository, sourceRoot string, ro
 				ino, err = repository.CreateSymlink(ttcvolume.MainBranch, parent, name, target, uid, gid)
 			}
 		default:
-			return fmt.Errorf("copy source path %q has unsupported type %s", hostPath, info.Mode().Type())
+			var copied bool
+			ino, copied, err = copySpecialIntoRepository(repository, parent, name, info, mode, uid, gid)
+			if !copied {
+				return fmt.Errorf("copy source path %q has unsupported type %s", hostPath, info.Mode().Type())
+			}
 		}
 		if err != nil {
 			return err
@@ -3342,7 +3377,11 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 			}
 			ino, err = repository.CreateSymlink(ttcvolume.MainBranch, parent, name, target, owner.UID, owner.GID)
 		default:
-			return fmt.Errorf("image path %q has unsupported type %s", imageRelative, info.Mode().Type())
+			var copied bool
+			ino, copied, err = copySpecialIntoRepository(repository, parent, name, info, mode, owner.UID, owner.GID)
+			if !copied {
+				return fmt.Errorf("image path %q has unsupported type %s", imageRelative, info.Mode().Type())
+			}
 		}
 		if err != nil {
 			return err
