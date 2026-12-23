@@ -3951,17 +3951,46 @@ func TestLogsOfABranchWithoutAProcess(t *testing.T) {
 }
 
 func TestParseLogTime(t *testing.T) {
-	now := time.Date(2026, 7, 17, 3, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 7, 17, 3, 0, 0, 0, time.FixedZone("", 8*3600))
+	local := now.Location()
 	tests := map[string]time.Time{
 		"2026-07-17T01:02:03.123456789Z": time.Date(2026, 7, 17, 1, 2, 3, 123456789, time.UTC),
 		"60.25":                          time.Unix(60, 250000000).UTC(),
 		"-1.5":                           time.Unix(-1, -500000000).UTC(),
 		"90m":                            now.Add(-90 * time.Minute),
+		// As Docker's: 0 is the epoch; a time may end at its date, hour or
+		// minute, and one that names no zone is in now's.
+		"0":                             time.Unix(0, 0),
+		"2026-07-16":                    time.Date(2026, 7, 16, 0, 0, 0, 0, local),
+		"2026-07-16T05":                 time.Date(2026, 7, 16, 5, 0, 0, 0, local),
+		"2026-07-16T05:06":              time.Date(2026, 7, 16, 5, 6, 0, 0, local),
+		"2026-07-16T05:06:07":           time.Date(2026, 7, 16, 5, 6, 7, 0, local),
+		"2026-07-16T05:06:07.5":         time.Date(2026, 7, 16, 5, 6, 7, 500000000, local),
+		"2026-07-16T05:06:07Z":          time.Date(2026, 7, 16, 5, 6, 7, 0, time.UTC),
+		"2026-07-16T05:06:07+02:00":     time.Date(2026, 7, 16, 3, 6, 7, 0, time.UTC),
+		"2026-07-16T05:06:07-02:00":     time.Date(2026, 7, 16, 7, 6, 7, 0, time.UTC),
+		"2026-07-16T05:06-02:00":        time.Date(2026, 7, 16, 7, 6, 0, 0, time.UTC),
+		"2026-07-16T05Z":                time.Date(2026, 7, 16, 5, 0, 0, 0, time.UTC),
+		"2026-07-16T05:06:07.25+01:00":  time.Date(2026, 7, 16, 4, 6, 7, 250000000, time.UTC),
+		"2026-07-16T05:06:07.25-01:00":  time.Date(2026, 7, 16, 6, 6, 7, 250000000, time.UTC),
+		"1784160000":                    time.Unix(1784160000, 0),
+		"2026-07-16T05:06:07.123456789": time.Date(2026, 7, 16, 5, 6, 7, 123456789, local),
 	}
 	for input, want := range tests {
 		got, err := parseLogTime(input, now)
 		if err != nil || !got.Equal(want) {
 			t.Errorf("parseLogTime(%q)=%v, %v; want %v", input, got, err, want)
+		}
+	}
+	for input, want := range map[string]string{
+		"2026-13-01":  `parsing time "2026-13-01": month out of range`,
+		"2026-07-16T": `parsing time "2026-07-16T"`,
+		"-10m":        "duration must not be negative",
+		"nonsense":    "must be an RFC3339 timestamp, Unix timestamp, or Go duration",
+		"12:00":       "must be an RFC3339 timestamp, Unix timestamp, or Go duration",
+	} {
+		if _, err := parseLogTime(input, now); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("parseLogTime(%q) error=%v, want %q", input, err, want)
 		}
 	}
 }

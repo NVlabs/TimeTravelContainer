@@ -799,8 +799,8 @@ Options:
   -f, --follow            Follow new records (default: false)
   --exec EXEC_ID          Select managed exec logs (default: init process)
   -n, --tail all|N        Lines from the end (default: all)
-  --since TIME            RFC3339 timestamp, Unix time, or relative duration
-  --until TIME            RFC3339 timestamp, Unix time, or relative duration
+  --since TIME            RFC3339 time or date, Unix time, or relative duration
+  --until TIME            RFC3339 time or date, Unix time, or relative duration
   -t, --timestamps        Prefix timestamps (default: false)
   --details               Include configured attributes (default: false)`,
 	"cp": `Usage: ttc cp [-a|--archive] [-L|--follow-link] [-q|--quiet] SRC_PATH DEST_PATH

@@ -2875,15 +2875,20 @@ type logsOptions struct {
 	Details    bool
 }
 
+// parseLogTime parses value as Docker parses a time of --since or --until:
+// a Go duration before now; an RFC 3339 time, which may end at its date,
+// hour or minute and is in now's zone when it names none; or Unix seconds,
+// with a fraction.
 func parseLogTime(value string, now time.Time) (time.Time, error) {
-	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return parsed, nil
-	}
-	if duration, err := time.ParseDuration(value); err == nil {
+	// As Docker's, 0 is the Unix epoch's, not a duration.
+	if duration, err := time.ParseDuration(value); err == nil && value != "0" {
 		if duration < 0 {
 			return time.Time{}, fmt.Errorf("duration must not be negative")
 		}
 		return now.Add(-duration), nil
+	}
+	if parsed, isTime, err := parseDockerTime(value, now); isTime {
+		return parsed, err
 	}
 	secondsText, fractionText, hasFraction := strings.Cut(value, ".")
 	seconds, err := strconv.ParseInt(secondsText, 10, 64)
@@ -2905,6 +2910,35 @@ func parseLogTime(value string, now time.Time) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("must be an RFC3339 timestamp, Unix timestamp, or Go duration")
+}
+
+// parseDockerTime parses value as Docker's GetTimestamp parses a time: one
+// with Z, + or three dashes names its zone, and another is in now's zone at
+// now; a fraction of a second may follow its seconds, as Go's time.Parse
+// takes one. It reports whether value is a time's, as one with a dash but
+// for a leading minus is, even when it does not parse.
+func parseDockerTime(value string, now time.Time) (time.Time, bool, error) {
+	local := !strings.ContainsAny(value, "zZ+") && strings.Count(value, "-") != 3
+	layout := "2006-01-02"
+	if strings.Contains(value, "T") {
+		colons := strings.Count(value, ":")
+		if !local && !strings.ContainsAny(value, "zZ") && colons > 0 {
+			// One is the zone's.
+			colons--
+		}
+		layout = []string{"2006-01-02T15", "2006-01-02T15:04", "2006-01-02T15:04:05"}[min(colons, 2)]
+	}
+	var parsed time.Time
+	var err error
+	if local {
+		parsed, err = time.ParseInLocation(layout, value, time.FixedZone(now.Zone()))
+	} else {
+		parsed, err = time.Parse(layout+"Z07:00", value)
+	}
+	if err != nil {
+		return time.Time{}, strings.Contains(strings.TrimPrefix(value, "-"), "-"), err
+	}
+	return parsed, true, nil
 }
 
 func runLogs(args []string, stderr io.Writer, backend backend) error {
