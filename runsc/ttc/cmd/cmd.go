@@ -8976,6 +8976,17 @@ func (b *runtimeBackend) createVolume(name string) (ttcvolume.VolumeInfo, error)
 	if err != nil {
 		return ttcvolume.VolumeInfo{}, err
 	}
+	// A volume of the name is the one to create, as Docker's volume create
+	// has it, which a script may run each time it runs.
+	existing, err := manager.List()
+	if err != nil {
+		return ttcvolume.VolumeInfo{}, err
+	}
+	for _, info := range existing {
+		if info.Name == name {
+			return info, nil
+		}
+	}
 	allocate, finish := b.newFilesystemOriginScope()
 	var repository *ttcvolume.Repository
 	if allocate == nil {

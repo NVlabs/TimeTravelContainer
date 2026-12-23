@@ -1909,6 +1909,32 @@ func TestVolumeListJSON(t *testing.T) {
 	}
 }
 
+// A volume create of a volume that exists already gives that volume, as
+// Docker's does, which a script may run each time it runs.
+func TestVolumeCreateOfAnExistingVolume(t *testing.T) {
+	b := &runtimeBackend{dataRoot: t.TempDir(), stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	var outputs []string
+	for i := 0; i < 2; i++ {
+		var stdout, stderr bytes.Buffer
+		if status := runCommand([]string{"volume", "create", "data"}, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("volume create %d: status=%d, stderr=%q", i, status, stderr.String())
+		}
+		outputs = append(outputs, stdout.String())
+	}
+	if outputs[0] != "data\n" || outputs[1] != "data\n" {
+		t.Errorf("volume create outputs=%q, want the name each time", outputs)
+	}
+	list, err := b.listVolumes()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("volumes=(%+v, %v), want the one", list, err)
+	}
+	// Nor is a volume whose ID the name is taken for the one of the name.
+	other, err := b.createVolume(list[0].ID)
+	if err != nil || other.Name != list[0].ID || other.ID == list[0].ID {
+		t.Errorf("volume create of another's ID=(%+v, %v), want a volume of that name", other, err)
+	}
+}
+
 // A volume rm of a volume that does not exist names it, and goes on to the
 // next, as Docker's does; with --force it is removed as it already is.
 func TestVolumeRemoveOfAMissingVolume(t *testing.T) {
