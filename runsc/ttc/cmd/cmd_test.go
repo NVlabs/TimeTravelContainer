@@ -1309,6 +1309,74 @@ func TestPsDockerFiltersLatestAndFormatting(t *testing.T) {
 	}
 }
 
+// ps shows a container's command and labels as Docker's does, read only for
+// a format or a filter that needs them, and filters by exit status and by
+// labels, all of them, as Docker's does; a status filter shows exited
+// branches without --all.
+func TestPsCommandLabelsAndExitedAreDockers(t *testing.T) {
+	three, zero := 3, 0
+	b := &fakeBackend{
+		families: []Family{
+			{ID: "web", Branches: []Branch{{ID: "main", State: "running"}}},
+			{ID: "done", Branches: []Branch{{ID: "main", State: "exited", ExitStatus: &three}}},
+			{ID: "zero", Branches: []Branch{{ID: "main", State: "exited", ExitStatus: &zero}}},
+			{ID: "made", Branches: []Branch{{ID: "main", State: "created"}}},
+			// One that runs again, whose last exit is still on record.
+			{ID: "again", Branches: []Branch{{ID: "main", State: "running", ExitStatus: &three}}},
+		},
+		configs: map[string]familyConfig{
+			"web":  {Command: []string{"sh", "-c", `echo "two words"; exec sleep 120`}, Labels: map[string]string{"a": "2"}},
+			"done": {Command: []string{"sh", "-c", "exit 3"}, Labels: map[string]string{"b": "x", "a": "1"}},
+		},
+	}
+	ps := func(args ...string) string {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(append([]string{"ps"}, args...), &stdout, &stderr, b); status != 0 {
+			t.Fatalf("ps %q: status=%d, stderr=%q", args, status, stderr.String())
+		}
+		return stdout.String()
+	}
+	if got := ps("-a", "--format", "{{.Names}}"); got != "web@main\ndone@main\nzero@main\nmade@main\nagain@main\n" || len(b.configCalls) != 0 {
+		t.Errorf("ps -a=%q, with configurations read %q, want none read", got, b.configCalls)
+	}
+	want := `web@main|"sh -c 'echo \"two wo…"|a=2|2` + "\n" +
+		`done@main|"sh -c 'exit 3'"|a=1,b=x|1` + "\n" +
+		`zero@main|""||` + "\n" +
+		`made@main|""||` + "\n" +
+		`again@main|""||` + "\n"
+	if got := ps("-a", "--format", `{{.Names}}|{{.Command}}|{{.Labels}}|{{.Label "a"}}`); got != want {
+		t.Errorf("ps -a with commands and labels=\n%s\nwant\n%s", got, want)
+	}
+	if got, want := ps("--no-trunc", "--filter", "name=web", "--format", "{{.Command}}"), `"sh -c 'echo \"two words\"; exec sleep 120'"`+"\n"; got != want {
+		t.Errorf("ps --no-trunc command=%q, want %q", got, want)
+	}
+	if got, want := ps("--filter", "name=web", "--format", `table {{.Command}}\t{{.Labels}}\t{{.Label "a"}}`), "COMMAND                   LABELS    a\n"+`"sh -c 'echo \"two wo…"   a=2       2`+"\n"; got != want {
+		t.Errorf("ps table of commands and labels=%q, want %q", got, want)
+	}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-a", "--filter", "exited=3"}, "done@main\n"},
+		{[]string{"--filter", "exited=3"}, ""},
+		{[]string{"-a", "--filter", "exited=0"}, "zero@main\n"},
+		{[]string{"-a", "--filter", "exited=0", "--filter", "exited=3"}, "done@main\nzero@main\n"},
+		{[]string{"-a", "--filter", "label=a", "--filter", "label=b"}, "done@main\n"},
+		{[]string{"-a", "--filter", "label=a=2"}, "web@main\n"},
+		{[]string{"-a", "--filter", "label=a=1", "--filter", "label=a=2"}, ""},
+		{[]string{"--filter", "status=exited"}, "done@main\nzero@main\n"},
+	} {
+		if got := ps(append(test.args, "--format", "{{.Names}}")...); got != test.want {
+			t.Errorf("ps %q=%q, want %q", test.args, got, test.want)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"ps", "-a", "--filter", "exited=x"}, &stdout, &stderr, b); status != 1 || !strings.Contains(stderr.String(), `invalid filter 'exited=x': strconv.Atoi: parsing "x": invalid syntax`) {
+		t.Errorf("ps with an exit status that is none: status=%d, stderr=%q", status, stderr.String())
+	}
+}
+
 // A ps format is taken as Docker's formatter takes one: \t and \n, which a
 // shell's quotes keep, are a tab and a newline; a table's columns are
 // aligned as Docker's, with its headers; a bare "table" is the default
@@ -8127,6 +8195,8 @@ type startCall struct {
 }
 
 type fakeBackend struct {
+	configs             map[string]familyConfig
+	configCalls         [][]string
 	loadedBytes         int
 	localDurable        bool
 	loadedPlatform      string
@@ -8370,6 +8440,11 @@ func (b *fakeBackend) commit(target selector, reference string, options imageCom
 
 func (b *fakeBackend) listFamilies() ([]Family, error) {
 	return b.families, b.err
+}
+
+func (b *fakeBackend) familyConfigs(ids []string) map[string]familyConfig {
+	b.configCalls = append(b.configCalls, ids)
+	return b.configs
 }
 
 func (b *fakeBackend) processes(target selector) ([]ProcessInfo, error) {

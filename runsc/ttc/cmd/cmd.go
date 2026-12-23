@@ -4355,8 +4355,8 @@ func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
 	quiet := fs.Bool("quiet", false, "only display branch-qualified selectors")
 	fs.BoolVar(quiet, "q", false, "only display branch-qualified selectors")
 	var filters stringSlice
-	fs.Var(&filters, "filter", "filter output (name, id, status, ancestor, or branch)")
-	fs.Var(&filters, "f", "filter output (name, id, status, ancestor, or branch)")
+	fs.Var(&filters, "filter", "filter output (name, id, status, exited, label, ancestor, or branch)")
+	fs.Var(&filters, "f", "filter output (name, id, status, exited, label, ancestor, or branch)")
 	format := fs.String("format", "", "format rows using a Go template or json")
 	last := fs.Int("last", -1, "show the most recently created N branches")
 	fs.IntVar(last, "n", -1, "show the most recently created N branches")
@@ -4389,7 +4389,9 @@ func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
 		return fmt.Errorf("listing container families: %w", err)
 	}
 	rows := psRows(families, time.Now(), *noTrunc)
-	includeAllStates := *all || *last >= 0
+	// A status filter shows the branches of any state it names, as Docker's
+	// does without --all.
+	includeAllStates := *all || *last >= 0 || len(parsedFilters["status"]) != 0
 	selected := rows[:0]
 	for _, row := range rows {
 		if !includeAllStates && row.State != "running" && row.State != "paused" {
@@ -4401,6 +4403,20 @@ func runPs(args []string, stdout, stderr io.Writer, backend backend) error {
 		selected = append(selected, row)
 	}
 	rows = selected
+	// Commands and labels are in the families' specs, which ps reads only for
+	// a format or a filter that needs them.
+	if labels := parsedFilters["label"]; len(labels) != 0 || psFormatUsesConfig(*format) {
+		if err := populatePsConfigs(rows, backend, *noTrunc); err != nil {
+			return err
+		}
+		selected := rows[:0]
+		for _, row := range rows {
+			if matchPsLabels(row, labels) {
+				selected = append(selected, row)
+			}
+		}
+		rows = selected
+	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		left, right := rows[i].created, rows[j].created
 		if left.Equal(right) {
@@ -4463,10 +4479,135 @@ type psRow struct {
 	Size       string `json:"size,omitempty"`
 	SizeRW     uint64 `json:"size_rw,omitempty"`
 	SizeRootFS uint64 `json:"size_root_fs,omitempty"`
+	// Command and Labels are Docker's, which ps has only for a format or a
+	// filter that needs them.
+	Command string `json:"command,omitempty"`
+	Labels  string `json:"labels,omitempty"`
 
-	created   time.Time
-	digest    string
-	imageSize int64
+	created    time.Time
+	digest     string
+	imageSize  int64
+	familyID   string
+	exitStatus *int
+	labels     map[string]string
+	header     bool
+}
+
+// Label is the value of a label of the row's container, as Docker's ps
+// format has it; a table's header names the label.
+func (r psRow) Label(name string) string {
+	if r.header {
+		return name
+	}
+	return r.labels[name]
+}
+
+// familyConfig is what ps shows of a family's configuration, which only
+// its spec has.
+type familyConfig struct {
+	Command []string
+	Labels  map[string]string
+}
+
+// familyConfigLister is a backend that reads the configurations of the
+// families whose IDs it is given.
+type familyConfigLister interface {
+	familyConfigs(ids []string) map[string]familyConfig
+}
+
+// familyConfigs reads the commands and labels of the families with ids from
+// their specs. A family whose record or spec this daemon cannot read has
+// none.
+func (b *runtimeBackend) familyConfigs(ids []string) map[string]familyConfig {
+	configs := make(map[string]familyConfig, len(ids))
+	if b.dataRoot == "" {
+		return configs
+	}
+	store := b.containerStore()
+	for _, id := range ids {
+		info, err := store.LoadContainer(id)
+		if err != nil {
+			continue
+		}
+		spec, err := store.LoadSpecOf(info)
+		if err != nil {
+			continue
+		}
+		config := familyConfig{Labels: containerConfig(info, spec).Labels}
+		if spec.Process != nil {
+			config.Command = spec.Process.Args
+		}
+		configs[id] = config
+	}
+	return configs
+}
+
+// psFormatUsesConfig reports whether format shows a container's command or
+// its labels.
+func psFormatUsesConfig(format string) bool {
+	return strings.Contains(format, ".Command") || strings.Contains(format, ".Label")
+}
+
+// populatePsConfigs gives rows their families' commands and labels.
+func populatePsConfigs(rows []psRow, backend backend, noTrunc bool) error {
+	lister, ok := backend.(familyConfigLister)
+	if !ok {
+		return errors.New("this backend does not read the commands and labels of containers")
+	}
+	var ids []string
+	seen := make(map[string]bool)
+	for _, row := range rows {
+		if !seen[row.familyID] {
+			seen[row.familyID] = true
+			ids = append(ids, row.familyID)
+		}
+	}
+	configs := lister.familyConfigs(ids)
+	for i := range rows {
+		config := configs[rows[i].familyID]
+		rows[i].Command = psCommand(config.Command, noTrunc)
+		rows[i].labels = config.Labels
+		pairs := make([]string, 0, len(config.Labels))
+		for key, value := range config.Labels {
+			pairs = append(pairs, key+"="+value)
+		}
+		sort.Strings(pairs)
+		rows[i].Labels = strings.Join(pairs, ",")
+	}
+	return nil
+}
+
+// psCommand is a container's command as Docker's ps shows it: its
+// arguments that have a space in ' quotes, cut to 20 characters unless
+// noTrunc, and the whole quoted as a Go string.
+func psCommand(args []string, noTrunc bool) string {
+	command := ""
+	for i, arg := range args {
+		if i != 0 {
+			if strings.Contains(arg, " ") {
+				arg = "'" + arg + "'"
+			}
+			command += " "
+		}
+		command += arg
+	}
+	if runes := []rune(command); !noTrunc && len(runes) > 20 {
+		command = string(runes[:19]) + "…"
+	}
+	return strconv.Quote(command)
+}
+
+// matchPsLabels reports whether row's container has every label of filters,
+// KEY or KEY=VALUE, as Docker's ps matches label filters.
+func matchPsLabels(row psRow, filters []string) bool {
+	for _, filter := range filters {
+		key, value, hasValue := strings.Cut(filter, "=")
+		actual, ok := row.labels[key]
+		if !ok || hasValue && actual != value {
+			return false
+		}
+	}
+	return true
 }
 
 func populatePsSizes(rows []psRow, backend backend) error {
@@ -4671,6 +4812,8 @@ func psRows(families []Family, now time.Time, noTrunc bool) []psRow {
 				created:    created,
 				digest:     family.Digest,
 				imageSize:  family.ImageSize,
+				familyID:   family.ID,
+				exitStatus: branch.ExitStatus,
 			})
 		}
 	}
@@ -4692,7 +4835,11 @@ func parsePsFilters(values []string) (psFilters, error) {
 			if _, err := regexp.Compile(match); err != nil {
 				return nil, fmt.Errorf("invalid ps name filter %q: %w", match, err)
 			}
-		case "id", "status", "ancestor", "branch":
+		case "exited":
+			if _, err := strconv.Atoi(match); err != nil {
+				return nil, fmt.Errorf("invalid filter 'exited=%s': %w", match, err)
+			}
+		case "id", "status", "ancestor", "branch", "label":
 		default:
 			return nil, fmt.Errorf("unsupported ps filter %q", key)
 		}
@@ -4718,6 +4865,15 @@ func matchPsFilters(row psRow, filters psFilters) bool {
 				matched = matchPsAncestor(row, match)
 			case "branch":
 				matched = row.Branch == match
+			case "exited":
+				// As Docker's: a branch that ran, runs no more, and exited
+				// with the status.
+				code, _ := strconv.Atoi(match)
+				matched = row.State != "running" && row.State != "paused" &&
+					row.exitStatus != nil && *row.exitStatus == code
+			case "label":
+				// Labels are matched apart, all of them, by matchPsLabels.
+				matched = true
 			}
 			if matched {
 				break
@@ -4780,7 +4936,7 @@ func writePsFormat(w io.Writer, rows []psRow, format string) error {
 			ID: "CONTAINER ID", Names: "NAMES", Container: "CONTAINER", Branch: "BRANCH",
 			Image: "IMAGE", ImageID: "IMAGE ID", State: "STATE", Status: "STATUS",
 			Parent: "PARENT", CreatedAt: "CREATED AT", RunningFor: "CREATED",
-			Size: "SIZE",
+			Size: "SIZE", Command: "COMMAND", Labels: "LABELS", header: true,
 		}
 		if err := executePsTemplate(&output, tmpl, header); err != nil {
 			return err
