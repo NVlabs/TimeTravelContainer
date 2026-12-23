@@ -38,6 +38,8 @@ import (
 	"text/template"
 	"text/template/parse"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -5488,11 +5490,52 @@ func dockerTemplateFuncs() template.FuncMap {
 			data, err := marshalInspectTemplateJSON(value)
 			return string(data), err
 		},
-		"join":  strings.Join,
-		"lower": strings.ToLower,
-		"split": strings.Split,
-		"upper": strings.ToUpper,
+		"join":     strings.Join,
+		"lower":    strings.ToLower,
+		"pad":      padTemplateValue,
+		"split":    strings.Split,
+		"title":    titleCase,
+		"truncate": truncateTemplateValue,
+		"upper":    strings.ToUpper,
 	}
+}
+
+// padTemplateValue is Docker's formats' pad: s between prefix spaces and
+// suffix spaces, unless it is empty.
+func padTemplateValue(s string, prefix, suffix int) string {
+	if s == "" {
+		return s
+	}
+	return strings.Repeat(" ", prefix) + s + strings.Repeat(" ", suffix)
+}
+
+// truncateTemplateValue is Docker's formats' truncate: s's first length
+// bytes.
+func truncateTemplateValue(s string, length int) string {
+	if len(s) < length {
+		return s
+	}
+	return s[:length]
+}
+
+// titleCase is Docker's formats' title, the deprecated strings.Title: it
+// maps the first letter of each word to title case. A word follows a
+// separator, which is an ASCII character but a letter, digit or
+// underscore, or another space.
+func titleCase(s string) string {
+	separator := true
+	return strings.Map(func(r rune) rune {
+		begins := separator
+		if r < utf8.RuneSelf {
+			separator = !(r == '_' || '0' <= r && r <= '9' || 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z')
+		} else {
+			separator = unicode.IsSpace(r)
+		}
+		if begins {
+			return unicode.ToTitle(r)
+		}
+		return r
+	}, s)
 }
 
 type topColumn struct {

@@ -4752,6 +4752,36 @@ func TestInspectOfAPhysicalRuntimeSaysItDoesNotExist(t *testing.T) {
 	}
 }
 
+// Docker's formats' pad, truncate and title are TTC's formats' too.
+func TestDockerTemplateFuncsAreDockers(t *testing.T) {
+	for format, want := range map[string]string{
+		`{{pad "ab" 1 2}}|{{pad "" 1 2}}`:                                  " ab  |",
+		`{{truncate "abcdef" 3}}|{{truncate "ab" 3}}|{{truncate "abc" 3}}`: "abc|ab|abc",
+		// As strings.Title's, a word follows an ASCII character but a
+		// letter, digit or underscore, or another space.
+		`{{title "hello_world foo-bar 1a é.x ǆx"}}`: "Hello_world Foo-Bar 1a É.X ǅx",
+		`{{title "«a» b\u00a0c"}}`:                  "«a» B\u00a0C",
+		`{{title ""}}`:                              "",
+	} {
+		var output bytes.Buffer
+		tmpl, err := template.New("t").Funcs(dockerTemplateFuncs()).Parse(format)
+		if err == nil {
+			err = tmpl.Execute(&output, nil)
+		}
+		if err != nil || output.String() != want {
+			t.Errorf("%s: %q, %v; want %q", format, output.String(), err, want)
+		}
+	}
+	b := &fakeBackend{families: []Family{{
+		ID: "id1", Name: "web", Image: "docker.io/library/alpine:3.20", State: "running",
+		Branches: []Branch{{ID: "main", State: "running"}},
+	}}}
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"ps", "--format", "{{truncate .Image 3}}|{{title .State}}|{{pad .Names 1 1}}|"}, &stdout, &stderr, b); status != 0 || stdout.String() != "alp|Running| web@main |\n" {
+		t.Errorf("ps format: status=%d, stdout=%q, stderr=%q", status, stdout.String(), stderr.String())
+	}
+}
+
 // A template addresses every key of inspect's HostConfig, as Docker's
 // templates address its typed HostConfig's every field.
 func TestInspectHostConfigTemplateValuesHaveEveryKey(t *testing.T) {
