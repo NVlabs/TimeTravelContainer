@@ -1974,6 +1974,89 @@ TEST_F(JobControlTest, SetTTYMaster) {
   ASSERT_NO_ERRNO(res);
 }
 
+// In the job-control ioctls, a master stands for its replica: TIOCSCTTY on the
+// master makes the replica the controlling terminal, and TIOCSPGRP and
+// TIOCGPGRP on the master set and get the replica's foreground process group.
+// A master is never a controlling terminal: TIOCNOTTY on it fails.
+TEST_F(JobControlTest, SetTTYMasterControlsReplica) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
+
+    pid_t sid = -1;
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCGSID, &sid));
+    TEST_PCHECK(sid == getsid(0));
+
+    pid_t pgid = getpgid(0);
+    TEST_PCHECK(!ioctl(master_.get(), TIOCSPGRP, &pgid));
+    TEST_PCHECK(tcgetpgrp(replica_.get()) == pgid);
+    pid_t got = -1;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &got));
+    TEST_PCHECK(got == pgid);
+
+    TEST_PCHECK(ioctl(master_.get(), TIOCNOTTY) < 0 && errno == ENOTTY);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// TIOCGPGRP on the master reports the replica's foreground process group to
+// any process, as terminal multiplexers ask which program runs in a pane: to
+// one of the session, and to one of another session, with no controlling
+// terminal.
+TEST_F(JobControlTest, GetForegroundProcessGroupFromMaster) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+
+    // Ignore SIGTTOU so that we don't stop ourself when calling tcsetpgrp.
+    struct sigaction sa = {};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTTOU, &sa, nullptr);
+
+    pid_t got = -1;
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &got));
+    TEST_PCHECK(got == getpgid(0));
+
+    // A job in front: a process in a group of its own.
+    pid_t job = fork();
+    if (!job) {
+      pause();
+      _exit(1);
+    }
+    TEST_PCHECK(!setpgid(job, job));
+    TEST_PCHECK(!tcsetpgrp(replica_.get(), job));
+    TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &got));
+    TEST_PCHECK(got == job);
+
+    pid_t outsider = fork();
+    if (!outsider) {
+      TEST_PCHECK(setsid() >= 0);
+      pid_t seen = -1;
+      TEST_PCHECK(!ioctl(master_.get(), TIOCGPGRP, &seen));
+      TEST_PCHECK(seen == job);
+      // The replica is not this process's controlling terminal.
+      TEST_PCHECK(ioctl(replica_.get(), TIOCGPGRP, &seen) < 0 &&
+                  errno == ENOTTY);
+      _exit(0);
+    }
+    int wstatus;
+    TEST_PCHECK(waitpid(outsider, &wstatus, 0) == outsider);
+    TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+
+    TEST_PCHECK(!kill(job, SIGKILL));
+    TEST_PCHECK(waitpid(job, &wstatus, 0) == job);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// With no session on the replica, TIOCGPGRP on the master reports 0.
+TEST_F(JobControlTest, GetForegroundProcessGroupFromMasterNoSession) {
+  pid_t got = -1;
+  ASSERT_THAT(ioctl(master_.get(), TIOCGPGRP, &got), SyscallSucceeds());
+  EXPECT_EQ(got, 0);
+}
+
 TEST_F(JobControlTest, SetTTY) {
   auto res = RunInChild([=]() {
     TEST_PCHECK(setsid() >= 0);

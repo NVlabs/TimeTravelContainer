@@ -263,30 +263,34 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		return 0, mfd.t.ld.windowSize(t, args)
 	case linux.TIOCSWINSZ:
 		return 0, mfd.t.ld.setWindowSize(t, args)
+	// In the job-control ioctls but TIOCNOTTY, a master stands for its
+	// replica, as in Linux (tty_pair_get_tty()): the replica is the terminal
+	// that sessions control.
 	case linux.TIOCSCTTY:
-		// Make the given terminal the controlling terminal of the
-		// calling process.
+		// Make the replica the controlling terminal of the calling
+		// process.
 		steal := args[2].Int() == 1
-		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.masterKTTY, steal, mfd.vfsfd.IsReadable())
+		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.replicaKTTY, steal, mfd.vfsfd.IsReadable())
 	case linux.TIOCNOTTY:
-		// Release this process's controlling terminal.
+		// Release this process's controlling terminal, which a master is
+		// not: ENOTTY.
 		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, mfd.t.masterKTTY)
 	case linux.TIOCGPGRP:
-		// Get the foreground process group id.
-		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.masterKTTY)
-		if err != nil {
-			return 0, err
-		}
-		ret := primitive.Int32(pgid)
-		_, err = ret.CopyOut(t, args[2].Pointer())
+		// Get the foreground process group of the replica. Unlike on the
+		// replica, the caller need not have it as its controlling
+		// terminal: terminal emulators and multiplexers (tmux, screen)
+		// ask which program runs in front.
+		ret := primitive.Int32(t.ThreadGroup().TTYForegroundProcessGroupID(mfd.t.replicaKTTY))
+		_, err := ret.CopyOut(t, args[2].Pointer())
 		return 0, err
 	case linux.TIOCSPGRP:
-		// Set the foreground process group id.
+		// Set the foreground process group of the replica, the caller's
+		// controlling terminal.
 		var pgid primitive.Int32
 		if _, err := pgid.CopyIn(t, args[2].Pointer()); err != nil {
 			return 0, err
 		}
-		if err := t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.masterKTTY, kernel.ProcessGroupID(pgid)); err != nil {
+		if err := t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.replicaKTTY, kernel.ProcessGroupID(pgid)); err != nil {
 			return 0, err
 		}
 		mfd.t.ld.observeForeground(int32(pgid))

@@ -695,6 +695,32 @@ func (tg *ThreadGroup) ForegroundProcessGroupID(tty *TTY) (ProcessGroupID, error
 	return pg.id, nil
 }
 
+// TTYForegroundProcessGroupID returns the ID, as seen from tg's PID namespace,
+// of the foreground process group of the session that tty is associated with,
+// whether or not tty is tg's controlling terminal: 0 if tty has no session or
+// the group is not visible from tg's namespace. It corresponds to Linux's
+// drivers/tty/tty_jobctrl.c:tiocgpgrp() on the master of a pty, which reports
+// its replica's group to whoever holds the master.
+//
+// +checklocksexclude:tty.mu
+// +checklocksexclude:tg.pidns.owner.mu
+func (tg *ThreadGroup) TTYForegroundProcessGroupID(tty *TTY) ProcessGroupID {
+	tty.mu.Lock()
+	defer tty.mu.Unlock()
+
+	tg.pidns.owner.mu.RLock()
+	defer tg.pidns.owner.mu.RUnlock()
+
+	if tty.tg == nil {
+		return 0
+	}
+	fg := tty.tg.processGroup.session.foreground
+	if fg == nil {
+		return 0
+	}
+	return tg.pidns.pgids[fg]
+}
+
 // SessionID returns the ID of the session that tty is associated with, as seen
 // from tg's PID namespace. It corresponds to Linux's
 // drivers/tty/tty_jobctrl.c:tiocgsid().
