@@ -1860,6 +1860,25 @@ func OpenRepositoryFD(dir *os.File, mode CopyMode) (*Repository, error) {
 	return repo, nil
 }
 
+// BranchIDs returns the IDs of the branches of the trusted path-backed
+// repository at path, which it reads without opening the repository: a
+// caller looking for branches to remove opens only a repository that has one.
+func BranchIDs(path string) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(path, "branches"))
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		id, ok := strings.CutSuffix(entry.Name(), ".json")
+		if entry.IsDir() || !ok || validateName(id, "branch") != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
 // OpenRepository opens a trusted path-backed repository. Unlike
 // OpenRepositoryFD, the returned Repository may perform garbage collection.
 func OpenRepository(path string, mode CopyMode) (*Repository, error) {

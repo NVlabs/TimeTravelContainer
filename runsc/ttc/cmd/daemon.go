@@ -9544,6 +9544,13 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 		if runtimeBranchesErr = backend.reconcileRuntimeBranchesWithRecords(); runtimeBranchesErr != nil && backend.stderr != nil {
 			fmt.Fprintf(backend.stderr, "ttcd: warning: reconciling runtime branches with their records: %v\n", runtimeBranchesErr)
 		}
+		// Or with a commit's snapshot, or a paused stop's, not yet removed.
+		if err := backend.reconcileTemporarySnapshots(); err != nil {
+			runtimeBranchesErr = errors.Join(runtimeBranchesErr, err)
+			if backend.stderr != nil {
+				fmt.Fprintf(backend.stderr, "ttcd: warning: removing interrupted commands' filesystem snapshots: %v\n", err)
+			}
+		}
 	}
 	lifecycleReconciled, lifecycleErr := backend.reconcileInterruptedStandaloneLifecycles()
 	if lifecycleErr != nil && backend.stderr != nil {

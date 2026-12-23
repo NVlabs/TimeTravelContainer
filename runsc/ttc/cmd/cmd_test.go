@@ -8468,6 +8468,129 @@ esac
 	}
 }
 
+// A commit, or a stop of a paused branch, snapshots the branch's filesystems
+// as branches of the family's repositories, and removes them once done: ttcd
+// killed before that left them, and the space of what the branch changed
+// since, until the family was removed. Reconciliation removes them, but a busy
+// family's, and keeps a branch a record names whatever its name.
+func TestReconcileTemporarySnapshots(t *testing.T) {
+	dataRoot := t.TempDir()
+	manager, err := ttcvolume.OpenManager(dataRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		commit     = "commit-0123456789abcdef01234567"
+		pausedStop = "paused-stop-89abcdef0123456789abcdef"
+		recorded   = "commit-fedcba9876543210fedcba98"
+		busy       = "commit-00112233445566778899aabb"
+	)
+	upper := func(family string) string {
+		return filepath.Join(dataRoot, "containers", family, "rootfs-upper")
+	}
+	for _, family := range []struct {
+		id        string
+		snapshots []string
+		branches  []ttcbundle.BranchInfo
+	}{
+		{id: "web", snapshots: []string{commit, pausedStop, recorded, "commit-latest", "commit-abcdef", "commit-0123456789ABCDEF01234567", "b-old"}, branches: []ttcbundle.BranchInfo{
+			{ID: "main", FilesystemBranch: "main", State: "running"},
+			{ID: "old", FilesystemBranch: "b-old", State: "running"},
+			{ID: "kept", FilesystemBranch: recorded, State: "exited"},
+		}},
+		{id: "busy", snapshots: []string{busy}, branches: []ttcbundle.BranchInfo{
+			{ID: "main", FilesystemBranch: "main", State: "running"},
+		}},
+	} {
+		containerDir := filepath.Join(dataRoot, "containers", family.id)
+		if err := os.MkdirAll(filepath.Join(containerDir, "bundle"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		repository, err := manager.CreatePrivate(upper(family.id), "rootfs-upper")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, branch := range family.snapshots {
+			if err := repository.Fork(ttcvolume.MainBranch, branch); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if family.id == "web" {
+			// The commit's snapshot holds a file no other branch has, as of
+			// a branch that changed the file after the snapshot.
+			ino, err := repository.CreateRegular(commit, ttcvolume.RootInode, "changed", 0644, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := repository.WriteAt(commit, ino, bytes.Repeat([]byte{1}, 1<<20), 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+		repositories, err := json.Marshal([]specutils.TTCVolumeRepository{{
+			Source: specutils.TTCRootfsUpperSource, Path: upper(family.id), Branch: ttcvolume.MainBranch,
+			CopyMode: string(ttcvolume.CopyModeFull), Private: true,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := json.Marshal(map[string]any{"annotations": map[string]string{specutils.AnnotationTTCVolumeRepositories: string(repositories)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(containerDir, "bundle", "config.json"), config, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+			ID: family.id, Name: family.id, BundleDir: filepath.Join(containerDir, "bundle"), State: "running", Branches: family.branches,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var operations familyOperations
+	b := &runtimeBackend{dataRoot: dataRoot, operations: &operations}
+	if err := operations.begin(&familyOperation{id: "busy", name: "busy", longOperation: longOperation{branch: "main", state: "committing", shown: true}}); err != nil {
+		t.Fatal(err)
+	}
+	// dataBytes is the size of the data of the repository at path.
+	dataBytes := func(path string) int64 {
+		var total int64
+		if err := filepath.WalkDir(filepath.Join(path, "data"), func(_ string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			total += info.Size()
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+	before := dataBytes(upper("web"))
+	if err := b.reconcileTemporarySnapshots(); err != nil {
+		t.Fatalf("reconcileTemporarySnapshots: %v", err)
+	}
+	if after := dataBytes(upper("web")); after > before-1<<20 {
+		t.Errorf("web's repository has %d bytes of data, %d before: the snapshot's file was not collected", after, before)
+	}
+	for family, want := range map[string][]string{
+		"web":  {"b-old", "commit-0123456789ABCDEF01234567", "commit-abcdef", recorded, "commit-latest", ttcvolume.MainBranch},
+		"busy": {busy, ttcvolume.MainBranch},
+	} {
+		ids, err := ttcvolume.BranchIDs(upper(family))
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(ids)
+		if !slices.Equal(ids, want) {
+			t.Errorf("%s's repository has branches %q, want %q", family, ids, want)
+		}
+	}
+}
+
 func TestReconcileInterruptedStandaloneDehydrationCommitsCompleteCapture(t *testing.T) {
 	dir := t.TempDir()
 	runsc := filepath.Join(dir, "runsc")

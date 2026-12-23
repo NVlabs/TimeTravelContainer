@@ -1730,6 +1730,35 @@ func TestRemoveBranchKeepsMain(t *testing.T) {
 	}
 }
 
+func TestBranchIDsListsTheRepositorysBranches(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	for _, branch := range []string{"forked", "removed"} {
+		if err := repository.Fork(MainBranch, branch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repository.RemoveBranch("removed"); err != nil {
+		t.Fatal(err)
+	}
+	// What a write of a branch's file leaves, if cut short, is no branch.
+	if err := os.WriteFile(filepath.Join(repository.Path(), "branches", "forked.json.tmp"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := BranchIDs(repository.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(ids)
+	if want := []string{"forked", MainBranch}; !reflect.DeepEqual(ids, want) {
+		t.Errorf("BranchIDs=%q, want %q", ids, want)
+	}
+}
+
 func TestRemoveBranchRejectsFinalScopedBranch(t *testing.T) {
 	manager := openTestManager(t)
 	repository, err := manager.Create("data")

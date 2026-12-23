@@ -4,12 +4,16 @@
 package cmd
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 )
 
@@ -270,6 +274,124 @@ func renamedRuntimeBranch(info ttcbundle.ContainerInfo, runtime runscBranchInfo,
 		}
 	}
 	return ""
+}
+
+// A command snapshots a branch's filesystems as branches of the family's
+// repositories, which it removes once done: a commit its root filesystem,
+// whose layer it writes from the snapshot, and a stop of a paused branch every
+// repository. A snapshot's branch is its prefix and 24 random hex digits.
+const (
+	commitSnapshotPrefix     = "commit-"
+	pausedStopSnapshotPrefix = "paused-stop-"
+)
+
+// temporarySnapshotBranch returns a new name for a snapshot with prefix.
+func temporarySnapshotBranch(prefix string) (string, error) {
+	var random [12]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(random[:]), nil
+}
+
+// isTemporarySnapshotBranch reports whether id is a name that
+// temporarySnapshotBranch returns.
+func isTemporarySnapshotBranch(id string) bool {
+	for _, prefix := range []string{commitSnapshotPrefix, pausedStopSnapshotPrefix} {
+		if random, ok := strings.CutPrefix(id, prefix); ok && len(random) == 24 && strings.ToLower(random) == random {
+			if _, err := hex.DecodeString(random); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// reconcileTemporarySnapshots removes from a standalone daemon's repositories
+// the snapshots of the commands an abrupt ttcd exit cut short. A commit, or a
+// stop of a paused branch, removes its snapshot once done: ttcd killed before
+// that left it, and the space of every file the branch changed since, until
+// the family was removed. A long operation's family is its own, and a branch
+// a record names is kept whatever its name.
+func (b *runtimeBackend) reconcileTemporarySnapshots() error {
+	if b == nil || b.dataRoot == "" || b.nodeID != "" {
+		return nil
+	}
+	store := b.containerStore()
+	records, err := store.ListContainers()
+	if err != nil {
+		return err
+	}
+	// A repository may be several families', as a named volume is.
+	named := make(map[string]bool)
+	for _, info := range records {
+		for _, branch := range info.Branches {
+			named[branch.ID] = true
+			named[branch.FilesystemBranch] = true
+		}
+	}
+	var result error
+	seen := make(map[string]bool)
+	for _, info := range records {
+		if _, busy := b.operations.lookup(info.ID); busy {
+			continue
+		}
+		spec, err := store.LoadSpecOf(info)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("loading the spec of %s: %w", info.Name, err))
+			continue
+		}
+		configs, err := specutils.TTCVolumeRepositories(spec)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("reading the repositories of %s: %w", info.Name, err))
+			continue
+		}
+		for _, config := range configs {
+			path := filepath.Clean(config.Path)
+			if seen[path] {
+				continue
+			}
+			seen[path] = true
+			ids, err := ttcvolume.BranchIDs(path)
+			if err != nil {
+				// A repository not here, as a dehydrated family's may not be,
+				// has nothing of this node's commands.
+				if !errors.Is(err, os.ErrNotExist) {
+					result = errors.Join(result, fmt.Errorf("listing the branches of %s: %w", path, err))
+				}
+				continue
+			}
+			var stale []string
+			for _, id := range ids {
+				if isTemporarySnapshotBranch(id) && !named[id] {
+					stale = append(stale, id)
+				}
+			}
+			if len(stale) == 0 {
+				continue
+			}
+			repository, err := ttcvolume.OpenRepository(path, ttcvolume.CopyMode(config.CopyMode))
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("opening %s: %w", path, err))
+				continue
+			}
+			removed := false
+			for _, id := range stale {
+				if err := repository.RemoveBranch(id); err != nil && !errors.Is(err, os.ErrNotExist) {
+					result = errors.Join(result, fmt.Errorf("removing snapshot %s of %s: %w", id, path, err))
+				} else if err == nil {
+					removed = true
+				}
+			}
+			if removed {
+				if err := repository.GarbageCollect(); err != nil {
+					result = errors.Join(result, fmt.Errorf("collecting %s: %w", path, err))
+				}
+			}
+			result = errors.Join(result, repository.Close())
+		}
+	}
+	return result
 }
 
 func (b *runtimeBackend) runtimeBranchState(target selector) (string, error) {

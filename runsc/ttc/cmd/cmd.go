@@ -9472,14 +9472,13 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 			writer.Close()
 			return ttcimages.Info{}, fmt.Errorf("opening rootfs upper: %w", err)
 		}
-		var random [12]byte
-		if _, err := rand.Read(random[:]); err != nil {
+		temporaryBranch, err = temporarySnapshotBranch(commitSnapshotPrefix)
+		if err != nil {
 			repository.Close()
 			reader.Close()
 			writer.Close()
 			return ttcimages.Info{}, err
 		}
-		temporaryBranch = "commit-" + hex.EncodeToString(random[:])
 		committedOrigins := false
 		if err := b.drainDistributedTargetFilesystems(info, branch); err != nil {
 			repository.Close()
@@ -17433,11 +17432,10 @@ func (b *runtimeBackend) preparePausedStopOnce(target selector) (retErr error) {
 	for _, assignment := range assignments {
 		originsByRepository[assignment.ResourceID.Path] = assignment.Origins
 	}
-	var random [12]byte
-	if _, err := rand.Read(random[:]); err != nil {
+	temporaryBranch, err := temporarySnapshotBranch(pausedStopSnapshotPrefix)
+	if err != nil {
 		return errors.Join(err, finishOrigins(false))
 	}
-	temporaryBranch := "paused-stop-" + hex.EncodeToString(random[:])
 	type capturedRepository struct {
 		repository *ttcvolume.Repository
 		captured   bool
