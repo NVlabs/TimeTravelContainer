@@ -21303,11 +21303,20 @@ func repositoryGuestMount(spec *specs.Spec, repository specutils.TTCVolumeReposi
 }
 
 func (b *runtimeBackend) signal(target selector, signal int, all bool) error {
-	resolved, _, err := b.resolveSelector(target)
+	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
 		return err
 	}
 	target = resolved
+	// A branch that is only created, has exited, failed or been dehydrated
+	// has no runtime to signal, which runsc reported as a file that does not
+	// exist: say why, as Docker's kill says that a container is not running.
+	if branch, err := persistentBranchInfo(info, target.branch); err == nil {
+		switch state := normalizeLifecycleState(branch.State); state {
+		case "created", "exited", "failed", "dead", "dehydrated":
+			return fmt.Errorf("branch is not running (%s)", state)
+		}
+	}
 	args := []string{"timetravel", "--signal", strconv.Itoa(signal)}
 	if all {
 		args = append(args, "--all")

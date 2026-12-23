@@ -3999,6 +3999,57 @@ func TestKillParsesSignalAndSelectsBranch(t *testing.T) {
 	}
 }
 
+// A kill of a branch with no runtime, created, exited, failed or dehydrated,
+// says so, as Docker's says that a container is not running, without asking
+// runsc, which found no file for it.
+func TestKillOfABranchWithoutARuntime(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "web")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", BundleDir: bundleDir,
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "main", State: "stopped", CreatedAt: time.Unix(1, 0).UTC()},
+			{ID: "cold", State: "dehydrated", CreatedAt: time.Unix(2, 0).UTC()},
+			{ID: "live", State: "running", CreatedAt: time.Unix(3, 0).UTC()},
+			{ID: "made", State: "created", CreatedAt: time.Unix(4, 0).UTC()},
+			{ID: "lost", State: "failed", CreatedAt: time.Unix(5, 0).UTC()},
+			{ID: "gone", State: "dead", CreatedAt: time.Unix(6, 0).UTC()},
+		},
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\necho \"$@\" >> "+calls+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	for branch, state := range map[string]string{"main": "exited", "cold": "dehydrated", "made": "created", "lost": "failed", "gone": "dead"} {
+		want := "branch is not running (" + state + ")"
+		var stdout, stderr bytes.Buffer
+		if status := runCommand([]string{"kill", "web@" + branch}, &stdout, &stderr, backend); status != 1 || !strings.Contains(stderr.String(), "signaling web@"+branch+": "+want) {
+			t.Errorf("kill of %s: status=%d, stderr=%q, want %q", branch, status, stderr.String(), want)
+		}
+	}
+	if data, _ := os.ReadFile(calls); len(data) != 0 {
+		t.Errorf("runsc was asked to signal a branch without a runtime: %q", data)
+	}
+	if err := backend.signal(selector{container: "web", branch: "live"}, 9, false); err != nil {
+		t.Fatalf("signal of a running branch: %v", err)
+	}
+	if data, err := os.ReadFile(calls); err != nil || !strings.Contains(string(data), "timetravel --signal 9 web signal live") {
+		t.Errorf("runsc calls=(%q, %v), want the running branch signaled", data, err)
+	}
+}
+
 func TestStopGraceful(t *testing.T) {
 	timeout := 3
 	b := &fakeBackend{inspectInfo: InspectInfo{
