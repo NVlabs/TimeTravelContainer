@@ -4282,35 +4282,41 @@ func (r *imageProgressRenderer) updatePlain(event ttcimages.ProgressEvent) {
 	}
 }
 
+// formatImageAge is how long ago created was, as Docker's images and ps
+// show it: "3 seconds ago", "About an hour ago", "2 weeks ago".
 func formatImageAge(now, created time.Time) string {
 	if created.IsZero() {
 		return "unknown"
 	}
-	age := now.Sub(created)
-	if age < 0 {
-		age = 0
+	return humanDuration(now.Sub(created)) + " ago"
+}
+
+// humanDuration is d as Docker's ps and images put it (go-units'
+// HumanDuration), with which they show how long a container has been up,
+// how long ago it exited and how old it or an image is.
+func humanDuration(d time.Duration) string {
+	if seconds := int(d.Seconds()); seconds < 1 {
+		return "Less than a second"
+	} else if seconds == 1 {
+		return "1 second"
+	} else if seconds < 60 {
+		return fmt.Sprintf("%d seconds", seconds)
+	} else if minutes := int(d.Minutes()); minutes == 1 {
+		return "About a minute"
+	} else if minutes < 60 {
+		return fmt.Sprintf("%d minutes", minutes)
+	} else if hours := int(math.Round(d.Hours())); hours == 1 {
+		return "About an hour"
+	} else if hours < 48 {
+		return fmt.Sprintf("%d hours", hours)
+	} else if hours < 24*7*2 {
+		return fmt.Sprintf("%d days", hours/24)
+	} else if hours < 24*30*2 {
+		return fmt.Sprintf("%d weeks", hours/24/7)
+	} else if hours < 24*365*2 {
+		return fmt.Sprintf("%d months", hours/24/30)
 	}
-	for _, unit := range []struct {
-		duration time.Duration
-		name     string
-	}{
-		{365 * 24 * time.Hour, "year"},
-		{30 * 24 * time.Hour, "month"},
-		{7 * 24 * time.Hour, "week"},
-		{24 * time.Hour, "day"},
-		{time.Hour, "hour"},
-		{time.Minute, "minute"},
-	} {
-		if age >= unit.duration {
-			count := int(age / unit.duration)
-			suffix := ""
-			if count != 1 {
-				suffix = "s"
-			}
-			return fmt.Sprintf("%d %s%s ago", count, unit.name, suffix)
-		}
-	}
-	return "less than a minute ago"
+	return fmt.Sprintf("%d years", int(d.Hours())/24/365)
 }
 
 func runList(args []string, stdout, stderr io.Writer, backend backend) error {
@@ -4622,18 +4628,27 @@ func psRows(families []Family, now time.Time, noTrunc bool) []psRow {
 			id := displayContainerID(family.ID, noTrunc) + "@" + branch.ID
 			name := displayName + "@" + branch.ID
 			runningFor := formatImageAge(now, created)
+			// As Docker's ps says: up since the branch started, which a
+			// fork did when it was made, and exited how long ago.
+			started := created
+			if branch.ID == defaultBranchID && family.StartedAt != nil {
+				started = *family.StartedAt
+			}
 			status := branch.State
 			switch branch.State {
 			case "running":
-				status = "Up " + strings.TrimSuffix(runningFor, " ago")
+				status = "Up " + humanDuration(now.Sub(started))
 			case "paused":
-				status = "Paused"
+				status = "Up " + humanDuration(now.Sub(started)) + " (Paused)"
 			case "created":
 				status = "Created"
 			case "exited", "stopped":
 				status = "Exited"
 				if branch.ExitStatus != nil {
 					status = fmt.Sprintf("Exited (%d)", *branch.ExitStatus)
+					if branch.ExitedAt != nil {
+						status += " " + humanDuration(now.Sub(*branch.ExitedAt)) + " ago"
+					}
 				}
 			}
 			createdAt := ""
@@ -6256,47 +6271,48 @@ func (s selector) String() string {
 
 // Branch is stable branch metadata returned by ttc ls --json.
 type Branch struct {
-	ID                          string    `json:"id"`
-	Quarantined                 bool      `json:"quarantined,omitempty"`
-	NodeID                      string    `json:"node_id,omitempty"`
-	ParentID                    string    `json:"parent,omitempty"`
-	State                       string    `json:"state"`
-	ExitStatus                  *int      `json:"exit_status,omitempty"`
-	StorageState                string    `json:"storage_state"`
-	PublicationID               string    `json:"publication_id,omitempty"`
-	StorageError                string    `json:"storage_error,omitempty"`
-	StorageManifest             string    `json:"storage_manifest,omitempty"`
-	StorageRetryAt              time.Time `json:"storage_retry_at,omitempty"`
-	SnapshotID                  uint64    `json:"snapshot_id,omitempty"`
-	MemoryRoots                 []string  `json:"memory_roots,omitempty"`
-	MemoryRootObjects           []string  `json:"memory_root_objects,omitempty"`
-	ControlRoot                 string    `json:"control_root,omitempty"`
-	ControlRootObject           string    `json:"control_root_object,omitempty"`
-	SourceNode                  string    `json:"source_node,omitempty"`
-	DependentMemoryBytes        uint64    `json:"dependent_memory_bytes,omitempty"`
-	DependentFilesystemBytes    uint64    `json:"dependent_filesystem_bytes,omitempty"`
-	ForkTotalNS                 int64     `json:"fork_total_ns,omitempty"`
-	SourceDowntimeNS            int64     `json:"source_downtime_ns,omitempty"`
-	KernelForkNS                int64     `json:"kernel_fork_ns,omitempty"`
-	ForkValidationNS            int64     `json:"fork_validation_ns,omitempty"`
-	ForkSharedMemoryNS          int64     `json:"fork_shared_memory_ns,omitempty"`
-	ForkMappingInvalidationNS   int64     `json:"fork_mapping_invalidation_ns,omitempty"`
-	ForkVFSPreparationNS        int64     `json:"fork_vfs_preparation_ns,omitempty"`
-	ForkDevicePreparationNS     int64     `json:"fork_device_preparation_ns,omitempty"`
-	ForkFSMetadataFlushNS       int64     `json:"fork_fs_metadata_flush_ns,omitempty"`
-	ForkFSRuntimeInvalidationNS int64     `json:"fork_fs_runtime_invalidation_ns,omitempty"`
-	ForkFSBranchSealNS          int64     `json:"fork_fs_branch_seal_ns,omitempty"`
-	ForkFSNamespacePruneNS      int64     `json:"fork_fs_namespace_prune_ns,omitempty"`
-	ForkMemoryPreparationNS     int64     `json:"fork_memory_preparation_ns,omitempty"`
-	ForkMetadataStreamNS        int64     `json:"fork_metadata_stream_ns,omitempty"`
-	ForkMetadataBytes           int64     `json:"fork_metadata_bytes,omitempty"`
-	ForkMetadataRecordNS        int64     `json:"fork_metadata_record_ns,omitempty"`
-	ForkMetadataObjects         int64     `json:"fork_metadata_objects,omitempty"`
-	ForkChildRestoreNS          int64     `json:"fork_child_restore_ns,omitempty"`
-	CreatedAt                   time.Time `json:"created_at"`
-	InitPID                     int32     `json:"init_pid,omitempty"`
-	InitState                   string    `json:"init_state,omitempty"`
-	MemorySharing               string    `json:"memory_sharing,omitempty"`
+	ID                          string     `json:"id"`
+	Quarantined                 bool       `json:"quarantined,omitempty"`
+	NodeID                      string     `json:"node_id,omitempty"`
+	ParentID                    string     `json:"parent,omitempty"`
+	State                       string     `json:"state"`
+	ExitStatus                  *int       `json:"exit_status,omitempty"`
+	ExitedAt                    *time.Time `json:"exited_at,omitempty"`
+	StorageState                string     `json:"storage_state"`
+	PublicationID               string     `json:"publication_id,omitempty"`
+	StorageError                string     `json:"storage_error,omitempty"`
+	StorageManifest             string     `json:"storage_manifest,omitempty"`
+	StorageRetryAt              time.Time  `json:"storage_retry_at,omitempty"`
+	SnapshotID                  uint64     `json:"snapshot_id,omitempty"`
+	MemoryRoots                 []string   `json:"memory_roots,omitempty"`
+	MemoryRootObjects           []string   `json:"memory_root_objects,omitempty"`
+	ControlRoot                 string     `json:"control_root,omitempty"`
+	ControlRootObject           string     `json:"control_root_object,omitempty"`
+	SourceNode                  string     `json:"source_node,omitempty"`
+	DependentMemoryBytes        uint64     `json:"dependent_memory_bytes,omitempty"`
+	DependentFilesystemBytes    uint64     `json:"dependent_filesystem_bytes,omitempty"`
+	ForkTotalNS                 int64      `json:"fork_total_ns,omitempty"`
+	SourceDowntimeNS            int64      `json:"source_downtime_ns,omitempty"`
+	KernelForkNS                int64      `json:"kernel_fork_ns,omitempty"`
+	ForkValidationNS            int64      `json:"fork_validation_ns,omitempty"`
+	ForkSharedMemoryNS          int64      `json:"fork_shared_memory_ns,omitempty"`
+	ForkMappingInvalidationNS   int64      `json:"fork_mapping_invalidation_ns,omitempty"`
+	ForkVFSPreparationNS        int64      `json:"fork_vfs_preparation_ns,omitempty"`
+	ForkDevicePreparationNS     int64      `json:"fork_device_preparation_ns,omitempty"`
+	ForkFSMetadataFlushNS       int64      `json:"fork_fs_metadata_flush_ns,omitempty"`
+	ForkFSRuntimeInvalidationNS int64      `json:"fork_fs_runtime_invalidation_ns,omitempty"`
+	ForkFSBranchSealNS          int64      `json:"fork_fs_branch_seal_ns,omitempty"`
+	ForkFSNamespacePruneNS      int64      `json:"fork_fs_namespace_prune_ns,omitempty"`
+	ForkMemoryPreparationNS     int64      `json:"fork_memory_preparation_ns,omitempty"`
+	ForkMetadataStreamNS        int64      `json:"fork_metadata_stream_ns,omitempty"`
+	ForkMetadataBytes           int64      `json:"fork_metadata_bytes,omitempty"`
+	ForkMetadataRecordNS        int64      `json:"fork_metadata_record_ns,omitempty"`
+	ForkMetadataObjects         int64      `json:"fork_metadata_objects,omitempty"`
+	ForkChildRestoreNS          int64      `json:"fork_child_restore_ns,omitempty"`
+	CreatedAt                   time.Time  `json:"created_at"`
+	InitPID                     int32      `json:"init_pid,omitempty"`
+	InitState                   string     `json:"init_state,omitempty"`
+	MemorySharing               string     `json:"memory_sharing,omitempty"`
 }
 
 // Family is stable family metadata returned by ttc ls --json.
@@ -6311,9 +6327,11 @@ type Family struct {
 	LiveForkWaiver   string    `json:"live_fork_waiver,omitempty"`
 	State            string    `json:"state"`
 	CreatedAt        time.Time `json:"created_at"`
-	SandboxPID       int       `json:"sandbox_pid,omitempty"`
-	Branches         []Branch  `json:"branches"`
-	Error            string    `json:"error,omitempty"`
+	// StartedAt is when the family's main branch last started.
+	StartedAt  *time.Time `json:"started_at,omitempty"`
+	SandboxPID int        `json:"sandbox_pid,omitempty"`
+	Branches   []Branch   `json:"branches"`
+	Error      string     `json:"error,omitempty"`
 }
 
 // ProcessInfo is stable branch-local process information returned by ttc top.
@@ -14197,6 +14215,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 			LiveForkWaiver:   container.LiveForkWaiver,
 			State:            state,
 			CreatedAt:        container.CreatedAt,
+			StartedAt:        container.StartedAt,
 			Branches:         persistentBranches(logicalPersistentBranchInfos(container.Branches, physicalPlacements[container.ID], offlineOwners, container.ID)),
 		}
 	}
@@ -14404,6 +14423,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 					continue
 				}
 				family.State = normalizeLifecycleState(reconciled.State)
+				family.StartedAt = reconciled.StartedAt
 				family.Branches = persistentBranches(logicalPersistentBranchInfos(reconciled.Branches, physicalPlacements[reconciled.ID], offlineOwners, reconciled.ID))
 				family.SandboxPID = 0
 				byID[displayID] = family
@@ -15087,7 +15107,7 @@ func normalizeLifecycleState(state string) string {
 func persistentBranchView(info ttcbundle.BranchInfo) Branch {
 	return Branch{
 		ID: info.ID, NodeID: info.NodeID, ParentID: info.ParentID, Quarantined: info.Quarantined, State: normalizeLifecycleState(info.State), CreatedAt: info.CreatedAt,
-		ExitStatus: info.ExitStatus, StorageState: info.StorageState, PublicationID: info.PublicationID, StorageError: info.StorageError,
+		ExitStatus: info.ExitStatus, ExitedAt: info.ExitedAt, StorageState: info.StorageState, PublicationID: info.PublicationID, StorageError: info.StorageError,
 		StorageManifest: info.StorageManifest, SnapshotID: info.SnapshotID, MemoryRoots: append([]string(nil), info.MemoryRoots...),
 		MemoryRootObjects: append([]string(nil), info.MemoryRootObjects...),
 		ControlRoot:       info.ControlRoot, ControlRootObject: info.ControlRootObject,

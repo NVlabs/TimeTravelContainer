@@ -1304,8 +1304,78 @@ func TestPsDockerFiltersLatestAndFormatting(t *testing.T) {
 	if status := runCommand([]string{"ps", "--all", "--filter", "branch=child", "--format", "table {{.Names}}\t{{.Status}}"}, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("formatted ps status=%d, stderr=%q", status, stderr.String())
 	}
-	if got, want := stdout.String(), "NAMES\tSTATUS\nweb@child\tPaused\n"; got != want {
-		t.Errorf("formatted ps=%q, want %q", got, want)
+	if got := stdout.String(); !strings.HasPrefix(got, "NAMES\tSTATUS\nweb@child\tUp ") || !strings.HasSuffix(got, " (Paused)\n") {
+		t.Errorf("formatted ps=%q, want the paused child up since it was made", got)
+	}
+}
+
+// A branch's status is Docker's: up for how long since it started, a fork
+// since it was made, and paused as well, or exited with its status how long
+// ago; and its age is as Docker's.
+func TestPsStatusIsDockers(t *testing.T) {
+	now := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
+	started := now.Add(-5 * time.Second)
+	exited := now.Add(-90 * time.Second)
+	status := 3
+	families := []Family{{
+		ID: "web", CreatedAt: now.Add(-time.Hour), StartedAt: &started,
+		Branches: []Branch{
+			{ID: "main", State: "running", CreatedAt: now.Add(-time.Hour)},
+			{ID: "child", State: "paused", CreatedAt: now.Add(-2 * time.Hour)},
+			{ID: "done", State: "exited", ExitStatus: &status, ExitedAt: &exited, CreatedAt: now.Add(-3 * 24 * time.Hour)},
+			{ID: "old", State: "exited", ExitStatus: &status, CreatedAt: now.Add(-500 * time.Millisecond)},
+			{ID: "made", State: "created", CreatedAt: now.Add(-time.Second)},
+		},
+	}}
+	var got []string
+	for _, row := range psRows(families, now, false) {
+		got = append(got, row.Names+"|"+row.Status+"|"+row.RunningFor)
+	}
+	want := []string{
+		"web@main|Up 5 seconds|About an hour ago",
+		"web@child|Up 2 hours (Paused)|2 hours ago",
+		"web@done|Exited (3) About a minute ago|3 days ago",
+		"web@old|Exited (3)|Less than a second ago",
+		"web@made|Created|1 second ago",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ps rows=%q, want %q", got, want)
+	}
+	// The branches ps lists have their exits' times from their records.
+	if view := persistentBranchView(ttcbundle.BranchInfo{ID: "done", State: "exited", ExitStatus: &status, ExitedAt: &exited}); view.ExitedAt == nil || !view.ExitedAt.Equal(exited) {
+		t.Errorf("a branch's view has exited at %v, want %v", view.ExitedAt, exited)
+	}
+	// A main branch whose start is not recorded is up since it was made.
+	families[0].StartedAt = nil
+	if rows := psRows(families, now, false); rows[0].Status != "Up About an hour" {
+		t.Errorf("main branch status without a start=%q, want Up About an hour", rows[0].Status)
+	}
+	for _, test := range []struct {
+		age  time.Duration
+		want string
+	}{
+		{0, "Less than a second"},
+		{999 * time.Millisecond, "Less than a second"},
+		{time.Second, "1 second"},
+		{59 * time.Second, "59 seconds"},
+		{60 * time.Second, "About a minute"},
+		{119 * time.Second, "About a minute"},
+		{2 * time.Minute, "2 minutes"},
+		{59 * time.Minute, "59 minutes"},
+		{89 * time.Minute, "About an hour"},
+		{90 * time.Minute, "2 hours"},
+		{47 * time.Hour, "47 hours"},
+		{48 * time.Hour, "2 days"},
+		{13 * 24 * time.Hour, "13 days"},
+		{14 * 24 * time.Hour, "2 weeks"},
+		{59 * 24 * time.Hour, "8 weeks"},
+		{60 * 24 * time.Hour, "2 months"},
+		{729 * 24 * time.Hour, "24 months"},
+		{730 * 24 * time.Hour, "2 years"},
+	} {
+		if got := humanDuration(test.age); got != test.want {
+			t.Errorf("humanDuration(%v)=%q, want %q", test.age, got, test.want)
+		}
 	}
 }
 
