@@ -416,10 +416,12 @@ func (b *runtimeBackend) saveCheckpointState(spec *specs.Spec, persistentBranch,
 			Path:   relative,
 		})
 	}
-	for index, mount := range spec.Mounts {
-		if mount.Type != "bind" {
-			continue
-		}
+	captured, err := checkpointedHostMounts(spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, index := range captured {
+		mount := spec.Mounts[index]
 		sourceInfo, err := os.Stat(mount.Source)
 		if err != nil {
 			return nil, nil, fmt.Errorf("stating checkpoint host mount %q: %w", mount.Source, err)
@@ -438,6 +440,39 @@ func (b *runtimeBackend) saveCheckpointState(spec *specs.Spec, persistentBranch,
 		})
 	}
 	return manifestRepositories, hostMounts, nil
+}
+
+// checkpointedHostMounts returns the indices of spec's mounts whose files a
+// checkpoint captures: its bind mounts, but for the device mounts, which bind
+// files of the node, the guest's side of the family's GPUs. A restore binds
+// the restoring node's (see ttcbundle.NodeInternalMounts); NVIDIA's drivers
+// are a gigabyte, each library at up to three paths.
+func checkpointedHostMounts(spec *specs.Spec) ([]int, error) {
+	devices, err := ttcbundle.NodeInternalMounts(spec)
+	if err != nil {
+		return nil, err
+	}
+	var captured []int
+	for index, mount := range spec.Mounts {
+		if mount.Type == "bind" && !devices[filepath.Clean(mount.Destination)] {
+			captured = append(captured, index)
+		}
+	}
+	return captured, nil
+}
+
+// nodeDeviceMounts returns this node's mounts of the guest's side of the
+// GPUs of a family with the given options, as a run of the family gets them.
+func (b *runtimeBackend) nodeDeviceMounts(gpu ttcbundle.GPUOptions) ([]ttcbundle.HostMount, error) {
+	mounts, _, err := b.gfx.guestEdits(gpu)
+	if err != nil {
+		return nil, err
+	}
+	nvidia, _, err := b.nvproxy.edits(gpu)
+	if err != nil {
+		return nil, err
+	}
+	return append(mounts, nvidia...), nil
 }
 
 // releaseRestoredMemory releases the graph roots a failed restore installed
@@ -834,6 +869,11 @@ func (b *runtimeBackend) restoreCheckpoint(source, name string) (id string, retE
 			SnapshotPath: filepath.Join(stage, mount.Path),
 		})
 	}
+	// The family's device mounts bind this node's GPU drivers.
+	deviceMounts, err := b.nodeDeviceMounts(manifest.Container.GPUOptions)
+	if err != nil {
+		return "", fmt.Errorf("restoring the family's GPUs: %w", err)
+	}
 	filesystemOrigins, finishFilesystemOrigins := b.newFilesystemOriginScope()
 	prepared, err := b.containerStore().PrepareRestore(context.Background(), ttcbundle.RestoreOptions{
 		Name:                    name,
@@ -841,6 +881,7 @@ func (b *runtimeBackend) restoreCheckpoint(source, name string) (id string, retE
 		Spec:                    &manifest.Spec,
 		Repositories:            repositories,
 		HostMounts:              hostMounts,
+		DeviceMounts:            deviceMounts,
 		VolumeCopyMode:          b.volumeCopyMode,
 		RestorePaused:           manifest.RestorePaused,
 		CheckpointBranch:        manifest.SourceBranch,

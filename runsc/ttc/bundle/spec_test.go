@@ -256,6 +256,114 @@ func TestDeviceMountsStayTheNodes(t *testing.T) {
 	}
 }
 
+// A restored checkpoint's family binds the restoring node's GPU drivers, and
+// the copies of what the checkpoint captured: its read-only host binds and
+// the files that TTC wrote. A checkpoint of an earlier build holds copies of
+// the drivers too, which a restore binds only where the node lacks a file of
+// them.
+func TestRestoredDeviceMountsBindTheNodesDrivers(t *testing.T) {
+	const (
+		library = "/usr/lib/x86_64-linux-gnu/libcuda.so.1"
+		tool    = "/usr/lib/ttc-nvidia/cuda-checkpoint"
+	)
+	files := t.TempDir()
+	write := func(name, contents string) string {
+		path := filepath.Join(files, name)
+		if err := os.WriteFile(path, []byte(contents), 0444); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	nodeMounts := []HostMount{
+		{Source: write("node-libcuda", "node's library"), Destination: library},
+		{Source: write("node-tool", "node's tool"), Destination: tool},
+		// A file of the node's that the family never bound stays out.
+		{Source: write("node-ml", "node's other library"), Destination: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
+	}
+	captured := []RestoreHostMount{
+		{MountIndex: 0, Source: "/src/network/hostname", SnapshotPath: write("hostname", "restored-host\n")},
+		{MountIndex: 1, Source: "/src/data", SnapshotPath: write("data", "user's data")},
+	}
+	// What a checkpoint of an earlier build captured of the drivers too.
+	capturedDrivers := []RestoreHostMount{
+		{MountIndex: 2, Source: "/src/libcuda.so.615", SnapshotPath: write("old-libcuda", "checkpoint's library")},
+		{MountIndex: 3, Source: "/src/root/nvproxy/ttc-cuda-checkpoint", SnapshotPath: write("old-tool", "checkpoint's tool")},
+	}
+	internal, err := json.Marshal([]string{"/etc/hostname", library, tool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpointSpec := func() *specs.Spec {
+		return &specs.Spec{
+			Annotations: map[string]string{InternalMountsAnnotation: string(internal)},
+			Mounts: []specs.Mount{
+				{Destination: "/etc/hostname", Source: "/src/network/hostname", Type: "bind"},
+				{Destination: "/data", Source: "/src/data", Type: "bind"},
+				{Destination: library, Source: "/src/libcuda.so.615", Type: "bind"},
+				{Destination: tool, Source: "/src/root/nvproxy/ttc-cuda-checkpoint", Type: "bind"},
+				{Destination: "/proc", Source: "proc", Type: "proc"},
+			},
+		}
+	}
+	// restore restores spec's mounts and returns what each mount binds.
+	restore := func(t *testing.T, spec *specs.Spec, captured []RestoreHostMount, node []HostMount) ([]string, error) {
+		t.Helper()
+		if err := restoreMountSources(spec, t.TempDir(), captured, node); err != nil {
+			return nil, err
+		}
+		if len(spec.Mounts) != 5 {
+			t.Fatalf("restored mounts: %+v", spec.Mounts)
+		}
+		var contents []string
+		for _, mount := range spec.Mounts[:4] {
+			data, err := os.ReadFile(mount.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			contents = append(contents, string(data))
+		}
+		return contents, nil
+	}
+	nodes := []string{"restored-host\n", "user's data", "node's library", "node's tool"}
+	copies := []string{"restored-host\n", "user's data", "checkpoint's library", "checkpoint's tool"}
+
+	t.Run("checkpoint", func(t *testing.T) {
+		spec := checkpointSpec()
+		got, err := restore(t, spec, captured, nodeMounts)
+		if err != nil || !slices.Equal(got, nodes) {
+			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, nodes)
+		}
+		if spec.Mounts[2].Source != nodeMounts[0].Source || spec.Mounts[3].Source != nodeMounts[1].Source || spec.Mounts[4].Source != "proc" {
+			t.Errorf("restored mounts: %+v", spec.Mounts)
+		}
+	})
+	t.Run("node without a driver's file", func(t *testing.T) {
+		_, err := restore(t, checkpointSpec(), captured, nodeMounts[:1])
+		if err == nil || !strings.Contains(err.Error(), tool) {
+			t.Fatalf("restore on a node without %s: %v", tool, err)
+		}
+	})
+	t.Run("earlier build's checkpoint", func(t *testing.T) {
+		got, err := restore(t, checkpointSpec(), append(slices.Clone(captured), capturedDrivers...), nodeMounts)
+		if err != nil || !slices.Equal(got, nodes) {
+			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, nodes)
+		}
+	})
+	t.Run("earlier build's checkpoint on a node without a driver's file", func(t *testing.T) {
+		got, err := restore(t, checkpointSpec(), append(slices.Clone(captured), capturedDrivers...), nodeMounts[:1])
+		if err != nil || !slices.Equal(got, copies) {
+			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, copies)
+		}
+	})
+	t.Run("capture of another mount", func(t *testing.T) {
+		wrong := slices.Clone(captured)
+		wrong[1].Source = "/src/other"
+		if _, err := restore(t, checkpointSpec(), wrong, nodeMounts); err == nil {
+			t.Fatal("restored a capture of another source")
+		}
+	})
+}
+
 // A container's image root is ready on a node once it is unpacked there, and
 // preparing it leaves the container's records as they were.
 func TestContainerImageRootKeptOnceUnpacked(t *testing.T) {

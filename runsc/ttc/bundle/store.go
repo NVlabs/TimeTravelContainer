@@ -686,6 +686,10 @@ type RestoreOptions struct {
 	RestorePaused    bool
 	CheckpointBranch string
 	NodeID           string
+	// DeviceMounts are this node's mounts of the guest's side of the family's
+	// GPUs, as PrepareOptions' are, whose files the restored family's device
+	// mounts bind (see restoreMountSources).
+	DeviceMounts []HostMount
 	// CreatedBy is the user who asked for the restore, rather than the one
 	// the checkpoint names.
 	CreatedBy *ContainerCreator
@@ -1172,6 +1176,101 @@ func portableInternalDestinations(spec *specs.Spec) (map[string]struct{}, error)
 		}
 	}
 	return portable, nil
+}
+
+// NodeInternalMounts returns the destinations of spec's internal mounts that
+// bind files of the node, not files that TTC writes (see
+// GeneratedInternalMount): the guest's side of the family's GPUs, their
+// drivers. A checkpoint leaves them to the node that restores it, as a
+// publication does.
+func NodeInternalMounts(spec *specs.Spec) (map[string]bool, error) {
+	internal, err := specutils.TTCInternalMounts(spec)
+	if err != nil {
+		return nil, err
+	}
+	for destination := range internal {
+		if GeneratedInternalMount(destination) {
+			delete(internal, destination)
+		}
+	}
+	return internal, nil
+}
+
+// restoreMountSources points the bind mounts of spec, a restored checkpoint's,
+// at their sources on this node. A mount that the checkpoint captured, a
+// read-only host bind or a file that TTC wrote, binds its copy in
+// containerDir. A device mount (see NodeInternalMounts) binds this node's file
+// at its destination, of deviceMounts, the node's for the family's GPUs. The
+// builds before 2026-12-23 captured the device mounts too, NVIDIA's drivers a
+// gigabyte, each library at up to three paths, and their restores bound the
+// copies. A restore of such a checkpoint binds the node's drivers too, unless
+// the node lacks a file of them: then it binds every copy, as those builds
+// did, since a family must not bind the files of two drivers.
+func restoreMountSources(spec *specs.Spec, containerDir string, captured []RestoreHostMount, deviceMounts []HostMount) error {
+	capturedByIndex := make(map[int]RestoreHostMount, len(captured))
+	for _, mount := range captured {
+		if mount.MountIndex < 0 || mount.Source == "" || mount.SnapshotPath == "" {
+			return errors.New("checkpoint contains an invalid host mount")
+		}
+		if _, ok := capturedByIndex[mount.MountIndex]; ok {
+			return fmt.Errorf("checkpoint contains duplicate host mount index %d", mount.MountIndex)
+		}
+		capturedByIndex[mount.MountIndex] = mount
+	}
+	devices, err := NodeInternalMounts(spec)
+	if err != nil {
+		return err
+	}
+	nodeFiles := make(map[string]string, len(deviceMounts))
+	for _, mount := range deviceMounts {
+		nodeFiles[filepath.Clean(mount.Destination)] = mount.Source
+	}
+	isDevice := func(mount specs.Mount) bool {
+		return mount.Type == "bind" && devices[filepath.Clean(mount.Destination)]
+	}
+	// Whether the node lacks a file of the family's drivers, and whether the
+	// checkpoint holds a copy of each.
+	missing, copied := "", true
+	for index, mount := range spec.Mounts {
+		if !isDevice(mount) {
+			continue
+		}
+		if _, ok := nodeFiles[filepath.Clean(mount.Destination)]; !ok && missing == "" {
+			missing = mount.Destination
+		}
+		if _, ok := capturedByIndex[index]; !ok {
+			copied = false
+		}
+	}
+	if missing != "" && !copied {
+		return fmt.Errorf("the family's GPUs need %s, which this node does not have: restore the checkpoint on a node with the GPU drivers of the one that made it", missing)
+	}
+	for index := range spec.Mounts {
+		mount := &spec.Mounts[index]
+		snapshot, ok := capturedByIndex[index]
+		if ok {
+			if mount.Type != "bind" || mount.Source != snapshot.Source {
+				return fmt.Errorf("checkpoint host mount %d does not match OCI spec", index)
+			}
+			delete(capturedByIndex, index)
+		}
+		if isDevice(*mount) && missing == "" {
+			mount.Source = nodeFiles[filepath.Clean(mount.Destination)]
+			continue
+		}
+		if !ok {
+			continue
+		}
+		destination := filepath.Join(containerDir, "checkpoint-mounts", strconv.Itoa(index))
+		if err := copyRestoreHostPath(snapshot.SnapshotPath, destination); err != nil {
+			return fmt.Errorf("restoring host mount %q: %w", mount.Source, err)
+		}
+		mount.Source = destination
+	}
+	if len(capturedByIndex) != 0 {
+		return fmt.Errorf("checkpoint contains host mounts not present in OCI spec")
+	}
+	return nil
 }
 
 // materializeNetworkFiles writes the files of TTC's internal mounts, which
@@ -2190,34 +2289,8 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 	if err := rewriteImageRoot(&spec, rootfs); err != nil {
 		return Prepared{}, fmt.Errorf("rewriting checkpoint image root: %w", err)
 	}
-	hostMountByIndex := make(map[int]RestoreHostMount, len(opts.HostMounts))
-	for _, mount := range opts.HostMounts {
-		if mount.MountIndex < 0 || mount.Source == "" || mount.SnapshotPath == "" {
-			return Prepared{}, errors.New("checkpoint contains an invalid host mount")
-		}
-		if _, ok := hostMountByIndex[mount.MountIndex]; ok {
-			return Prepared{}, fmt.Errorf("checkpoint contains duplicate host mount index %d", mount.MountIndex)
-		}
-		hostMountByIndex[mount.MountIndex] = mount
-	}
-	for index := range spec.Mounts {
-		mount := &spec.Mounts[index]
-		snapshot, ok := hostMountByIndex[index]
-		if !ok {
-			continue
-		}
-		if mount.Type != "bind" || mount.Source != snapshot.Source {
-			return Prepared{}, fmt.Errorf("checkpoint host mount %d does not match OCI spec", index)
-		}
-		destination := filepath.Join(activeContainerDir, "checkpoint-mounts", strconv.Itoa(index))
-		if err := copyRestoreHostPath(snapshot.SnapshotPath, destination); err != nil {
-			return Prepared{}, fmt.Errorf("restoring host mount %q: %w", mount.Source, err)
-		}
-		delete(hostMountByIndex, index)
-		mount.Source = destination
-	}
-	if len(hostMountByIndex) != 0 {
-		return Prepared{}, fmt.Errorf("checkpoint contains host mounts not present in OCI spec")
+	if err := restoreMountSources(&spec, activeContainerDir, opts.HostMounts, opts.DeviceMounts); err != nil {
+		return Prepared{}, err
 	}
 	if spec.Linux != nil && spec.Linux.Resources != nil && spec.Linux.CgroupsPath != "" {
 		spec.Linux.CgroupsPath = filepath.Join("ttc", id)

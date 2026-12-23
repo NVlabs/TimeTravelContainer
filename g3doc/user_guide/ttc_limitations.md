@@ -72,7 +72,9 @@ non-forkable for its entire lifetime.
 - Checkpoint restore currently needs a compatible TTC build and the exact
   recorded image digest in the destination image store. Creating a checkpoint
   also requires a live-fork-eligible family because it begins with a private
-  live fork.
+  live fork. A checkpoint of a `--gfx` or `--nvproxy` family holds no GPU
+  drivers: the restoring host's are bound, and must be those of the host that
+  made it.
 
 ## Storage and networking
 

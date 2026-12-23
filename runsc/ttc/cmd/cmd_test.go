@@ -7791,6 +7791,30 @@ func TestCopyCheckpointHostFileCreatesParent(t *testing.T) {
 	}
 }
 
+// A checkpoint captures a family's bind mounts but for its device mounts, the
+// node's GPU drivers, which the restoring node provides: NVIDIA's are a
+// gigabyte, each library at up to three paths.
+func TestCheckpointLeavesOutTheNodesDrivers(t *testing.T) {
+	internal, err := json.Marshal([]string{"/etc/hosts", "/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/usr/lib/ttc-gfx/libvulkan_virtio.so"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := &specs.Spec{
+		Annotations: map[string]string{ttcbundle.InternalMountsAnnotation: string(internal)},
+		Mounts: []specs.Mount{
+			{Destination: "/proc", Source: "proc", Type: "proc"},
+			{Destination: "/etc/hosts", Source: "/root/containers/c/network/hosts", Type: "bind"},
+			{Destination: "/usr/lib/x86_64-linux-gnu/libcuda.so.1", Source: "/usr/lib/x86_64-linux-gnu/libcuda.so.615.71.10", Type: "bind"},
+			{Destination: "/data", Source: "/srv/data", Type: "bind"},
+			{Destination: "/usr/lib/ttc-gfx/libvulkan_virtio.so", Source: "/opt/ttc/gfx-guest/x86_64/libvulkan_virtio.so", Type: "bind"},
+		},
+	}
+	captured, err := checkpointedHostMounts(spec)
+	if err != nil || !slices.Equal(captured, []int{1, 3}) {
+		t.Fatalf("checkpointedHostMounts = %v, %v; want [1 3]", captured, err)
+	}
+}
+
 func TestManagedVolumeMountParsing(t *testing.T) {
 	request, err := parseMountRequests(
 		[]string{"/anonymous", "named:/cache:ro,nocopy"},

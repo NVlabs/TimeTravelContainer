@@ -882,7 +882,11 @@ volumes, container configuration, and snapshots of its read-only host binds.
 It does not contain the common immutable OCI image. The manifest records the
 exact image digest and platform, and restore refuses to substitute different
 image content. That digest must already be present in the restoring TTC
-daemon's image store.
+daemon's image store. Nor does a checkpoint of a `--gfx` or `--nvproxy`
+family contain the GPU drivers that TTC binds into its containers: the
+restoring daemon binds its own, and refuses the restore if it lacks one of
+their files. Restore such a checkpoint where the GPU drivers of the host that
+made it are installed.
 
 Restore creates a new container ID, name, writable repositories, virtual
 network identity, and one `main` branch. It has no fork ancestry or mutable
