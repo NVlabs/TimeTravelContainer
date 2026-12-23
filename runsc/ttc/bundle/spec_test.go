@@ -1041,7 +1041,7 @@ func TestBuildSpecReadsAccountsInsideTheImage(t *testing.T) {
 	}
 	if spec, err := build("app"); err != nil {
 		t.Fatal(err)
-	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 || !slices.Equal(got.AdditionalGids, []uint32{789}) {
+	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 || !slices.Equal(got.AdditionalGids, []uint32{456, 789}) {
 		t.Fatalf("the image's account: %+v", got)
 	}
 	if spec, err := build("hostonly"); err == nil {
@@ -1106,8 +1106,8 @@ func TestBuildSpecReadsAccountsOfSharedPackPlaceholders(t *testing.T) {
 	}
 	if spec, err := build("app"); err != nil {
 		t.Fatal(err)
-	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 || !slices.Equal(got.AdditionalGids, []uint32{789}) {
-		t.Fatalf("user app: %+v, want 123:456 with group 789", got)
+	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 || !slices.Equal(got.AdditionalGids, []uint32{456, 789}) {
+		t.Fatalf("user app: %+v, want 123:456 with groups 456 and 789", got)
 	}
 	if spec, err := build("123"); err != nil {
 		t.Fatal(err)
@@ -2201,7 +2201,7 @@ func TestBuildSpecCombinesImageAndOverrides(t *testing.T) {
 	if spec.Process.Cwd != "/work" || spec.Hostname != "demo" {
 		t.Errorf("cwd=%q hostname=%q", spec.Process.Cwd, spec.Hostname)
 	}
-	if spec.Process.User.UID != 123 || spec.Process.User.GID != 456 || !reflect.DeepEqual(spec.Process.User.AdditionalGids, []uint32{789, 900, 901}) {
+	if spec.Process.User.UID != 123 || spec.Process.User.GID != 456 || !reflect.DeepEqual(spec.Process.User.AdditionalGids, []uint32{456, 789, 900, 901}) {
 		t.Errorf("user=%+v", spec.Process.User)
 	}
 	wantCapabilities := []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE", "CAP_SYS_ADMIN"}
@@ -2932,11 +2932,48 @@ func TestBuildSpecAcceptsMaximumNumericUserAndGroupIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildSpec rejected maximum numeric IDs: %v", err)
 	}
-	if got, want := spec.Process.User.UID, uint32(maxContainerID); got != want {
+	if got, want := spec.Process.User.UID, uint32(1<<31-1); got != want {
 		t.Errorf("UID=%d, want %d", got, want)
 	}
-	if got, want := spec.Process.User.GID, uint32(maxContainerID); got != want {
+	if got, want := spec.Process.User.GID, uint32(1<<31-1); got != want {
 		t.Errorf("GID=%d, want %d", got, want)
+	}
+}
+
+// TestBuildSpecGivesTheUsersGroupAsSupplementary checks that a container's
+// process has its own group among its supplementary ones, as Docker gives it,
+// whether the group comes from the user's entry or from the user option.
+func TestBuildSpecGivesTheUsersGroupAsSupplementary(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "etc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"passwd": "root:x:0:0::/root:/bin/sh\napp:x:123:456::/:/bin/sh\n",
+		"group":  "root:x:0:\napp:x:456:\nextra:x:789:app\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, "etc", name), []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		user           string
+		uid, gid       uint32
+		additionalGIDs []uint32
+	}{
+		{user: "", uid: 0, gid: 0, additionalGIDs: []uint32{0}},
+		{user: "1234", uid: 1234, gid: 0, additionalGIDs: []uint32{0}},
+		{user: "1234:5678", uid: 1234, gid: 5678, additionalGIDs: []uint32{5678}},
+		{user: "app", uid: 123, gid: 456, additionalGIDs: []uint32{456, 789}},
+		{user: "app:extra", uid: 123, gid: 789, additionalGIDs: []uint32{789}},
+	} {
+		spec, err := BuildSpec(ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"true"}}}, SpecOptions{RootFS: root, User: tc.user})
+		if err != nil {
+			t.Fatalf("BuildSpec with user %q: %v", tc.user, err)
+		}
+		if got := spec.Process.User; got.UID != tc.uid || got.GID != tc.gid || !slices.Equal(got.AdditionalGids, tc.additionalGIDs) {
+			t.Errorf("user %q: %+v, want %d:%d with groups %v", tc.user, got, tc.uid, tc.gid, tc.additionalGIDs)
+		}
 	}
 }
 

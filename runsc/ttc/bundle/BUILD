@@ -36,7 +36,6 @@ go_library(
         "//runsc/ttc/ownership",
         "@com_github_docker_go_units//:go_default_library",
         "@com_github_moby_sys_signal//:go_default_library",
-        "@com_github_moby_sys_user//:user",
         "@com_github_opencontainers_image_spec//specs-go/v1:specs-go",
         "@com_github_opencontainers_runtime_spec//specs-go",
         "@org_golang_x_sys//unix:go_default_library",

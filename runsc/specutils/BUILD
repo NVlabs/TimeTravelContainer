@@ -26,6 +26,7 @@ go_library(
         "restore.go",
         "seccomp.go",
         "specutils.go",
+        "user.go",
     ],
     importpath = "gvisor.dev/gvisor/runsc/specutils",
     visibility = ["//:sandbox"],
@@ -41,6 +42,7 @@ go_library(
         "//runsc/processutil",
         "@com_github_cenkalti_backoff//:go_default_library",
         "@com_github_moby_sys_capability//:go_default_library",
+        "@com_github_moby_sys_user//:user",
         "@com_github_mohae_deepcopy//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go/features:go_default_library",
@@ -55,6 +57,7 @@ go_test(
         "gofer_conf_test.go",
         "process_linux_test.go",
         "specutils_test.go",
+        "user_test.go",
     ],
     embed = [":specutils"],
     deps = [

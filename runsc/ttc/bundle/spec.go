@@ -19,7 +19,6 @@ import (
 
 	units "github.com/docker/go-units"
 	mobysignal "github.com/moby/sys/signal"
-	mobyuser "github.com/moby/sys/user"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -539,53 +538,6 @@ func buildRlimits(configured []Ulimit) ([]specs.POSIXRlimit, error) {
 	return result, nil
 }
 
-const maxContainerID = 1<<31 - 1
-
-// validateNumericID rejects syntactically numeric IDs that cannot be
-// represented by the user package. Without this check, strconv.Atoi overflow
-// in mobyuser.GetExecUser causes an all-decimal user or group argument to be
-// treated as a name and looked up in the image's passwd or group file.
-func validateNumericID(value, kind string) error {
-	if value == "" || !isDecimalInteger(value) {
-		return nil
-	}
-	id, err := strconv.ParseInt(value, 10, 32)
-	if err != nil || id < 0 || id > maxContainerID {
-		return fmt.Errorf("numeric %s %q must be in range 0-%d", kind, value, maxContainerID)
-	}
-	return nil
-}
-
-func isDecimalInteger(value string) bool {
-	if value == "" {
-		return false
-	}
-	firstDigit := 0
-	if value[0] == '+' || value[0] == '-' {
-		firstDigit = 1
-	}
-	if firstDigit == len(value) {
-		return false
-	}
-	for i := firstDigit; i < len(value); i++ {
-		if value[i] < '0' || value[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func validateUserSpecNumericIDs(userSpec string) error {
-	user, group, _ := strings.Cut(userSpec, ":")
-	if err := validateNumericID(user, "user ID"); err != nil {
-		return err
-	}
-	if err := validateNumericID(group, "group ID"); err != nil {
-		return err
-	}
-	return nil
-}
-
 // openLazyImageRoot opens the shared image pack that rootfs was made from, or
 // returns nil if rootfs was not made from one. Such an image root holds empty
 // placeholders of the files that no container has read, which the pack fills.
@@ -610,7 +562,7 @@ func openLazyImageRoot(rootfs string) (*ttcpack.LazyDirectory, error) {
 // without the file reads, if no regular file is there. lazy, unless nil, is
 // the shared image pack that rootfs was made from (see openLazyImageRoot),
 // which fills the file first.
-func openImageAccounts(rootfs, name string, lazy *ttcpack.LazyDirectory) (io.Reader, error) {
+func openImageAccounts(rootfs, name string, lazy *ttcpack.LazyDirectory) (io.ReadCloser, error) {
 	relative, err := resolveInRootfs(rootfs, name)
 	if err != nil {
 		return nil, nil
@@ -628,14 +580,6 @@ func openImageAccounts(rootfs, name string, lazy *ttcpack.LazyDirectory) (io.Rea
 		return nil, nil
 	}
 	return file, nil
-}
-
-func closeImageAccounts(readers ...io.Reader) {
-	for _, reader := range readers {
-		if file, ok := reader.(*os.File); ok {
-			file.Close()
-		}
-	}
 }
 
 // BuildSpec combines an OCI image configuration with ttc run overrides.
@@ -691,58 +635,18 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if opts.User != "" {
 		userSpec = opts.User
 	}
-	if err := validateUserSpecNumericIDs(userSpec); err != nil {
-		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
-	}
 	lazy, err := openLazyImageRoot(rootfs)
 	if err != nil {
 		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
 	}
 	defer lazy.Close()
-	passwdAccounts, err := openImageAccounts(rootfs, "/etc/passwd", lazy)
+	resolvedUser, err := specutils.ResolveExecUser(userSpec, opts.GroupAdd, func(name string) (io.ReadCloser, error) {
+		return openImageAccounts(rootfs, name, lazy)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
+		return nil, err
 	}
-	groupAccounts, err := openImageAccounts(rootfs, "/etc/group", lazy)
-	if err != nil {
-		closeImageAccounts(passwdAccounts)
-		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
-	}
-	resolvedUser, err := mobyuser.GetExecUser(userSpec, &mobyuser.ExecUser{}, passwdAccounts, groupAccounts)
-	closeImageAccounts(passwdAccounts, groupAccounts)
-	if err != nil {
-		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
-	}
-	additionalGIDs := make([]uint32, 0, len(resolvedUser.Sgids))
-	for _, gid := range resolvedUser.Sgids {
-		additionalGIDs = append(additionalGIDs, uint32(gid))
-	}
-	seenGIDs := make(map[uint32]struct{}, len(additionalGIDs)+len(opts.GroupAdd))
-	for _, gid := range additionalGIDs {
-		seenGIDs[gid] = struct{}{}
-	}
-	for _, group := range opts.GroupAdd {
-		if err := validateNumericID(group, "additional group ID"); err != nil {
-			return nil, fmt.Errorf("resolving additional group %q: %w", group, err)
-		}
-		accounts, err := openImageAccounts(rootfs, "/etc/group", lazy)
-		if err != nil {
-			return nil, fmt.Errorf("resolving additional group %q: %w", group, err)
-		}
-		gids, err := mobyuser.GetAdditionalGroups([]string{group}, accounts)
-		closeImageAccounts(accounts)
-		if err != nil {
-			return nil, fmt.Errorf("resolving additional group %q: %w", group, err)
-		}
-		for _, gid := range gids {
-			value := uint32(gid)
-			if _, ok := seenGIDs[value]; !ok {
-				additionalGIDs = append(additionalGIDs, value)
-				seenGIDs[value] = struct{}{}
-			}
-		}
-	}
-	capabilities, err := buildProcessCapabilities(uint32(resolvedUser.Uid), opts.CapAdd, opts.CapDrop)
+	capabilities, err := buildProcessCapabilities(resolvedUser.UID, opts.CapAdd, opts.CapDrop)
 	if err != nil {
 		return nil, err
 	}
@@ -1134,9 +1038,9 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 			Terminal:    opts.Terminal,
 			ConsoleSize: opts.ConsoleSize,
 			User: specs.User{
-				UID:            uint32(resolvedUser.Uid),
-				GID:            uint32(resolvedUser.Gid),
-				AdditionalGids: additionalGIDs,
+				UID:            resolvedUser.UID,
+				GID:            resolvedUser.GID,
+				AdditionalGids: resolvedUser.AdditionalGIDs,
 			},
 			Args:         args,
 			Env:          env,
