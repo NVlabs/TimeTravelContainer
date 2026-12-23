@@ -39,6 +39,15 @@ type TTYOperations interface {
 	DecRef(ctx context.Context)
 }
 
+// TTYDeviceOperations is implemented by the TTYOperations of terminals that
+// are devices of the sandbox.
+type TTYDeviceOperations interface {
+	// TTYDeviceNumber returns the major and minor device numbers of tty,
+	// one of the terminals that the TTYOperations serve, or ok false if tty
+	// is no device that the sandbox can name.
+	TTYDeviceNumber(tty *TTY) (major uint16, minor uint32, ok bool)
+}
+
 // TTY defines the relationship between a thread group and its controlling
 // terminal.
 //
@@ -67,6 +76,19 @@ func NewTTY(index uint32, ttyOps TTYOperations) *TTY {
 // Index returns the tty's index.
 func (tty *TTY) Index() uint32 {
 	return tty.index
+}
+
+// DeviceNumber returns the terminal's device number in Linux's
+// new_encode_dev() encoding, as /proc/[pid]/stat shows a controlling
+// terminal's (Linux's tty_devnum()), or 0 if it is no device that the sandbox
+// can name: a host TTY, whose device stat hides too.
+func (tty *TTY) DeviceNumber() uint32 {
+	if ops, ok := tty.TTYOperations.(TTYDeviceOperations); ok {
+		if major, minor, ok := ops.TTYDeviceNumber(tty); ok {
+			return linux.MakeDeviceID(major, minor)
+		}
+	}
+	return 0
 }
 
 // ThreadGroup returns the ThreadGroup this TTY is associated with.

@@ -1930,6 +1930,30 @@ TEST_F(PtyTest, SetMasterWindowSize) {
   EXPECT_EQ(retrieved_ws.ws_col, kCols);
 }
 
+// Reads the tty_nr and tpgid fields of /proc/[pid]/stat. Returns false if it
+// can't.
+bool StatTTYFields(pid_t pid, int* tty_nr, int* tpgid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  char buf[1024];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) {
+    return false;
+  }
+  buf[n] = '\0';
+  // The command name, in parentheses, ends at the last ')'.
+  const char* rest = strrchr(buf, ')');
+  char state;
+  int ppid, pgrp, session;
+  return rest && sscanf(rest + 1, " %c %d %d %d %d %d", &state, &ppid, &pgrp,
+                        &session, tty_nr, tpgid) == 6;
+}
+
 class JobControlTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -2839,6 +2863,54 @@ TEST_F(JobControlTest, BackgroundWithoutControllingTerminal) {
     int wstatus;
     TEST_PCHECK(waitpid(grandchild, &wstatus, WUNTRACED) == grandchild);
     TEST_PCHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+  });
+  ASSERT_NO_ERRNO(res);
+}
+
+// /proc/[pid]/stat shows a process's controlling terminal by its device number
+// (tty_nr), and the foreground process group of the session that it controls
+// (tpgid): ps names the terminal from one, marks the processes in front with
+// both, and by default lists those of its own terminal. Without one they are 0
+// and -1.
+TEST_F(JobControlTest, ProcStatControllingTerminal) {
+  auto res = RunInChild([=]() {
+    TEST_PCHECK(setsid() >= 0);
+    int tty_nr, tpgid;
+    TEST_PCHECK(StatTTYFields(getpid(), &tty_nr, &tpgid));
+    TEST_PCHECK(tty_nr == 0 && tpgid == -1);
+
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
+    struct stat st;
+    TEST_PCHECK(!fstat(replica_.get(), &st));
+    TEST_PCHECK(major(st.st_rdev) == UNIX98_PTY_SLAVE_MAJOR);
+    // Linux's new_encode_dev().
+    const int want = (minor(st.st_rdev) & 0xff) | (major(st.st_rdev) << 8) |
+                     ((minor(st.st_rdev) & ~0xff) << 12);
+    TEST_PCHECK(StatTTYFields(getpid(), &tty_nr, &tpgid));
+    TEST_PCHECK(tty_nr == want && tpgid == getpgid(0));
+
+    // A job put in front shows in every process of the session.
+    pid_t job = fork();
+    if (!job) {
+      TEST_PCHECK(!setpgid(0, 0));
+      while (true) {
+        pause();
+      }
+    }
+    TEST_PCHECK(!setpgid(job, job));
+    TEST_PCHECK(!tcsetpgrp(replica_.get(), job));
+    TEST_PCHECK(StatTTYFields(getpid(), &tty_nr, &tpgid));
+    TEST_PCHECK(tty_nr == want && tpgid == job);
+    TEST_PCHECK(StatTTYFields(job, &tty_nr, &tpgid));
+    TEST_PCHECK(tty_nr == want && tpgid == job);
+    TEST_PCHECK(!kill(job, SIGKILL));
+    int wstatus;
+    TEST_PCHECK(waitpid(job, &wstatus, 0) == job);
+
+    // Giving the terminal up leaves none.
+    TEST_PCHECK(!ioctl(replica_.get(), TIOCNOTTY));
+    TEST_PCHECK(StatTTYFields(getpid(), &tty_nr, &tpgid));
+    TEST_PCHECK(tty_nr == 0 && tpgid == -1);
   });
   ASSERT_NO_ERRNO(res);
 }

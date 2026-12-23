@@ -893,7 +893,8 @@ func (s *taskStatData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	fmt.Fprintf(buf, "%d ", ppid)
 	fmt.Fprintf(buf, "%d ", s.pidns.IDOfProcessGroup(s.task.ThreadGroup().ProcessGroup()))
 	fmt.Fprintf(buf, "%d ", s.pidns.IDOfSession(s.task.ThreadGroup().Session()))
-	fmt.Fprintf(buf, "0 0 " /* tty_nr tpgid */)
+	ttyNr, tpgid := s.task.ThreadGroup().TTYStat(s.pidns)
+	fmt.Fprintf(buf, "%d %d ", ttyNr, tpgid)
 	flags := 0
 	if s.task.ExitState() >= kernel.TaskExitInitiated {
 		flags |= linux.PF_EXITING

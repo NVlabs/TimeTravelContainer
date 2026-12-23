@@ -54,6 +54,17 @@ type Terminal struct {
 }
 
 var _ kernel.TTYOperations = (*Terminal)(nil)
+var _ kernel.TTYDeviceOperations = (*Terminal)(nil)
+
+// TTYDeviceNumber implements kernel.TTYDeviceOperations.TTYDeviceNumber. The
+// replica is /dev/pts/N, the terminal that sessions control; a master, which
+// none does, has no device number of its own.
+func (t *Terminal) TTYDeviceNumber(tty *kernel.TTY) (uint16, uint32, bool) {
+	if tty != t.replicaKTTY {
+		return 0, 0, false
+	}
+	return linux.UNIX98_PTY_REPLICA_MAJOR, t.n, true
+}
 
 // IncRef implements kernel.TTYOperations.IncRef.
 //

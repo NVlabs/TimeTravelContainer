@@ -681,6 +681,30 @@ func (tg *ThreadGroup) ForegroundProcessGroup(tty *TTY) (*ProcessGroup, error) {
 	return tg.processGroup.session.foreground, nil
 }
 
+// TTYStat returns what Linux's /proc/[pid]/stat shows of tg's controlling
+// terminal (fs/proc/array.c:do_task_stat()): its device number (tty_nr), and
+// the ID in pidns of the foreground process group of the session it controls
+// (tpgid), 0 if there is none or pidns can't see it; or 0 and -1 if tg has no
+// controlling terminal.
+//
+// +checklocksexclude:tg.pidns.owner.mu
+// +checklocksexclude:tg.signalHandlers.mu
+func (tg *ThreadGroup) TTYStat(pidns *PIDNamespace) (ttyNr int32, tpgid int32) {
+	tg.pidns.owner.mu.RLock()
+	tg.signalHandlers.mu.Lock()
+	tty := tg.tty
+	var fg *ProcessGroup
+	if tty != nil {
+		fg = tg.processGroup.session.foreground
+	}
+	tg.signalHandlers.mu.Unlock()
+	tg.pidns.owner.mu.RUnlock()
+	if tty == nil {
+		return 0, -1
+	}
+	return int32(tty.DeviceNumber()), int32(pidns.IDOfProcessGroup(fg))
+}
+
 // ForegroundProcessGroupID returns the foreground process group ID of the
 // thread group.
 //
