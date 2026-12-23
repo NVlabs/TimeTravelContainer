@@ -4,6 +4,10 @@
 package bundle
 
 import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,12 +16,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/runsc/ttc/images"
 )
 
 func TestRetryStalePathRead(t *testing.T) {
@@ -1134,5 +1140,73 @@ func TestActiveContainerImagesReadsEachRecordOnce(t *testing.T) {
 	want[first] = "sha256:again linux/amd64 name-aaaa"
 	if got := images(); !maps.Equal(got, want) {
 		t.Fatalf("images after a container came back = %v, want %v", got, want)
+	}
+}
+
+// savedImage is an archive of an image named name with one layer, as
+// `docker save` writes it.
+func savedImage(t *testing.T, name string) []byte {
+	t.Helper()
+	tarOf := func(files ...[2]string) []byte {
+		var buffer bytes.Buffer
+		writer := tar.NewWriter(&buffer)
+		for _, file := range files {
+			if err := writer.WriteHeader(&tar.Header{Name: file[0], Mode: 0644, Size: int64(len(file[1])), Typeflag: tar.TypeReg}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.Write([]byte(file[1])); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buffer.Bytes()
+	}
+	layer := tarOf([2]string{"hello", "hello\n"})
+	diffID := sha256.Sum256(layer)
+	config, err := json.Marshal(map[string]any{
+		"architecture": runtime.GOARCH,
+		"os":           "linux",
+		"config":       map[string]any{"Cmd": []string{"/hello"}},
+		"rootfs":       map[string]any{"type": "layers", "diff_ids": []string{"sha256:" + hex.EncodeToString(diffID[:])}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := json.Marshal([]map[string]any{{"Config": "config.json", "RepoTags": []string{name}, "Layers": []string{"layer.tar"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tarOf([2]string{"config.json", string(config)}, [2]string{"layer.tar", string(layer)}, [2]string{"manifest.json", string(manifest)})
+}
+
+// An image that is here already, one a commit made say, has its root
+// unpacked without a pull's progress, as Docker runs a local image without
+// a word: running it printed "Pull complete" for each of its layers.
+func TestPrepareImageOfALocalImageReportsNoPull(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	imported, err := images.Load(ctx, images.LoadOptions{Root: root, Archive: bytes.NewReader(savedImage(t, "local:1"))})
+	if err != nil {
+		t.Fatalf("loading the image: %v", err)
+	}
+	if err := images.PublishLoaded(ctx, root, imported); err != nil {
+		t.Fatalf("publishing the image: %v", err)
+	}
+	store := Store{Root: root}
+	if _, ready, err := store.ImageReady(ctx, "local:1", "", "missing"); err != nil || ready {
+		t.Fatalf("ImageReady before preparing=(%t, %v), want an image whose root is not unpacked", ready, err)
+	}
+	var events []images.ProgressEvent
+	progress := func(event images.ProgressEvent) { events = append(events, event) }
+	if err := store.PrepareImage(ctx, "local:1", "", "missing", progress); err != nil {
+		t.Fatalf("PrepareImage: %v", err)
+	}
+	if len(events) != 0 {
+		t.Errorf("preparing an image that was here reported %+v", events)
+	}
+	if _, ready, err := store.ImageReady(ctx, "local:1", "", "missing"); err != nil || !ready {
+		t.Fatalf("ImageReady after preparing=(%t, %v), want its root unpacked", ready, err)
 	}
 }

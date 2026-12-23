@@ -1887,12 +1887,13 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 		return Prepared{}, err
 	}
 	var pulled images.Info
+	var rootProgress images.ProgressFunc
 	if opts.Image != nil {
 		pulled = *opts.Image
-	} else if pulled, err = s.resolveImage(ctx, opts.Reference, opts.Platform, opts.PullPolicy, opts.Progress); err != nil {
+	} else if pulled, rootProgress, err = s.resolveImage(ctx, opts.Reference, opts.Platform, opts.PullPolicy, opts.Progress); err != nil {
 		return Prepared{}, err
 	}
-	imageInfo, rootfs, releaseImageRoot, err := s.prepareHeldImageRoot(ctx, pulled, opts.Platform, opts.Progress)
+	imageInfo, rootfs, releaseImageRoot, err := s.prepareHeldImageRoot(ctx, pulled, opts.Platform, rootProgress)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -2098,7 +2099,7 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 	if err := s.checkContainerNameUnused(opts.Name); err != nil {
 		return Prepared{}, err
 	}
-	pulled, err := s.resolveImage(ctx, opts.Container.Digest, opts.Container.Platform, "never", nil)
+	pulled, _, err := s.resolveImage(ctx, opts.Container.Digest, opts.Container.Platform, "never", nil)
 	if err != nil {
 		return Prepared{}, fmt.Errorf("resolving checkpoint image %s: %w", opts.Container.Digest, err)
 	}
@@ -4293,7 +4294,7 @@ func (s Store) PrepareContainerImageRootOf(ctx context.Context, info ContainerIn
 	if _, err := loadImageRoot(filepath.Join(s.imageRootDir(), imageRootKey(info.Digest, info.Platform))); err == nil {
 		return nil
 	}
-	pulled, err := s.resolveImage(ctx, info.Digest, info.Platform, "never", nil)
+	pulled, _, err := s.resolveImage(ctx, info.Digest, info.Platform, "never", nil)
 	if err != nil {
 		return fmt.Errorf("resolving image for container %q rootfs: %w", info.Name, err)
 	}
@@ -4327,7 +4328,7 @@ func (s Store) RefreshContainerImageRoot(ctx context.Context, name string) (Cont
 	if s.activeRoot() == s.Root && strings.HasPrefix(filepath.Base(filepath.Dir(info.RootFS)), imageRootFormatVersion+"-") {
 		return info, nil
 	}
-	pulled, err := s.resolveImage(ctx, info.Digest, info.Platform, "never", nil)
+	pulled, _, err := s.resolveImage(ctx, info.Digest, info.Platform, "never", nil)
 	if err != nil {
 		return ContainerInfo{}, fmt.Errorf("resolving image for container %q rootfs upgrade: %w", info.Name, err)
 	}
@@ -7717,44 +7718,51 @@ func (s Store) imageReadyAmong(stored []images.Info, reference, platform string)
 // PrepareImage pulls reference if the pull policy asks for it and prepares its
 // root on this node, as preparing a container from it would.
 func (s Store) PrepareImage(ctx context.Context, reference, platform, policy string, progress images.ProgressFunc) error {
-	pulled, err := s.resolveImage(ctx, reference, platform, policy, progress)
+	pulled, rootProgress, err := s.resolveImage(ctx, reference, platform, policy, progress)
 	if err != nil {
 		return err
 	}
-	_, _, err = s.prepareImageRoot(ctx, pulled, platform, progress)
+	_, _, err = s.prepareImageRoot(ctx, pulled, platform, rootProgress)
 	return err
 }
 
-func (s Store) resolveImage(ctx context.Context, reference, platform, policy string, progress images.ProgressFunc) (images.Info, error) {
+// resolveImage finds reference among the stored images, or pulls it, as the
+// pull policy says. With the image it returns the progress that unpacking
+// its root reports: a pull's, as Docker's pull shows each layer extracted,
+// and none for an image that was here already, which Docker runs without a
+// word. A commit's image is one, whose root no pull unpacked, and running
+// it printed "Pull complete" for each of its layers.
+func (s Store) resolveImage(ctx context.Context, reference, platform, policy string, progress images.ProgressFunc) (images.Info, images.ProgressFunc, error) {
 	policy, err := normalizePullPolicy(policy)
 	if err != nil {
-		return images.Info{}, err
+		return images.Info{}, nil, err
 	}
 	if policy != "always" {
 		stored, err := images.List(ctx, images.ListOptions{Root: s.Root})
 		if err != nil {
-			return images.Info{}, err
+			return images.Info{}, nil, err
 		}
 		match, found, err := selectStoredImage(stored, reference, platform)
 		if err != nil {
-			return images.Info{}, err
+			return images.Info{}, nil, err
 		}
 		if found {
-			return match, nil
+			return match, nil, nil
 		}
 		if policy == "never" {
 			if platform == "" {
-				return images.Info{}, fmt.Errorf("image %q is not present locally and pull policy is never", reference)
+				return images.Info{}, nil, fmt.Errorf("image %q is not present locally and pull policy is never", reference)
 			}
-			return images.Info{}, fmt.Errorf("image %q for platform %s is not present locally and pull policy is never", reference, platform)
+			return images.Info{}, nil, fmt.Errorf("image %q for platform %s is not present locally and pull policy is never", reference, platform)
 		}
 	}
-	return images.Pull(ctx, images.PullOptions{
+	pulled, err := images.Pull(ctx, images.PullOptions{
 		Root:      s.Root,
 		Reference: reference,
 		Platform:  platform,
 		Progress:  progress,
 	})
+	return pulled, progress, err
 }
 
 func selectStoredImage(stored []images.Info, reference, platform string) (images.Info, bool, error) {
