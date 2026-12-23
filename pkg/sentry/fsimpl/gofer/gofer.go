@@ -256,13 +256,26 @@ type filesystem struct {
 	syncableDentries dentryList
 	specialFileFDs   specialFDList
 
-	// inoByKey maps previously-observed device ID and host inode numbers to
-	// internal inode numbers assigned to those files. inoByKey is not preserved
-	// across checkpoint/restore because inode numbers may be reused between
-	// different gofer processes, so inode numbers may be repeated for different
-	// files across checkpoint/restore. inoByKey is protected by inoMu.
-	inoMu    sync.Mutex        `state:"nosave"`
-	inoByKey map[inoKey]uint64 `state:"nosave"`
+	// A file on the host device of the root (hostDevMajor:hostDevMinor) whose
+	// host inode number is below directInoLimit reports that number, so that
+	// it keeps it across restores and forks on the same host. Other files are
+	// numbered from lastIno, above directInoLimit, and inoByKey maps their
+	// device IDs and host inode numbers to those numbers. inoByKey also holds
+	// the restored files whose numbers differ from what their host keys would
+	// give them (because they were restored on another host or their host
+	// files were re-created), and the files whose host inode numbers such
+	// files hold. inoReserved holds the numbers below directInoLimit that
+	// inoByKey maps to or that files with no key (synthetic or deleted ones)
+	// hold, which no file may report as its own. inoSlow is set when inoByKey
+	// or inoReserved can affect files on the root's device. These fields are
+	// set by GetFilesystem and CompleteRestore. inoByKey and inoReserved are
+	// protected by inoMu.
+	hostDevMajor uint32     `state:"nosave"`
+	hostDevMinor uint32     `state:"nosave"`
+	inoMu        sync.Mutex `state:"nosave"`
+	inoByKey     map[inoKey]uint64
+	inoReserved  map[uint64]struct{} `state:"nosave"`
+	inoSlow      atomicbitops.Bool   `state:"nosave"`
 	// inodeByKey maps inoKey to non-directory inodes. inodeByKey is protected by
 	// inodeMu. inodeByKey is similar to inoByKey, except that is not an
 	// ever-growing map. This is to allow for the sharing of inodes across
@@ -271,8 +284,8 @@ type filesystem struct {
 	inodeMu    sync.Mutex        `state:"nosave"`
 	inodeByKey map[inoKey]*inode `state:"nosave"`
 
-	// lastIno is the last inode number assigned to a file. lastIno is accessed
-	// using atomic memory operations.
+	// lastIno counts the inode numbers assigned from the counter (see
+	// nextIno). lastIno is accessed using atomic memory operations.
 	lastIno atomicbitops.Uint64
 
 	// savedDentryRW records open read/write handles during save/restore.
@@ -685,6 +698,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		fs.vfsfs.DecRef(ctx)
 		return nil, nil, err
 	}
+	fs.hostDevMajor, fs.hostDevMinor = rootInode.Stat.DevMajor, rootInode.Stat.DevMinor
 	// Create the root dentry
 	if fs.opts.directfs.enabled {
 		fs.root, err = fs.getDirectfsRootDentry(ctx, rootHostFD, fs.client.NewFD(rootInode.ControlFD))
@@ -1285,20 +1299,45 @@ type dentryListElem struct {
 	dentryEntry
 }
 
+// directInoLimit bounds the host inode numbers that files report as their
+// own; see filesystem.hostDevMajor.
+const directInoLimit = 1 << 48
+
+// inoFromKey returns the inode number of the file with the given host key.
 func (fs *filesystem) inoFromKey(key inoKey) uint64 {
+	direct := fs.directIno(key)
+	if direct != 0 && !fs.inoSlow.Load() {
+		return direct
+	}
+
 	fs.inoMu.Lock()
 	defer fs.inoMu.Unlock()
-
 	if ino, ok := fs.inoByKey[key]; ok {
 		return ino
+	}
+	if direct != 0 {
+		if _, ok := fs.inoReserved[direct]; !ok {
+			return direct
+		}
 	}
 	ino := fs.nextIno()
 	fs.inoByKey[key] = ino
 	return ino
 }
 
+// directIno returns the host inode number of the file with the given host key
+// if the file can report it as its own, or 0.
+func (fs *filesystem) directIno(key inoKey) uint64 {
+	if key.devMajor != fs.hostDevMajor || key.devMinor != fs.hostDevMinor || key.ino == 0 || key.ino >= directInoLimit {
+		return 0
+	}
+	return key.ino
+}
+
+// nextIno returns a new inode number, which no file can report as its host
+// inode number.
 func (fs *filesystem) nextIno() uint64 {
-	return fs.lastIno.Add(1)
+	return directInoLimit + fs.lastIno.Add(1)
 }
 
 // init must be called before first use of d.

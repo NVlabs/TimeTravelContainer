@@ -720,11 +720,9 @@ func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opt
 	//		would invalidate dentries, since we can't revalidate dentries by
 	//		checking inoKey.
 	//
-	//	- We need to associate the new inoKey with the existing i.ino.
+	//	- We need to associate the new inoKey with the existing i.ino, which
+	//		filesystem.finishRestoringInos does once every inode is restored.
 	i.inoKey = inoKeyFromStatx(&inode.Stat)
-	i.fs.inoMu.Lock()
-	i.fs.inoByKey[i.inoKey] = i.ino
-	i.fs.inoMu.Unlock()
 	// inodeByKey contains non-directory inodes only.
 	if !d.isDir() {
 		i.fs.inodeMu.Lock()

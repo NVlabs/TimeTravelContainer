@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
@@ -21,6 +26,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -1119,6 +1125,45 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MountRootBackend>& info) -> std::string {
       return info.param.name;
     });
+
+int64_t MonotonicNanos() {
+  struct timespec ts;
+  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+// A file keeps its inode number while it exists, including the files of the
+// root filesystem that nothing holds open, while the sandbox may be saved and
+// restored or forked.
+TEST(InodeNumberTest, StaysTheSame) {
+  struct Seen {
+    std::string path;
+    dev_t dev;
+    ino_t ino;
+  };
+  std::vector<Seen> seen;
+  for (const char* path :
+       {"/", "/bin", "/bin/sh", "/etc", "/etc/passwd", "/etc/group", "/usr",
+        "/usr/bin", "/usr/lib", "/root", "/tmp"}) {
+    struct stat st;
+    if (stat(path, &st) == 0) {
+      seen.push_back({path, st.st_dev, st.st_ino});
+    }
+  }
+  if (seen.empty()) {
+    GTEST_SKIP() << "none of the paths exist";
+  }
+  const int64_t end = MonotonicNanos() + 2000000000LL;
+  for (int round = 0; MonotonicNanos() < end; round++) {
+    usleep(20 * 1000);
+    for (const Seen& s : seen) {
+      struct stat st;
+      ASSERT_THAT(stat(s.path.c_str(), &st), SyscallSucceeds());
+      ASSERT_EQ(st.st_dev, s.dev) << s.path << " in round " << round;
+      ASSERT_EQ(st.st_ino, s.ino) << s.path << " in round " << round;
+    }
+  }
+}
 
 }  // namespace
 

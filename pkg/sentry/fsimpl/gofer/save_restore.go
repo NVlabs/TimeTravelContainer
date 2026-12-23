@@ -362,7 +362,10 @@ func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 // CompleteRestore implements
 // vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
-	fs.inoByKey = make(map[inoKey]uint64)
+	if fs.inoByKey == nil {
+		// Builds before inoByKey was saved.
+		fs.inoByKey = make(map[inoKey]uint64)
+	}
 	fs.inodeByKey = make(map[inoKey]*inode)
 
 	if resources := vfs.LiveForkFilesystemResourcesFromContext(ctx); resources != nil {
@@ -470,11 +473,103 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		}
 	}
 
+	fs.finishRestoringInos()
+
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
 
 	return nil
+}
+
+// liveIno describes an inode number that a restored dentry holds.
+type liveIno struct {
+	// key is the host key of the file, if keyed.
+	key inoKey
+	// keyed is true if a dentry that is neither synthetic nor deleted holds the
+	// number, so that the file can be looked up again by its key.
+	keyed bool
+}
+
+// finishRestoringInos sets up inode numbering once CompleteRestore has
+// restored every dentry. Restored files keep their numbers: the files that
+// the host now gives those numbers, or that the saved inoByKey gave them,
+// take new numbers instead.
+func (fs *filesystem) finishRestoringInos() {
+	live := make(map[uint64]liveIno)
+	liveByKey := make(map[inoKey]uint64)
+	fs.syncMu.Lock()
+	for e := fs.syncableDentries.Front(); e != nil; e = e.Next() {
+		d := e.d
+		l := live[d.inode.ino]
+		if !d.isDeleted() {
+			l = liveIno{key: d.inode.inoKey, keyed: true}
+			liveByKey[l.key] = d.inode.ino
+		}
+		live[d.inode.ino] = l
+	}
+	fs.syncMu.Unlock()
+	fs.root.collectSyntheticInos(live)
+
+	fs.inoMu.Lock()
+	defer fs.inoMu.Unlock()
+	rootKey := fs.root.inode.inoKey
+	fs.hostDevMajor, fs.hostDevMinor = rootKey.devMajor, rootKey.devMinor
+	// Forget the keys whose numbers live files hold under other keys or under
+	// no key, and the keys of live files that hold other numbers.
+	for key, ino := range fs.inoByKey {
+		if l, ok := live[ino]; ok && (!l.keyed || l.key != key) {
+			delete(fs.inoByKey, key)
+		} else if n, ok := liveByKey[key]; ok && n != ino {
+			delete(fs.inoByKey, key)
+		}
+	}
+	fs.inoReserved = make(map[uint64]struct{})
+	for ino, l := range live {
+		if l.keyed {
+			if fs.directIno(l.key) == ino {
+				continue
+			}
+			fs.inoByKey[l.key] = ino
+		}
+		if ino < directInoLimit {
+			fs.inoReserved[ino] = struct{}{}
+		}
+	}
+	slow := false
+	for key, ino := range fs.inoByKey {
+		direct := fs.directIno(key)
+		if direct == ino {
+			// The key gives the same number without its entry.
+			delete(fs.inoByKey, key)
+			continue
+		}
+		if ino < directInoLimit {
+			fs.inoReserved[ino] = struct{}{}
+		}
+		slow = slow || direct != 0
+	}
+	fs.inoSlow.Store(slow || len(fs.inoReserved) != 0)
+}
+
+// collectSyntheticInos adds the inode numbers of the synthetic dentries below
+// d to live.
+func (d *dentry) collectSyntheticInos(live map[uint64]liveIno) {
+	d.childrenMu.Lock()
+	defer d.childrenMu.Unlock()
+	for _, child := range d.children {
+		if child == nil {
+			continue
+		}
+		if child.inode.isSynthetic() {
+			if _, ok := live[child.inode.ino]; !ok {
+				live[child.inode.ino] = liveIno{}
+			}
+		}
+		if child.isDir() {
+			child.collectSyntheticInos(live)
+		}
+	}
 }
 
 // Preconditions: d is not synthetic.

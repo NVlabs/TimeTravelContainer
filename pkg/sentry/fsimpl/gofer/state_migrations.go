@@ -26,4 +26,13 @@ func init() {
 		Fields: []string{"fs", "inoKey", "ino", "mode", "uid", "gid", "blockSize", "atime", "mtime", "ctime", "btime", "btimeValid", "size", "atimeDirty", "mtimeDirty", "nlink", "mappings", "cache", "dirty", "savedDeletedData", "mmapFile", "haveTarget", "target", "endpoint", "pipe", "locks", "watches", "refs", "impl"},
 		Zero:   []string{"rdevMajor", "rdevMinor", "writeCount"},
 	})
+	// Builds before files reported host inode numbers did not save inoByKey
+	// (through master 2026-12-23): files that a mount held across the upgrade
+	// keep their numbers, which finishRestoringInos keeps others from taking,
+	// and other files take their host inode numbers.
+	state.RegisterMigration(state.Migration{
+		Type:   "pkg/sentry/fsimpl/gofer.filesystem",
+		Fields: []string{"vfsfs", "opts", "iopts", "clock", "devMinor", "root", "dentryCache", "syncableDentries", "specialFileFDs", "lastIno", "savedDentryRW", "savedDeletedOpenDentries", "released"},
+		Zero:   []string{"inoByKey"},
+	})
 }
