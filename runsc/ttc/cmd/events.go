@@ -365,11 +365,14 @@ func commandEvents(args []string, status int) []DaemonEvent {
 		case "rm", "remove":
 			command = "rmi"
 			rest = rest[1:]
+		case "tag":
+			command = "tag"
+			rest = rest[1:]
 		}
 	}
 	event := DaemonEvent{Status: status}
 	switch command {
-	case "pull", "rmi", "images", "image":
+	case "pull", "rmi", "tag", "images", "image":
 		event.Type = "image"
 		event.Action = command
 		event.Subject = lastNonFlag(rest)

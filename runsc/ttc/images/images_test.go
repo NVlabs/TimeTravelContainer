@@ -133,6 +133,92 @@ func TestNativeDeleteGuardsAgainstRetargetedTag(t *testing.T) {
 	}
 }
 
+// A tag names a stored image by another reference, as Docker's does: a
+// reference that named another image names this one instead, and that
+// one's content is collected when nothing else keeps it.
+func TestTagNamesAStoredImageByAnotherReference(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	hello := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+		Size:      5,
+	}
+	world := ocispec.Descriptor{
+		MediaType: ocispec.MediaTypeImageConfig,
+		Digest:    "sha256:486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7",
+		Size:      5,
+	}
+	created := time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)
+	store, err := openNativeStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blob := range []struct {
+		reference string
+		data      string
+		target    ocispec.Descriptor
+	}{{"docker.io/library/a:1", "hello", hello}, {"docker.io/library/b:1", "world", world}} {
+		if err := content.WriteBlob(ctx, store.content, blob.data, bytes.NewReader([]byte(blob.data)), blob.target); err != nil {
+			store.close()
+			t.Fatal(err)
+		}
+		store.catalog.Images[blob.reference] = imageRecord{
+			Info: Info{
+				Reference: blob.reference, Digest: blob.target.Digest.String(), Platform: "linux/amd64",
+				CreatedAt: created, Labels: map[string]string{"k": blob.data}, PullStats: &PullStats{DownloadedBytes: 5},
+			},
+			Target: blob.target,
+		}
+	}
+	if err := store.saveCatalog(); err != nil {
+		store.close()
+		t.Fatal(err)
+	}
+	store.close()
+
+	info, err := Tag(ctx, TagOptions{Root: root, Source: "a:1", Target: "c"})
+	if err != nil || info.Reference != "docker.io/library/c:latest" || info.Digest != hello.Digest.String() ||
+		info.PullStats != nil || info.Labels["k"] != "hello" || !info.CreatedAt.Equal(created) || info.Platform != "linux/amd64" {
+		t.Fatalf("Tag a:1 as c = %+v, %v", info, err)
+	}
+	// By a prefix of a digest, over the name of another image.
+	if _, err := Tag(ctx, TagOptions{Root: root, Source: "2cf24dba5fb0", Target: "b:1"}); err != nil {
+		t.Fatalf("Tag 2cf24dba5fb0 as b:1: %v", err)
+	}
+	for _, test := range []struct{ source, target, want string }{
+		{"nosuch", "d", `image not found: "nosuch"`},
+		{"a:1", "Bad:Ref:x", `invalid image reference "Bad:Ref:x"`},
+		{"a:1", "d@sha256:" + strings.Repeat("a", 64), "refusing to create a tag with a digest reference"},
+	} {
+		if _, err := Tag(ctx, TagOptions{Root: root, Source: test.source, Target: test.target}); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Errorf("Tag %s as %s: %v, want %q", test.source, test.target, err, test.want)
+		}
+	}
+	store, err = openNativeStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	var references []string
+	for reference, record := range store.catalog.Images {
+		references = append(references, reference)
+		if record.Target.Digest != hello.Digest || record.Info.Reference != reference {
+			t.Errorf("record of %s = %+v, want the image of a:1", reference, record)
+		}
+	}
+	slices.Sort(references)
+	if want := []string{"docker.io/library/a:1", "docker.io/library/b:1", "docker.io/library/c:latest"}; !slices.Equal(references, want) {
+		t.Errorf("references = %q, want %q", references, want)
+	}
+	if _, err := store.content.Info(ctx, world.Digest); err == nil {
+		t.Error("the content of the image that b:1 named remains")
+	}
+	if _, err := store.content.Info(ctx, hello.Digest); err != nil {
+		t.Errorf("the content of the tagged image: %v", err)
+	}
+}
+
 func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()

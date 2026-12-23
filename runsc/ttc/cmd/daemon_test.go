@@ -2378,6 +2378,8 @@ func TestDaemonCommandNeedsMutationLock(t *testing.T) {
 		{[]string{"pause", "demo"}, true},
 		{[]string{"container", "restart", "demo"}, true},
 		{[]string{"image", "rm", "alpine"}, true},
+		{[]string{"tag", "alpine", "mine"}, true},
+		{[]string{"image", "tag", "alpine", "mine"}, true},
 		{[]string{"image", "pull", "alpine"}, true},
 		{[]string{"load"}, true},
 		{[]string{"image", "load"}, true},
@@ -3898,6 +3900,8 @@ func TestCommandReconciledFamilies(t *testing.T) {
 		{[]string{"load", "-i", "alpine.tar"}, nil, false},
 		{[]string{"rmi", "alpine"}, nil, false},
 		{[]string{"image", "rm", "alpine"}, nil, false},
+		{[]string{"tag", "alpine", "mine"}, nil, false},
+		{[]string{"image", "tag", "alpine", "mine"}, nil, false},
 	} {
 		got, reconcile := commandReconciledFamilies(test.args, resolved)
 		if !slices.Equal(got, test.want) || reconcile != test.reconcile {

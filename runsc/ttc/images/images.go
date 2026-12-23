@@ -1142,6 +1142,63 @@ func DeleteContentLease(ctx context.Context, opts ContentLeaseOptions) error {
 	return store.garbageCollect(ctx)
 }
 
+// TagOptions names a stored image by another reference.
+type TagOptions struct {
+	Root string
+	// Source selects the image as Resolve does: by a name, a digest or a
+	// unique prefix of one.
+	Source string
+	// Target is the reference to name it by, whose tag is latest when it
+	// has none.
+	Target string
+}
+
+// Tag names the image that opts.Source selects by opts.Target too, as
+// Docker's tag does: a record of the target's name that named another image
+// names this one instead, and that one's content is collected when nothing
+// else keeps it.
+func Tag(ctx context.Context, opts TagOptions) (Info, error) {
+	named, err := distref.ParseNormalizedNamed(opts.Target)
+	if err != nil {
+		return Info{}, fmt.Errorf("invalid image reference %q: %w", opts.Target, err)
+	}
+	if _, digested := named.(distref.Canonical); digested {
+		return Info{}, fmt.Errorf("refusing to create a tag with a digest reference: %q", opts.Target)
+	}
+	reference := distref.TagNameOnly(named).String()
+	store, err := openNativeStore(opts.Root)
+	if err != nil {
+		return Info{}, err
+	}
+	defer store.close()
+	infos := make([]Info, 0, len(store.catalog.Images))
+	for _, record := range store.catalog.Images {
+		infos = append(infos, record.Info)
+	}
+	matches, err := Resolve(infos, opts.Source)
+	if err != nil {
+		return Info{}, err
+	}
+	record := store.catalog.Images[matches[0].Reference]
+	replaced, existed := store.catalog.Images[reference]
+	// The record of the new name is the image's, but for a pull's that it
+	// was not.
+	record.Info.Reference = reference
+	record.Info.UpdatedAt = time.Now().UTC()
+	record.Info.PullStats = nil
+	record.Info.Labels = cloneLabels(record.Info.Labels)
+	store.catalog.Images[reference] = record
+	if err := store.saveCatalog(); err != nil {
+		return Info{}, fmt.Errorf("tagging image %q: %w", reference, err)
+	}
+	if existed && !store.keeps(replaced.Target) {
+		// The record is the commit point, as a load's is; collection is
+		// cleanup.
+		_ = store.garbageCollect(ctx)
+	}
+	return record.Info, nil
+}
+
 // Delete removes one exact named image record and collects unreachable content.
 func Delete(ctx context.Context, opts DeleteOptions) error {
 	store, err := openNativeStore(opts.Root)

@@ -368,7 +368,7 @@ var commands = map[string]struct{}{
 	"inspect": {}, "kill": {}, "load": {}, "logs": {}, "ls": {}, "migrate": {}, "node": {},
 	"pause": {}, "port": {}, "ps": {}, "pull": {}, "quarantine": {}, "rehydrate": {}, "rename": {}, "restart": {},
 	"restore": {}, "resume": {}, "rm": {}, "rmi": {}, "run": {}, "save": {}, "start": {},
-	"stats": {}, "stop": {}, "top": {}, "tty": {}, "unpause": {}, "unquarantine": {}, "volume": {}, "wait": {},
+	"stats": {}, "stop": {}, "tag": {}, "top": {}, "tty": {}, "unpause": {}, "unquarantine": {}, "volume": {}, "wait": {},
 }
 
 func knownCommand(command string) bool {
@@ -387,7 +387,7 @@ otherwise. Storage and runtime configuration belong exclusively to ttcd.
 
 Commands:
   run, create, start, stop, restart, rm, exec, attach, logs, cp
-  images, image, pull, load, save, commit, rmi
+  images, image, pull, load, save, commit, tag, rmi
   ls, ps, inspect, top, stats, diff, events, wait
   fork, migrate, pause, resume, quarantine, unquarantine
   dehydrate, rehydrate, checkpoint, restore
@@ -558,6 +558,7 @@ Commands:
   load [OPTIONS]             Load images from a Docker-compatible tar archive
   save [OPTIONS] IMAGE...    Save images to a Docker-compatible tar archive
   inspect IMAGE...           Show image configuration and TTC metadata
+  tag SOURCE TARGET          Name an image by another reference
   rm [OPTIONS] IMAGE...      Remove images (aliases: remove, rmi)
 
 Run 'ttc image COMMAND --help' for command-specific usage.`,
@@ -586,6 +587,11 @@ defaults to all compatible archive content; --quiet defaults to false.`,
 Write a Docker-compatible tar to FILE (default: standard output). Platform
 defaults to each image's stored platform.`,
 	"image inspect": "Usage: ttc image inspect IMAGE [IMAGE...]\n\nPrint Docker-compatible JSON metadata for each image.",
+	"image tag": `Usage: ttc image tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]
+
+Name the image that SOURCE_IMAGE selects, by name or ID, by TARGET_IMAGE too,
+whose tag defaults to latest. A TARGET_IMAGE that named another image names
+this one instead.`,
 	"image rm": `Usage: ttc image rm [-f|--force] IMAGE [IMAGE...]
 
 --force defaults to false and is required when a container still references
@@ -879,6 +885,7 @@ SIGNAL is a name or number (default: KILL). --all signals every process in the
 branch instead of only init (default: false).`,
 	"images": "Usage: ttc images [OPTIONS] [REPOSITORY[:TAG]]\n\nAlias for 'ttc image ls'; all options are disabled by default.",
 	"rmi":    "Usage: ttc rmi [-f|--force] IMAGE...\n\nAlias for 'ttc image rm'; --force defaults to false.",
+	"tag":    "Usage: ttc tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]\n\nAlias for 'ttc image tag'.",
 	"completion": `Usage: ttc completion bash|zsh|fish
 
 Generate a shell completion script on standard output. This command is fully
@@ -1446,14 +1453,14 @@ func commandCanRetry(args []string) bool {
 		args = args[1:]
 	}
 	switch args[0] {
-	case "create", "rmi", "rm", "pause", "resume", "unpause", "quarantine", "unquarantine", "dehydrate", "rehydrate", "kill", "stop", "restart", "fork", "restore", "migrate":
+	case "create", "rmi", "tag", "rm", "pause", "resume", "unpause", "quarantine", "unquarantine", "dehydrate", "rehydrate", "kill", "stop", "restart", "fork", "restore", "migrate":
 		return true
 	case "node":
 		return len(args) > 1 && args[1] != "ls"
 	case "port":
 		return len(args) > 1 && (args[1] == "publish" || args[1] == "unpublish")
 	case "image":
-		return len(args) > 1 && (args[1] == "rm" || args[1] == "remove")
+		return len(args) > 1 && (args[1] == "rm" || args[1] == "remove" || args[1] == "tag")
 	case "cp":
 		return len(args) > 2 && strings.Contains(args[len(args)-1], "@") && strings.Contains(args[len(args)-1], ":")
 	case "run":

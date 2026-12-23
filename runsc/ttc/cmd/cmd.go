@@ -392,6 +392,8 @@ func runCommand(args []string, stdout, stderr io.Writer, backend backend) int {
 		err = runImage(args[1:], stdout, stderr, backend)
 	case "rmi":
 		err = runImageRemove(args[1:], stdout, stderr, backend)
+	case "tag":
+		err = runImageTag(args[1:], stderr, backend)
 	case "pull":
 		err = runPull(args[1:], stdout, stderr, backend)
 	case "load":
@@ -3828,7 +3830,7 @@ func runImageSave(args []string, stdout, stderr io.Writer, backend backend) erro
 
 func runImage(args []string, stdout, stderr io.Writer, backend backend) error {
 	if len(args) == 0 {
-		return errors.New("usage: ttc image ls|pull|load|save|inspect|rm [OPTIONS]")
+		return errors.New("usage: ttc image ls|pull|load|save|inspect|tag|rm [OPTIONS]")
 	}
 	switch args[0] {
 	case "ls", "list":
@@ -3841,6 +3843,8 @@ func runImage(args []string, stdout, stderr io.Writer, backend backend) error {
 		return runImageSave(args[1:], stdout, stderr, backend)
 	case "inspect":
 		return runImageInspect(args[1:], stdout, backend)
+	case "tag":
+		return runImageTag(args[1:], stderr, backend)
 	case "rm", "remove":
 		return runImageRemove(args[1:], stdout, stderr, backend)
 	default:
@@ -4187,6 +4191,20 @@ func writeImageInspectFormat(w io.Writer, results []ImageInspectInfo, format str
 		}
 	}
 	return nil
+}
+
+// runImageTag names an image by another reference, as Docker's tag does.
+func runImageTag(args []string, stderr io.Writer, backend backend) error {
+	fs := flag.NewFlagSet("tag", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	operands, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(operands) != 2 {
+		return errors.New("usage: ttc tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]")
+	}
+	return backend.tagImage(operands[0], operands[1])
 }
 
 func runImageRemove(args []string, stdout, stderr io.Writer, backend backend) error {
@@ -7532,6 +7550,7 @@ type backend interface {
 	listImages() ([]ImageInfo, error)
 	inspectImage(identifier string) (ImageInspectInfo, error)
 	removeImage(identifier string, force bool) (ImageRemoveResult, error)
+	tagImage(source, target string) error
 	commit(target selector, reference string, options imageCommitOptions) (ttcimages.Info, error)
 	create(request runRequest) (string, error)
 	run(request runRequest) (containerRunResult, error)
@@ -9433,6 +9452,11 @@ func inspectImageFromInventory(infos []ImageInfo, identifier string) (ImageInspe
 		Containers:   containers,
 		Config:       ImageInspectConfig{Labels: cloneStringMap(selected.Labels)},
 	}, nil
+}
+
+func (b *runtimeBackend) tagImage(source, target string) error {
+	_, err := ttcimages.Tag(context.Background(), ttcimages.TagOptions{Root: b.dataRoot, Source: source, Target: target})
+	return err
 }
 
 func (b *runtimeBackend) removeImage(identifier string, force bool) (ImageRemoveResult, error) {

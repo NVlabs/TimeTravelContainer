@@ -15,7 +15,7 @@ var topLevelCompletionCommands = []string{
 	"attach", "checkpoint", "commit", "completion", "container", "cp", "create", "daemon", "dehydrate",
 	"diff", "events", "exec", "fork", "help", "image", "images", "inspect", "kill", "load", "logs",
 	"ls", "migrate", "node", "pause", "port", "ps", "pull", "rehydrate", "rename", "restart",
-	"restore", "resume", "rm", "rmi", "run", "save", "start", "stats", "stop", "top", "tty",
+	"restore", "resume", "rm", "rmi", "run", "save", "start", "stats", "stop", "tag", "top", "tty",
 	"unpause", "volume", "wait",
 }
 
@@ -211,9 +211,9 @@ func completionCandidates(words []string, backend backend) ([]string, error) {
 		return nil, nil
 	case "image":
 		if len(rest) == 0 {
-			return []string{"inspect", "load", "ls", "pull", "rm", "save"}, nil
+			return []string{"inspect", "load", "ls", "pull", "rm", "save", "tag"}, nil
 		}
-		if rest[0] == "inspect" || rest[0] == "rm" || rest[0] == "remove" || rest[0] == "save" {
+		if rest[0] == "inspect" || rest[0] == "rm" || rest[0] == "remove" || rest[0] == "save" || rest[0] == "tag" {
 			return imageCompletionCandidates(backend)
 		}
 		return nil, nil
@@ -239,7 +239,7 @@ func completionCandidates(words []string, backend backend) ([]string, error) {
 		return execCompletionCandidates(rest, backend)
 	case "pull", "run", "create":
 		return imageCompletionCandidates(backend)
-	case "rmi":
+	case "rmi", "tag":
 		return imageCompletionCandidates(backend)
 	case "inspect":
 		return familyCompletionCandidates(backend, false, true)

@@ -2387,6 +2387,30 @@ func TestParseInterspersed(t *testing.T) {
 	}
 }
 
+// tag names an image by another reference, as Docker's does.
+func TestTagNamesAnImage(t *testing.T) {
+	for _, test := range []struct {
+		args           []string
+		status         int
+		source, target string
+		stderr         string
+		err            error
+	}{
+		{[]string{"tag", "alpine:3.20", "mine:1"}, 0, "alpine:3.20", "mine:1", "", nil},
+		{[]string{"image", "tag", "abc123", "mine"}, 0, "abc123", "mine", "", nil},
+		{[]string{"tag", "alpine:3.20"}, 1, "", "", "ttc: usage: ttc tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]\n", nil},
+		{[]string{"tag", "a", "b", "c"}, 1, "", "", "ttc: usage: ttc tag SOURCE_IMAGE[:TAG] TARGET_IMAGE[:TAG]\n", nil},
+		{[]string{"tag", "nosuch", "mine"}, 1, "nosuch", "mine", "ttc: image not found: \"nosuch\"\n", fmt.Errorf("%w: %q", ttcimages.ErrNotFound, "nosuch")},
+	} {
+		b := &fakeBackend{err: test.err}
+		var stdout, stderr bytes.Buffer
+		status := runCommand(test.args, &stdout, &stderr, b)
+		if status != test.status || stdout.Len() != 0 || stderr.String() != test.stderr || b.imageTagSource != test.source || b.imageTagTarget != test.target {
+			t.Errorf("%q: status=%d, stdout=%q, stderr=%q, tagged %q as %q; want %d, %q, %q as %q", test.args, status, stdout.String(), stderr.String(), b.imageTagSource, b.imageTagTarget, test.status, test.stderr, test.source, test.target)
+		}
+	}
+}
+
 // images takes Docker's repository to list, --filter and --format.
 func TestImagesFiltersAndFormatsAreDockers(t *testing.T) {
 	one := "sha256:" + strings.Repeat("a", 64)
@@ -8557,6 +8581,8 @@ type fakeBackend struct {
 	imageInspectInfo    ImageInspectInfo
 	imageRemoveID       string
 	imageRemoveForce    bool
+	imageTagSource      string
+	imageTagTarget      string
 	imageRemoveResult   ImageRemoveResult
 	commitTarget        selector
 	commitReference     string
@@ -8723,6 +8749,11 @@ func (b *fakeBackend) listImages() ([]ImageInfo, error) {
 func (b *fakeBackend) inspectImage(identifier string) (ImageInspectInfo, error) {
 	b.imageInspectID = identifier
 	return b.imageInspectInfo, b.err
+}
+
+func (b *fakeBackend) tagImage(source, target string) error {
+	b.imageTagSource, b.imageTagTarget = source, target
+	return b.err
 }
 
 func (b *fakeBackend) removeImage(identifier string, force bool) (ImageRemoveResult, error) {

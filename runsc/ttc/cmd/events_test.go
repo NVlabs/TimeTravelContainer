@@ -39,6 +39,8 @@ func TestCommandEventsClassifyManagerOperations(t *testing.T) {
 		{[]string{"run", "-e", "SECRET=value", "nginx", "sh", "--name", "guest"}, "container", "run", "nginx"},
 		{[]string{"run", "-e", "SECRET=value", "-name", "web", "nginx"}, "container", "run", "web"},
 		{[]string{"logs", "--tail", "10", "demo"}, "container", "logs", "demo"},
+		{[]string{"tag", "alpine:3.20", "mine:1"}, "image", "tag", "mine:1"},
+		{[]string{"image", "tag", "alpine:3.20", "mine:1"}, "image", "tag", "mine:1"},
 	} {
 		events := commandEvents(test.args, 0)
 		if len(events) != 1 {

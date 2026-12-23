@@ -379,8 +379,8 @@ version-independent recovery operation. Programs use the same client; see
 
 ## Images
 
-Pull, load, save, list, inspect, and remove images with Docker-compatible
-commands:
+Pull, load, save, list, inspect, tag, and remove images with
+Docker-compatible commands:
 
 ```shell
 ttc pull alpine:3.20
@@ -388,6 +388,7 @@ ttc load -i images.tar
 ttc save -o alpine.tar alpine:3.20
 ttc images
 ttc image inspect alpine:3.20
+ttc tag alpine:3.20 mine/alpine:1
 ttc rmi alpine:3.20
 ```
 
