@@ -9902,6 +9902,35 @@ func connectDaemon(socket string) (net.Conn, error) {
 	return net.DialTimeout("unix", socket, 250*time.Millisecond)
 }
 
+// daemonExitWait bounds how long a start waits for ttcd that is exiting to be
+// gone.
+const daemonExitWait = 10 * time.Second
+
+// pingRunningDaemon pings ttcd at socket, if it listens there, and returns
+// whether it does and the status of its answer. ttcd killed but not yet gone
+// accepts a connection that its exit then resets: a start just after such a
+// kill failed, "checking running daemon: ... connection reset by peer". A
+// connection lost so is tried again, until ttcd no longer listens, or
+// answers.
+func pingRunningDaemon(socket string, stderr io.Writer) (bool, int, error) {
+	deadline := time.Now().Add(daemonExitWait)
+	for {
+		conn, err := connectDaemon(socket)
+		if err != nil {
+			return false, 0, nil
+		}
+		status, err := exchangeDaemon(conn, daemonRequest{Version: daemonAPIVersion, ClientBuildID: version.Version(), Action: "ping"}, strings.NewReader(""), io.Discard, stderr)
+		conn.Close()
+		if err == nil {
+			return true, status, nil
+		}
+		if !protocol.ConnectionLost(err) || time.Now().After(deadline) {
+			return true, 0, err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func exchangeDaemon(conn net.Conn, request daemonRequest, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	header, err := json.Marshal(request)
 	if err != nil {
@@ -10220,15 +10249,12 @@ func runDaemonControl(opts options, args []string, stdout, stderr io.Writer) int
 	action := args[0]
 	switch action {
 	case "start":
-		if conn, err := connectDaemon(opts.daemonSocket); err == nil {
-			status, checkErr := exchangeDaemon(conn, daemonRequest{Version: daemonAPIVersion, ClientBuildID: version.Version(), Action: "ping"}, strings.NewReader(""), io.Discard, stderr)
-			conn.Close()
-			if checkErr != nil || status != 0 {
-				if checkErr != nil {
-					fmt.Fprintf(stderr, "ttc: checking running daemon: %v\n", checkErr)
-				}
-				return 1
+		if running, status, checkErr := pingRunningDaemon(opts.daemonSocket, stderr); checkErr != nil || (running && status != 0) {
+			if checkErr != nil {
+				fmt.Fprintf(stderr, "ttc: checking running daemon: %v\n", checkErr)
 			}
+			return 1
+		} else if running {
 			fmt.Fprintln(stdout, "ttcd already running; use 'ttc daemon status' to inspect its mode")
 			return 0
 		}

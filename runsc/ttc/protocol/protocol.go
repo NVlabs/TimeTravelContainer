@@ -6,7 +6,10 @@
 package protocol
 
 import (
+	"errors"
+	"io"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,6 +42,14 @@ const StaleRouteWait = time.Minute
 // there, is a node's refusal of a stale route and nothing else.
 func StaleRouteAnswer(stderr string) bool {
 	return strings.HasPrefix(stderr, StaleRouteRefusal) && strings.Count(stderr, "\n") == 1 && strings.HasSuffix(stderr, "\n")
+}
+
+// ConnectionLost reports whether err is that of a connection to ttcd that
+// ttcd's end closed or reset before it answered, as its exit does: ttcd
+// killed but not yet gone still accepts connections, which its exit resets.
+func ConnectionLost(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // CommandUsesTerminalControl reports whether a CLI command can ask the client

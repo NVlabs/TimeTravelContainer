@@ -1167,6 +1167,26 @@ func TestDaemonWarnsWhenHostGSOMustBeDisabled(t *testing.T) {
 	}
 }
 
+// ttcd killed but not yet gone accepted a start's ping, which its exit reset:
+// the start failed, "checking running daemon: ... connection reset by peer".
+// It waits for such a daemon to be gone, to start another.
+func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The listener accepts nothing: its close resets the connections it
+	// queued, as an exiting daemon's does, and removes its socket.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		listener.Close()
+	}()
+	if running, status, err := pingRunningDaemon(socket, io.Discard); running || status != 0 || err != nil {
+		t.Fatalf("pingRunningDaemon = %t, %d, %v; want no daemon", running, status, err)
+	}
+}
+
 func TestClientRequiresExplicitDaemonStart(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "runtime", "ttcd.sock")
 	var stdout, stderr bytes.Buffer

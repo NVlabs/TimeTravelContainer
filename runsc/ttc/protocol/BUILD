@@ -27,6 +27,7 @@ go_test(
     srcs = [
         "layout_test.go",
         "options_test.go",
+        "protocol_test.go",
     ],
     library = ":protocol",
 )

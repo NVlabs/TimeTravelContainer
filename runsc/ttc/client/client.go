@@ -1011,14 +1011,10 @@ func runDaemon(opts options, args []string, stdout, stderr io.Writer) int {
 	}
 	switch args[0] {
 	case "start":
-		if conn, err := net.DialTimeout("unix", opts.socket, 150*time.Millisecond); err == nil {
-			_ = conn.SetDeadline(time.Now().Add(time.Second))
-			status, exchangeErr := exchange(conn, request{Version: daemonAPIVersion, ClientBuildID: version.Version(), Action: "ping"}, strings.NewReader(""), io.Discard, stderr, nil)
-			conn.Close()
-			if exchangeErr != nil {
-				fmt.Fprintf(stderr, "ttc: checking running daemon: %v\n", exchangeErr)
-				return 1
-			}
+		if running, status, err := pingRunningDaemon(opts.socket, stderr); err != nil {
+			fmt.Fprintf(stderr, "ttc: checking running daemon: %v\n", err)
+			return 1
+		} else if running {
 			if status != 0 {
 				return status
 			}
@@ -1047,6 +1043,36 @@ func runDaemon(opts options, args []string, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintf(stderr, "ttc: unknown daemon command %q\n", args[0])
 		return 2
+	}
+}
+
+// daemonExitWait bounds how long a start waits for ttcd that is exiting to be
+// gone.
+const daemonExitWait = 10 * time.Second
+
+// pingRunningDaemon pings ttcd at socket, if it listens there, and returns
+// whether it does and the status of its answer. ttcd killed but not yet gone
+// accepts a connection that its exit then resets: a start just after such a
+// kill failed, "checking running daemon: ... connection reset by peer". A
+// connection lost so is tried again, until ttcd no longer listens, or
+// answers.
+func pingRunningDaemon(socket string, stderr io.Writer) (bool, int, error) {
+	deadline := time.Now().Add(daemonExitWait)
+	for {
+		conn, err := net.DialTimeout("unix", socket, 150*time.Millisecond)
+		if err != nil {
+			return false, 0, nil
+		}
+		_ = conn.SetDeadline(time.Now().Add(time.Second))
+		status, err := exchange(conn, request{Version: daemonAPIVersion, ClientBuildID: version.Version(), Action: "ping"}, strings.NewReader(""), io.Discard, stderr, nil)
+		conn.Close()
+		if err == nil {
+			return true, status, nil
+		}
+		if !protocol.ConnectionLost(err) || time.Now().After(deadline) {
+			return true, 0, err
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
