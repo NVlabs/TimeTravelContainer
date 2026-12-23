@@ -1114,7 +1114,12 @@ func applyCopyXattrs(target string, header *tar.Header) error {
 			continue
 		}
 		if err := unix.Lsetxattr(target, name, []byte(value), 0); err != nil {
-			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) {
+			// An attribute that the copy may not set is left out, as
+			// Docker's copies leave it out: a capability or a trusted
+			// attribute where the copy is not root's, a user attribute of
+			// a symbolic link (EPERM), or one that the file system does
+			// not hold.
+			if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
 				continue
 			}
 			return fmt.Errorf("setting xattr %q on %q: %w", name, target, err)
@@ -1131,6 +1136,12 @@ func applyCopyMetadata(target string, header *tar.Header, preserveOwner bool, de
 	if err := os.Lchown(target, uid, gid); err != nil {
 		return fmt.Errorf("setting ownership on %q: %w", target, err)
 	}
+	// The attributes after the owner, a change of which clears a file's
+	// capability, and before the mode, which may deny the file's owner the
+	// writes that its user attributes need.
+	if err := applyCopyXattrs(target, header); err != nil {
+		return err
+	}
 	if header.Typeflag != tar.TypeSymlink {
 		// The header's mode is a Unix one: os.Chmod would read its setuid,
 		// setgid and sticky bits as none, since an os.FileMode holds them
@@ -1138,9 +1149,6 @@ func applyCopyMetadata(target string, header *tar.Header, preserveOwner bool, de
 		if err := unix.Chmod(target, uint32(header.Mode)&07777); err != nil {
 			return fmt.Errorf("setting mode on %q: %w", target, err)
 		}
-	}
-	if err := applyCopyXattrs(target, header); err != nil {
-		return err
 	}
 	mtime := header.ModTime
 	if mtime.IsZero() {

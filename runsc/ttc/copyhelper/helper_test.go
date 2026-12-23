@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -82,6 +84,51 @@ func TestRoundTripKeepsSpecialModeBits(t *testing.T) {
 		if got := info.Mode(); got != want {
 			t.Errorf("%s: mode %v, want %v", name, got, want)
 		}
+	}
+}
+
+// A copy sets the attributes of a file that its mode makes read-only, and
+// leaves out those that it may not set rather than failing.
+func TestExtractKeepsAttributesOfReadOnlyFiles(t *testing.T) {
+	probe := filepath.Join(t.TempDir(), "probe")
+	if err := os.WriteFile(probe, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Lsetxattr(probe, "user.ttc", []byte("x"), 0); err != nil {
+		t.Skipf("no user attributes here: %v", err)
+	}
+	var stream bytes.Buffer
+	writer := tar.NewWriter(&stream)
+	for _, header := range []*tar.Header{
+		{Typeflag: tar.TypeDir, Name: "tree/", Mode: 0755},
+		{Typeflag: tar.TypeReg, Name: "tree/ro", Mode: 0444, Size: 2, PAXRecords: map[string]string{"SCHILY.xattr.user.ttc": "readonly"}},
+		// A user attribute of a symbolic link, which Linux refuses (EPERM),
+		// and a trusted one, which only root may set.
+		{Typeflag: tar.TypeSymlink, Name: "tree/link", Linkname: "ro", Mode: 0777, PAXRecords: map[string]string{"SCHILY.xattr.user.ttc": "link"}},
+		{Typeflag: tar.TypeReg, Name: "tree/trusted", Mode: 0644, PAXRecords: map[string]string{"SCHILY.xattr.trusted.ttc": "x"}},
+	} {
+		if err := writer.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writer.Write([]byte("ro")[:header.Size]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	if err := ExtractArchive(&stream, destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	ro := filepath.Join(destination, "tree", "ro")
+	value := make([]byte, 64)
+	n, err := unix.Lgetxattr(ro, "user.ttc", value)
+	if err != nil || string(value[:n]) != "readonly" {
+		t.Errorf("user.ttc of the read-only file: %q, %v", value[:max(n, 0)], err)
+	}
+	if info, err := os.Stat(ro); err != nil || info.Mode().Perm() != 0444 {
+		t.Errorf("the read-only file: %v, %v", info, err)
 	}
 }
 
