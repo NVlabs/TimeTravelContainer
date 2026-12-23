@@ -35,6 +35,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"text/template"
+	"text/template/parse"
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -4551,9 +4552,71 @@ func (b *runtimeBackend) familyConfigs(ids []string) map[string]familyConfig {
 }
 
 // psFormatUsesConfig reports whether format shows a container's command or
-// its labels.
+// its labels: by those fields, or by the whole row, as {{json .}} does. A
+// format that does not parse shows neither, and ps reports its error.
 func psFormatUsesConfig(format string) bool {
-	return strings.Contains(format, ".Command") || strings.Contains(format, ".Label")
+	tmpl, err := template.New("ps").Funcs(dockerTemplateFuncs()).Parse(format)
+	if err != nil {
+		return false
+	}
+	return templateUses(tmpl.Root, "Command", "Labels", "Label")
+}
+
+// templateUses reports whether node, of a template, reads one of fields of
+// the template's data, or the data whole. A dot that a range or a with sets
+// to another value is taken as the data's.
+func templateUses(node parse.Node, fields ...string) bool {
+	switch node := node.(type) {
+	case *parse.ListNode:
+		if node == nil {
+			return false
+		}
+		for _, child := range node.Nodes {
+			if templateUses(child, fields...) {
+				return true
+			}
+		}
+	case *parse.ActionNode:
+		return templateUses(node.Pipe, fields...)
+	case *parse.PipeNode:
+		if node == nil {
+			return false
+		}
+		for _, command := range node.Cmds {
+			if templateUses(command, fields...) {
+				return true
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range node.Args {
+			if templateUses(arg, fields...) {
+				return true
+			}
+		}
+	case *parse.IfNode:
+		return branchUses(&node.BranchNode, fields...)
+	case *parse.RangeNode:
+		return branchUses(&node.BranchNode, fields...)
+	case *parse.WithNode:
+		return branchUses(&node.BranchNode, fields...)
+	case *parse.TemplateNode:
+		return templateUses(node.Pipe, fields...)
+	case *parse.ChainNode:
+		return templateUses(node.Node, fields...)
+	case *parse.DotNode:
+		return true
+	case *parse.FieldNode:
+		return slices.Contains(fields, node.Ident[0])
+	case *parse.VariableNode:
+		return node.Ident[0] == "$" && (len(node.Ident) == 1 || slices.Contains(fields, node.Ident[1]))
+	}
+	return false
+}
+
+// branchUses reports whether an if, a range or a with reads one of fields
+// of the template's data, or the data whole.
+func branchUses(node *parse.BranchNode, fields ...string) bool {
+	return templateUses(node.Pipe, fields...) || templateUses(node.List, fields...) || templateUses(node.ElseList, fields...)
 }
 
 // populatePsConfigs gives rows their families' commands and labels.

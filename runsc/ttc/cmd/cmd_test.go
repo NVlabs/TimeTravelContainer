@@ -1356,8 +1356,26 @@ func TestPsCommandLabelsAndExitedAreDockers(t *testing.T) {
 	if got, want := ps("--no-trunc", "--filter", "name=web", "--format", "{{json .Command}}"), `"\"sh -c 'echo \\\"two words\\\" && exec sleep 120'\""`+"\n"; got != want {
 		t.Errorf("ps json of a command=%q, want %q", got, want)
 	}
-	if got := ps("--no-trunc", "--filter", "name=web", "--format", "{{if .Command}}{{json .}}{{end}}"); !strings.Contains(got, `\u0026\u0026 exec sleep 120`) || strings.Contains(got, "&&") {
-		t.Errorf("ps json of a row=%q, want its & escaped", got)
+	// A format of a whole row shows its command and labels, as Docker's
+	// does.
+	if got := ps("--no-trunc", "--filter", "name=web", "--format", "{{json .}}"); !strings.Contains(got, `\u0026\u0026 exec sleep 120`) || strings.Contains(got, "&&") || !strings.Contains(got, `"labels":"a=2"`) {
+		t.Errorf("ps json of a row=%q, want its command, with & escaped, and its labels", got)
+	}
+	for _, test := range []struct{ format, want string }{
+		{`{{json $}}`, `"labels":"a=2"`},
+		{`{{$.Labels}}`, "a=2"},
+		{`{{with $.State}}{{$.Labels}}{{end}}`, "a=2"},
+		{`{{if false}}{{else}}{{.Label "a"}}{{end}}`, "2"},
+		{`{{"" | printf "%s%s" .Labels}}`, "a=2"},
+		{`{{.Label "a"}}`, "2"},
+	} {
+		if got := ps("--filter", "name=web", "--format", test.format); !strings.Contains(got, test.want) {
+			t.Errorf("ps --format %q=%q, want %q", test.format, got, test.want)
+		}
+	}
+	b.configCalls = nil
+	if got, want := ps("--filter", "name=web", "--format", `{{.Names}}|{{with $.State}}{{len "x"}}{{end}}|{{json .Status | len | printf "%T"}}`), "web@main|1|int\n"; got != want || len(b.configCalls) != 0 {
+		t.Errorf("ps without commands or labels=%q, with configurations read %q; want %q, none read", got, b.configCalls, want)
 	}
 	if got, want := ps("--filter", "name=web", "--format", `table {{.Command}}\t{{.Labels}}\t{{.Label "a"}}`), "COMMAND                   LABELS    a\n"+`"sh -c 'echo \"two wo…"   a=2       2`+"\n"; got != want {
 		t.Errorf("ps table of commands and labels=%q, want %q", got, want)
