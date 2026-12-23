@@ -4,7 +4,6 @@
 package client
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"syscall"
 
 	"gvisor.dev/gvisor/runsc/ttc/copyhelper"
+	"gvisor.dev/gvisor/runsc/ttc/kvfile"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
 )
 
@@ -35,12 +35,25 @@ var runCreateValueFlags = map[string]bool{
 	"--gfx-fork": true, "--nvproxy-fork": true,
 }
 
+// commandFailure is a failure of a command that ttc finds before it sends
+// the command to ttcd, with the status that Docker's CLI fails it with.
+type commandFailure struct {
+	status int
+	err    error
+}
+
+func (e commandFailure) Error() string { return e.err.Error() }
+
+func (e commandFailure) Unwrap() error { return e.err }
+
 // readKeyValueFileOptions reads a run's, a create's or an exec's --env-file,
-// and a run's or a create's --label-file, here, as Docker does, and passes
-// what they say as --env and --label options, ahead of the command's own,
-// which ttcd lets take precedence over a file's. ttcd would read them as its
-// own user and in its own filesystem namespace, which a gateway's, or a
-// daemon shared with a group, need not share with the client.
+// and a run's or a create's --label-file, here, as Docker does (see
+// kvfile.Parse), and passes what they say as --env and --label options,
+// ahead of the command's own, which ttcd lets take precedence over a file's.
+// ttcd would read them as its own user and in its own filesystem namespace,
+// which a gateway's, or a daemon shared with a group, need not share with the
+// client. A file that ttc cannot read fails the command as it fails Docker's:
+// with 125 for a run or a create, and 1 for an exec.
 func readKeyValueFileOptions(args []string) ([]string, error) {
 	command := 0
 	if len(args) != 0 && args[0] == "container" {
@@ -49,15 +62,16 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 	if command >= len(args) {
 		return args, nil
 	}
-	valueFlags, labelFiles := runCreateValueFlags, true
+	valueFlags, labelFiles, status := runCreateValueFlags, true, 125
 	switch args[command] {
 	case "run", "create":
 	case "exec":
-		valueFlags, labelFiles = execValueFlags, false
+		valueFlags, labelFiles, status = execValueFlags, false, 1
 	default:
 		return args, nil
 	}
 	var fileEnv, fileLabels, options []string
+	read := false
 	i := command + 1
 	for ; i < len(args); i++ {
 		arg := args[i]
@@ -68,22 +82,25 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 		if name == "--env-file" || (labelFiles && name == "--label-file") {
 			if !inline {
 				if i+1 == len(args) {
-					return nil, fmt.Errorf("%s requires a file", name)
+					// Docker's CLI fails a flag without its value
+					// with 125.
+					return nil, commandFailure{status: 125, err: fmt.Errorf("%s requires a file", name)}
 				}
 				i++
 				value = args[i]
 			}
-			kind := "environment"
-			if name == "--label-file" {
-				kind = "label"
-			}
-			values, err := readKeyValueFile(value, kind)
-			if err != nil {
-				return nil, err
-			}
+			read = true
 			if name == "--env-file" {
+				values, err := kvfile.Read(value, "environment", os.LookupEnv)
+				if err != nil {
+					return nil, commandFailure{status: status, err: err}
+				}
 				fileEnv = append(fileEnv, values...)
 			} else {
+				values, err := kvfile.Read(value, "label", nil)
+				if err != nil {
+					return nil, commandFailure{status: status, err: err}
+				}
 				fileLabels = append(fileLabels, values...)
 			}
 			continue
@@ -94,58 +111,18 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 			options = append(options, args[i])
 		}
 	}
-	if len(fileEnv)+len(fileLabels) == 0 {
+	if !read {
 		return args, nil
 	}
 	result := append([]string(nil), args[:command+1]...)
 	for _, value := range fileEnv {
-		result = append(result, "--env", resolveEnvironmentImport(value))
+		result = append(result, "--env", value)
 	}
 	for _, value := range fileLabels {
 		result = append(result, "--label", value)
 	}
 	result = append(result, options...)
 	return append(result, args[i:]...), nil
-}
-
-// readKeyValueFile reads the lines of an environment or a label file, as
-// ttcd's readKeyValueFiles does: but blank ones and comments.
-func readKeyValueFile(name, kind string) ([]string, error) {
-	file, err := os.Open(name)
-	if err != nil {
-		return nil, fmt.Errorf("opening %s file %q: %w", kind, name, err)
-	}
-	defer file.Close()
-	var values []string
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
-	for lineNumber := 1; scanner.Scan(); lineNumber++ {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
-		if lineNumber == 1 {
-			line = strings.TrimPrefix(line, "\ufeff")
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		values = append(values, line)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("reading %s file %q: %w", kind, name, err)
-	}
-	return values, nil
-}
-
-// resolveEnvironmentImport gives a variable named without a value the value
-// this process has, if any.
-func resolveEnvironmentImport(value string) string {
-	if strings.Contains(value, "=") {
-		return value
-	}
-	if hostValue, ok := os.LookupEnv(value); ok {
-		return value + "=" + hostValue
-	}
-	return value
 }
 
 // sharedDaemonMember reports whether this process reaches the daemon at

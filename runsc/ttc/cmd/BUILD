@@ -101,6 +101,7 @@ go_library(
         "//runsc/ttc/filetree",
         "//runsc/ttc/gfxrenderer",
         "//runsc/ttc/images",
+        "//runsc/ttc/kvfile",
         "//runsc/ttc/pflate",
 		"//runsc/ttc/protocol",
 		"//runsc/ttc/storage",

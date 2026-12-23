@@ -62,6 +62,7 @@ import (
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 	ttcconsole "gvisor.dev/gvisor/runsc/ttc/console"
 	ttcimages "gvisor.dev/gvisor/runsc/ttc/images"
+	"gvisor.dev/gvisor/runsc/ttc/kvfile"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
 	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 	"gvisor.dev/gvisor/runsc/version"
@@ -861,36 +862,18 @@ func (s *stringSlice) Set(value string) error {
 	return nil
 }
 
-func readKeyValueFiles(paths []string, kind string) ([]string, error) {
+// readKeyValueFiles reads the environment or label files that a request
+// names, as ttc reads its own (see kvfile.Parse): a variable that one names
+// without a value takes what lookup, if any, finds for it, and is otherwise
+// left out.
+func readKeyValueFiles(paths []string, kind string, lookup func(string) (string, bool)) ([]string, error) {
 	var values []string
 	for _, name := range paths {
-		file, err := os.Open(name)
+		fileValues, err := kvfile.Read(name, kind, lookup)
 		if err != nil {
-			return nil, fmt.Errorf("opening %s file %q: %w", kind, name, err)
+			return nil, err
 		}
-		scanner := bufio.NewScanner(file)
-		scanner.Buffer(make([]byte, 4096), 1024*1024)
-		lineNumber := 0
-		for scanner.Scan() {
-			lineNumber++
-			line := strings.TrimSuffix(scanner.Text(), "\r")
-			if lineNumber == 1 {
-				line = strings.TrimPrefix(line, "\ufeff")
-			}
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			values = append(values, line)
-		}
-		scanErr := scanner.Err()
-		closeErr := file.Close()
-		if scanErr != nil {
-			return nil, fmt.Errorf("reading %s file %q: %w", kind, name, scanErr)
-		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("closing %s file %q: %w", kind, name, closeErr)
-		}
+		values = append(values, fileValues...)
 	}
 	return values, nil
 }
@@ -898,7 +881,7 @@ func readKeyValueFiles(paths []string, kind string) ([]string, error) {
 // collectEnvironment collects a create's environment, filling a variable
 // that it names without a value with lookup.
 func collectEnvironment(fileNames, direct []string, lookup func(string) (string, bool)) ([]string, error) {
-	values, err := readKeyValueFiles(fileNames, "environment")
+	values, err := readKeyValueFiles(fileNames, "environment", lookup)
 	if err != nil {
 		return nil, err
 	}
@@ -918,7 +901,7 @@ func collectEnvironment(fileNames, direct []string, lookup func(string) (string,
 }
 
 func collectLabels(fileNames, direct []string) (map[string]string, error) {
-	values, err := readKeyValueFiles(fileNames, "label")
+	values, err := readKeyValueFiles(fileNames, "label", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2998,10 +2981,10 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	// A file's variables come before the options', which take precedence
 	// over them, as Docker's exec has them. ttc reads its files itself, and
 	// passes their variables as options; ttcd reads those of a request that
-	// names them, as its owner. A variable named without a value unsets the
-	// container's, as an option's does: ttcd fills none from its own
-	// environment.
-	processEnv, err := readKeyValueFiles(envFiles, "environment")
+	// names them, as its owner. ttcd fills no variable from its own
+	// environment: a file's variable named without a value is left out, and
+	// an option's unsets the container's.
+	processEnv, err := readKeyValueFiles(envFiles, "environment", nil)
 	if err != nil {
 		return err
 	}

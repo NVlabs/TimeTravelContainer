@@ -158,6 +158,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_ = closeCheckpoint()
 		_ = closeArchive()
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
+		var failure commandFailure
+		if errors.As(err, &failure) {
+			return failure.status
+		}
 		return 2
 	}
 	if opts.requestID != "" && (!commandCanRetry(args) || commandUsesStdin(args) && archive == nil) {

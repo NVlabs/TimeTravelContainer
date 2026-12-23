@@ -2325,7 +2325,7 @@ func TestRunAndCreateLoadEnvironmentAndLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	labelFile := filepath.Join(dir, "container.labels")
-	if err := os.WriteFile(labelFile, []byte("# metadata\nsuite=file\nfile-only=value\nempty\n"), 0600); err != nil {
+	if err := os.WriteFile(labelFile, []byte("# metadata\nsuite=file\nfile-only=value\nempty\nHOST_IMPORT\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOST_IMPORT", "host-value")
@@ -2366,10 +2366,12 @@ func TestRunAndCreateLoadEnvironmentAndLabels(t *testing.T) {
 			if status := runCommand(args, &stdout, &stderr, b); status != 0 {
 				t.Fatalf("%s status=%d, stderr=%q", command, status, stderr.String())
 			}
+			// A variable or a label that a file names without a value
+			// that the daemon has is left out, as Docker's CLI leaves
+			// it out; an option's is kept.
 			wantEnv := []string{
 				"FROM_FILE=file",
 				"HOST_IMPORT=host-value",
-				absent,
 				"FROM_FILE=direct",
 				"DIRECT=value",
 				"DIRECT_IMPORT=direct-host",
@@ -2381,7 +2383,6 @@ func TestRunAndCreateLoadEnvironmentAndLabels(t *testing.T) {
 			wantLabels := map[string]string{
 				"suite":       "direct",
 				"file-only":   "value",
-				"empty":       "",
 				"direct-only": "value",
 			}
 			if !reflect.DeepEqual(b.runRequest.labels, wantLabels) {
@@ -2447,9 +2448,14 @@ func TestRunAndCreateRejectInvalidEnvironmentAndLabelFiles(t *testing.T) {
 	if err := os.WriteFile(invalidLabels, []byte("=value\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	spacedEnv := filepath.Join(dir, "spaced.env")
+	if err := os.WriteFile(spacedEnv, []byte("export NAME=value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, args := range [][]string{
 		{"run", "--env-file", filepath.Join(dir, "missing"), "busybox"},
 		{"run", "--env-file", invalidEnv, "busybox"},
+		{"create", "--env-file", spacedEnv, "busybox"},
 		{"create", "--label-file", invalidLabels, "busybox"},
 	} {
 		b := &fakeBackend{}
@@ -3459,13 +3465,14 @@ func TestExecEnvironmentFile(t *testing.T) {
 	t.Setenv("TTC_TEST_EXEC_UNSET", "the daemon's")
 	b := &fakeBackend{}
 	var stdout, stderr bytes.Buffer
-	if status := runCommand([]string{"exec", "-e", "B=option", "--env-file", envFile, "-it", "demo@main", "env"}, &stdout, &stderr, b); status != 0 {
+	if status := runCommand([]string{"exec", "-e", "B=option", "-e", "TTC_TEST_EXEC_UNSET", "--env-file", envFile, "-it", "demo@main", "env"}, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("exec status=%d, stderr=%q", status, stderr.String())
 	}
-	// The file's variables come first, as the options' take precedence. A
-	// variable named without a value unsets the container's: ttcd fills
-	// none from its own environment.
-	if got, want := b.execRequest.env, []string{"A=1", "B=from the file", "TTC_TEST_EXEC_UNSET", "B=option"}; !reflect.DeepEqual(got, want) {
+	// The file's variables come first, as the options' take precedence.
+	// ttcd fills no variable from its own environment: a file's variable
+	// named without a value is left out, and an option's unsets the
+	// container's.
+	if got, want := b.execRequest.env, []string{"A=1", "B=from the file", "B=option", "TTC_TEST_EXEC_UNSET"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("exec env=%q, want %q", got, want)
 	}
 	if b.execRequest.target != (selector{container: "demo", branch: "main"}) || !b.execRequest.interactive || !b.execRequest.terminal || !reflect.DeepEqual(b.execRequest.args, []string{"env"}) {
