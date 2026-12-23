@@ -6,6 +6,7 @@ package copyhelper
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -268,6 +269,86 @@ func (i denseInfo) Sys() any {
 	stat := *i.FileInfo.Sys().(*syscall.Stat_t)
 	stat.Blocks = (i.Size() + 4095) / 4096 * 8
 	return &stat
+}
+
+// gnuSparseArchive returns an archive of one member, name, in GNU tar's own
+// format, as GNU tar --sparse --format=gnu writes a sparse file: of type 'S',
+// with the map of its data in its header, and its data alone after it. The
+// file is size bytes, with texts[i] at offsets[i], in order; four at most.
+func gnuSparseArchive(name string, size int64, offsets []int64, texts []string) []byte {
+	header := make([]byte, 512)
+	octal := func(field []byte, value int64) {
+		copy(field, fmt.Sprintf("%0*o", len(field)-1, value))
+	}
+	copy(header[0:100], name)
+	octal(header[100:108], 0644)
+	octal(header[108:116], int64(os.Geteuid()))
+	octal(header[116:124], int64(os.Getegid()))
+	var data []byte
+	for i, offset := range offsets {
+		octal(header[386+i*24:398+i*24], offset)
+		octal(header[398+i*24:410+i*24], int64(len(texts[i])))
+		data = append(data, texts[i]...)
+	}
+	octal(header[124:136], int64(len(data)))
+	octal(header[136:148], 1700000000)
+	header[156] = 'S'
+	copy(header[257:265], "ustar  \x00")
+	octal(header[483:495], size)
+	copy(header[148:156], "        ")
+	sum := 0
+	for _, b := range header {
+		sum += int(b)
+	}
+	copy(header[148:156], fmt.Sprintf("%06o\x00 ", sum))
+	archive := append(header, data...)
+	archive = append(archive, make([]byte, (512-len(data)%512)%512)...)
+	return append(archive, make([]byte, 1024)...)
+}
+
+func TestImportTakesGNUSparseMembers(t *testing.T) {
+	const size = 16 << 20
+	archive := gnuSparseArchive("sparse", size, []int64{0, 8 << 20}, []string{"head", "middle"})
+	if header, err := tar.NewReader(bytes.NewReader(archive)).Next(); err != nil || header.Typeflag != tar.TypeGNUSparse || header.Size != size {
+		t.Fatalf("the test's archive reads as %+v, %v", header, err)
+	}
+	destination := t.TempDir()
+	if err := ExtractArchive(bytes.NewReader(archive), destination, false, os.Geteuid(), os.Getegid(), true); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(destination, "sparse")
+	got, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, size)
+	copy(want, "head")
+	copy(want[8<<20:], "middle")
+	if !bytes.Equal(got, want) {
+		t.Fatal("the file differs from the archive's")
+	}
+	// Its holes, where the test's file system keeps a file's.
+	probe, err := os.Create(filepath.Join(t.TempDir(), "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if _, err := probe.WriteAt([]byte("x"), size); err != nil {
+		t.Fatal(err)
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(probe.Fd()), &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Blocks*512 > 1<<20 {
+		t.Skipf("the test's file system keeps no holes: %d blocks", stat.Blocks)
+	}
+	if err := unix.Stat(name, &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Blocks*512 > 1<<20 {
+		t.Errorf("the file takes %d bytes of blocks, want at most 1 MiB", stat.Blocks*512)
+	}
 }
 
 func TestRejectsTraversalAndSymlinkAncestor(t *testing.T) {

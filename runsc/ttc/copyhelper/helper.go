@@ -551,7 +551,9 @@ func (p *extractionPlan) extractEntry(reader *tar.Reader, header *tar.Header, fi
 		}
 		p.directoryQueue = append(p.directoryQueue, directoryMetadata{path: target, header: *header})
 		return nil
-	case tar.TypeReg:
+	case tar.TypeReg, tar.TypeGNUSparse:
+		// GNU tar's own format holds a sparse file as a member of type
+		// 'S', which archive/tar reads as the file, its holes as zeros.
 		if err := removeDestination(target, false); err != nil {
 			return err
 		}
