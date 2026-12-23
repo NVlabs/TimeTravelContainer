@@ -4581,6 +4581,13 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	store := ttcbundle.Store{Root: daemonDataRoot, ActiveRoot: roots.local}
+	// A standalone daemon makes no container before it serves: one being made
+	// was an earlier daemon's, killed before it finished.
+	if !clusterOpts.Configured {
+		if _, err := store.DiscardAbandonedContainerCreations(); err != nil {
+			fmt.Fprintf(stderr, "ttcd: warning: discarding the containers an earlier daemon did not finish making: %v\n", err)
+		}
+	}
 	// Namespace recovery must precede every startup inventory. In particular,
 	// image-root pruning uses a conservative container scan and should never be
 	// reached with a half-deleted directory still in containers/.

@@ -7032,6 +7032,63 @@ func (s Store) RecoverContainerRemovals() (int, error) {
 	return removed, errors.Join(result, sweepErr)
 }
 
+// DiscardAbandonedContainerCreations removes the containers whose making an
+// earlier daemon did not finish, and reports how many: each directory of the
+// staging area, and each one of containers/ without a record, marked as being
+// made or not, with the image content leased for it. A daemon killed while it
+// made one left it so for good, its repository, bundle and lease, as no
+// command lists or removes a container without a record, and recovery takes a
+// marked one for one being made, as one may be on another node of a cluster.
+// Only a caller that knows that none is being made may call it: a standalone
+// daemon that is starting, holds its root's lock and serves no one yet.
+func (s Store) DiscardAbandonedContainerCreations() (int, error) {
+	discarded := 0
+	var result error
+	staging := filepath.Join(s.Root, containerStagingDir)
+	entries, err := readDirWithStaleRetry(staging)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return 0, fmt.Errorf("scanning unpublished containers: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if err := s.cleanupRemovedContainer(filepath.Join(staging, entry.Name()), nil); err != nil {
+			result = errors.Join(result, fmt.Errorf("discarding unpublished container %q: %w", entry.Name(), err))
+			continue
+		}
+		discarded++
+	}
+	containersRoot := filepath.Join(s.Root, "containers")
+	entries, err = readDirWithStaleRetry(containersRoot)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return discarded, errors.Join(result, fmt.Errorf("scanning containers: %w", err))
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		// One with its record was made but for removing its marker: see
+		// RecoverContainerRemovals.
+		if _, err := os.Lstat(filepath.Join(containersRoot, entry.Name(), "container.json")); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("checking container metadata for %q: %w", entry.Name(), err))
+			}
+			continue
+		}
+		tombstone, err := s.stageContainerRemoval(entry.Name())
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("isolating unfinished container %q: %w", entry.Name(), err))
+			continue
+		}
+		discarded++
+		if err := s.cleanupRemovedContainer(tombstone, nil); err != nil {
+			result = errors.Join(result, fmt.Errorf("removing unfinished container %q: %w", entry.Name(), err))
+		}
+	}
+	return discarded, result
+}
+
 // SweepRemovedContainers retries tombstones independently. One path that an
 // NFS server still considers busy is retained without preventing cleanup of
 // any other removed container.

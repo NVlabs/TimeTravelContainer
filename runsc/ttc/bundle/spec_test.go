@@ -3553,6 +3553,96 @@ func TestContainerPublicationIsAtomicAgainstRecovery(t *testing.T) {
 	}
 }
 
+// A daemon killed while it made a container left the container's directory,
+// in containers/ marked as being made or in the staging area, for good: no
+// command lists or removes a container without a record, and recovery takes
+// a marked one for one that another node is making. A standalone daemon
+// that starts discards them, and keeps the containers that have a record.
+func TestDiscardAbandonedContainerCreations(t *testing.T) {
+	root := t.TempDir()
+	store := Store{Root: root}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	containers := filepath.Join(root, "containers")
+	// A container being made pins its image's content before its record
+	// names the lease.
+	ctx := context.Background()
+	loaded, err := ttcimages.Load(ctx, ttcimages.LoadOptions{Root: root, Archive: strings.NewReader(string(savedImage(t, "local:1")))})
+	if err != nil {
+		t.Fatalf("loading the image: %v", err)
+	}
+	if err := ttcimages.PublishLoaded(ctx, root, loaded); err != nil {
+		t.Fatalf("publishing the image: %v", err)
+	}
+	lease := func(id string) ttcimages.ContentLeaseOptions {
+		return ttcimages.ContentLeaseOptions{Root: root, LeaseID: ttcimages.ContainerLeaseID(id), Digest: loaded[0].Info.Digest}
+	}
+	for _, id := range []string{"good", "half", "staged"} {
+		if err := ttcimages.CreateContentLease(ctx, lease(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Made, and made but for removing its marker.
+	for _, id := range []string{"good", "finished"} {
+		dir := filepath.Join(containers, id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentContainerFixture(filepath.Join(dir, "container.json"), &ContainerInfo{
+			ID: id, Name: id, BundleDir: filepath.Join(dir, "bundle"), State: "created", CreatedAt: time.Now(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(containers, "finished", containerCreationMarker), "in progress\n")
+	// Killed writing its record, and killed early.
+	write(filepath.Join(containers, "half", containerCreationMarker), "in progress\n")
+	write(filepath.Join(containers, "half", "bundle", "config.json"), "{}\n")
+	write(filepath.Join(containers, "half", ".container.json.tmp-1"), "{")
+	write(filepath.Join(containers, "early", containerCreationMarker), "in progress\n")
+	// Killed before publishing it.
+	write(filepath.Join(root, containerStagingDir, "staged", "bundle", "config.json"), "{}\n")
+
+	discarded, err := store.DiscardAbandonedContainerCreations()
+	if err != nil {
+		t.Fatalf("DiscardAbandonedContainerCreations: %v", err)
+	}
+	if discarded != 3 {
+		t.Errorf("discarded %d containers, want 3", discarded)
+	}
+	for path, want := range map[string]bool{
+		filepath.Join(containers, "good", "container.json"):            true,
+		filepath.Join(containers, "finished", containerCreationMarker): true,
+		filepath.Join(containers, "half"):                              false,
+		filepath.Join(containers, "early"):                             false,
+		filepath.Join(root, containerStagingDir, "staged"):             false,
+		filepath.Join(root, removedContainerDir, "half"):               false,
+	} {
+		_, err := os.Lstat(path)
+		if got := err == nil; got != want {
+			t.Errorf("%s exists=%v, want %v", path, got, want)
+		}
+	}
+	// Their leases are released, and the made container's is kept: a lease
+	// that is kept cannot be made again.
+	for id, want := range map[string]bool{"good": false, "half": true, "staged": true} {
+		err := ttcimages.CreateContentLease(ctx, lease(id))
+		if released := err == nil; released != want {
+			t.Errorf("lease of %s released=%v (%v), want %v", id, released, err, want)
+		}
+	}
+	if listed, err := store.listContainers(true); err != nil || len(listed) != 2 {
+		t.Errorf("strict containers after discarding=%+v, err=%v", listed, err)
+	}
+}
+
 // A console's directory is made only below a container directory that
 // exists: made all the way down after a removal, it made the container's
 // directory again, with neither its record nor its marker.
