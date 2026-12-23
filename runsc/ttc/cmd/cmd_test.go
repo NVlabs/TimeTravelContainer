@@ -2282,8 +2282,8 @@ func TestTimeTravelNetworkingRejectsInvalidCombinations(t *testing.T) {
 	for _, args := range tests {
 		backend := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, backend); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, backend); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if backend.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) reached backend", args)
@@ -2454,8 +2454,8 @@ func TestRunAndCreateRejectInvalidEnvironmentAndLabelFiles(t *testing.T) {
 	} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) reached backend with %+v", args, b.runRequest)
@@ -2467,8 +2467,8 @@ func TestRunAndCreateRejectInvalidPullPolicy(t *testing.T) {
 	for _, command := range []string{"run", "create"} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand([]string{command, "--pull", "sometimes", "busybox"}, &stdout, &stderr, b); status != 1 {
-			t.Errorf("%s invalid pull policy status=%d, want 1", command, status)
+		if status := runCommand([]string{command, "--pull", "sometimes", "busybox"}, &stdout, &stderr, b); status != 125 {
+			t.Errorf("%s invalid pull policy status=%d, want 125", command, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("%s invalid pull policy invoked backend with %+v", command, b.runRequest)
@@ -2481,8 +2481,8 @@ func TestRunAndCreateRejectInvalidCapability(t *testing.T) {
 		for _, flagName := range []string{"--cap-add", "--cap-drop"} {
 			b := &fakeBackend{}
 			var stdout, stderr bytes.Buffer
-			if status := runCommand([]string{command, flagName, "not-a-capability", "busybox"}, &stdout, &stderr, b); status != 1 {
-				t.Errorf("%s invalid %s status=%d, want 1", command, flagName, status)
+			if status := runCommand([]string{command, flagName, "not-a-capability", "busybox"}, &stdout, &stderr, b); status != 125 {
+				t.Errorf("%s invalid %s status=%d, want 125", command, flagName, status)
 			}
 			if b.runRequest.reference != "" {
 				t.Errorf("%s invalid %s invoked backend", command, flagName)
@@ -2496,8 +2496,8 @@ func TestRunAndCreateRejectInvalidShmSize(t *testing.T) {
 		for _, value := range []string{"invalid", "-1"} {
 			b := &fakeBackend{}
 			var stdout, stderr bytes.Buffer
-			if status := runCommand([]string{command, "--shm-size", value, "busybox"}, &stdout, &stderr, b); status != 1 {
-				t.Errorf("%s invalid shm size %q status=%d, want 1", command, value, status)
+			if status := runCommand([]string{command, "--shm-size", value, "busybox"}, &stdout, &stderr, b); status != 125 {
+				t.Errorf("%s invalid shm size %q status=%d, want 125", command, value, status)
 			}
 			if b.runRequest.reference != "" {
 				t.Errorf("%s invalid shm size invoked backend", command)
@@ -2510,8 +2510,8 @@ func TestRunAndCreateRejectInvalidUlimit(t *testing.T) {
 	for _, command := range []string{"run", "create"} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand([]string{command, "--ulimit", "nofile=2:1", "busybox"}, &stdout, &stderr, b); status != 1 {
-			t.Errorf("%s invalid ulimit status=%d, want 1", command, status)
+		if status := runCommand([]string{command, "--ulimit", "nofile=2:1", "busybox"}, &stdout, &stderr, b); status != 125 {
+			t.Errorf("%s invalid ulimit status=%d, want 125", command, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("%s invalid ulimit invoked backend", command)
@@ -2532,8 +2532,8 @@ func TestRunAndCreateRejectInvalidStopPolicy(t *testing.T) {
 	} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)
@@ -2555,8 +2555,8 @@ func TestRunAndCreateRejectInvalidNetworkConfiguration(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			args := append([]string{command}, option...)
 			args = append(args, "busybox")
-			if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-				t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+			if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+				t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 			}
 			if b.runRequest.reference != "" {
 				t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)
@@ -2572,8 +2572,8 @@ func TestRunAndCreateRejectUnsupportedNetwork(t *testing.T) {
 	} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)
@@ -2585,8 +2585,8 @@ func TestRunAndCreateRequireExplicitHostNetworkForkWaiver(t *testing.T) {
 	for _, command := range []string{"run", "create"} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand([]string{command, "--network=host", "busybox"}, &stdout, &stderr, b); status != 1 {
-			t.Errorf("%s host network without waiver status=%d, want 1", command, status)
+		if status := runCommand([]string{command, "--network=host", "busybox"}, &stdout, &stderr, b); status != 125 {
+			t.Errorf("%s host network without waiver status=%d, want 125", command, status)
 		}
 		if !strings.Contains(stderr.String(), "--waive-live-fork") {
 			t.Errorf("%s host network error=%q, want waiver guidance", command, stderr.String())
@@ -2601,12 +2601,53 @@ func TestRunAndCreateRequireExplicitHostNetworkForkWaiver(t *testing.T) {
 	}
 }
 
+// TestRunFailsWithDockerStatuses checks that ttc run fails as Docker's run
+// does: with 127 or 126 when the runtime did not start the container's
+// process for want of its executable or for lack of permission, with 125 for
+// its other failures, and with the container's own status; ttc create, as
+// Docker's, with 125 for options that are not valid and otherwise with 1; and
+// ttc start with 1.
+func TestRunFailsWithDockerStatuses(t *testing.T) {
+	startFailure := func(diagnostic string) error {
+		return errors.Join(fmt.Errorf("starting container: %w", &runtimeStartError{status: 128, diagnostic: diagnostic}), errors.New("cleanup"))
+	}
+	for _, test := range []struct {
+		name      string
+		args      []string
+		err       error
+		runStatus int
+		want      int
+	}{
+		{name: "executable not found", args: []string{"run", "busybox", "nope"}, err: startFailure(`starting sandbox: error finding executable "nope" in PATH [/bin]: no such file or directory`), want: 127},
+		{name: "executable not permitted", args: []string{"container", "run", "busybox", "/etc/passwd"}, err: startFailure("creating process: failed to load /etc/passwd: permission denied"), want: 126},
+		{name: "executable a directory", args: []string{"run", "busybox", "/etc"}, err: startFailure("exec: /etc: is a directory"), want: 126},
+		{name: "working directory a file", args: []string{"run", "-w", "/etc/passwd", "busybox", "pwd"}, err: startFailure(`failed to create process working directory "/etc/passwd": not a directory`), want: 125},
+		{name: "other failure", args: []string{"run", "busybox"}, err: errors.New(`image "busybox" is not present locally`), want: 125},
+		{name: "flag", args: []string{"run", "--zzgnosuchflag", "busybox"}, want: 125},
+		{name: "container status", args: []string{"run", "busybox", "false"}, runStatus: 3, want: 3},
+		{name: "start", args: []string{"start", "web"}, err: startFailure("no such file or directory"), want: 1},
+		{name: "create failure", args: []string{"create", "busybox"}, err: errors.New(`image "busybox" is not present locally`), want: 1},
+		{name: "create option", args: []string{"container", "create", "--pull", "sometimes", "busybox"}, want: 125},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := &fakeBackend{err: test.err, runStatus: test.runStatus}
+			var stdout, stderr bytes.Buffer
+			if status := runCommand(test.args, &stdout, &stderr, b); status != test.want {
+				t.Errorf("%q status=%d, want %d (stderr %q)", test.args, status, test.want, stderr.String())
+			}
+			if test.err != nil && !strings.Contains(stderr.String(), test.err.Error()) {
+				t.Errorf("%q stderr=%q, want the failure %q", test.args, stderr.String(), test.err)
+			}
+		})
+	}
+}
+
 func TestRunRejectsInvalidLogOptions(t *testing.T) {
 	for _, option := range []string{"max-size=0", "max-size=nope", "max-file=0", "labels=one,,two", "env-regex=[", "unknown=value", "missing"} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand([]string{"run", "--log-opt", option, "busybox"}, &stdout, &stderr, b); status != 1 {
-			t.Errorf("--log-opt %q status=%d, want 1", option, status)
+		if status := runCommand([]string{"run", "--log-opt", option, "busybox"}, &stdout, &stderr, b); status != 125 {
+			t.Errorf("--log-opt %q status=%d, want 125", option, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("--log-opt %q invoked backend with %+v", option, b.runRequest)
@@ -2622,8 +2663,8 @@ func TestRunAndCreateValidateLogDrivers(t *testing.T) {
 		} {
 			b := &fakeBackend{}
 			var stdout, stderr bytes.Buffer
-			if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-				t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+			if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+				t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 			}
 			if b.runRequest.reference != "" {
 				t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)
@@ -2683,8 +2724,8 @@ func TestRunAndCreateRequireForkWaiverForWritableHostBind(t *testing.T) {
 			b := &fakeBackend{}
 			var stdout, stderr bytes.Buffer
 			args := append(append([]string{command}, bind...), "busybox")
-			if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-				t.Errorf("%q without waiver status=%d, want 1", args, status)
+			if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+				t.Errorf("%q without waiver status=%d, want 125", args, status)
 			}
 			if !strings.Contains(stderr.String(), "--waive-live-fork") || !strings.Contains(stderr.String(), ":lazy_copy") {
 				t.Errorf("%q error=%q, want waiver and lazy_copy guidance", args, stderr.String())
@@ -2722,8 +2763,8 @@ func TestRunAndCreateRejectImagePlatformOverride(t *testing.T) {
 	} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)
@@ -2751,8 +2792,8 @@ func TestRunRejectsInvalidFilesystemMounts(t *testing.T) {
 	} {
 		b := &fakeBackend{}
 		var stdout, stderr bytes.Buffer
-		if status := runCommand(args, &stdout, &stderr, b); status != 1 {
-			t.Errorf("runCommand(%q) status=%d, want 1", args, status)
+		if status := runCommand(args, &stdout, &stderr, b); status != 125 {
+			t.Errorf("runCommand(%q) status=%d, want 125", args, status)
 		}
 		if b.runRequest.reference != "" {
 			t.Errorf("runCommand(%q) invoked backend with %+v", args, b.runRequest)

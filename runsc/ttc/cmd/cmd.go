@@ -613,6 +613,10 @@ func runCommand(args []string, stdout, stderr io.Writer, backend backend) int {
 			return 1
 		}
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
+		var failure commandStatus
+		if errors.As(err, &failure) {
+			return failure.code
+		}
 		return 1
 	}
 	return 0
@@ -1937,6 +1941,51 @@ type exitStatus struct{ code int }
 
 func (e exitStatus) Error() string { return fmt.Sprintf("container exited with status %d", e.code) }
 
+// commandStatus is a command's failure that ttc reports, as Docker's CLI
+// reports its own failures of some commands, with a status other than 1.
+type commandStatus struct {
+	code int
+	err  error
+}
+
+func (e commandStatus) Error() string { return e.err.Error() }
+
+func (e commandStatus) Unwrap() error { return e.err }
+
+// runtimeStartError is the failure of runsc start, with what it wrote.
+type runtimeStartError struct {
+	status     int
+	diagnostic string
+}
+
+func (e *runtimeStartError) Error() string {
+	return fmt.Sprintf("runsc start exited with status %d", e.status)
+}
+
+// runFailure returns err, a run's failure, with the status that Docker's run
+// fails with: a container's own status as it is; when the runtime did not
+// start the container's process, 127 for want of its executable or working
+// directory and 126 for lack of permission, as Docker's CLI finds them in
+// the runtime's message; and 125 otherwise.
+func runFailure(err error) error {
+	var status exitStatus
+	if err == nil || errors.Is(err, flag.ErrHelp) || errors.As(err, &status) {
+		return err
+	}
+	code := 125
+	var start *runtimeStartError
+	if errors.As(err, &start) {
+		message := strings.ToLower(start.diagnostic)
+		switch {
+		case strings.Contains(message, "executable file not found"), strings.Contains(message, "no such file or directory"):
+			code = 127
+		case strings.Contains(message, "permission denied"), strings.Contains(message, "is a directory"):
+			code = 126
+		}
+	}
+	return commandStatus{code: code, err: err}
+}
+
 // eachTarget runs op on each of targets in turn, as docker's commands of
 // several containers do: one that fails does not keep the rest from being
 // tried. It writes each failure but the last to stderr as it happens and
@@ -1973,7 +2022,13 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 	return set
 }
 
+// runContainer runs ttc run, whose failures have Docker's run's statuses (see
+// runFailure).
 func runContainer(args []string, stdout, stderr io.Writer, backend backend) error {
+	return runFailure(runContainerCommand(args, stdout, stderr, backend))
+}
+
+func runContainerCommand(args []string, stdout, stderr io.Writer, backend backend) error {
 	args = expandCombinedShortBools(args, "dit", "--name", "--pull", "--workdir", "-w", "--user", "-u", "--hostname", "-h", "--network", "--net", "--ip", "--mac-address", "--interface-name", "--publish", "-p", "--add-host", "--dns", "--dns-search", "--dns-option", "--dns-opt", "--entrypoint", "--stop-signal", "--stop-timeout", "--pids-limit", "--memory", "-m", "--memory-swap", "--cpus", "--cpu-shares", "--cpu-period", "--cpu-quota", "--shm-size", "--group-add", "--cap-add", "--cap-drop", "--ulimit", "--env", "-e", "--env-file", "--label", "-l", "--label-file", "--volume", "-v", "--mount", "--tmpfs", "--log-driver", "--log-opt", "--gfx-fork", "--nvproxy-fork")
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2270,7 +2325,25 @@ func runContainer(args []string, stdout, stderr io.Writer, backend backend) erro
 	return nil
 }
 
+// runCreate runs ttc create, which fails, as Docker's create does, with 125
+// when its options are not valid, and otherwise with 1.
 func runCreate(args []string, stdout, stderr io.Writer, backend backend) error {
+	err := runCreateCommand(args, stdout, stderr, backend)
+	var created createFailure
+	if err == nil || errors.Is(err, flag.ErrHelp) || errors.As(err, &created) {
+		return err
+	}
+	return commandStatus{code: 125, err: err}
+}
+
+// createFailure is the failure of a create whose options were valid.
+type createFailure struct{ err error }
+
+func (e createFailure) Error() string { return e.err.Error() }
+
+func (e createFailure) Unwrap() error { return e.err }
+
+func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) error {
 	args = expandCombinedShortBools(args, "it", "--name", "--pull", "--workdir", "-w", "--user", "-u", "--hostname", "-h", "--network", "--net", "--ip", "--mac-address", "--interface-name", "--publish", "-p", "--add-host", "--dns", "--dns-search", "--dns-option", "--dns-opt", "--entrypoint", "--stop-signal", "--stop-timeout", "--pids-limit", "--memory", "-m", "--memory-swap", "--cpus", "--cpu-shares", "--cpu-period", "--cpu-quota", "--shm-size", "--group-add", "--cap-add", "--cap-drop", "--ulimit", "--env", "-e", "--env-file", "--label", "-l", "--label-file", "--volume", "-v", "--mount", "--tmpfs", "--log-driver", "--log-opt", "--gfx-fork", "--nvproxy-fork")
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -2553,7 +2626,7 @@ func runCreate(args []string, stdout, stderr io.Writer, backend backend) error {
 	})
 	id, err := backend.create(request)
 	if err != nil {
-		return err
+		return createFailure{err: err}
 	}
 	fmt.Fprintln(stdout, id)
 	return nil
@@ -13202,10 +13275,11 @@ func (b *runtimeBackend) launch(info ttcbundle.ContainerInfo, target selector, b
 		}
 		return 1, false, err
 	}
-	status, err = b.runConfiguredCommandWithArgs(configuredArgs, "start", name)
+	var diagnostic string
+	status, diagnostic, err = b.runConfiguredCommandWithArgsAndDiagnostic(configuredArgs, "start", name)
 	if err != nil || status != 0 {
 		if err == nil {
-			err = fmt.Errorf("runsc start exited with status %d", status)
+			err = &runtimeStartError{status: status, diagnostic: diagnostic}
 		}
 		_, cleanupErr := b.command("delete", "--force", name)
 		if cleanupErr != nil {
