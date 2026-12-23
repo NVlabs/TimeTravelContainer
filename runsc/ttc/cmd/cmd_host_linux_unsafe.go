@@ -20,6 +20,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 const defaultRuntimePlatform = "systrap"
@@ -515,7 +516,7 @@ func addMemoryFiles(pid int, kinds map[string]bool, files map[memoryFileKey]uint
 			if err != nil {
 				continue
 			}
-			memoryFile = strings.HasPrefix(target, "/memfd:")
+			memoryFile = isMemoryFileLink(target)
 		}
 		now[name] = memoryFile
 		if !memoryFile {
@@ -528,6 +529,15 @@ func addMemoryFiles(pid int, kinds map[string]bool, files map[memoryFileKey]uint
 		files[memoryFileKey{dev: uint64(stat.Dev), ino: stat.Ino}] = uint64(stat.Blocks) * 512
 	}
 	return now
+}
+
+// isMemoryFileLink reports whether target, what a process's descriptor links
+// to in /proc, is a memory file: a memfd, or a file on the huge-page tmpfs
+// that a sandbox mounts in its own root (--memory-file-huge-tmpfs), where
+// ttc's sandboxes keep their guests' memory. The link names that file by its
+// path in the sandbox's root.
+func isMemoryFileLink(target string) bool {
+	return strings.HasPrefix(target, "/memfd:") || strings.HasPrefix(target, specutils.MemoryFileTmpfsDir+"/")
 }
 
 // processResidentMemoryBytes returns the resident bytes charged to one host

@@ -67,6 +67,28 @@ func TestAddMemoryFilesCountsEachFileOnce(t *testing.T) {
 	}
 }
 
+func TestMemoryFileLinks(t *testing.T) {
+	for target, want := range map[string]bool{
+		"/memfd:systrap-memory (deleted)": true,
+		// A sandbox's guest memory, on the huge-page tmpfs in its root: an
+		// O_TMPFILE file, as /proc links it from outside the sandbox.
+		"/memory-file/#2 (deleted)":     true,
+		"/memory-file/memory (deleted)": true,
+		"/memory-file":                  false,
+		"/memory-files/#2 (deleted)":    false,
+		"/tmp/memory-file/#2 (deleted)": false,
+		"/root/ttc/n1/ttcd.log":         false,
+		"/dev/nvidiactl":                false,
+		"socket:[1234]":                 false,
+		"anon_inode:[eventfd]":          false,
+		"/memfd-like/not-a-memfd":       false,
+	} {
+		if got := isMemoryFileLink(target); got != want {
+			t.Errorf("isMemoryFileLink(%q) = %t, want %t", target, got, want)
+		}
+	}
+}
+
 // startTestRuntimeProcess starts a process whose argv names name, which holds
 // file open until the test ends.
 func startTestRuntimeProcess(t *testing.T, name string, file *os.File) {
