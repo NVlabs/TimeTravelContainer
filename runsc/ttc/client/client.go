@@ -561,11 +561,15 @@ Commands:
   rm [OPTIONS] IMAGE...      Remove images (aliases: remove, rmi)
 
 Run 'ttc image COMMAND --help' for command-specific usage.`,
-	"image ls": `Usage: ttc image ls [-q|--quiet] [--no-trunc] [--json]
+	"image ls": `Usage: ttc image ls [OPTIONS] [REPOSITORY[:TAG]]
 
-All options default to false. --quiet prints IDs only; --no-trunc prints full
-digests; --json emits stable machine-readable records.`,
-	"image list": `Usage: ttc image list [-q|--quiet] [--no-trunc] [--json]
+Options: -q|--quiet prints IDs only; --no-trunc prints full digests;
+-f|--filter KEY=VALUE (repeatable) keeps the images that reference, dangling,
+label, before, since and until match, as Docker's; --format TEMPLATE|json
+formats rows as Docker's; --json emits stable machine-readable records. A
+REPOSITORY lists the images it matches, as reference=REPOSITORY does. All are
+disabled by default.`,
+	"image list": `Usage: ttc image list [OPTIONS] [REPOSITORY[:TAG]]
 
 Alias for 'ttc image ls'.`,
 	"image pull": `Usage: ttc image pull [--platform OS/ARCH] [-q|--quiet] IMAGE
@@ -864,7 +868,7 @@ prints exit codes; durable waits for authoritative persistent storage.`,
 
 SIGNAL is a name or number (default: KILL). --all signals every process in the
 branch instead of only init (default: false).`,
-	"images": "Usage: ttc images [-q|--quiet] [--no-trunc] [--json]\n\nAlias for 'ttc image ls'; all options default to false.",
+	"images": "Usage: ttc images [OPTIONS] [REPOSITORY[:TAG]]\n\nAlias for 'ttc image ls'; all options are disabled by default.",
 	"rmi":    "Usage: ttc rmi [-f|--force] IMAGE...\n\nAlias for 'ttc image rm'; --force defaults to false.",
 	"completion": `Usage: ttc completion bash|zsh|fish
 

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -2006,6 +2007,9 @@ func TestVolumeListAndInspectAsDockers(t *testing.T) {
 		{[]string{"inspect", "-f", "{{if eq .Name \"cache\"}}{{.Nosuch}}{{end}}{{.Name}}", "cache", "web-data"}, 1, "web-data\n", "ttc: executing volume inspect format: template: volume inspect:1:25: executing \"volume inspect\" at <.Nosuch>: can't evaluate field Nosuch in type cmd.volumeInspect\n"},
 		{[]string{"inspect", "-f", "{{.TTC.Nosuch}}", "cache"}, 0, "<no value>\n", ""},
 		{[]string{"inspect", "-f", "{{", "cache"}, 1, "", "ttc: parsing volume inspect format: template: volume inspect:1: unclosed action\n"},
+		// As Docker's, flags may follow the names.
+		{[]string{"inspect", "cache", "web-data", "--format", "{{.Name}}"}, 0, "cache\nweb-data\n", ""},
+		{[]string{"rm", "nosuch", "-f"}, 0, "nosuch\n", ""},
 	} {
 		var stdout, stderr bytes.Buffer
 		status := runCommand(append([]string{"volume"}, test.args...), &stdout, &stderr, b)
@@ -2334,15 +2338,156 @@ func TestImagesDockerStyleTableAndQuietAliases(t *testing.T) {
 	if status := runCommand([]string{"image", "ls", "-q"}, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("image ls -q status=%d, stderr=%q", status, stderr.String())
 	}
-	if got, want := stdout.String(), "0123456789ab\n"; got != want {
+	// As Docker's, an image is shown for each of its references.
+	if got, want := stdout.String(), "0123456789ab\n0123456789ab\n"; got != want {
 		t.Errorf("image ls -q=%q, want %q", got, want)
 	}
 	stdout.Reset()
 	if status := runCommand([]string{"images", "-q", "--no-trunc"}, &stdout, &stderr, b); status != 0 {
 		t.Fatalf("images --no-trunc status=%d, stderr=%q", status, stderr.String())
 	}
-	if got, want := stdout.String(), digest+"\n"; got != want {
+	if got, want := stdout.String(), digest+"\n"+digest+"\n"; got != want {
 		t.Errorf("images --no-trunc=%q, want %q", got, want)
+	}
+}
+
+// Flags may follow operands, as Docker's take them, and "--" ends them but
+// as a flag's value.
+func TestParseInterspersed(t *testing.T) {
+	for _, test := range []struct {
+		args     []string
+		operands []string
+		quiet    bool
+		format   string
+	}{
+		{[]string{"a", "-q", "b"}, []string{"a", "b"}, true, ""},
+		{[]string{"a", "--format", "x", "b", "c"}, []string{"a", "b", "c"}, false, "x"},
+		{[]string{"--format", "x", "a", "--", "-q", "b"}, []string{"a", "-q", "b"}, false, "x"},
+		{[]string{"--", "-q"}, []string{"-q"}, false, ""},
+		{[]string{"--format", "--", "a", "-q"}, []string{"a"}, true, "--"},
+		{[]string{"-q", "--", "--format", "x"}, []string{"--format", "x"}, true, ""},
+		{[]string{"--", "a", "-q"}, []string{"a", "-q"}, false, ""},
+		{[]string{"-q", "--", "a", "--format", "x"}, []string{"a", "--format", "x"}, true, ""},
+		{[]string{"a", "-", "-q=false"}, []string{"a", "-"}, false, ""},
+		{nil, nil, false, ""},
+	} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		quiet := fs.Bool("q", false, "")
+		format := fs.String("format", "", "")
+		operands, err := parseInterspersed(fs, test.args)
+		if err != nil || !reflect.DeepEqual(operands, test.operands) || *quiet != test.quiet || *format != test.format {
+			t.Errorf("parseInterspersed(%q) = %q, %v with -q=%v, --format=%q; want %q, -q=%v, --format=%q", test.args, operands, err, *quiet, *format, test.operands, test.quiet, test.format)
+		}
+	}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if _, err := parseInterspersed(fs, []string{"a", "--nosuch"}); err == nil {
+		t.Error("parseInterspersed of an unknown flag after an operand succeeded")
+	}
+}
+
+// images takes Docker's repository to list, --filter and --format.
+func TestImagesFiltersAndFormatsAreDockers(t *testing.T) {
+	one := "sha256:" + strings.Repeat("a", 64)
+	two := "sha256:" + strings.Repeat("b", 64)
+	three := "sha256:" + strings.Repeat("c", 64)
+	created := time.Date(2026, time.March, 1, 2, 3, 4, 500, time.UTC)
+	b := &fakeBackend{imageList: []ImageInfo{
+		{Reference: "docker.io/library/img1:1", Digest: one, Size: 2_150_000, CreatedAt: created, Labels: map[string]string{"a": "1"}, Containers: []string{"web"}},
+		{Reference: "docker.io/library/img1:2", Digest: one, Size: 2_150_000, CreatedAt: created, Labels: map[string]string{"a": "1"}, Containers: []string{"web"}},
+		{Reference: "docker.io/user/img2:latest", Digest: two, Size: 900, CreatedAt: created.Add(time.Hour), Labels: map[string]string{"a": "2", "b": ""}},
+		{Reference: "ghcr.io/x/img3@" + three, Digest: three, Size: 900, CreatedAt: created.Add(2 * time.Hour)},
+	}}
+	images := func(args ...string) (int, string, string) {
+		var stdout, stderr bytes.Buffer
+		status := runCommand(append([]string{"images"}, args...), &stdout, &stderr, b)
+		return status, stdout.String(), stderr.String()
+	}
+	const names = "{{.Repository}}:{{.Tag}}"
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"img1"}, "img1:1\nimg1:2\n"},
+		{[]string{"img1:2"}, "img1:2\n"},
+		{[]string{"img*"}, "img1:1\nimg1:2\n"},
+		{[]string{"*/img*"}, "user/img2:latest\n"},
+		{[]string{"img1:*"}, "img1:1\nimg1:2\n"},
+		{[]string{"docker.io/library/img1:1"}, "img1:1\n"},
+		{[]string{"docker.io/user/img2"}, "user/img2:latest\n"},
+		{[]string{"ghcr.io/x/img3"}, "ghcr.io/x/img3:<none>\n"},
+		{[]string{"nosuch"}, ""},
+		{[]string{"--filter", "reference=img1:1", "--filter", "reference=user/img2"}, "img1:1\nuser/img2:latest\n"},
+		{[]string{"-f", "reference=img1", "img1:1"}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "dangling=true"}, "ghcr.io/x/img3:<none>\n"},
+		{[]string{"--filter", "dangling=0"}, "img1:1\nimg1:2\nuser/img2:latest\n"},
+		{[]string{"--filter", "label=a"}, "img1:1\nimg1:2\nuser/img2:latest\n"},
+		{[]string{"--filter", "label=a=2"}, "user/img2:latest\n"},
+		{[]string{"--filter", "label=a", "--filter", "label=b"}, "user/img2:latest\n"},
+		{[]string{"--filter", "label=b="}, "user/img2:latest\n"},
+		{[]string{"--filter", "label=a=3"}, ""},
+		{[]string{"--filter", "before=user/img2"}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "since=img1:1"}, "user/img2:latest\nghcr.io/x/img3:<none>\n"},
+		{[]string{"--filter", "since=img1:1", "--filter", "before=" + three[7:19]}, "user/img2:latest\n"},
+		{[]string{"--filter", "since=user/img2", "--filter", "since=img1:1"}, "ghcr.io/x/img3:<none>\n"},
+		{[]string{"--filter", "since=img1:1", "--filter", "since=user/img2"}, "ghcr.io/x/img3:<none>\n"},
+		{[]string{"--filter", "before=ghcr.io/x/img3@" + three, "--filter", "before=user/img2"}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "before=user/img2", "--filter", "before=ghcr.io/x/img3@" + three}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "until=" + created.Add(90*time.Minute).Format(time.RFC3339), "--filter", "until=" + created.Add(30*time.Minute).Format(time.RFC3339)}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "until=" + created.Add(30*time.Minute).Format(time.RFC3339), "--filter", "until=" + created.Add(90*time.Minute).Format(time.RFC3339)}, "img1:1\nimg1:2\n"},
+		{[]string{"--filter", "until=" + created.Add(30*time.Minute).Format(time.RFC3339)}, "img1:1\nimg1:2\n"},
+	} {
+		status, stdout, stderr := images(append(test.args, "--format", names)...)
+		if status != 0 || stdout != test.want {
+			t.Errorf("images %q: status=%d, stdout=%q, stderr=%q; want %q", test.args, status, stdout, stderr, test.want)
+		}
+	}
+	for _, test := range []struct {
+		args   []string
+		stderr string
+	}{
+		{[]string{"img1", "img2"}, "ttc: usage: ttc images [--quiet] [--no-trunc] [--filter KEY=VALUE] [--format TEMPLATE] [--json] [REPOSITORY[:TAG]]\n"},
+		{[]string{"--filter", "reference=["}, "ttc: invalid images reference filter \"[\": syntax error in pattern\n"},
+		{[]string{"--filter", "dangling=maybe"}, "ttc: invalid filter 'dangling=[maybe]'\n"},
+		{[]string{"--filter", "nosuch=1"}, "ttc: unsupported images filter \"nosuch\"\n"},
+		{[]string{"--filter", "label"}, "ttc: invalid images filter \"label\"; want KEY=VALUE\n"},
+		{[]string{"--filter", "before=nosuch"}, "ttc: image not found: \"nosuch\"\n"},
+		{[]string{"--filter", "until=later"}, "ttc: invalid images until filter \"later\": must be an RFC3339 timestamp, Unix timestamp, or Go duration\n"},
+	} {
+		if status, stdout, stderr := images(test.args...); status != 1 || stdout != "" || stderr != test.stderr {
+			t.Errorf("images %q: status=%d, stdout=%q, stderr=%q; want 1, \"\", %q", test.args, status, stdout, stderr, test.stderr)
+		}
+	}
+	createdAt := time.Unix(created.Unix(), 0).String()
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--format", "{{.ID}}|{{.Digest}}|{{.Containers}}|{{.CreatedAt}}|{{.Size}}|{{.SharedSize}}|{{.UniqueSize}}", "img1:1"}, "aaaaaaaaaaaa|" + one + "|1|" + createdAt + "|2.15MB|N/A|N/A\n"},
+		{[]string{"--no-trunc", "--format", "{{.ID}} {{.Containers}}", "user/img2"}, two + " 0\n"},
+		// As Docker's, a digest is <none> to a format that does not name it,
+		// and the JSON of a row escapes <, > and & as HTML.
+		{[]string{"--format", "{{json .}}", "img1:1"}, `{"Containers":"1","CreatedAt":"` + createdAt + `","CreatedSince":"` + formatImageAge(time.Now(), created) + `","Digest":"\u003cnone\u003e","ID":"aaaaaaaaaaaa","Repository":"img1","SharedSize":"N/A","Size":"2.15MB","Tag":"1","UniqueSize":"N/A"}` + "\n"},
+		{[]string{"--format", "json", "img1:1"}, `{"Containers":"1","CreatedAt":"` + createdAt + `","CreatedSince":"` + formatImageAge(time.Now(), created) + `","Digest":"\u003cnone\u003e","ID":"aaaaaaaaaaaa","Repository":"img1","SharedSize":"N/A","Size":"2.15MB","Tag":"1","UniqueSize":"N/A"}` + "\n"},
+		{[]string{"--format", `table {{.Repository}}\t{{.Tag}}\t{{.Digest}}`, "img1"}, "REPOSITORY   TAG       DIGEST\nimg1         1         " + one + "\nimg1         2         " + one + "\n"},
+		// As Docker's, a format but a table's shows over --quiet.
+		{[]string{"-q", "--format", "{{.Tag}}", "img1"}, "1\n2\n"},
+		{[]string{"-q", "--format", "table", "img1"}, "aaaaaaaaaaaa\naaaaaaaaaaaa\n"},
+		{[]string{"-q", "user/img2"}, "bbbbbbbbbbbb\n"},
+	} {
+		if status, stdout, stderr := images(test.args...); status != 0 || stdout != test.want {
+			t.Errorf("images %q: status=%d, stdout=%q, stderr=%q; want %q", test.args, status, stdout, stderr, test.want)
+		}
+	}
+	// The default table and --json list the images that the filters match.
+	if status, stdout, _ := images("img1:2"); status != 0 || strings.Count(stdout, "\n") != 2 || !strings.Contains(stdout, "img1") || strings.Contains(stdout, "img2") {
+		t.Errorf("images img1:2: status=%d, stdout=%q", status, stdout)
+	}
+	status, stdout, _ := images("--json", "--filter", "label=b")
+	var listed []ImageInfo
+	if err := json.Unmarshal([]byte(stdout), &listed); status != 0 || err != nil || len(listed) != 1 || listed[0].Reference != "docker.io/user/img2:latest" {
+		t.Errorf("images --json --filter label=b: status=%d, stdout=%q, %v", status, stdout, err)
 	}
 }
 

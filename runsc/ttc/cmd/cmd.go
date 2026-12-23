@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1989,6 +1990,43 @@ func eachTarget(targets []string, stderr io.Writer, op func(string) error) error
 
 // reportTargetError writes err to stderr as runCommand would, a failure of one
 // of several targets that is not the command's error.
+// parseInterspersed parses args by fs as Docker's commands parse theirs,
+// with flags after operands too, and returns the operands; "--" ends the
+// flags, as there.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var operands []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		// Go's flag package stops at an operand, or past a "--" that is not
+		// a flag's value.
+		consumed := len(args) - fs.NArg()
+		if consumed > 0 && args[consumed-1] == "--" && !flagTakesValue(fs, args, consumed-2) {
+			return append(operands, fs.Args()...), nil
+		}
+		if fs.NArg() == 0 {
+			return operands, nil
+		}
+		operands = append(operands, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+// flagTakesValue reports whether args[i] is a flag of fs whose value is the
+// argument after it.
+func flagTakesValue(fs *flag.FlagSet, args []string, i int) bool {
+	if i < 0 || !strings.HasPrefix(args[i], "-") || strings.Contains(args[i], "=") {
+		return false
+	}
+	f := fs.Lookup(strings.TrimLeft(args[i], "-"))
+	if f == nil {
+		return false
+	}
+	boolean, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return !ok || !boolean.IsBoolFlag()
+}
+
 func reportTargetError(stderr io.Writer, err error) {
 	var status exitStatus
 	if !errors.As(err, &status) {
@@ -3817,35 +3855,59 @@ func runImages(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs.BoolVar(quiet, "q", false, "only show image IDs")
 	noTrunc := fs.Bool("no-trunc", false, "do not truncate image IDs")
 	jsonOutput := fs.Bool("json", false, "emit stable machine-readable JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: ttc images [--quiet] [--no-trunc] [--json]")
-	}
-	infos, err := backend.listImages()
+	format := fs.String("format", "", "format rows using a Go template")
+	var filters stringSlice
+	fs.Var(&filters, "filter", "filter output (reference, dangling, label, before, since or until)")
+	fs.Var(&filters, "f", "filter output (reference, dangling, label, before, since or until)")
+	operands, err := parseInterspersed(fs, args)
 	if err != nil {
 		return err
 	}
-	if *jsonOutput {
+	if len(operands) > 1 {
+		return errors.New("usage: ttc images [--quiet] [--no-trunc] [--filter KEY=VALUE] [--format TEMPLATE] [--json] [REPOSITORY[:TAG]]")
+	}
+	// As Docker's, a repository to list is a reference filter.
+	if len(operands) == 1 {
+		filters = append(filters, "reference="+operands[0])
+	}
+	listed, err := backend.listImages()
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	match, err := imageFilter(filters, listed, now)
+	if err != nil {
+		return err
+	}
+	infos := make([]ImageInfo, 0, len(listed))
+	for _, info := range listed {
+		if match(info) {
+			infos = append(infos, info)
+		}
+	}
+	switch {
+	case *jsonOutput:
 		encoder := json.NewEncoder(stdout)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(infos)
-	}
-	if *quiet {
-		seen := make(map[string]bool)
+	case *format != "" && strings.TrimSpace(*format) != "table":
+		// As Docker's, a format but a table's shows over --quiet, and an
+		// image's digest is shown only to a format that names it.
+		withDigest := strings.Contains(*format, "{{.Digest}}")
+		rows := make([]any, 0, len(infos))
 		for _, info := range infos {
-			if seen[info.Digest] {
-				continue
-			}
-			seen[info.Digest] = true
+			rows = append(rows, newImageRow(info, now, *noTrunc, withDigest))
+		}
+		return writeDockerFormat(stdout, "images", *format, "{{.ID}}", imageHeader, rows)
+	case *quiet:
+		// As Docker's, an image is shown for each of its references.
+		for _, info := range infos {
 			fmt.Fprintln(stdout, displayImageID(info.Digest, *noTrunc))
 		}
 		return nil
 	}
 	table := newTable(stdout)
 	fmt.Fprintln(table, "REPOSITORY\tTAG\tIMAGE ID\tPLATFORM\tROOTFS\tSIZE\tCREATED")
-	now := time.Now()
 	for _, info := range infos {
 		repository, tag := splitImageReference(info.Reference)
 		repository = familiarImageReference(repository)
@@ -3858,6 +3920,174 @@ func runImages(args []string, stdout, stderr io.Writer, backend backend) error {
 			materialized, formatImageSize(info.Size), formatImageAge(now, info.CreatedAt))
 	}
 	return table.Flush()
+}
+
+// imageRow is an image as Docker's images formats it. Its fields are in the
+// order of Docker's JSON of a row, and those of sizes that Docker's shows
+// only for its system df are N/A, as Docker's are.
+type imageRow struct {
+	Containers   string
+	CreatedAt    string
+	CreatedSince string
+	Digest       string
+	ID           string
+	Repository   string
+	SharedSize   string
+	Size         string
+	Tag          string
+	UniqueSize   string
+}
+
+// imageHeader is the header row of a table of images' format.
+var imageHeader = imageRow{
+	Containers: "CONTAINERS", CreatedAt: "CREATED AT", CreatedSince: "CREATED",
+	Digest: "DIGEST", ID: "IMAGE ID", Repository: "REPOSITORY",
+	SharedSize: "SHARED SIZE", Size: "SIZE", Tag: "TAG", UniqueSize: "UNIQUE SIZE",
+}
+
+// newImageRow is the row of info at now. Its digest is <none> but for a
+// format that shows it, as Docker's is.
+func newImageRow(info ImageInfo, now time.Time, noTrunc, withDigest bool) imageRow {
+	repository, tag := splitImageReference(info.Reference)
+	row := imageRow{
+		Containers: strconv.Itoa(len(info.Containers)), CreatedAt: "N/A",
+		CreatedSince: "N/A", Digest: "<none>",
+		ID: displayImageID(info.Digest, noTrunc), Repository: familiarImageReference(repository),
+		SharedSize: "N/A", Size: formatImageSize(info.Size), Tag: tag, UniqueSize: "N/A",
+	}
+	if !info.CreatedAt.IsZero() {
+		// As Docker's, to the second in the local time.
+		row.CreatedAt = time.Unix(info.CreatedAt.Unix(), 0).String()
+		row.CreatedSince = formatImageAge(now, info.CreatedAt)
+	}
+	if withDigest {
+		row.Digest = info.Digest
+	}
+	return row
+}
+
+// MarshalJSON gives the row's JSON as Docker's formats give a row's, with
+// <, > and & escaped as HTML.
+func (r imageRow) MarshalJSON() ([]byte, error) {
+	type plain imageRow
+	return json.Marshal(plain(r))
+}
+
+// imageFilter is the match of images' filters, as Docker's: an image whose
+// reference a pattern of reference matches, as path.Match does, by its
+// name with or without its tag, as Docker shows it or in full; one without
+// a tag for dangling=true and one with one for false; one with each label
+// of label, a key or a key=value; and one created before each image of
+// before, after each of since and before each time of until. Filters of
+// reference match as any of them does, and all keys must.
+func imageFilter(filters []string, infos []ImageInfo, now time.Time) (func(ImageInfo) bool, error) {
+	parsed := make(map[string][]string)
+	for _, filter := range filters {
+		key, value, ok := strings.Cut(filter, "=")
+		if !ok || key == "" {
+			return nil, fmt.Errorf("invalid images filter %q; want KEY=VALUE", filter)
+		}
+		switch key {
+		case "reference":
+			if _, err := path.Match(value, ""); err != nil {
+				return nil, fmt.Errorf("invalid images reference filter %q: %w", value, err)
+			}
+		case "dangling", "label", "before", "since", "until":
+		default:
+			return nil, fmt.Errorf("unsupported images filter %q", key)
+		}
+		parsed[key] = append(parsed[key], value)
+	}
+	dangling, hasDangling := false, false
+	if values, ok := parsed["dangling"]; ok {
+		isTrue := slices.Contains(values, "true") || slices.Contains(values, "1")
+		if isTrue == (slices.Contains(values, "false") || slices.Contains(values, "0")) {
+			return nil, fmt.Errorf("invalid filter 'dangling=%s'", values)
+		}
+		dangling, hasDangling = isTrue, true
+	}
+	// An image created before the time of until is one created before it as
+	// before an image's.
+	var before, since []time.Time
+	for _, value := range parsed["before"] {
+		created, err := imageCreatedAt(infos, value)
+		if err != nil {
+			return nil, err
+		}
+		before = append(before, created)
+	}
+	for _, value := range parsed["since"] {
+		created, err := imageCreatedAt(infos, value)
+		if err != nil {
+			return nil, err
+		}
+		since = append(since, created)
+	}
+	for _, value := range parsed["until"] {
+		bound, err := parseLogTime(value, now)
+		if err != nil {
+			return nil, fmt.Errorf("invalid images until filter %q: %w", value, err)
+		}
+		before = append(before, bound)
+	}
+	return func(info ImageInfo) bool {
+		if patterns := parsed["reference"]; len(patterns) != 0 && !slices.ContainsFunc(patterns, func(pattern string) bool {
+			return imageReferenceMatches(pattern, info.Reference)
+		}) {
+			return false
+		}
+		if _, tag := splitImageReference(info.Reference); hasDangling && (tag == "<none>") != dangling {
+			return false
+		}
+		for _, label := range parsed["label"] {
+			key, value, withValue := strings.Cut(label, "=")
+			if have, ok := info.Labels[key]; !ok || withValue && have != value {
+				return false
+			}
+		}
+		for _, bound := range before {
+			if !info.CreatedAt.Before(bound) {
+				return false
+			}
+		}
+		for _, bound := range since {
+			if !info.CreatedAt.After(bound) {
+				return false
+			}
+		}
+		return true
+	}, nil
+}
+
+// imageCreatedAt is when the image of identifier, among infos, was created.
+func imageCreatedAt(infos []ImageInfo, identifier string) (time.Time, error) {
+	records := make([]ttcimages.Info, 0, len(infos))
+	for _, info := range infos {
+		records = append(records, ttcimages.Info{Reference: info.Reference, Digest: info.Digest})
+	}
+	matches, err := ttcimages.Resolve(records, identifier)
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, info := range infos {
+		if info.Reference == matches[0].Reference {
+			return info.CreatedAt, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("%w: %q", ttcimages.ErrNotFound, identifier)
+}
+
+// imageReferenceMatches reports whether pattern, as path.Match takes one,
+// matches reference by its name with or without its tag, as Docker shows
+// it or in full.
+func imageReferenceMatches(pattern, reference string) bool {
+	name, _ := splitImageReference(reference)
+	for _, candidate := range []string{familiarImageReference(reference), familiarImageReference(name), reference, name} {
+		if matched, _ := path.Match(pattern, candidate); matched {
+			return true
+		}
+	}
+	return false
 }
 
 func runImageInspect(args []string, stdout io.Writer, backend backend) error {
@@ -7194,7 +7424,8 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		fs.SetOutput(io.Discard)
 		format := fs.String("format", "", "format output using a Go template or json")
 		fs.StringVar(format, "f", "", "format output using a Go template or json")
-		if err := fs.Parse(args[1:]); err != nil || fs.NArg() == 0 {
+		names, err := parseInterspersed(fs, args[1:])
+		if err != nil || len(names) == 0 {
 			return errors.New("usage: ttc volume inspect [--format TEMPLATE] NAME [NAME...]")
 		}
 		var tmpl *template.Template
@@ -7219,10 +7450,10 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		}
 		// As Docker's, it shows the volumes it finds and its format can show,
 		// and then says which it does not find and which the format fails.
-		result := make([]volumeInspect, 0, fs.NArg())
+		result := make([]volumeInspect, 0, len(names))
 		var formatted bytes.Buffer
 		var failures []error
-		for _, name := range fs.Args() {
+		for _, name := range names {
 			info, ok := byName[name]
 			if !ok {
 				failures = append(failures, fmt.Errorf("volume %q does not exist", name))
@@ -7273,15 +7504,16 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		fs.SetOutput(io.Discard)
 		force := fs.Bool("force", false, "do not report an error if the volume is already absent")
 		fs.BoolVar(force, "f", false, "remove even when referenced")
-		if err := fs.Parse(args[1:]); err != nil {
+		names, err := parseInterspersed(fs, args[1:])
+		if err != nil {
 			return err
 		}
-		if fs.NArg() == 0 {
+		if len(names) == 0 {
 			return errors.New("usage: ttc volume rm [--force] NAME [NAME...]")
 		}
 		// As Docker's does, it goes on to the next volume past one it could
 		// not remove.
-		return eachTarget(fs.Args(), stderr, func(name string) error {
+		return eachTarget(names, stderr, func(name string) error {
 			if err := volumes.removeVolume(name, *force); err != nil {
 				return err
 			}
