@@ -592,6 +592,13 @@ func resolveSaveRecords(catalog map[string]imageRecord, identifier string) ([]im
 	return records, nil
 }
 
+// ValidateChanges reports the first of changes, Docker-style commit changes,
+// that a commit could not apply.
+func ValidateChanges(changes []string) error {
+	var config ocispec.ImageConfig
+	return applyCommitChanges(&config, changes)
+}
+
 // applyCommitChanges applies Docker-style changes to config, in order. An
 // ENTRYPOINT drops the command, unless a CMD came before it, as a
 // Dockerfile's does.

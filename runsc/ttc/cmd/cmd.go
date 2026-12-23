@@ -6422,6 +6422,11 @@ func runCommit(args []string, stdout, stderr io.Writer, b backend) error {
 	if err != nil {
 		return err
 	}
+	// A change that cannot apply fails the commit before it pauses the
+	// branch or exports its files.
+	if err := ttcimages.ValidateChanges(changes); err != nil {
+		return fmt.Errorf("committing %s: %w", target, err)
+	}
 	info, err := b.commit(target, fs.Arg(1), imageCommitOptions{
 		Author: *author, Message: *message, Changes: append([]string(nil), changes...), Pause: *pause,
 	})
@@ -8549,10 +8554,19 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 		<-exportDone
 		return ttcimages.Info{}, err
 	}
-	if commitErr != nil || exportErr != nil {
-		return ttcimages.Info{}, errors.Join(commitErr, exportErr)
+	if err := commitErrors(commitErr, exportErr); err != nil {
+		return ttcimages.Info{}, err
 	}
 	return result, nil
+}
+
+// commitErrors joins a commit's error and its export's, but for the closed
+// pipe that a failed commit leaves its export: the commit's says why.
+func commitErrors(commitErr, exportErr error) error {
+	if commitErr != nil && errors.Is(exportErr, io.ErrClosedPipe) {
+		exportErr = nil
+	}
+	return errors.Join(commitErr, exportErr)
 }
 
 func inspectImageFromInventory(infos []ImageInfo, identifier string) (ImageInspectInfo, error) {

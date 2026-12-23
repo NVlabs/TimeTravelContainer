@@ -2050,6 +2050,38 @@ func TestCommitCommandUsesDockerOptions(t *testing.T) {
 	}
 }
 
+func TestCommitRefusesAChangeItCannotApplyFirst(t *testing.T) {
+	b := &fakeBackend{}
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"commit", "-c", "LABEL a=b", "-c", "NOSUCH x", "demo@main", "img:1"}, &stdout, &stderr, b); status != 1 {
+		t.Fatalf("commit status=%d, want 1", status)
+	}
+	want := `ttc: committing demo@main: applying change "NOSUCH x": unsupported Dockerfile instruction "NOSUCH"` + "\n"
+	if stderr.String() != want || b.commitReference != "" {
+		t.Errorf("commit stderr=%q, backend reference=%q; want %q before the backend", stderr.String(), b.commitReference, want)
+	}
+}
+
+func TestCommitErrorsLeaveOutTheClosedExport(t *testing.T) {
+	commitErr, exportErr := errors.New("commit failed"), errors.New("export failed")
+	for _, test := range []struct {
+		commit, export error
+		want           string
+	}{
+		{commit: commitErr, export: io.ErrClosedPipe, want: "commit failed"},
+		{commit: commitErr, export: fmt.Errorf("writing layer: %w", io.ErrClosedPipe), want: "commit failed"},
+		{commit: commitErr, export: exportErr, want: "commit failed\nexport failed"},
+		{export: io.ErrClosedPipe, want: io.ErrClosedPipe.Error()},
+		{commit: commitErr, want: "commit failed"},
+		{},
+	} {
+		err := commitErrors(test.commit, test.export)
+		if got := fmt.Sprint(err); (err == nil) != (test.want == "") || (err != nil && got != test.want) {
+			t.Errorf("commitErrors(%v, %v)=%v, want %q", test.commit, test.export, err, test.want)
+		}
+	}
+}
+
 func TestImageInspectAndRemoveCommandRouting(t *testing.T) {
 	digest := "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	b := &fakeBackend{
