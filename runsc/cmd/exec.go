@@ -333,7 +333,7 @@ func (ex *Exec) prepare(conf *config.Config, f *flag.FlagSet) (*container.Contai
 			return nil, nil, err
 		}
 	}
-	e, err := ex.parseArgs(f, c.Spec.Process, conf.EnableRaw)
+	e, err := ex.parseArgs(f, execBaseProcess(c.Spec), conf.EnableRaw)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing process spec: %v", err)
 	}
@@ -836,6 +836,30 @@ func (ex *Exec) argsFromCLI(p *specs.Process, argv []string, enableRaw bool) (*c
 		NoNewPrivileges:  p.NoNewPrivileges,
 		SupportTTYs:      true,
 	}, nil
+}
+
+// execBaseProcess returns the process of spec, a container's, that an exec's
+// starts from. A TTC container's process has the TERM of its terminal, which,
+// as Docker's, an exec does not have; ttc gives a terminal exec its own.
+func execBaseProcess(spec *specs.Spec) *specs.Process {
+	var daemonEnv []string
+	if value := spec.Annotations[specutils.AnnotationTTCDaemonEnv]; value == "" || json.Unmarshal([]byte(value), &daemonEnv) != nil {
+		return spec.Process
+	}
+	for _, name := range daemonEnv {
+		if name != "TERM" {
+			continue
+		}
+		process := *spec.Process
+		process.Env = nil
+		for _, entry := range spec.Process.Env {
+			if !strings.HasPrefix(entry, "TERM=") {
+				process.Env = append(process.Env, entry)
+			}
+		}
+		return &process
+	}
+	return spec.Process
 }
 
 // execEnv returns the container's environment, env, with an exec's --env

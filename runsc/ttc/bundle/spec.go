@@ -53,8 +53,9 @@ const (
 	// DaemonEnvAnnotation records, as a JSON list, the names of the variables
 	// whose values a container's process has from Docker's daemon defaults,
 	// PATH, HOSTNAME and, with a terminal, TERM, rather than from its image or
-	// run. As Docker's, inspect does not show them as the container's own.
-	DaemonEnvAnnotation = "dev.timetravelcontainer.config.daemon-env"
+	// run. As Docker's, inspect does not show them as the container's own,
+	// and an exec does not have the TERM of the container's terminal.
+	DaemonEnvAnnotation = specutils.AnnotationTTCDaemonEnv
 
 	// DefaultStopSignal matches Docker's default graceful-termination signal.
 	DefaultStopSignal = "SIGTERM"

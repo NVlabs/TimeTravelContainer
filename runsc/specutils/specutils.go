@@ -89,6 +89,12 @@ const (
 	// the annotation must never be applied to user-provided host mounts.
 	AnnotationTTCInternalMounts = "dev.timetravelcontainer.config.internal-mounts"
 
+	// AnnotationTTCDaemonEnv lists, as JSON, the names of the variables whose
+	// values a TTC container's process has from Docker's daemon defaults,
+	// PATH, HOSTNAME and, with a terminal, TERM, rather than from its image
+	// or run.
+	AnnotationTTCDaemonEnv = "dev.timetravelcontainer.config.daemon-env"
+
 	// AnnotationTTCDirectHostMounts lists, as JSON, the destinations of bind
 	// mounts that are writable binds of their host paths, whose writes reach
 	// the host: they have no overlay, whatever --overlay2 says.

@@ -81,6 +81,40 @@ func TestClosesInternalConsoleStdin(t *testing.T) {
 	}
 }
 
+// TestExecBaseProcess checks that an exec starts from the container's process
+// without the TERM that a TTC container's terminal gave it, as Docker's does,
+// and with a TERM that its image or run gave it.
+func TestExecBaseProcess(t *testing.T) {
+	env := []string{"PATH=/bin", "HOSTNAME=demo", "TERM=xterm", "A=1"}
+	for _, test := range []struct {
+		name       string
+		annotation string
+		want       []string
+	}{
+		{name: "terminal's TERM", annotation: `["PATH","HOSTNAME","TERM"]`, want: []string{"PATH=/bin", "HOSTNAME=demo", "A=1"}},
+		{name: "image's TERM", annotation: `["PATH","HOSTNAME"]`, want: env},
+		{name: "no annotation", want: env},
+		{name: "invalid annotation", annotation: `TERM`, want: env},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spec := &specs.Spec{Process: &specs.Process{Args: []string{"sh"}, Cwd: "/work", Env: append([]string(nil), env...)}}
+			if test.annotation != "" {
+				spec.Annotations = map[string]string{specutils.AnnotationTTCDaemonEnv: test.annotation}
+			}
+			got := execBaseProcess(spec)
+			if !cmp.Equal(got.Env, test.want) {
+				t.Errorf("env=%q, want %q", got.Env, test.want)
+			}
+			if got.Cwd != "/work" || !cmp.Equal(got.Args, []string{"sh"}) {
+				t.Errorf("process=%+v, want the container's", got)
+			}
+			if !cmp.Equal(spec.Process.Env, env) {
+				t.Errorf("the container's environment changed to %q", spec.Process.Env)
+			}
+		})
+	}
+}
+
 // TestExecEnv checks that an exec's --env NAME=VALUE sets NAME and NAME alone
 // unsets it, as Docker's exec -e does with a variable that its client has
 // not set.
