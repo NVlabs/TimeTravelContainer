@@ -516,6 +516,64 @@ func TestRemovalCancelsADrainingForkWhoseTargetIsGone(t *testing.T) {
 	}
 }
 
+// A transaction canceled before its preparation made the target's runtime,
+// as a migration whose source failed its capture is, has no runtime to
+// delete, and runsc's delete of it fails. The cancel failed with it: the
+// migration's recovery retried it forever, and its branch stayed migrating.
+// A runtime that is there and refuses its delete still fails the cancel.
+func TestCancelOfATargetWithoutRuntime(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	for _, present := range []bool{false, true} {
+		root := t.TempDir()
+		containerDir := filepath.Join(root, "containers", id)
+		info := ttcbundle.ContainerInfo{
+			ID: id, Name: id, DistributedFamilyID: "family", DistributedForkTransactionID: id,
+			BundleDir: filepath.Join(containerDir, "bundle"),
+			Branches:  []ttcbundle.BranchInfo{{ID: "main", State: "created", DistributedForkTransactionID: id}},
+		}
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		listing := "[]"
+		if present {
+			listing = `[{"id":"` + id + `","pid":1,"status":"running"}]`
+		}
+		runsc := filepath.Join(t.TempDir(), "runsc")
+		script := "#!/bin/sh\nshift 2\ncase \"$1\" in\n" +
+			"list) echo '" + listing + "' ;;\n" +
+			"timetravel) echo '[]' ;;\n" +
+			"delete) echo 'loading container: no such file or directory' >&2; exit 128 ;;\n" +
+			"esac\n"
+		if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+		r := &daemonTargetRuntime{backend: &runtimeBackend{
+			dataRoot: root, root: t.TempDir(), runsc: runsc, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		}}
+		tx := &cluster.Transaction{Identity: cluster.ForkIdentity{TransactionID: id, TargetContainer: "family"}}
+		err := r.Cancel(context.Background(), tx)
+		_, _, _, lookupErr := r.backend.containerStore().DistributedForkTargetBranch("family", id)
+		if present {
+			if err == nil || lookupErr != nil {
+				t.Errorf("a cancel whose runtime refused its delete: %v; its target: %v", err, lookupErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("the cancel of a target without runtime: %v", err)
+		}
+		if lookupErr == nil {
+			t.Error("the canceled target's record remains")
+		}
+	}
+}
+
 func TestDistributedTargetGone(t *testing.T) {
 	for _, test := range []struct {
 		err  error

@@ -2131,8 +2131,13 @@ func (r *daemonTargetRuntime) Cancel(_ context.Context, tx *cluster.Transaction)
 			if destroyErr := release(info.ID, branch.ID); destroyErr != nil {
 				return fmt.Errorf("destroying canceled distributed target branch %q: %w", branch.ID, destroyErr)
 			}
-		} else {
-			if _, deleteErr := r.backend.command("delete", "--force", info.ID); deleteErr != nil {
+		} else if _, deleteErr := r.backend.command("delete", "--force", info.ID); deleteErr != nil {
+			// A transaction canceled before its preparation made the
+			// target's runtime, as one whose source failed its capture,
+			// leaves none, and runsc finds no such container: the
+			// cancel is done. Refused for it, a migration's cancel was
+			// retried forever, and its branch stayed migrating.
+			if present, checkErr := runtimeBranchPresent(r.backend, info.ID, ""); checkErr != nil || present {
 				return fmt.Errorf("deleting canceled distributed target family %q: %w", info.ID, deleteErr)
 			}
 		}
