@@ -132,13 +132,13 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	args, stdin, stdout, archive, closeArchive, err := prepareImageArchiveIO(args, stdin, stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
-		return 2
+		return failureStatus(err)
 	}
 	args, stdin, stdout, checkpoint, closeCheckpoint, err := prepareCheckpointArchiveIO(args, stdin, stdout)
 	if err != nil {
 		_ = closeArchive()
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
-		return 2
+		return failureStatus(err)
 	}
 	if archive == nil {
 		archive = checkpoint
@@ -158,11 +158,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_ = closeCheckpoint()
 		_ = closeArchive()
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
-		var failure commandFailure
-		if errors.As(err, &failure) {
-			return failure.status
-		}
-		return 2
+		return failureStatus(err)
 	}
 	if opts.requestID != "" && (!commandCanRetry(args) || commandUsesStdin(args) && archive == nil) {
 		_ = closeCheckpoint()
@@ -186,6 +182,23 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return status
 }
 
+// failureStatus is the exit status of err, which preparing a command here
+// returned: a commandFailure's own, a file that cannot be opened say, and
+// that of a usage error, 2, for any other.
+func failureStatus(err error) int {
+	var failure commandFailure
+	if errors.As(err, &failure) {
+		return failure.status
+	}
+	return 2
+}
+
+// openFailure is err, opening a command's file here, which fails the command
+// as Docker's fails it, with status 1, and not as a usage error.
+func openFailure(err error) error {
+	return commandFailure{status: 1, err: err}
+}
+
 // prepareCheckpointArchiveIO keeps checkpoint and restore operands on the
 // client host: the daemon never opens a client's path, which is essential when
 // a login-node client routes work to a compute node with an unrelated
@@ -206,7 +219,7 @@ func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer
 		path := result[len(result)-1]
 		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 		if err != nil {
-			return nil, stdin, stdout, nil, closeArchive, fmt.Errorf("opening checkpoint output: %w", err)
+			return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening checkpoint output: %w", err))
 		}
 		result[len(result)-1] = "-"
 		if regularFile(file) {
@@ -220,7 +233,7 @@ func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer
 		path := result[len(result)-1]
 		file, err := os.Open(path)
 		if err != nil {
-			return nil, stdin, stdout, nil, closeArchive, fmt.Errorf("opening checkpoint input: %w", err)
+			return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening checkpoint input: %w", err))
 		}
 		result[len(result)-1] = "-"
 		if regularFile(file) {
@@ -292,7 +305,7 @@ func prepareImageArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]
 	if command == "load" {
 		file, err := os.Open(value)
 		if err != nil {
-			return nil, stdin, stdout, nil, closeArchive, fmt.Errorf("opening image archive: %w", err)
+			return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening image archive: %w", err))
 		}
 		if regularFile(file) {
 			return result, stdin, stdout, file, file.Close, nil
@@ -301,7 +314,7 @@ func prepareImageArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]
 	}
 	file, err := os.OpenFile(value, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
-		return nil, stdin, stdout, nil, closeArchive, fmt.Errorf("opening image archive output: %w", err)
+		return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening image archive output: %w", err))
 	}
 	if regularFile(file) {
 		return result, stdin, stdout, file, file.Close, nil

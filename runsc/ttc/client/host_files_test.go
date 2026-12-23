@@ -111,6 +111,32 @@ func TestRunFailsWithAFileStatus(t *testing.T) {
 	if status := Run([]string{"--daemon-socket", filepath.Join(t.TempDir(), "none.sock"), "exec", "--env-file", missing, "box@main", "true"}, strings.NewReader(""), &stdout, &stderr); status != 1 || !strings.Contains(stderr.String(), "opening environment file") {
 		t.Errorf("exec with a missing file: status=%d, stderr=%q", status, stderr.String())
 	}
+	// A load's, a save's, a checkpoint's or a restore's file that cannot be
+	// opened fails the command, as Docker's load fails, and is no usage
+	// error.
+	unwritable := filepath.Join(missing, "out.tar")
+	for _, test := range []struct {
+		args []string
+		err  string
+	}{
+		{[]string{"load", "-i", missing}, "opening image archive: open " + missing},
+		{[]string{"image", "load", "--input=" + missing}, "opening image archive: open " + missing},
+		{[]string{"save", "-o", unwritable, "alpine"}, "opening image archive output: open " + unwritable},
+		{[]string{"checkpoint", "box@main", unwritable}, "opening checkpoint output: open " + unwritable},
+		{[]string{"restore", missing}, "opening checkpoint input: open " + missing},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		args := append([]string{"--daemon-socket", filepath.Join(t.TempDir(), "none.sock")}, test.args...)
+		if status := Run(args, strings.NewReader(""), &stdout, &stderr); status != 1 || !strings.HasPrefix(stderr.String(), "ttc: "+test.err) {
+			t.Errorf("%q: status=%d, stderr=%q, want status 1 and %q", test.args, status, stderr.String(), test.err)
+		}
+	}
+	// A usage error is still one.
+	stderr.Reset()
+	if status := Run([]string{"--daemon-socket", filepath.Join(t.TempDir(), "none.sock"), "load", "-i"}, strings.NewReader(""), &stdout, &stderr); status != 2 || !strings.Contains(stderr.String(), "requires a path") {
+		t.Errorf("load -i without a path: status=%d, stderr=%q, want status 2", status, stderr.String())
+	}
 }
 
 func TestPrepareMemberCopyFromTheHost(t *testing.T) {
