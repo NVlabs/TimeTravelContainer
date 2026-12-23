@@ -639,6 +639,19 @@ go_test(
 )
 
 go_test(
+    name = "supplementary_groups_test",
+    size = "small",
+    srcs = ["supplementary_groups_test.go"],
+    deps = [
+        ":kernel",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
     name = "live_fork_test",
     size = "small",
     srcs = ["live_fork_test.go"],

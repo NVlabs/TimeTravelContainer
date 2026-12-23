@@ -103,6 +103,7 @@ go_test(
     name = "auth_test",
     srcs = [
         "capability_set_test.go",
+        "credentials_test.go",
         "key_test.go",
     ],
     embed = [":auth"],

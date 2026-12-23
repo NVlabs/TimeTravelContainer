@@ -18,6 +18,8 @@
 package kernel
 
 import (
+	"slices"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -433,6 +435,9 @@ func (t *Task) SetExtraGIDs(gids []auth.GID) error {
 		}
 		kgids[i] = kgid
 	}
+	// Linux keeps the groups sorted (groups_sort()), and getgroups(2) and
+	// /proc/[pid]/status list them so.
+	slices.Sort(kgids)
 	creds = creds.Fork() // The credentials object is immutable. See doc for creds.
 	creds.ExtraKGIDs = kgids
 	t.creds.Store(creds)

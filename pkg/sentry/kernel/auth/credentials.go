@@ -18,6 +18,8 @@
 package auth
 
 import (
+	"slices"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
@@ -133,8 +135,9 @@ func NewUserCredentials(kuid KUID, kgid KGID, extraKGIDs []KGID, capabilities *T
 	creds.SavedKGID = gid
 	creds.FilesystemKGID = gid
 
-	// Set additional GIDs.
+	// Set additional GIDs, sorted, as Linux's setgroups(2) keeps them.
 	creds.ExtraKGIDs = append(creds.ExtraKGIDs, extraKGIDs...)
+	slices.Sort(creds.ExtraKGIDs)
 
 	// Set capabilities.
 	if capabilities != nil {
