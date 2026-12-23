@@ -508,6 +508,37 @@ func TestCommittedWhiteoutsSurviveSaveLoadAndMaterialize(t *testing.T) {
 	}
 }
 
+// An ENTRYPOINT drops the command unless a CMD came before it, as Docker's
+// commit --change does.
+func TestApplyCommitChangesEntrypointDropsTheCommand(t *testing.T) {
+	for _, test := range []struct {
+		changes        []string
+		wantEntrypoint []string
+		wantCmd        []string
+	}{
+		{changes: []string{`ENTRYPOINT ["echo"]`}, wantEntrypoint: []string{"echo"}},
+		{changes: []string{`entrypoint ["echo"]`}, wantEntrypoint: []string{"echo"}},
+		{changes: []string{`CMD ["x"]`, `ENTRYPOINT ["echo"]`}, wantEntrypoint: []string{"echo"}, wantCmd: []string{"x"}},
+		{changes: []string{`ENTRYPOINT ["echo"]`, `CMD ["x"]`}, wantEntrypoint: []string{"echo"}, wantCmd: []string{"x"}},
+		{changes: []string{"ENTRYPOINT echo hi"}, wantEntrypoint: []string{"/bin/sh", "-c", "echo hi"}},
+		{changes: []string{"CMD echo hi"}, wantEntrypoint: []string{"sh"}, wantCmd: []string{"/bin/sh", "-c", "echo hi"}},
+		{changes: []string{"LABEL a=b"}, wantEntrypoint: []string{"sh"}, wantCmd: []string{"sleep", "300"}},
+	} {
+		config := ocispec.ImageConfig{Entrypoint: []string{"sh"}, Cmd: []string{"sleep", "300"}}
+		if err := applyCommitChanges(&config, test.changes); err != nil {
+			t.Fatalf("applyCommitChanges(%q): %v", test.changes, err)
+		}
+		if !reflect.DeepEqual(config.Entrypoint, test.wantEntrypoint) || !reflect.DeepEqual(config.Cmd, test.wantCmd) {
+			t.Errorf("applyCommitChanges(%q): Entrypoint=%q Cmd=%q, want %q %q",
+				test.changes, config.Entrypoint, config.Cmd, test.wantEntrypoint, test.wantCmd)
+		}
+	}
+	config := ocispec.ImageConfig{}
+	if err := applyCommitChanges(&config, []string{"LABEL a=b", "RUN echo"}); err == nil || !strings.Contains(err.Error(), `applying change "RUN echo"`) {
+		t.Errorf("applyCommitChanges of RUN: %v", err)
+	}
+}
+
 func TestApplyCommitChangeDockerForms(t *testing.T) {
 	config := ocispec.ImageConfig{
 		Env:    []string{"KEPT=yes", "REPLACED=old"},

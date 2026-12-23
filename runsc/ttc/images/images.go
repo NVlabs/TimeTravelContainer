@@ -592,6 +592,27 @@ func resolveSaveRecords(catalog map[string]imageRecord, identifier string) ([]im
 	return records, nil
 }
 
+// applyCommitChanges applies Docker-style changes to config, in order. An
+// ENTRYPOINT drops the command, unless a CMD came before it, as a
+// Dockerfile's does.
+func applyCommitChanges(config *ocispec.ImageConfig, changes []string) error {
+	cmdSet := false
+	for _, change := range changes {
+		if err := applyCommitChange(config, change); err != nil {
+			return fmt.Errorf("applying change %q: %w", change, err)
+		}
+		switch instruction, _, _ := strings.Cut(strings.TrimSpace(change), " "); strings.ToUpper(instruction) {
+		case "CMD":
+			cmdSet = true
+		case "ENTRYPOINT":
+			if !cmdSet {
+				config.Cmd = nil
+			}
+		}
+	}
+	return nil
+}
+
 func applyCommitChange(config *ocispec.ImageConfig, change string) error {
 	instruction, value, ok := strings.Cut(strings.TrimSpace(change), " ")
 	if !ok || strings.TrimSpace(value) == "" {
@@ -829,10 +850,8 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	if opts.Configure != nil {
 		config.Config = opts.Configure(config.Config)
 	}
-	for _, change := range opts.Changes {
-		if err := applyCommitChange(&config.Config, change); err != nil {
-			return Info{}, fmt.Errorf("applying change %q: %w", change, err)
-		}
+	if err := applyCommitChanges(&config.Config, opts.Changes); err != nil {
+		return Info{}, err
 	}
 
 	algorithm := base.Target.Digest.Algorithm()
