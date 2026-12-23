@@ -6,6 +6,7 @@ package bundle
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -581,25 +582,48 @@ func validateUserSpecNumericIDs(userSpec string) error {
 	return nil
 }
 
+// openLazyImageRoot opens the shared image pack that rootfs was made from, or
+// returns nil if rootfs was not made from one. Such an image root holds empty
+// placeholders of the files that no container has read, which the pack fills.
+func openLazyImageRoot(rootfs string) (*ttcpack.LazyDirectory, error) {
+	descriptor, err := ttcpack.ReadLazyDescriptor(rootfs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loading lazy rootfs image descriptor: %w", err)
+	}
+	lazy, err := ttcpack.OpenLazyDirectory(rootfs, descriptor)
+	if err != nil {
+		return nil, fmt.Errorf("opening the image's shared pack: %w", err)
+	}
+	return lazy, nil
+}
+
 // openImageAccounts opens name, an account file of the image, as the
 // container reaches it: its symbolic links resolve inside rootfs, as they
 // would in the container, and not on the host. It returns nil, as an image
-// without the file reads, if no regular file is there.
-func openImageAccounts(rootfs, name string) io.Reader {
+// without the file reads, if no regular file is there. lazy, unless nil, is
+// the shared image pack that rootfs was made from (see openLazyImageRoot),
+// which fills the file first.
+func openImageAccounts(rootfs, name string, lazy *ttcpack.LazyDirectory) (io.Reader, error) {
 	relative, err := resolveInRootfs(rootfs, name)
 	if err != nil {
-		return nil
+		return nil, nil
+	}
+	if err := lazy.Ensure(filepath.ToSlash(relative)); err != nil {
+		return nil, fmt.Errorf("filling image file %q from the shared pack: %w", name, err)
 	}
 	// O_NONBLOCK: a FIFO there must not hold the open until a writer comes.
 	file, err := os.OpenFile(filepath.Join(rootfs, relative), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
 		file.Close()
-		return nil
+		return nil, nil
 	}
-	return file
+	return file, nil
 }
 
 func closeImageAccounts(readers ...io.Reader) {
@@ -666,7 +690,20 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if err := validateUserSpecNumericIDs(userSpec); err != nil {
 		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
 	}
-	passwdAccounts, groupAccounts := openImageAccounts(rootfs, "/etc/passwd"), openImageAccounts(rootfs, "/etc/group")
+	lazy, err := openLazyImageRoot(rootfs)
+	if err != nil {
+		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
+	}
+	defer lazy.Close()
+	passwdAccounts, err := openImageAccounts(rootfs, "/etc/passwd", lazy)
+	if err != nil {
+		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
+	}
+	groupAccounts, err := openImageAccounts(rootfs, "/etc/group", lazy)
+	if err != nil {
+		closeImageAccounts(passwdAccounts)
+		return nil, fmt.Errorf("resolving user %q: %w", userSpec, err)
+	}
 	resolvedUser, err := mobyuser.GetExecUser(userSpec, &mobyuser.ExecUser{}, passwdAccounts, groupAccounts)
 	closeImageAccounts(passwdAccounts, groupAccounts)
 	if err != nil {
@@ -684,7 +721,10 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		if err := validateNumericID(group, "additional group ID"); err != nil {
 			return nil, fmt.Errorf("resolving additional group %q: %w", group, err)
 		}
-		accounts := openImageAccounts(rootfs, "/etc/group")
+		accounts, err := openImageAccounts(rootfs, "/etc/group", lazy)
+		if err != nil {
+			return nil, fmt.Errorf("resolving additional group %q: %w", group, err)
+		}
 		gids, err := mobyuser.GetAdditionalGroups([]string{group}, accounts)
 		closeImageAccounts(accounts)
 		if err != nil {

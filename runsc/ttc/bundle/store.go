@@ -3188,15 +3188,11 @@ func seedManagedVolume(repository *ttcvolume.Repository, rootfs, destination str
 	// holds empty placeholders of the files that no container has read: the
 	// pack fills each before it is copied, as a container's gofer has it
 	// fill one before the container reads it.
-	var lazy *ttcpack.LazyDirectory
-	if descriptor, err := ttcpack.ReadLazyDescriptor(rootfs); err == nil {
-		if lazy, err = ttcpack.OpenLazyDirectory(rootfs, descriptor); err != nil {
-			return fmt.Errorf("opening the image's shared pack: %w", err)
-		}
-		defer lazy.Close()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("loading lazy rootfs image descriptor: %w", err)
+	lazy, err := openLazyImageRoot(rootfs)
+	if err != nil {
+		return err
 	}
+	defer lazy.Close()
 
 	root, err := repository.Inode(ttcvolume.MainBranch, ttcvolume.RootInode)
 	if err != nil {

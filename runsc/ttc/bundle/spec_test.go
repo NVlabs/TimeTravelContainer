@@ -1052,6 +1052,75 @@ func TestBuildSpecReadsAccountsInsideTheImage(t *testing.T) {
 	}
 }
 
+// A node that made an image root from its cluster's shared image pack
+// resolves users and groups from the image's account files, and not from the
+// empty placeholders of those that no container has read.
+func TestBuildSpecReadsAccountsOfSharedPackPlaceholders(t *testing.T) {
+	store := Store{Root: t.TempDir(), ActiveRoot: t.TempDir()}
+	imageDir := t.TempDir()
+	rootfs := filepath.Join(imageDir, "rootfs")
+	if err := os.MkdirAll(filepath.Join(rootfs, "etc"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"passwd": "root:x:0:0::/root:/bin/sh\napp:x:123:456::/:/bin/sh\n",
+		"group":  "root:x:0:\napp:x:456:\nextra:x:789:app\nadded:x:1011:\n",
+	} {
+		if err := os.WriteFile(filepath.Join(rootfs, "etc", name), []byte(contents), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := ownership.NewManifest()
+	manifest.Entries["."] = ownership.Owner{}
+	if err := ownership.Write(ownership.ManifestPath(rootfs), manifest); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcimages.RootFSInfo{
+		Reference: "docker.io/library/test:latest", ConfigDigest: "sha256:" + strings.Repeat("a", 64),
+		Platform: "linux/amd64", LayerCount: 1,
+	}
+	key := imageRootKey("sha256:"+strings.Repeat("d", 64), info.Platform)
+	if err := store.publishSharedImagePack(key, imageDir, info); err != nil {
+		t.Fatalf("publishSharedImagePack: %v", err)
+	}
+	// Each build gets an image root of its own, made from the pack, whose
+	// account files no container has read.
+	roots := 0
+	build := func(user string, groupAdd ...string) (*specs.Spec, error) {
+		roots++
+		destination := filepath.Join(store.ActiveRoot, "images", fmt.Sprintf("%s-%d", key, roots))
+		if err := os.MkdirAll(destination, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, found, err := store.materializeSharedImagePack(key, destination); err != nil || !found {
+			t.Fatalf("materializeSharedImagePack = (%t, %v), want found", found, err)
+		}
+		skeleton := filepath.Join(destination, "rootfs")
+		for _, name := range []string{"passwd", "group"} {
+			if placeholder, err := os.Stat(filepath.Join(skeleton, "etc", name)); err != nil || placeholder.Size() != 0 {
+				t.Fatalf("the skeleton's /etc/%s = (%v, %v), want an empty placeholder", name, placeholder, err)
+			}
+		}
+		return BuildSpec(ocispec.Image{Config: ocispec.ImageConfig{User: user, Cmd: []string{"/bin/true"}}},
+			SpecOptions{Name: "accounts", RootFS: skeleton, GroupAdd: groupAdd})
+	}
+	if spec, err := build("app"); err != nil {
+		t.Fatal(err)
+	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 || !slices.Equal(got.AdditionalGids, []uint32{789}) {
+		t.Fatalf("user app: %+v, want 123:456 with group 789", got)
+	}
+	if spec, err := build("123"); err != nil {
+		t.Fatal(err)
+	} else if got := spec.Process.User; got.UID != 123 || got.GID != 456 {
+		t.Fatalf("user 123: %+v, want 123:456", got)
+	}
+	if spec, err := build("app", "added"); err != nil {
+		t.Fatal(err)
+	} else if got := spec.Process.User; !slices.Contains(got.AdditionalGids, 1011) {
+		t.Fatalf("user app with group added: %+v, want group 1011", got)
+	}
+}
+
 // TestBuildSpecSkipsAccountFIFOs makes the image's /etc/passwd a FIFO, which
 // an open would wait on for a writer.
 func TestBuildSpecSkipsAccountFIFOs(t *testing.T) {
