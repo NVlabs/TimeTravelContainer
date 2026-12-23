@@ -9420,11 +9420,16 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 		return ttcimages.Info{}, err
 	}
 	if options.Pause && normalizeLifecycleState(branch.State) == "running" {
-		if err := b.pause(resolved); err != nil {
+		// The pause is the commit's, in the Sentry alone: the record keeps
+		// the branch running, as it is once the commit ends. Recorded as
+		// paused, as by a user's pause, the branch stayed paused for good
+		// when ttcd was killed before resuming it. A restart now resumes it:
+		// see reconcileRuntimeBranchesWithRecords.
+		if _, err := b.command("timetravel", resolved.container, "pause", resolved.branch); err != nil {
 			return ttcimages.Info{}, fmt.Errorf("pausing branch for commit: %w", err)
 		}
 		defer func() {
-			if err := b.resume(resolved); err != nil {
+			if _, err := b.command("timetravel", resolved.container, "resume", resolved.branch); err != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("resuming branch after commit: %w", err))
 			}
 		}()

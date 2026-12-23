@@ -9538,11 +9538,11 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 		_ = backend.cleanupNonOwnedRuntimeBranches()
 	}
 	// A daemon may have died after the Sentry made, or renamed, a branch but
-	// before its record did.
-	var unrecordedErr error
+	// before its record did, or with a commit's branch paused.
+	var runtimeBranchesErr error
 	if !busy {
-		if unrecordedErr = backend.reconcileUnrecordedRuntimeBranches(); unrecordedErr != nil && backend.stderr != nil {
-			fmt.Fprintf(backend.stderr, "ttcd: warning: reconciling unrecorded runtime branches: %v\n", unrecordedErr)
+		if runtimeBranchesErr = backend.reconcileRuntimeBranchesWithRecords(); runtimeBranchesErr != nil && backend.stderr != nil {
+			fmt.Fprintf(backend.stderr, "ttcd: warning: reconciling runtime branches with their records: %v\n", runtimeBranchesErr)
 		}
 	}
 	lifecycleReconciled, lifecycleErr := backend.reconcileInterruptedStandaloneLifecycles()
@@ -9559,7 +9559,7 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 			fmt.Fprintf(backend.stderr, "ttcd: warning: reconciling completed init exits: %v\n", err)
 		}
 	}
-	quarantineReconciled := lifecycleErr == nil && lifecycleReconciled && !busy && unrecordedErr == nil
+	quarantineReconciled := lifecycleErr == nil && lifecycleReconciled && !busy && runtimeBranchesErr == nil
 	for _, family := range families {
 		if _, working := s.operations.lookup(family.ID); working {
 			continue

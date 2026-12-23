@@ -141,20 +141,22 @@ func (b *runtimeBackend) reconcileInterruptedStandaloneLifecycles() (bool, error
 	return complete, nil
 }
 
-// reconcileUnrecordedRuntimeBranches repairs the branches of a live standalone
-// Sentry that an abrupt ttcd exit left unlike their records. A fork makes its
-// branches in the Sentry before ttcd records them, as a checkpoint makes its
-// hidden copy, and a rename renames the Sentry's branch before its record:
-// ttcd killed in between left a branch that ps listed as running, that exec
-// and rm could not find ("branch does not exist"), and whose name a fork could
-// not take ("already exists"), until the whole family was removed. The record
-// decides. A branch the Sentry renamed takes its recorded name back: it is
-// known by its filesystem branch, which a rename keeps and a fork makes anew.
-// A branch no record names is destroyed, and its filesystems and artifacts
-// reclaimed, as a fork that fails to record its branches does. A branch a
-// command here is making is its own, and so is a family a long operation
-// works on. A cluster node's runtimes are cleanupNonOwnedRuntimeBranches'.
-func (b *runtimeBackend) reconcileUnrecordedRuntimeBranches() error {
+// reconcileRuntimeBranchesWithRecords repairs the branches of a live
+// standalone Sentry that an abrupt ttcd exit left unlike their records. A fork
+// makes its branches in the Sentry before ttcd records them, as a checkpoint
+// makes its hidden copy, and a rename renames the Sentry's branch before its
+// record: ttcd killed in between left a branch that ps listed as running, that
+// exec and rm could not find ("branch does not exist"), and whose name a fork
+// could not take ("already exists"), until the whole family was removed. A
+// commit pauses its branch in the Sentry alone. The record decides. A branch
+// the Sentry renamed takes its recorded name back: it is known by its
+// filesystem branch, which a rename keeps and a fork makes anew. A branch no
+// record names is destroyed, and its filesystems and artifacts reclaimed, as a
+// fork that fails to record its branches does. A branch the Sentry has paused
+// that its record runs is resumed. A branch a command here is making is its
+// own, and so is a family a long operation works on. A cluster node's runtimes
+// are cleanupNonOwnedRuntimeBranches'.
+func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() error {
 	if b == nil || b.dataRoot == "" || b.nodeID != "" {
 		return nil
 	}
@@ -191,8 +193,18 @@ func (b *runtimeBackend) reconcileUnrecordedRuntimeBranches() error {
 		}
 		unrecorded := make(map[string]bool)
 		for _, branch := range runtime.Branches {
-			if _, err := persistentBranchInfo(info, branch.ID); err != nil && !b.operations.beingMade(runtime.ID, branch.ID) {
+			if b.operations.beingMade(runtime.ID, branch.ID) {
+				continue
+			}
+			recorded, err := persistentBranchInfo(info, branch.ID)
+			if err != nil {
 				unrecorded[branch.ID] = true
+				continue
+			}
+			if branch.State == "paused" && normalizeLifecycleState(recorded.State) == "running" {
+				if _, err := b.command("timetravel", info.ID, "resume", branch.ID); err != nil {
+					result = errors.Join(result, fmt.Errorf("resuming %s@%s, which its record runs: %w", info.Name, branch.ID, err))
+				}
 			}
 		}
 		if len(unrecorded) == 0 {

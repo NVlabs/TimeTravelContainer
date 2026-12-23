@@ -8212,8 +8212,10 @@ func TestReconcileLeavesALongOperationsDehydrationAlone(t *testing.T) {
 // a fork could not take its name. Reconciliation gives a renamed branch, main
 // too, its recorded name back, and destroys the rest but a branch being made.
 // It reclaims no filesystem branch a record names, nor an empty one, which
-// would be every branch's, and passes over a runtime it cannot list.
-func TestReconcileUnrecordedRuntimeBranches(t *testing.T) {
+// would be every branch's, and passes over a runtime it cannot list. It
+// resumes a branch the Sentry has paused that its record runs, as a commit
+// left one, but a branch being made.
+func TestReconcileRuntimeBranchesWithRecords(t *testing.T) {
 	fixture := func(t *testing.T) (*runtimeBackend, string, string) {
 		dir := t.TempDir()
 		runsc := filepath.Join(dir, "runsc")
@@ -8234,9 +8236,9 @@ timetravel)
 			echo "$4 does not answer" >&2
 			exit 1
 		fi
-		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"}]\n'
+		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"},{"ID":"held","FilesystemBranch":"b-held","State":"paused"},{"ID":"napping","FilesystemBranch":"b-nap","State":"paused"},{"ID":"mkp","FilesystemBranch":"b-mkp","State":"paused"},{"ID":"live","FilesystemBranch":"b-live","State":"running"}]\n'
 		;;
-	rename|destroy-reclaim)
+	rename|destroy-reclaim|resume)
 		echo "$4 $5 $6 $7" >> "$0.log"
 		;;
 	*)
@@ -8293,6 +8295,10 @@ esac
 				{ID: "main", FilesystemBranch: "main", State: "running"},
 				{ID: "old", FilesystemBranch: "b-old", State: "running"},
 				{ID: "gone", FilesystemBranch: "b-gone", State: "exited"},
+				{ID: "held", FilesystemBranch: "b-held", State: "running"},
+				{ID: "napping", FilesystemBranch: "b-nap", State: "paused"},
+				{ID: "mkp", FilesystemBranch: "b-mkp", State: "running"},
+				{ID: "live", FilesystemBranch: "b-live", State: "running"},
 			}},
 			// A runtime that cannot list its branches is shown its main alone,
 			// which this one's record names no more.
@@ -8330,7 +8336,7 @@ esac
 		}
 		var operations familyOperations
 		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
-		t.Cleanup(b.beginMaking("web", "mk"))
+		t.Cleanup(b.beginMaking("web", "mk", "mkp"))
 		return b, runsc, containerDir
 	}
 	actions := func(runsc string) []string {
@@ -8350,10 +8356,10 @@ esac
 
 	t.Run("repairs", func(t *testing.T) {
 		b, runsc, containerDir := fixture(t)
-		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
-			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
 		}
-		want := strings.Fields("web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
+		want := strings.Fields("web resume held web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
 		if got := actions(runsc); !slices.Equal(got, want) {
 			t.Errorf("runtime actions %q, want %q", got, want)
 		}
@@ -8374,8 +8380,8 @@ esac
 		if err := b.operations.begin(&familyOperation{id: "web", name: "web", longOperation: longOperation{branch: "main", state: "checkpointing", shown: true}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
-			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
 		}
 		if got := actions(runsc); len(got) != 0 {
 			t.Errorf("runtime actions %q on a family a long operation works on", got)
@@ -8384,13 +8390,82 @@ esac
 	t.Run("cluster node", func(t *testing.T) {
 		b, runsc, _ := fixture(t)
 		b.nodeID = "n1"
-		if err := b.reconcileUnrecordedRuntimeBranches(); err != nil {
-			t.Fatalf("reconcileUnrecordedRuntimeBranches: %v", err)
+		if err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+			t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
 		}
 		if got := actions(runsc); len(got) != 0 {
 			t.Errorf("runtime actions %q on a cluster node", got)
 		}
 	})
+}
+
+// A commit paused its branch as a user's pause does, recording it paused, and
+// ttcd killed before the commit resumed it left the branch paused for good.
+// The commit's pause is the Sentry's alone: the record keeps the branch
+// running throughout, and reconciliation resumes the branch if need be.
+func TestCommitPausesTheSentryAlone(t *testing.T) {
+	dir := t.TempDir()
+	dataRoot := filepath.Join(dir, "data")
+	containerDir := filepath.Join(dataRoot, "containers", "web")
+	runsc := filepath.Join(dir, "runsc")
+	script := strings.ReplaceAll(`#!/bin/sh
+case "$3 $5" in
+"list "*)
+	printf '[{"id":"web","pid":%s,"status":"running"}]\n' "$PPID"
+	;;
+"timetravel branches")
+	printf '[{"ID":"main","FilesystemBranch":"main","State":"running"}]\n'
+	;;
+"timetravel pause"|"timetravel resume")
+	state=running
+	if grep -qs '"paused"' 'RECORD'/container.json 'RECORD'/container.journal; then
+		state=paused
+	fi
+	echo "$5 $6 recorded-$state" >> "$0.log"
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`, "RECORD", containerDir)
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", BundleDir: bundleDir, State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", FilesystemBranch: "main", State: "running"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var operations familyOperations
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
+	// The fixture has no base image to commit onto: the commit fails once
+	// the branch was paused.
+	if _, err := b.commit(selector{container: "web", branch: "main"}, "example/web:1", imageCommitOptions{Pause: true}); err == nil || strings.Contains(err.Error(), "branch") {
+		t.Errorf("commit error %v, want one of its base image", err)
+	}
+	data, err := os.ReadFile(runsc + ".log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "pause main recorded-running\nresume main recorded-running\n"; got != want {
+		t.Errorf("runtime actions %q, want %q", got, want)
+	}
+	info, err := b.containerStore().LoadContainer("web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state := info.Branches[0].State; state != "running" {
+		t.Errorf("recorded state %q after the commit, want running", state)
+	}
 }
 
 func TestReconcileInterruptedStandaloneDehydrationCommitsCompleteCapture(t *testing.T) {
