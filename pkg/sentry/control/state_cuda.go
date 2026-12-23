@@ -55,7 +55,17 @@ const (
 // cuda-checkpoint tool at cudaCheckpointPath, in their containers, for a fork
 // that copies their GPU state: checkpointed, they hold it in their own memory.
 // PostResume restores them, in k and in the fork's copies of k.
+//
+// A Kernel that is still paused since an earlier checkpoint, such as a paused
+// source that forked before, keeps its processes checkpointed, and the list
+// of them for its resume. Checkpointed, they hold no files of the GPUs, so
+// another checkpoint would find none of them: it would leave its resume no
+// process to restore, and they would wait on the GPU forever.
 func CheckpointCudaForFork(k *kernel.Kernel, cudaCheckpointPath string) error {
+	if procs := k.PopCheckpointState(cudaProcsKey); procs != nil {
+		k.AddStateToCheckpoint(cudaProcsKey, procs)
+		return nil
+	}
 	return preSaveCuda(k, &state.SaveOpts{CudaCheckpointPath: cudaCheckpointPath})
 }
 

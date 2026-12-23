@@ -8,8 +8,9 @@
 # (test/nvproxy/cudaloop.cu), and live forks of a process that counts on the
 # GPU, with --nvproxy-fork=device-lost, whose child's copy loses the GPU and
 # ends while new processes in the child use the GPU, and with
-# --nvproxy-fork=snapshot, whose children count on from the fork, while a
-# process that is not CUDA's holds the driver's control device open.
+# --nvproxy-fork=snapshot, whose children count on from the fork, those of
+# a paused source forked twice too, while a process that is not CUDA's holds
+# the driver's control device open.
 #
 # On KVM, where a family's CUDA processes map the GPU in the Sentry's address
 # space, at the addresses that CUDA picks alike in every process, so that the
@@ -199,7 +200,7 @@ ttc rm -f "$NAME" >/dev/null
 # as an NVML tool may be, holds /dev/nvidiactl open, which cuda-checkpoint
 # leaves open: every child opens it anew.
 SNAP="$NAME-snap"
-SNAP_BRANCHES="kid one two grandkid"
+SNAP_BRANCHES="kid one two grandkid p1 p2"
 ttc run -d --name "$SNAP" --nvproxy --nvproxy-fork=snapshot \
   -v "$WORK_DIR:/work:ro" "$IMAGE" sleep infinity >/dev/null
 ttc exec -d "$SNAP@main" sh -c 'exec 3</dev/nvidiactl; exec sleep infinity' >/dev/null
@@ -210,6 +211,13 @@ sleep 1
 ttc fork "$SNAP@main" one two >/dev/null
 sleep 1
 ttc fork "$SNAP@one" grandkid >/dev/null
+# Then, paused, it forks twice, and resumes. The second fork finds the CUDA
+# process that the first checkpointed, which its resume, and its children's,
+# restore.
+ttc pause "$SNAP@main" >/dev/null
+ttc fork "$SNAP@main" p1 >/dev/null
+ttc fork "$SNAP@main" p2 >/dev/null
+ttc resume "$SNAP@main" >/dev/null
 for target in "$SNAP@main" $(for b in $SNAP_BRANCHES; do echo "$SNAP@$b"; done); do
   wait_log "$target" "^exit=" 240
   loop_log=$(ttc exec "$target" cat /tmp/loop.log)
