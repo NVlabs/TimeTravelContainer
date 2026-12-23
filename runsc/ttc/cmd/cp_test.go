@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -175,6 +176,14 @@ func TestSplitCopyContainerEndpoint(t *testing.T) {
 		{"demo@child:/src/.", true, selector{container: "demo", branch: "child"}, "/src/."},
 		{"demo@main:relative", true, selector{container: "demo", branch: defaultBranchID}, "/relative"},
 		{"demo@main:/.", true, selector{container: "demo", branch: defaultBranchID}, "/"},
+		// A trailing '/' names a directory, as Docker's cp reads it.
+		{"demo@main:/lnk/", true, selector{container: "demo", branch: defaultBranchID}, "/lnk/"},
+		{"demo@main:/d//", true, selector{container: "demo", branch: defaultBranchID}, "/d/"},
+		{"demo@main:/d/./", true, selector{container: "demo", branch: defaultBranchID}, "/d/."},
+		{"demo@main:.", true, selector{container: "demo", branch: defaultBranchID}, "/"},
+		{"demo@main:", true, selector{container: "demo", branch: defaultBranchID}, "/"},
+		{"demo@main:/", true, selector{container: "demo", branch: defaultBranchID}, "/"},
+		{"demo@main:/d/..", true, selector{container: "demo", branch: defaultBranchID}, "/"},
 		{"./local:name", false, selector{}, ""},
 		{"/tmp/local", false, selector{}, ""},
 	} {
@@ -330,6 +339,63 @@ func TestNormalizeCopyCommandArgsResolvesHostPath(t *testing.T) {
 		if got := args[len(args)-2]; got != test.want {
 			t.Errorf("normalized %q = %q, want %q", test.name, got, test.want)
 		}
+	}
+}
+
+// The host side of ttc cp reads a trailing '/' as Docker's cp does: a source
+// that ends in '/' or '/.' names the directory that a link at its end leads
+// to, and a destination that ends in '/' must exist for a file, while a
+// directory copied there makes it.
+func TestCopyArchiveSlashes(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "d", "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "d", "sub", "f"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "d"), filepath.Join(root, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "d", "sub", "f"), filepath.Join(root, "flink")); err != nil {
+		t.Fatal(err)
+	}
+	copyTo := func(source, destination string) error {
+		var archive bytes.Buffer
+		if err := writeCopyArchive(source, false, &archive); err != nil {
+			return err
+		}
+		return extractCopyArchive(&archive, destination, false, os.Geteuid(), os.Getegid(), false)
+	}
+	for i, source := range []string{root + "/lnk/", root + "/lnk/."} {
+		out := filepath.Join(root, fmt.Sprintf("out%d", i))
+		if err := copyTo(source, out); err != nil {
+			t.Fatalf("copying %q: %v", source, err)
+		}
+		if info, err := os.Lstat(out); err != nil || !info.IsDir() {
+			t.Errorf("copy of %q is not a directory: %v", source, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(out, "sub", "f")); err != nil || string(data) != "data" {
+			t.Errorf("copy of %q holds sub/f %q, %v", source, data, err)
+		}
+	}
+	if err := copyTo(root+"/lnk", filepath.Join(root, "outlink")); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(filepath.Join(root, "outlink")); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("copy of 'lnk' is not a link: %v", err)
+	}
+	if err := copyTo(root+"/flink/", filepath.Join(root, "outf")); !errors.Is(err, unix.ENOTDIR) {
+		t.Errorf("copy of 'flink/' = %v, want ENOTDIR", err)
+	}
+	if err := copyTo(root+"/d/sub/f", root+"/new/"); err == nil {
+		t.Error("a file copied to a new 'new/' made it")
+	}
+	if err := copyTo(root+"/d", root+"/made/"); err != nil {
+		t.Fatalf("a directory copied to a new 'made/': %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "made", "sub", "f")); err != nil || string(data) != "data" {
+		t.Errorf("made/sub/f holds %q, %v", data, err)
 	}
 }
 

@@ -1008,7 +1008,9 @@ The selector is `CONTAINER@BRANCH:PATH`; the branch component is mandatory.
 A relative container path is interpreted from `/`. As with Docker, copying a
 directory to an existing directory nests its basename, while copying it to a
 nonexistent path creates exactly that path. A trailing `/.` copies only the
-directory contents. Destination parents must already exist.
+directory contents. A trailing `/` names a directory: `link/` copies the
+directory that a symbolic link leads to, and a file copied to `new/` fails
+unless `new` exists. Destination parents must already exist.
 
 By default, copied entries use the destination side's user and group while
 retaining modes and timestamps. `-a`/`--archive` preserves numeric source

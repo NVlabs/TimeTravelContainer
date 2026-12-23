@@ -452,7 +452,8 @@ func TestNormalizeClientRelativePaths(t *testing.T) {
 }
 
 // ttc cp of 'DIR/.', or of '.', copies the directory's contents, as Docker's
-// does: the host operand that ttcd gets still ends in '/.'.
+// does, and a trailing '/' names a directory: the host operand that ttcd gets
+// still ends in '/.' or '/'.
 func TestNormalizeCopyContents(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -464,6 +465,8 @@ func TestNormalizeCopyContents(t *testing.T) {
 		{[]string{"cp", "--", "src/./", "demo@main:/app"}, []string{"cp", "--", cwd + "/src/.", "demo@main:/app"}},
 		{[]string{"cp", "demo@main:/app/.", "."}, []string{"cp", "demo@main:/app/.", cwd + "/."}},
 		{[]string{"cp", "src", "demo@main:/app"}, []string{"cp", cwd + "/src", "demo@main:/app"}},
+		{[]string{"cp", "lnk/", "demo@main:/app"}, []string{"cp", cwd + "/lnk/", "demo@main:/app"}},
+		{[]string{"cp", "demo@main:/app/f", "out/"}, []string{"cp", "demo@main:/app/f", cwd + "/out/"}},
 	} {
 		if got, err := normalizeHostPaths(test.args); err != nil || !reflect.DeepEqual(got, test.want) {
 			t.Errorf("normalizeHostPaths(%q) = %q, %v; want %q", test.args, got, err, test.want)

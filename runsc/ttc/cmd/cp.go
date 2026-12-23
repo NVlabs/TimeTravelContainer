@@ -154,20 +154,20 @@ func splitCopyContainerEndpoint(value string) (copyContainerEndpoint, bool, erro
 		return copyContainerEndpoint{}, false, err
 	}
 	containerPath := value[colon+1:]
-	if containerPath == "" {
-		containerPath = "/"
-	}
 	if !path.IsAbs(containerPath) {
 		containerPath = "/" + containerPath
 	}
-	contents := strings.HasSuffix(containerPath, "/.")
-	containerPath = strings.TrimSuffix(containerPath, "/.")
-	if containerPath == "" {
-		containerPath = "/"
-	}
+	// The end of the path, as Docker's cp reads it: a last element of '.'
+	// copies a directory's contents, and a trailing '/' names a directory.
+	contents := path.Base(containerPath) == "."
+	directory := strings.HasSuffix(containerPath, "/")
 	containerPath = path.Clean(containerPath)
-	if contents && containerPath != "/" {
+	switch {
+	case containerPath == "/":
+	case contents:
 		containerPath += "/."
+	case directory:
+		containerPath += "/"
 	}
 	return copyContainerEndpoint{target: target, path: containerPath}, true, nil
 }
@@ -176,16 +176,7 @@ func absoluteCopyHostPath(name string) (string, error) {
 	if name == "-" {
 		return name, nil
 	}
-	contents := name != "" && filepath.Base(name) == "."
-	trailingSlash := strings.HasSuffix(name, string(filepath.Separator)) && !contents
-	absolute, err := copyhelper.AbsoluteOperand(name)
-	if err != nil {
-		return "", err
-	}
-	if trailingSlash && absolute != string(filepath.Separator) {
-		return absolute + string(filepath.Separator), nil
-	}
-	return absolute, nil
+	return copyhelper.AbsoluteOperand(name)
 }
 
 // normalizeCopyCommandArgs resolves the local operand in the client process,
@@ -795,6 +786,13 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 		physical = string(filepath.Separator)
 	}
 	rootName := copyArchiveRootName(source)
+	if contents || strings.HasSuffix(source, string(filepath.Separator)) {
+		resolved, err := copyhelper.DirectoryBehind(physical)
+		if err != nil {
+			return fmt.Errorf("stating source %q: %w", source, err)
+		}
+		physical = resolved
+	}
 	if followLink {
 		info, err := os.Lstat(physical)
 		if err != nil {
@@ -958,9 +956,6 @@ func newCopyExtractionPlan(first *tar.Header, destination string, preserveOwner,
 	if err != nil {
 		return nil, err
 	}
-	if destinationHadSlash && destinationInfo == nil {
-		return nil, fmt.Errorf("destination directory %q does not exist", destination)
-	}
 	if raw {
 		if destinationInfo == nil || !destinationInfo.IsDir() {
 			return nil, fmt.Errorf("destination %q must be an existing directory when copying an archive from '-'", destination)
@@ -1021,6 +1016,11 @@ func newCopyExtractionPlan(first *tar.Header, destination string, preserveOwner,
 			plan.boundary = parent
 		}
 	default:
+		// As with Docker's cp, a directory copied to 'NEW/' makes NEW, but no
+		// file makes a directory to go in.
+		if destinationHadSlash && destinationInfo == nil {
+			return nil, fmt.Errorf("destination directory %q does not exist", destination)
+		}
 		if destinationInfo != nil && destinationInfo.IsDir() {
 			plan.rootTarget = filepath.Join(destination, baseName)
 			plan.boundary = destination

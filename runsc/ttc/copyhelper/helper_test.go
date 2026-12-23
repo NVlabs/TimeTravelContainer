@@ -6,6 +6,7 @@ package copyhelper
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -391,7 +392,8 @@ func TestRejectsTraversalAndSymlinkAncestor(t *testing.T) {
 }
 
 // A host operand whose last element is '.' copies a directory's contents,
-// as Docker's cp does: made absolute, it still ends in '/.'.
+// as Docker's cp does, and one with a trailing '/' names a directory: made
+// absolute, it still ends in '/.' or '/'.
 func TestAbsoluteOperand(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -404,14 +406,117 @@ func TestAbsoluteOperand(t *testing.T) {
 		{"dir/./", cwd + "/dir/."},
 		{"./dir", cwd + "/dir"},
 		{"dir/..", cwd},
+		{"dir/", cwd + "/dir/"},
+		{"dir//", cwd + "/dir/"},
+		{"dir/../", cwd + "/"},
 		{"/", "/"},
 		{"/.", "/."},
 		{"/abs/dir/.", "/abs/dir/."},
+		{"/abs/dir/", "/abs/dir/"},
 		{"", cwd},
 	} {
 		if got, err := AbsoluteOperand(test.name); err != nil || got != test.want {
 			t.Errorf("AbsoluteOperand(%q) = %q, %v; want %q", test.name, got, err, test.want)
 		}
+	}
+}
+
+// linkTree makes, in a new directory, d/sub/f, a link lnk to d and a link
+// flink to d/sub/f, and returns the directory.
+func linkTree(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "d", "sub"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "d", "sub", "f"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "d"), filepath.Join(root, "lnk")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "d", "sub", "f"), filepath.Join(root, "flink")); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// A source that ends in '/' or '/.' names the directory that a link at its
+// end leads to, as path resolution reads it and Docker's cp copies it; with
+// neither, the link goes as a link. A link to a file cannot end in '/'.
+func TestSourceSlashFollowsLink(t *testing.T) {
+	root := linkTree(t)
+	for _, test := range []struct {
+		source    string
+		directory bool
+	}{
+		{"/lnk/", true},
+		{"/lnk/.", true},
+		{"/lnk", false},
+	} {
+		var archive bytes.Buffer
+		if err := WriteArchive(root+test.source, false, false, &archive); err != nil {
+			t.Fatalf("WriteArchive(%q): %v", test.source, err)
+		}
+		out := filepath.Join(t.TempDir(), "out")
+		if err := ExtractArchive(&archive, out, false, os.Geteuid(), os.Getegid(), false); err != nil {
+			t.Fatalf("extracting %q: %v", test.source, err)
+		}
+		info, err := os.Lstat(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.IsDir(); got != test.directory || !got && info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("copy of %q made mode %v, want a directory: %t, or else a link", test.source, info.Mode(), test.directory)
+			continue
+		}
+		if test.directory {
+			if data, err := os.ReadFile(filepath.Join(out, "sub", "f")); err != nil || string(data) != "data" {
+				t.Errorf("copy of %q holds sub/f %q, %v", test.source, data, err)
+			}
+		}
+	}
+	for _, source := range []string{"/flink/", "/flink/."} {
+		if err := WriteArchive(root+source, false, false, io.Discard); !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("WriteArchive(%q) = %v, want ENOTDIR", source, err)
+		}
+	}
+}
+
+// As Docker's cp copies to a destination that ends in '/', a file needs the
+// directory to exist, while a directory makes it.
+func TestDestinationSlash(t *testing.T) {
+	root := linkTree(t)
+	archiveOf := func(source string) *bytes.Buffer {
+		var archive bytes.Buffer
+		if err := WriteArchive(filepath.Join(root, source), false, false, &archive); err != nil {
+			t.Fatal(err)
+		}
+		return &archive
+	}
+	extract := func(archive io.Reader, destination string) error {
+		return ExtractArchive(archive, destination, false, os.Geteuid(), os.Getegid(), false)
+	}
+	if err := extract(archiveOf("d/sub/f"), root+"/new/"); err == nil {
+		t.Error("a file copied to a new 'new/' made it")
+	}
+	if _, err := os.Lstat(filepath.Join(root, "new")); !os.IsNotExist(err) {
+		t.Errorf("after a file copied to 'new/', new: %v", err)
+	}
+	if err := extract(archiveOf("d/sub/f"), root+"/d/sub/f/"); err == nil {
+		t.Error("a file copied to 'f/', a file, was taken")
+	}
+	if err := extract(archiveOf("d"), root+"/made/"); err != nil {
+		t.Fatalf("a directory copied to a new 'made/': %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "made", "sub", "f")); err != nil || string(data) != "data" {
+		t.Errorf("made/sub/f holds %q, %v", data, err)
+	}
+	if err := extract(archiveOf("d/sub/f"), root+"/lnk/"); err != nil {
+		t.Fatalf("a file copied to 'lnk/', a link to a directory: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "d", "f")); err != nil || string(data) != "data" {
+		t.Errorf("d/f holds %q, %v", data, err)
 	}
 }
 
