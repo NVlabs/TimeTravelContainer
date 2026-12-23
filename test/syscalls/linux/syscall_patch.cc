@@ -361,16 +361,10 @@ void Patch(Kind kind, void* code, char* sp) {
 // InterruptedIP returns the IP at which a signal handler sees a system call
 // made with the sequence of kind at code that the signal interrupted, and
 // that restarts if restart: as on Linux, at the syscall instruction, or after
-// it. But the syscall of a patched kGo sequence returns to its trampoline's
-// copy of the cmp, and restarts at a jmp before it: Go's signal handlers act
-// on Go's code only (usertrap's goSyscallTrapCode).
+// it. Systrap reports the syscall of a patched sequence there too, though it
+// runs in the patch's trap: Go's signal handlers act on Go's code only.
 uintptr_t InterruptedIP(Kind kind, const void* code, bool restart) {
   const uint8_t* const c = static_cast<const uint8_t*>(code);
-  if (kind == kGo && c[0] == 0xff) {
-    uint32_t trap;
-    memcpy(&trap, c + 3, sizeof(trap));
-    return trap + (restart ? 62 : 64);
-  }
   return reinterpret_cast<uintptr_t>(c + kSyscallAt[kind] + (restart ? 0 : 2));
 }
 
