@@ -596,6 +596,7 @@ Common options:
   -i, --interactive          Keep standard input open (default: false)
   -t, --tty                  Allocate a terminal (default: false)
   -e, --env NAME=VALUE       Set an environment variable; repeatable
+  --env-file FILE            Read environment variables from a file; repeatable
   -u, --user USER[:GROUP]    Guest name/UID and optional group/GID
                              (default: container user)
   -w, --workdir DIR          Guest working directory (default: container cwd)
@@ -1465,8 +1466,8 @@ var runValueFlags = map[string]bool{
 // execValueFlags are the exec flags that take a value as the next argument.
 var execValueFlags = map[string]bool{
 	"--workdir": true, "-w": true, "--user": true, "-u": true,
-	"--env": true, "-e": true, "--additional-gids": true, "--cap": true,
-	"--process": true, "--session": true,
+	"--env": true, "-e": true, "--env-file": true, "--additional-gids": true,
+	"--cap": true, "--process": true, "--session": true,
 }
 
 // normalizeEnvironmentImports resolves run/create/exec --env NAME in this

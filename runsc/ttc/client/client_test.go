@@ -682,6 +682,7 @@ func TestNormalizeEnvironmentImports(t *testing.T) {
 		{[]string{"container", "exec", "-it", "-u", "nobody", "--session", "s1", "--env=TTC_TEST_CLIENT_ENV", "-e", "TTC_TEST_MISSING_ENV", "demo@main", "true"}, []string{"container", "exec", "-it", "-u", "nobody", "--session", "s1", "--env=TTC_TEST_CLIENT_ENV=from-client", "-e", "TTC_TEST_MISSING_ENV", "demo@main", "true"}},
 		{[]string{"exec", "demo@main", "env", "-e", "TTC_TEST_CLIENT_ENV"}, []string{"exec", "demo@main", "env", "-e", "TTC_TEST_CLIENT_ENV"}},
 		{[]string{"exec", "-w", "-e", "TTC_TEST_CLIENT_ENV", "true"}, []string{"exec", "-w", "-e", "TTC_TEST_CLIENT_ENV", "true"}},
+		{[]string{"exec", "--env-file", "vars", "-e", "TTC_TEST_CLIENT_ENV", "demo@main", "true"}, []string{"exec", "--env-file", "vars", "-e", "TTC_TEST_CLIENT_ENV=from-client", "demo@main", "true"}},
 	} {
 		if got := normalizeEnvironmentImports(test.args); !reflect.DeepEqual(got, test.want) {
 			t.Errorf("normalizeEnvironmentImports(%q)=%q, want %q", test.args, got, test.want)

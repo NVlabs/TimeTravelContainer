@@ -42,9 +42,20 @@ func TestReadKeyValueFileOptions(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("expanded args=%q\nwant %q", got, want)
 	}
-	unchanged := []string{"exec", "--env-file", env, "box@main", "true"}
+	// Docker's exec reads an environment file, and has no label file.
+	got, err = readKeyValueFileOptions([]string{"exec", "-d", "--session", "s1", "--env-file=" + env, "-e", "A=override", "--label-file", labels, "box@main", "env", "--env-file", "an-argument"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = []string{"exec",
+		"--env", "A=1", "--env", "TTC_TEST_IMPORTED=from the client", "--env", "TTC_TEST_UNSET", "--env", "B=two words",
+		"-d", "--session", "s1", "-e", "A=override", "--label-file", labels, "box@main", "env", "--env-file", "an-argument"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expanded exec args=%q\nwant %q", got, want)
+	}
+	unchanged := []string{"exec", "ls", "--json", "box@main"}
 	if got, err := readKeyValueFileOptions(unchanged); err != nil || !reflect.DeepEqual(got, unchanged) {
-		t.Fatalf("exec args=(%q, %v)", got, err)
+		t.Fatalf("exec ls args=(%q, %v)", got, err)
 	}
 	if _, err := readKeyValueFileOptions([]string{"create", "--env-file", filepath.Join(dir, "missing"), "alpine"}); err == nil || !strings.Contains(err.Error(), "opening environment file") {
 		t.Fatalf("missing file error=%v", err)

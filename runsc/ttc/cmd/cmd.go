@@ -2940,7 +2940,7 @@ func runLogs(args []string, stderr io.Writer, backend backend) error {
 
 // execValueOptions are the options of exec that take the next argument as
 // their value.
-var execValueOptions = []string{"--workdir", "-w", "--user", "-u", "--env", "-e", "--additional-gids", "--cap", "--process", "--session"}
+var execValueOptions = []string{"--workdir", "-w", "--user", "-u", "--env", "-e", "--env-file", "--additional-gids", "--cap", "--process", "--session"}
 
 func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	if len(args) != 0 {
@@ -2967,9 +2967,10 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs.StringVar(cwd, "w", "", "working directory inside the container")
 	user := fs.String("user", "", "username or UID[:GID]")
 	fs.StringVar(user, "u", "", "username or UID[:GID]")
-	var env, additionalGIDs, capabilities stringSlice
+	var env, envFiles, additionalGIDs, capabilities stringSlice
 	fs.Var(&env, "env", "set environment variable NAME=VALUE")
 	fs.Var(&env, "e", "set environment variable NAME=VALUE")
+	fs.Var(&envFiles, "env-file", "read environment variables from a file")
 	fs.Var(&additionalGIDs, "additional-gids", "add a supplementary numeric GID")
 	fs.Var(&capabilities, "cap", "add a Linux capability to the process")
 	processPath := fs.String("process", "", "OCI process JSON file (replaces command and process overrides)")
@@ -2981,16 +2982,30 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	if err := memberExecRefusal(backendRequester(backend), *processPath); err != nil {
 		return err
 	}
+	if err := memberFileRefusal(backendRequester(backend), envFiles, nil); err != nil {
+		return err
+	}
 	if (!usingProcess && fs.NArg() < 2) || (usingProcess && fs.NArg() != 1) {
 		return errors.New("usage: ttc exec [OPTIONS] CONTAINER@BRANCH COMMAND [ARG...] | ttc exec [OPTIONS] --process FILE CONTAINER@BRANCH")
 	}
-	if usingProcess && (len(env) != 0 || *cwd != "" || *user != "" || len(additionalGIDs) != 0 || len(capabilities) != 0 || *terminal) {
-		return errors.New("--process cannot be combined with --env, --workdir, --user, --additional-gids, --cap, or --tty")
+	if usingProcess && (len(env) != 0 || len(envFiles) != 0 || *cwd != "" || *user != "" || len(additionalGIDs) != 0 || len(capabilities) != 0 || *terminal) {
+		return errors.New("--process cannot be combined with --env, --env-file, --workdir, --user, --additional-gids, --cap, or --tty")
 	}
 	target, err := parseSelector(fs.Arg(0))
 	if err != nil {
 		return err
 	}
+	// A file's variables come before the options', which take precedence
+	// over them, as Docker's exec has them. ttc reads its files itself, and
+	// passes their variables as options; ttcd reads those of a request that
+	// names them, as its owner. A variable named without a value unsets the
+	// container's, as an option's does: ttcd fills none from its own
+	// environment.
+	processEnv, err := readKeyValueFiles(envFiles, "environment")
+	if err != nil {
+		return err
+	}
+	processEnv = append(processEnv, env...)
 	resolvedProcessPath := ""
 	processTerminal := false
 	if usingProcess {
@@ -3015,7 +3030,7 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 		retain:         retain,
 		target:         target,
 		args:           append([]string(nil), fs.Args()[1:]...),
-		env:            append([]string(nil), env...),
+		env:            processEnv,
 		cwd:            *cwd,
 		user:           *user,
 		additionalGIDs: append([]string(nil), additionalGIDs...),

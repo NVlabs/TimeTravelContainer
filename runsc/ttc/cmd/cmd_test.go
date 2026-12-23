@@ -3450,6 +3450,45 @@ func TestExecSessionBeforeCombinedShortOptions(t *testing.T) {
 	}
 }
 
+func TestExecEnvironmentFile(t *testing.T) {
+	dir := t.TempDir()
+	envFile := filepath.Join(dir, "env")
+	if err := os.WriteFile(envFile, []byte("# comment\nA=1\n\nB=from the file\nTTC_TEST_EXEC_UNSET\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TTC_TEST_EXEC_UNSET", "the daemon's")
+	b := &fakeBackend{}
+	var stdout, stderr bytes.Buffer
+	if status := runCommand([]string{"exec", "-e", "B=option", "--env-file", envFile, "-it", "demo@main", "env"}, &stdout, &stderr, b); status != 0 {
+		t.Fatalf("exec status=%d, stderr=%q", status, stderr.String())
+	}
+	// The file's variables come first, as the options' take precedence. A
+	// variable named without a value unsets the container's: ttcd fills
+	// none from its own environment.
+	if got, want := b.execRequest.env, []string{"A=1", "B=from the file", "TTC_TEST_EXEC_UNSET", "B=option"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("exec env=%q, want %q", got, want)
+	}
+	if b.execRequest.target != (selector{container: "demo", branch: "main"}) || !b.execRequest.interactive || !b.execRequest.terminal || !reflect.DeepEqual(b.execRequest.args, []string{"env"}) {
+		t.Errorf("exec request=%+v", b.execRequest)
+	}
+	for _, test := range []struct {
+		args    []string
+		backend backend
+		want    string
+	}{
+		{[]string{"exec", "--env-file", filepath.Join(dir, "missing"), "demo@main", "true"}, &fakeBackend{}, "opening environment file"},
+		{[]string{"exec", "--env-file", envFile, "--process", filepath.Join(dir, "process.json"), "demo@main"}, &fakeBackend{}, "--process cannot be combined with --env, --env-file"},
+		// ttcd opens no file for a member of the group it is shared with:
+		// the member's ttc reads it.
+		{[]string{"exec", "--env-file", envFile, "demo@main", "true"}, &runtimeBackend{requester: &daemonRequester{UID: os.Geteuid() + 1}}, "reads no environment or label file for a member"},
+	} {
+		stderr.Reset()
+		if status := runCommand(test.args, &stdout, &stderr, test.backend); status == 0 || !strings.Contains(stderr.String(), test.want) {
+			t.Errorf("%q: status=%d, stderr=%q, want %q", test.args, status, stderr.String(), test.want)
+		}
+	}
+}
+
 func TestExecProcessFileControlsCompleteProcess(t *testing.T) {
 	dir := t.TempDir()
 	processPath := filepath.Join(dir, "process.json")

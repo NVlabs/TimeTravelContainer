@@ -35,18 +35,26 @@ var runCreateValueFlags = map[string]bool{
 	"--gfx-fork": true, "--nvproxy-fork": true,
 }
 
-// readKeyValueFileOptions reads a run's or a create's --env-file and
-// --label-file here, as Docker does, and passes what they say as --env and
-// --label options, ahead of the command's own, which ttcd lets take
-// precedence over a file's. ttcd would read them as its own user and in its
-// own filesystem namespace, which a gateway's, or a daemon shared with a
-// group, need not share with the client.
+// readKeyValueFileOptions reads a run's, a create's or an exec's --env-file,
+// and a run's or a create's --label-file, here, as Docker does, and passes
+// what they say as --env and --label options, ahead of the command's own,
+// which ttcd lets take precedence over a file's. ttcd would read them as its
+// own user and in its own filesystem namespace, which a gateway's, or a
+// daemon shared with a group, need not share with the client.
 func readKeyValueFileOptions(args []string) ([]string, error) {
 	command := 0
 	if len(args) != 0 && args[0] == "container" {
 		command = 1
 	}
-	if command >= len(args) || (args[command] != "run" && args[command] != "create") {
+	if command >= len(args) {
+		return args, nil
+	}
+	valueFlags, labelFiles := runCreateValueFlags, true
+	switch args[command] {
+	case "run", "create":
+	case "exec":
+		valueFlags, labelFiles = execValueFlags, false
+	default:
 		return args, nil
 	}
 	var fileEnv, fileLabels, options []string
@@ -57,7 +65,7 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 			break
 		}
 		name, value, inline := strings.Cut(arg, "=")
-		if name == "--env-file" || name == "--label-file" {
+		if name == "--env-file" || (labelFiles && name == "--label-file") {
 			if !inline {
 				if i+1 == len(args) {
 					return nil, fmt.Errorf("%s requires a file", name)
@@ -81,7 +89,7 @@ func readKeyValueFileOptions(args []string) ([]string, error) {
 			continue
 		}
 		options = append(options, arg)
-		if !inline && runCreateValueFlags[arg] && i+1 < len(args) {
+		if !inline && valueFlags[arg] && i+1 < len(args) {
 			i++
 			options = append(options, args[i])
 		}

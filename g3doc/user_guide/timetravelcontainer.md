@@ -965,10 +965,13 @@ container's process does, with its groups.
 
 `-e`/`--env NAME=VALUE` sets `NAME` for `ttc run`, `ttc create` and
 `ttc exec`, and `-e NAME` alone passes the value `NAME` has where `ttc` runs,
-as Docker's does. Where `NAME` is not set, `-e NAME` unsets it. As in Docker,
-a container's process also has `PATH`, `HOSTNAME`, its host name, and, with
-`-t`, `TERM`, unless its image or `-e` sets or unsets them; `ttc inspect`
-shows only the variables of the image and `-e`.
+as Docker's does. Where `NAME` is not set, `-e NAME` unsets it.
+`--env-file FILE`, for the same commands, sets each line of `FILE` but blank
+ones and those that start with `#` as `-e` would, before the `-e` options;
+`ttc` reads `FILE` where it runs. As in Docker, a container's process also has
+`PATH`, `HOSTNAME`, its host name, and, with `-t`, `TERM`, unless its image or
+`-e` sets or unsets them; `ttc inspect` shows only the variables of the image
+and `-e`.
 
 As Docker's, `ttc exec` exits with 127 when the container has no such command
 or working directory, with 126 when it may not run the command or use the

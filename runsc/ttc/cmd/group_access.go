@@ -383,7 +383,7 @@ func namedFileOption(args []string, short, long string) (string, bool) {
 	return "", false
 }
 
-// memberFileRefusal refuses a member a run or a create that names an
+// memberFileRefusal refuses a member a run, a create or an exec that names an
 // environment or a label file, which the daemon would open as its owner. A
 // member's ttc reads them itself, and passes what they say instead.
 func memberFileRefusal(requester daemonRequester, envFiles, labelFiles []string) error {
