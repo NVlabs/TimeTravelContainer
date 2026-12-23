@@ -2046,6 +2046,50 @@ func TestBuildSpecEntrypointOverrideDropsTheImagesCommand(t *testing.T) {
 	}
 }
 
+// A spec keeps the working directory and stop signal that the run or its
+// image set, "" for neither, and the ports that the image exposes, as
+// Docker's Config does, while the process runs in "/" and stops with
+// SIGTERM.
+func TestBuildSpecKeepsTheRunsOwnConfig(t *testing.T) {
+	configured := ocispec.Image{Config: ocispec.ImageConfig{
+		Cmd: []string{"true"}, WorkingDir: "/work", StopSignal: "SIGINT",
+		ExposedPorts: map[string]struct{}{"9000/tcp": {}},
+	}}
+	bare := ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"true"}}}
+	for _, tc := range []struct {
+		name                          string
+		image                         ocispec.Image
+		cwd, stopSignal               string
+		wantCwd, wantStopSignal       string
+		wantWorkdir, wantConfigSignal string
+		wantExposedPorts              string
+	}{
+		{name: "image's", image: configured, wantCwd: "/work", wantStopSignal: "SIGINT",
+			wantWorkdir: "/work", wantConfigSignal: "SIGINT", wantExposedPorts: `{"9000/tcp":{}}`},
+		{name: "run's", image: configured, cwd: "/srv", stopSignal: "SIGUSR1", wantCwd: "/srv", wantStopSignal: "SIGUSR1",
+			wantWorkdir: "/srv", wantConfigSignal: "SIGUSR1", wantExposedPorts: `{"9000/tcp":{}}`},
+		{name: "neither's", image: bare, wantCwd: "/", wantStopSignal: DefaultStopSignal, wantExposedPorts: "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := BuildSpec(tc.image, SpecOptions{RootFS: t.TempDir(), Cwd: tc.cwd, StopSignal: tc.stopSignal})
+			if err != nil {
+				t.Fatalf("BuildSpec: %v", err)
+			}
+			if spec.Process.Cwd != tc.wantCwd || spec.Annotations[StopSignalAnnotation] != tc.wantStopSignal {
+				t.Errorf("cwd=%q stop signal=%q, want %q %q", spec.Process.Cwd, spec.Annotations[StopSignalAnnotation], tc.wantCwd, tc.wantStopSignal)
+			}
+			for key, want := range map[string]string{
+				ConfigWorkdirAnnotation: tc.wantWorkdir, ConfigStopSignalAnnotation: tc.wantConfigSignal,
+				ConfigExposedPortsAnnotation: tc.wantExposedPorts,
+			} {
+				if got, ok := spec.Annotations[key]; !ok || got != want {
+					t.Errorf("annotation %s=%q (present %t), want %q", key, got, ok, want)
+				}
+			}
+		})
+	}
+}
+
 // A container made with cgroup v2 finds its own cgroup at /sys/fs/cgroup,
 // read-only and in a cgroup namespace of its own, as under Docker on a cgroup
 // v2 host, unless the user mounts something there.

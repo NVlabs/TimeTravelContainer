@@ -3184,6 +3184,7 @@ type InspectConfig struct {
 	AttachStdin  bool                `json:"AttachStdin"`
 	AttachStdout bool                `json:"AttachStdout"`
 	AttachStderr bool                `json:"AttachStderr"`
+	ExposedPorts map[string]struct{} `json:"ExposedPorts,omitempty"`
 	Tty          bool                `json:"Tty"`
 	OpenStdin    bool                `json:"OpenStdin"`
 	StdinOnce    bool                `json:"StdinOnce"`
@@ -3194,7 +3195,7 @@ type InspectConfig struct {
 	WorkingDir   string              `json:"WorkingDir"`
 	Entrypoint   []string            `json:"Entrypoint"`
 	Labels       map[string]string   `json:"Labels"`
-	StopSignal   string              `json:"StopSignal"`
+	StopSignal   string              `json:"StopSignal,omitempty"`
 }
 
 // InspectLogConfig is the Docker-compatible logging configuration view.
@@ -8301,43 +8302,49 @@ func (b *runtimeBackend) inspectImage(identifier string) (ImageInspectInfo, erro
 	return result, nil
 }
 
-// commitConfig returns the configuration of an image committed from
-// container, whose spec is spec, as Docker's commit takes the container's
-// own: base, its image's, with the user, environment, entrypoint, command,
-// working directory, labels and stop signal that the container runs with,
-// the anonymous volumes it mounts and the ports it publishes. A working
-// directory of "/" and the default stop signal, which a run takes when
-// neither it nor its image sets one, stay unset in the image too.
-func commitConfig(base ocispec.ImageConfig, container ttcbundle.ContainerInfo, spec *specs.Spec) ocispec.ImageConfig {
-	if spec == nil || spec.Process == nil {
-		return base
+// containerConfig returns the configuration of container, whose spec is
+// spec, as Docker's Config has it, which inspect shows and a commit stores:
+// the user, environment, entrypoint, command, working directory, labels and
+// stop signal that its run or its image set, the anonymous volumes it mounts
+// and the ports that its image exposes or it publishes. A container from
+// before its run's working directory, stop signal and image's ports were
+// kept gives those it runs with and the ports it publishes.
+func containerConfig(container ttcbundle.ContainerInfo, spec *specs.Spec) ocispec.ImageConfig {
+	process := &specs.Process{}
+	var annotations map[string]string
+	if spec != nil {
+		annotations = spec.Annotations
+		if spec.Process != nil {
+			process = spec.Process
+		}
 	}
-	config := base
-	process := spec.Process
-	config.User = inspectUser(process.User)
-	if user, ok := spec.Annotations["dev.timetravelcontainer.config.user"]; ok {
+	config := ocispec.ImageConfig{
+		User: inspectUser(process.User), Env: append([]string(nil), process.Env...),
+		Cmd: append([]string(nil), process.Args...), WorkingDir: process.Cwd,
+		Labels: make(map[string]string), StopSignal: container.StopSignal,
+	}
+	if spec != nil {
+		config.Env = ttcbundle.ConfigEnv(spec)
+	}
+	if user, ok := annotations["dev.timetravelcontainer.config.user"]; ok {
 		config.User = user
 	}
-	config.Env = ttcbundle.ConfigEnv(spec)
-	config.Entrypoint, config.Cmd = nil, append([]string(nil), process.Args...)
-	entrypoint, hasEntrypoint := spec.Annotations["dev.timetravelcontainer.config.entrypoint"]
-	cmd, hasCmd := spec.Annotations["dev.timetravelcontainer.config.cmd"]
+	entrypoint, hasEntrypoint := annotations["dev.timetravelcontainer.config.entrypoint"]
+	cmd, hasCmd := annotations["dev.timetravelcontainer.config.cmd"]
 	if hasEntrypoint && hasCmd {
-		config.Entrypoint, config.Cmd = nil, nil
+		config.Cmd = nil
 		_ = json.Unmarshal([]byte(entrypoint), &config.Entrypoint)
 		_ = json.Unmarshal([]byte(cmd), &config.Cmd)
 	}
-	if cwd := process.Cwd; cwd != "/" || base.WorkingDir != "" {
-		config.WorkingDir = cwd
-	}
-	if labels, ok := spec.Annotations["dev.timetravelcontainer.config.labels"]; ok {
-		config.Labels = nil
+	if labels, ok := annotations["dev.timetravelcontainer.config.labels"]; ok {
 		_ = json.Unmarshal([]byte(labels), &config.Labels)
 	}
-	if signal := container.StopSignal; signal != "" && (signal != ttcbundle.DefaultStopSignal || base.StopSignal != "") {
+	if workdir, ok := annotations[ttcbundle.ConfigWorkdirAnnotation]; ok {
+		config.WorkingDir = workdir
+	}
+	if signal, ok := annotations[ttcbundle.ConfigStopSignalAnnotation]; ok {
 		config.StopSignal = signal
 	}
-	config.Volumes = maps.Clone(base.Volumes)
 	for _, volume := range container.Volumes {
 		if volume.Anonymous {
 			if config.Volumes == nil {
@@ -8346,7 +8353,9 @@ func commitConfig(base ocispec.ImageConfig, container ttcbundle.ContainerInfo, s
 			config.Volumes[volume.Destination] = struct{}{}
 		}
 	}
-	config.ExposedPorts = maps.Clone(base.ExposedPorts)
+	if ports, ok := annotations[ttcbundle.ConfigExposedPortsAnnotation]; ok {
+		_ = json.Unmarshal([]byte(ports), &config.ExposedPorts)
+	}
 	for _, binding := range container.PublishedPorts {
 		if binding.Branch() == defaultBranchID {
 			if config.ExposedPorts == nil {
@@ -8354,6 +8363,36 @@ func commitConfig(base ocispec.ImageConfig, container ttcbundle.ContainerInfo, s
 			}
 			config.ExposedPorts[fmt.Sprintf("%d/%s", binding.ContainerPort, binding.Protocol)] = struct{}{}
 		}
+	}
+	return config
+}
+
+// commitConfig returns the configuration of an image committed from
+// container, whose spec is spec, as Docker's commit takes the container's
+// own: base, its image's, with the container's configuration in its place.
+// The image's volumes and exposed ports stay, which are the container's,
+// but for a container from before its image's ports were kept with it.
+func commitConfig(base ocispec.ImageConfig, container ttcbundle.ContainerInfo, spec *specs.Spec) ocispec.ImageConfig {
+	if spec == nil || spec.Process == nil {
+		return base
+	}
+	own := containerConfig(container, spec)
+	config := base
+	config.User, config.Env, config.Entrypoint, config.Cmd = own.User, own.Env, own.Entrypoint, own.Cmd
+	config.WorkingDir, config.Labels, config.StopSignal = own.WorkingDir, own.Labels, own.StopSignal
+	config.Volumes = maps.Clone(base.Volumes)
+	for volume := range own.Volumes {
+		if config.Volumes == nil {
+			config.Volumes = make(map[string]struct{})
+		}
+		config.Volumes[volume] = struct{}{}
+	}
+	config.ExposedPorts = maps.Clone(base.ExposedPorts)
+	for port := range own.ExposedPorts {
+		if config.ExposedPorts == nil {
+			config.ExposedPorts = make(map[string]struct{})
+		}
+		config.ExposedPorts[port] = struct{}{}
 	}
 	return config
 }
@@ -11456,13 +11495,12 @@ func copiedHostMountSources(spec *specs.Spec) map[string]string {
 	return result
 }
 
-func inspectMounts(spec *specs.Spec) ([]InspectMount, []string, map[string]struct{}, map[string]string) {
+func inspectMounts(spec *specs.Spec) ([]InspectMount, []string, map[string]string) {
 	mounts := []InspectMount{}
 	binds := []string{}
-	volumes := make(map[string]struct{})
 	tmpfs := make(map[string]string)
 	if spec == nil {
-		return mounts, binds, volumes, tmpfs
+		return mounts, binds, tmpfs
 	}
 	dockerTmpfs := make(map[string]string)
 	managedCoWHostMounts := managedCoWHostMountDestinations(spec)
@@ -11514,7 +11552,6 @@ func inspectMounts(spec *specs.Spec) ([]InspectMount, []string, map[string]struc
 				continue
 			}
 			name := filepath.Base(mount.Source)
-			volumes[mount.Destination] = struct{}{}
 			mounts = append(mounts, InspectMount{
 				Type: "volume", Name: name, Source: name,
 				Destination: mount.Destination, Driver: "ttc-volume",
@@ -11540,7 +11577,7 @@ func inspectMounts(spec *specs.Spec) ([]InspectMount, []string, map[string]struc
 			})
 		}
 	}
-	return mounts, binds, volumes, tmpfs
+	return mounts, binds, tmpfs
 }
 
 func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, family *Family, runtimeErr string) InspectInfo {
@@ -11587,11 +11624,10 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		path = process.Args[0]
 		args = append(args, process.Args[1:]...)
 	}
-	mounts, binds, volumes, tmpfs := inspectMounts(spec)
+	mounts, binds, tmpfs := inspectMounts(spec)
 	volumeByDestination := make(map[string]ttcbundle.ManagedVolume, len(container.Volumes))
 	for _, volume := range container.Volumes {
 		volumeByDestination[filepath.Clean(volume.Destination)] = volume
-		volumes[filepath.Clean(volume.Destination)] = struct{}{}
 	}
 	for i := range mounts {
 		if mounts[i].Type != "volume" {
@@ -11631,29 +11667,10 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		}
 	}
 	hostname := container.Name
-	configUser := inspectUser(process.User)
-	configCmd := append([]string(nil), process.Args...)
-	configEnv := append([]string(nil), process.Env...)
-	var entrypoint []string
-	labels := make(map[string]string)
-	if spec != nil {
-		if spec.Hostname != "" {
-			hostname = spec.Hostname
-		}
-		configEnv = ttcbundle.ConfigEnv(spec)
-		if value := ttcbundle.AnnotationValue(spec.Annotations, "dev.timetravelcontainer.config.user"); value != "" {
-			configUser = value
-		}
-		if value := ttcbundle.AnnotationValue(spec.Annotations, "dev.timetravelcontainer.config.cmd"); value != "" {
-			_ = json.Unmarshal([]byte(value), &configCmd)
-		}
-		if value := ttcbundle.AnnotationValue(spec.Annotations, "dev.timetravelcontainer.config.entrypoint"); value != "" {
-			_ = json.Unmarshal([]byte(value), &entrypoint)
-		}
-		if value := ttcbundle.AnnotationValue(spec.Annotations, "dev.timetravelcontainer.config.labels"); value != "" {
-			_ = json.Unmarshal([]byte(value), &labels)
-		}
+	if spec != nil && spec.Hostname != "" {
+		hostname = spec.Hostname
 	}
+	config := containerConfig(container, spec)
 	branches := []InspectBranch{}
 	if family != nil {
 		for _, branch := range family.Branches {
@@ -11665,10 +11682,6 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		created = inspectTimestamp(nil)
 	}
 	readonlyRootfs := spec != nil && spec.Root != nil && spec.Root.Readonly
-	stopSignal := container.StopSignal
-	if stopSignal == "" {
-		stopSignal = ttcbundle.DefaultStopSignal
-	}
 	stopTimeout := container.StopTimeout
 	if stopTimeout == nil {
 		value := ttcbundle.DefaultStopTimeoutSeconds
@@ -11747,9 +11760,9 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			Data: map[string]string{"LowerDir": container.RootFS, "UpperDir": upper},
 		},
 		Config: InspectConfig{
-			Hostname: hostname, User: configUser, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
-			Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: configEnv, Cmd: configCmd,
-			Image: container.Reference, Volumes: volumes, WorkingDir: process.Cwd, Entrypoint: entrypoint, Labels: labels, StopSignal: stopSignal,
+			Hostname: hostname, User: config.User, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
+			ExposedPorts: config.ExposedPorts, Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: config.Env, Cmd: config.Cmd,
+			Image: container.Reference, Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
 		},
 		HostConfig: InspectHostConfig{
 			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),

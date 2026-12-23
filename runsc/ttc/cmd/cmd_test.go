@@ -2152,6 +2152,9 @@ func TestCommitConfigIsTheContainers(t *testing.T) {
 			"dev.timetravelcontainer.config.entrypoint": "null",
 			"dev.timetravelcontainer.config.cmd":        `["sh","-c","sleep 1"]`,
 			"dev.timetravelcontainer.config.labels":     `{"team":"x"}`,
+			ttcbundle.ConfigWorkdirAnnotation:           "/srv",
+			ttcbundle.ConfigStopSignalAnnotation:        "SIGUSR1",
+			ttcbundle.ConfigExposedPortsAnnotation:      `{"9000/tcp":{}}`,
 			ttcbundle.DaemonEnvAnnotation:               `["HOSTNAME"]`,
 		}, specs.Process{
 			User: specs.User{UID: 123, GID: 45}, Args: []string{"sh", "-c", "sleep 1"}, Cwd: "/srv",
@@ -2173,30 +2176,47 @@ func TestCommitConfigIsTheContainers(t *testing.T) {
 			"dev.timetravelcontainer.config.entrypoint": "null",
 			"dev.timetravelcontainer.config.cmd":        `["sleep","1"]`,
 			"dev.timetravelcontainer.config.labels":     `{}`,
+			ttcbundle.ConfigWorkdirAnnotation:           "",
+			ttcbundle.ConfigStopSignalAnnotation:        "",
+			ttcbundle.ConfigExposedPortsAnnotation:      "null",
 		}, specs.Process{Args: []string{"sleep", "1"}, Cwd: "/", Env: []string{"PATH=/default"}}),
 		want: ocispec.ImageConfig{
 			Env: []string{"PATH=/default"}, Cmd: []string{"sleep", "1"}, Labels: map[string]string{},
 		},
 	}, {
-		name: "run with the default working directory and stop signal",
+		name: "run in / with SIGTERM over the image's own",
 		base: ocispec.ImageConfig{
 			Entrypoint: []string{"sh", "-c"}, Cmd: []string{"exec sleep 1"}, WorkingDir: "/work", StopSignal: "SIGINT",
 		},
 		container: ttcbundle.ContainerInfo{StopSignal: "SIGTERM"},
 		spec: run(map[string]string{
+			"dev.timetravelcontainer.config.user":       "7:8",
 			"dev.timetravelcontainer.config.entrypoint": `["sh","-c"]`,
 			"dev.timetravelcontainer.config.cmd":        `["exec sleep 2"]`,
+			"dev.timetravelcontainer.config.labels":     `{}`,
+			ttcbundle.ConfigWorkdirAnnotation:           "/",
+			ttcbundle.ConfigStopSignalAnnotation:        "SIGTERM",
 		}, specs.Process{User: specs.User{UID: 7, GID: 8}, Args: []string{"sh", "-c", "exec sleep 2"}, Cwd: "/"}),
 		want: ocispec.ImageConfig{
 			User: "7:8", Entrypoint: []string{"sh", "-c"}, Cmd: []string{"exec sleep 2"}, WorkingDir: "/", StopSignal: "SIGTERM",
+			Labels: map[string]string{},
 		},
 	}, {
-		name:      "container from before its configuration was kept",
-		base:      ocispec.ImageConfig{Entrypoint: []string{"sh", "-c"}, Cmd: []string{"x"}, Labels: map[string]string{"base": "kept"}},
-		container: ttcbundle.ContainerInfo{},
-		spec:      run(nil, specs.Process{User: specs.User{UID: 7, GID: 8}, Args: []string{"/bin/sh", "-c", "y"}, Cwd: "/srv"}),
+		name: "container from before its run's working directory, stop signal and image's ports were kept",
+		base: ocispec.ImageConfig{Cmd: []string{"x"}, ExposedPorts: map[string]struct{}{"9000/tcp": {}}},
+		container: ttcbundle.ContainerInfo{
+			StopSignal:     "SIGTERM",
+			PublishedPorts: []ttcbundle.PortBinding{{HostPort: 8080, ContainerPort: 80, Protocol: "tcp", BranchID: "main"}},
+		},
+		spec: run(map[string]string{
+			"dev.timetravelcontainer.config.user":       "",
+			"dev.timetravelcontainer.config.entrypoint": "null",
+			"dev.timetravelcontainer.config.cmd":        `["y"]`,
+			"dev.timetravelcontainer.config.labels":     `{"a":"b"}`,
+		}, specs.Process{Args: []string{"y"}, Cwd: "/srv"}),
 		want: ocispec.ImageConfig{
-			User: "7:8", Cmd: []string{"/bin/sh", "-c", "y"}, WorkingDir: "/srv", Labels: map[string]string{"base": "kept"},
+			Cmd: []string{"y"}, WorkingDir: "/srv", StopSignal: "SIGTERM", Labels: map[string]string{"a": "b"},
+			ExposedPorts: map[string]struct{}{"9000/tcp": {}, "80/tcp": {}},
 		},
 	}, {
 		name: "no spec",
@@ -2212,6 +2232,53 @@ func TestCommitConfigIsTheContainers(t *testing.T) {
 	// The image's own configuration is left as it was.
 	if len(base.Volumes) != 1 || len(base.ExposedPorts) != 1 {
 		t.Errorf("base changed: %+v", base)
+	}
+}
+
+// Inspect shows a container's configuration as Docker's Config has it: what
+// its run or its image set, the anonymous volumes it mounts, and the ports
+// that its image exposes and it publishes.
+func TestInspectConfigIsDockers(t *testing.T) {
+	container := ttcbundle.ContainerInfo{
+		Name: "web", StopSignal: ttcbundle.DefaultStopSignal,
+		Volumes: []ttcbundle.ManagedVolume{
+			{Name: "anon-1", Destination: "/vol", Anonymous: true}, {Name: "named", Destination: "/nv"},
+		},
+		PublishedPorts: []ttcbundle.PortBinding{{HostPort: 8080, ContainerPort: 80, Protocol: "tcp", BranchID: "main"}},
+	}
+	spec := &specs.Spec{
+		Process: &specs.Process{Args: []string{"sleep", "1"}, Cwd: "/", Env: []string{"PATH=/default"}},
+		Annotations: map[string]string{
+			"dev.timetravelcontainer.config.user":       "",
+			"dev.timetravelcontainer.config.entrypoint": "null",
+			"dev.timetravelcontainer.config.cmd":        `["sleep","1"]`,
+			"dev.timetravelcontainer.config.labels":     `{}`,
+			ttcbundle.ConfigWorkdirAnnotation:           "",
+			ttcbundle.ConfigStopSignalAnnotation:        "",
+			ttcbundle.ConfigExposedPortsAnnotation:      `{"9000/tcp":{}}`,
+		},
+	}
+	info := buildInspectInfo(container, spec, nil, "")
+	var stdout bytes.Buffer
+	format := "{{json .Config.User}} {{json .Config.WorkingDir}} {{json .Config.StopSignal}} {{json .Config.Volumes}} " +
+		"{{json .Config.ExposedPorts}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Labels}}"
+	if err := writeInspectFormat(&stdout, []InspectInfo{info}, format); err != nil {
+		t.Fatalf("writeInspectFormat: %v", err)
+	}
+	want := `"" "" "" {"/vol":{}} {"80/tcp":{},"9000/tcp":{}} null ["sleep","1"] {}` + "\n"
+	if got := stdout.String(); got != want {
+		t.Errorf("inspect=%s, want %s", got, want)
+	}
+	// Its JSON leaves the stop signal and the exposed ports out when unset,
+	// as Docker's does.
+	info = buildInspectInfo(ttcbundle.ContainerInfo{Name: "bare"}, spec, nil, "")
+	info.Config.ExposedPorts = nil
+	data, err := json.Marshal(info.Config)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(data), "StopSignal") || strings.Contains(string(data), "ExposedPorts") || !strings.Contains(string(data), `"Volumes":null`) {
+		t.Errorf("inspect JSON Config=%s", data)
 	}
 }
 

@@ -56,6 +56,15 @@ const (
 	// run. As Docker's, inspect does not show them as the container's own,
 	// and an exec does not have the TERM of the container's terminal.
 	DaemonEnvAnnotation = specutils.AnnotationTTCDaemonEnv
+	// ConfigWorkdirAnnotation, ConfigStopSignalAnnotation and
+	// ConfigExposedPortsAnnotation record the working directory and stop
+	// signal that a run or its image set, "" for neither, and, as a JSON
+	// object, the ports that its image exposes: Docker's Config keeps them
+	// so, where a process runs in "/" and stops with SIGTERM, the signal
+	// that StopSignalAnnotation records.
+	ConfigWorkdirAnnotation      = "dev.timetravelcontainer.config.declared-workdir"
+	ConfigStopSignalAnnotation   = "dev.timetravelcontainer.config.declared-stop-signal"
+	ConfigExposedPortsAnnotation = "dev.timetravelcontainer.config.exposed-ports"
 
 	// DefaultStopSignal matches Docker's default graceful-termination signal.
 	DefaultStopSignal = "SIGTERM"
@@ -626,10 +635,11 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if err != nil {
 		return nil, err
 	}
-	cwd := image.Config.WorkingDir
+	configCwd := image.Config.WorkingDir
 	if opts.Cwd != "" {
-		cwd = opts.Cwd
+		configCwd = opts.Cwd
 	}
+	cwd := configCwd
 	if cwd == "" {
 		cwd = "/"
 	}
@@ -787,10 +797,11 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if err != nil {
 		return nil, err
 	}
-	stopSignal := opts.StopSignal
-	if stopSignal == "" {
-		stopSignal = image.Config.StopSignal
+	configStopSignal := opts.StopSignal
+	if configStopSignal == "" {
+		configStopSignal = image.Config.StopSignal
 	}
+	stopSignal := configStopSignal
 	if stopSignal == "" {
 		stopSignal = DefaultStopSignal
 	}
@@ -799,6 +810,13 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 		return nil, fmt.Errorf("invalid stop signal %q", stopSignal)
 	}
 	annotations[StopSignalAnnotation] = stopSignal
+	exposedPortsJSON, err := json.Marshal(image.Config.ExposedPorts)
+	if err != nil {
+		return nil, fmt.Errorf("encoding exposed ports: %w", err)
+	}
+	annotations[ConfigWorkdirAnnotation] = configCwd
+	annotations[ConfigStopSignalAnnotation] = configStopSignal
+	annotations[ConfigExposedPortsAnnotation] = string(exposedPortsJSON)
 	seenDestinations := make(map[string]struct{}, len(mounts)+len(opts.HostMounts)+len(opts.FilesystemMounts))
 	for _, mount := range mounts {
 		seenDestinations[mount.Destination] = struct{}{}
