@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -489,6 +490,10 @@ func (k *Kernel) LiveFork(ctx context.Context, opts LiveForkOptions) (*Kernel, e
 			vfs.CtxLiveForkTransactions:          fsTransactions,
 			mm.CtxLiveForkPMASnapshots:           pmaSnapshots,
 			mm.CtxLiveForkAddressSpaces:          opts.AddressSpaces,
+			// The child's device files that the fork re-creates, such as
+			// those of NVIDIA GPUs with --nvproxy-fork=snapshot, reopen
+			// the host's devices through its dev gofer clients.
+			devutil.CtxDevGoferClientProvider: child,
 		})
 		metadataStarted := time.Now()
 		if err := streamLiveForkState(saveCtx, loadCtx, k, child, opts.Metrics); err != nil {
@@ -880,6 +885,7 @@ func (k *Kernel) loadCapturedLiveForkChild(
 		vfs.CtxLiveForkFilesystemResources: fsResources,
 		vfs.CtxLiveForkChildBranchID:       opts.ChildBranchID,
 		mm.CtxLiveForkPMASnapshots:         pmaSnapshots,
+		devutil.CtxDevGoferClientProvider:  child,
 	})
 	metadataStarted := time.Now()
 	stats, err := recording.Copy(loadCtx, child)

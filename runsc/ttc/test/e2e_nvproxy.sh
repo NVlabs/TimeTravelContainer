@@ -8,7 +8,8 @@
 # (test/nvproxy/cudaloop.cu), and live forks of a process that counts on the
 # GPU, with --nvproxy-fork=device-lost, whose child's copy loses the GPU and
 # ends while new processes in the child use the GPU, and with
-# --nvproxy-fork=snapshot, whose children count on from the fork.
+# --nvproxy-fork=snapshot, whose children count on from the fork, while a
+# process that is not CUDA's holds the driver's control device open.
 #
 # On KVM, where a family's CUDA processes map the GPU in the Sentry's address
 # space, at the addresses that CUDA picks alike in every process, so that the
@@ -194,11 +195,14 @@ ttc rm -f "$NAME" >/dev/null
 
 # A family with --nvproxy-fork=snapshot: a fork's children count on from the
 # count at the fork, as the source does. The family forks thrice: a child,
-# two children at once, and a child's child.
+# two children at once, and a child's child. A process that is not CUDA's,
+# as an NVML tool may be, holds /dev/nvidiactl open, which cuda-checkpoint
+# leaves open: every child opens it anew.
 SNAP="$NAME-snap"
 SNAP_BRANCHES="kid one two grandkid"
 ttc run -d --name "$SNAP" --nvproxy --nvproxy-fork=snapshot \
   -v "$WORK_DIR:/work:ro" "$IMAGE" sleep infinity >/dev/null
+ttc exec -d "$SNAP@main" sh -c 'exec 3</dev/nvidiactl; exec sleep infinity' >/dev/null
 start_loop "$SNAP@main" 600
 wait_log "$SNAP@main" "step 20 ok" 60
 ttc fork "$SNAP@main" kid >/dev/null
