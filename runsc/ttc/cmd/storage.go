@@ -583,7 +583,7 @@ func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent)
 		}
 	}
 	path := coldManifestPath(p.sharedRoot, info.ID, branch.ID, intent.PublicationID)
-	if existing, err := readColdBranchManifest(path); err == nil {
+	if existing, leftOut, err := readColdBranchManifestFile(path); err == nil {
 		if existing.Container != info.ID || existing.Branch != branch.ID || existing.PublicationID != intent.PublicationID || existing.Kind != intent.Kind {
 			return ttcstorage.Result{}, errors.New("existing cold manifest has a conflicting identity")
 		}
@@ -620,6 +620,14 @@ func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent)
 			}
 			if !found {
 				return ttcstorage.Result{}, fmt.Errorf("published graph control root %s is missing", control)
+			}
+		}
+		if leftOut {
+			// An older build wrote the node's files into it, which every
+			// reader leaves out, and reads first: a gigabyte for NVIDIA's
+			// drivers.
+			if err := writeDurableJSON(path, &existing); err != nil {
+				return ttcstorage.Result{}, fmt.Errorf("rewriting cold manifest without the node's files: %w", err)
 			}
 		}
 		return ttcstorage.Result{Manifest: path}, nil
@@ -2256,14 +2264,47 @@ func (p *branchPublisher) recordStorageEvent(intent ttcstorage.Intent, state, st
 }
 
 func readColdBranchManifest(path string) (coldBranchManifest, error) {
+	manifest, _, err := readColdBranchManifestFile(path)
+	return manifest, err
+}
+
+// readColdBranchManifestFile is readColdBranchManifest, which also reports
+// whether the file holds internal mounts of an older build that it leaves out
+// (see leaveOutNodeInternalMounts).
+func readColdBranchManifestFile(path string) (coldBranchManifest, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return coldBranchManifest{}, err
+		return coldBranchManifest{}, false, err
 	}
 	var manifest coldBranchManifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
-		return coldBranchManifest{}, err
+		return coldBranchManifest{}, false, err
 	}
+	leftOut := leaveOutNodeInternalMounts(&manifest)
+	manifest, err = validateColdBranchManifest(path, manifest)
+	return manifest, leftOut, err
+}
+
+// leaveOutNodeInternalMounts removes from manifest the internal mounts whose
+// files are the node's, not TTC's (see ttcbundle.GeneratedInternalMount), and
+// reports whether it held any. Older builds published those of a family with
+// GPUs, its device mounts: the drivers' files, a gigabyte of NVIDIA's, which
+// no reader accepted, so that the publication never completed, and its
+// branch could neither start nor be removed. The node that restores the
+// branch binds its own.
+func leaveOutNodeInternalMounts(manifest *coldBranchManifest) bool {
+	kept := manifest.InternalMounts[:0]
+	for _, mount := range manifest.InternalMounts {
+		if ttcbundle.GeneratedInternalMount(mount.Destination) {
+			kept = append(kept, mount)
+		}
+	}
+	leftOut := len(kept) != len(manifest.InternalMounts)
+	manifest.InternalMounts = kept
+	return leftOut
+}
+
+func validateColdBranchManifest(path string, manifest coldBranchManifest) (coldBranchManifest, error) {
 	if manifest.Version != 5 {
 		return coldBranchManifest{}, fmt.Errorf("cold manifest format %d is unsupported; TTC requires snapshot-graph format 5", manifest.Version)
 	}

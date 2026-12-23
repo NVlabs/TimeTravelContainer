@@ -175,6 +175,87 @@ func TestInstallPortableInternalMountsPersistsNodeLocalSources(t *testing.T) {
 	}
 }
 
+// The device mounts of a family with GPUs bind files of the node, its GPUs'
+// drivers. A cold publication or a remote target carries only the files that
+// TTC writes, and every node binds its own drivers: NVIDIA's are a gigabyte.
+func TestDeviceMountsStayTheNodes(t *testing.T) {
+	root := t.TempDir()
+	active := t.TempDir()
+	host := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "target")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	hostname := filepath.Join(host, "hostname")
+	driver := filepath.Join(host, "libnvidia-ml.so.1")
+	for name, contents := range map[string]string{hostname: "source-host\n", driver: "driver"} {
+		if err := os.WriteFile(name, []byte(contents), 0444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const driverDestination = "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"
+	internal, err := json.Marshal([]string{"/etc/hostname", driverDestination})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := &specs.Spec{
+		Annotations: map[string]string{InternalMountsAnnotation: string(internal)},
+		Mounts: []specs.Mount{
+			{Destination: "/etc/hostname", Source: hostname, Type: "bind"},
+			{Destination: driverDestination, Source: driver, Type: "bind"},
+		},
+	}
+	if err := writeJSON(filepath.Join(bundleDir, "config.json"), spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(containerDir, "container.json"), &ContainerInfo{
+		ID: "target", Name: "target", BundleDir: bundleDir, State: "running", LiveForkEligible: true,
+		Branches: []BranchInfo{{ID: "main", FilesystemBranch: ttcvolume.MainBranch, State: "running", StorageState: "local"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root, ActiveRoot: active}
+	portable, err := store.PortableInternalMounts("target")
+	if err != nil || len(portable) != 1 || portable[0].Destination != "/etc/hostname" || string(portable[0].Contents) != "source-host\n" {
+		t.Fatalf("portable internal mounts = %+v, %v", portable, err)
+	}
+	if err := store.InstallPortableInternalMounts("target", []PortableInternalMount{{
+		Destination: "/etc/hostname", Contents: []byte("target-host\n"), Mode: 0444,
+	}}); err != nil {
+		t.Fatalf("installing the files that TTC writes: %v", err)
+	}
+	got, err := store.LoadSpec("target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Mounts) != 2 || !strings.HasPrefix(got.Mounts[0].Source, filepath.Join(active, "containers", "target", "internal-mounts")) || got.Mounts[1].Source != driver {
+		t.Fatalf("mounts once installed: %+v", got.Mounts)
+	}
+	rehomed := *spec
+	rehomed.Mounts = append([]specs.Mount(nil), spec.Mounts...)
+	if err := rehomeInternalMounts(&rehomed, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if rehomed.Mounts[0].Source == hostname || rehomed.Mounts[1].Source != driver {
+		t.Fatalf("rehomed mounts: %+v", rehomed.Mounts)
+	}
+
+	// GeneratedInternalMount names every file that TTC writes.
+	mounts, err := materializeNetworkFiles(t.TempDir(), SpecOptions{Name: "target"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mount := range mounts {
+		if !mount.Internal || !GeneratedInternalMount(mount.Destination) {
+			t.Errorf("TTC writes %q (internal %t), which GeneratedInternalMount does not name", mount.Destination, mount.Internal)
+		}
+	}
+	if GeneratedInternalMount(driverDestination) {
+		t.Errorf("GeneratedInternalMount names the driver %q", driverDestination)
+	}
+}
+
 // A container's image root is ready on a node once it is unpacked there, and
 // preparing it leaves the container's records as they were.
 func TestContainerImageRootKeptOnceUnpacked(t *testing.T) {

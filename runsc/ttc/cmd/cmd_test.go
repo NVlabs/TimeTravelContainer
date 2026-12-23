@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -8214,6 +8215,70 @@ func TestColdBranchManifestRequiresGraphFormat(t *testing.T) {
 	}
 	if _, err := readColdBranchManifest(path); err == nil || !strings.Contains(err.Error(), "repeats internal mount") {
 		t.Fatalf("duplicate internal mount error=%v", err)
+	}
+}
+
+// Older builds published the device mounts of a family with GPUs, the
+// drivers' files, beside the files that TTC writes: no reader accepted the
+// manifest (an internal mount may have 1 MiB), and its publication never
+// completed. Readers leave them out, and the publication, retried, writes
+// the manifest back without them.
+func TestColdBranchManifestLeavesOutTheNodesFiles(t *testing.T) {
+	sharedRoot := t.TempDir()
+	path := coldManifestPath(sharedRoot, "family", "main", "publication-1")
+	manifest := coldBranchManifest{
+		Version: 5, Container: "family", Branch: "main", PublicationID: "publication-1", Kind: "stop",
+		InternalMounts: []cluster.InternalMountDescriptor{
+			{Destination: "/etc/hostname", Contents: []byte("worker\n"), Mode: 0444},
+			{Destination: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.615.71.10", Contents: make([]byte, 2<<20), Mode: 0755},
+			{Destination: "/etc/hosts", Contents: []byte("127.0.0.1 localhost\n"), Mode: 0444},
+			{Destination: "/usr/share/vulkan/icd.d/nvidia_icd.json", Contents: []byte("{}\n"), Mode: 0644},
+		},
+	}
+	write := func() {
+		t.Helper()
+		if err := writeDurableJSON(path, &manifest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	got, leftOut, err := readColdBranchManifestFile(path)
+	if err != nil || !leftOut {
+		t.Fatalf("reading an older build's manifest: left out %t, %v", leftOut, err)
+	}
+	if len(got.InternalMounts) != 2 || got.InternalMounts[0].Destination != "/etc/hostname" || got.InternalMounts[1].Destination != "/etc/hosts" {
+		t.Fatalf("internal mounts read: %+v", got.InternalMounts)
+	}
+
+	containerDir := filepath.Join(sharedRoot, "containers", "family")
+	info := ttcbundle.ContainerInfo{
+		ID: "family", Name: "family", BundleDir: filepath.Join(containerDir, "bundle"),
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "exited", PublicationID: "publication-1", StorageState: "publishing"}},
+	}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &branchPublisher{sharedRoot: sharedRoot, localRoot: t.TempDir()}
+	result, err := publisher.Publish(context.Background(), ttcstorage.Intent{Container: "family", Branch: "main", PublicationID: "publication-1", Kind: "stop"})
+	if err != nil || result.Manifest != path {
+		t.Fatalf("publishing again = %+v, %v", result, err)
+	}
+	got, leftOut, err = readColdBranchManifestFile(path)
+	if err != nil || leftOut || len(got.InternalMounts) != 2 {
+		t.Fatalf("the manifest published again: left out %t, internal mounts %+v, %v", leftOut, got.InternalMounts, err)
+	}
+	if stat, err := os.Stat(path); err != nil || stat.Size() > 64<<10 {
+		t.Fatalf("the manifest published again: %v, %v", stat, err)
+	}
+
+	// A file that TTC writes is still bounded.
+	manifest.InternalMounts = []cluster.InternalMountDescriptor{{Destination: "/etc/hosts", Contents: make([]byte, 2<<20), Mode: 0444}}
+	write()
+	if _, err := readColdBranchManifest(path); err == nil || !strings.Contains(err.Error(), "invalid internal mount") {
+		t.Fatalf("reading an oversized /etc/hosts: %v", err)
 	}
 }
 

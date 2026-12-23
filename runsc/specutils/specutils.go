@@ -1073,8 +1073,9 @@ type TTCVolumeRepository struct {
 // AnnotationTTCInternalMounts lists: read-only files that TTC writes when it
 // creates the container (its /etc/hosts, /etc/hostname and
 // /etc/resolv.conf) or binds from its own installation and the host's
-// drivers. TTC never changes them afterwards, and a migration copies them
-// byte for byte.
+// drivers. TTC never changes them afterwards. A migration copies the files
+// that TTC writes byte for byte; the node that runs the container provides
+// the others.
 func TTCInternalMounts(spec *specs.Spec) (map[string]bool, error) {
 	encoded := spec.Annotations[AnnotationTTCInternalMounts]
 	if encoded == "" {

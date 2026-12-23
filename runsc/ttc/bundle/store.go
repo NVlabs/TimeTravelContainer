@@ -1139,6 +1139,43 @@ func buildResolvConfForNetwork(hostData []byte, dns, search, options []string, n
 	return result.String()
 }
 
+// GeneratedInternalMount reports whether TTC writes the file that an internal
+// mount at destination binds: those of materializeNetworkFiles. The other
+// internal mounts bind files of the node, the guest's side of the family's
+// GPUs (PrepareOptions.DeviceMounts): drivers from the host or from TTC's
+// installation, which the node that runs a branch provides. A cold
+// publication or a remote target carries only the files that TTC writes:
+// NVIDIA's drivers are a gigabyte. Every build has declared both kinds alike,
+// so their destinations tell them apart.
+func GeneratedInternalMount(destination string) bool {
+	switch filepath.Clean(destination) {
+	case "/etc/hostname", "/etc/hosts", "/etc/resolv.conf":
+		return true
+	}
+	return false
+}
+
+// portableInternalDestinations returns the destinations of spec's internal
+// mounts whose files TTC writes (see GeneratedInternalMount).
+func portableInternalDestinations(spec *specs.Spec) (map[string]struct{}, error) {
+	if spec == nil || spec.Annotations == nil || spec.Annotations[InternalMountsAnnotation] == "" {
+		return nil, nil
+	}
+	var destinations []string
+	if err := json.Unmarshal([]byte(spec.Annotations[InternalMountsAnnotation]), &destinations); err != nil {
+		return nil, fmt.Errorf("decoding TTC internal mounts: %w", err)
+	}
+	portable := make(map[string]struct{}, len(destinations))
+	for _, destination := range destinations {
+		if GeneratedInternalMount(destination) {
+			portable[filepath.Clean(destination)] = struct{}{}
+		}
+	}
+	return portable, nil
+}
+
+// materializeNetworkFiles writes the files of TTC's internal mounts, which
+// GeneratedInternalMount names.
 func materializeNetworkFiles(containerDir string, opts SpecOptions, guestIP string) ([]HostMount, error) {
 	networkDir := filepath.Join(containerDir, "network")
 	if err := os.Mkdir(networkDir, 0700); err != nil {
@@ -1323,21 +1360,11 @@ func resolveInRootfs(rootfs, name string) (string, error) {
 // rehomeInternalMounts gives a distributed target its own copies of TTC's
 // generated bind-mounted files. Leaving these paths in the source container
 // directory would make the target unstartable after the source is removed.
+// The family's device mounts keep their sources, files of the node.
 func rehomeInternalMounts(spec *specs.Spec, targetContainerDir string) error {
-	if spec == nil || spec.Annotations == nil {
-		return nil
-	}
-	encoded := spec.Annotations[InternalMountsAnnotation]
-	if encoded == "" {
-		return nil
-	}
-	var destinations []string
-	if err := json.Unmarshal([]byte(encoded), &destinations); err != nil {
-		return fmt.Errorf("decoding TTC internal mounts: %w", err)
-	}
-	internal := make(map[string]struct{}, len(destinations))
-	for _, destination := range destinations {
-		internal[filepath.Clean(destination)] = struct{}{}
+	internal, err := portableInternalDestinations(spec)
+	if err != nil || len(internal) == 0 {
+		return err
 	}
 	directory := filepath.Join(targetContainerDir, "internal-mounts")
 	for i := range spec.Mounts {
@@ -1377,7 +1404,9 @@ type PortableInternalMount struct {
 }
 
 // PortableInternalMounts captures TTC-generated mounts from this store's
-// node-local OCI view. It never includes user-supplied host mounts.
+// node-local OCI view. It never includes user-supplied host mounts, nor the
+// family's device mounts, which bind files of the node (see
+// GeneratedInternalMount).
 func (s Store) PortableInternalMounts(name string) ([]PortableInternalMount, error) {
 	info, err := s.loadRuntimeContainer(name)
 	if err != nil {
@@ -1387,18 +1416,11 @@ func (s Store) PortableInternalMounts(name string) ([]PortableInternalMount, err
 	if err != nil {
 		return nil, err
 	}
-	if spec.Annotations == nil || spec.Annotations[InternalMountsAnnotation] == "" {
-		return nil, nil
+	internal, err := portableInternalDestinations(spec)
+	if err != nil || len(internal) == 0 {
+		return nil, err
 	}
-	var destinations []string
-	if err := json.Unmarshal([]byte(spec.Annotations[InternalMountsAnnotation]), &destinations); err != nil {
-		return nil, fmt.Errorf("decoding TTC internal mounts: %w", err)
-	}
-	internal := make(map[string]struct{}, len(destinations))
-	for _, destination := range destinations {
-		internal[filepath.Clean(destination)] = struct{}{}
-	}
-	result := make([]PortableInternalMount, 0, len(destinations))
+	result := make([]PortableInternalMount, 0, len(internal))
 	for _, mount := range spec.Mounts {
 		if _, ok := internal[filepath.Clean(mount.Destination)]; !ok {
 			continue
@@ -1489,9 +1511,10 @@ func installPortableInternalMounts(spec *specs.Spec, directory string, mounts []
 		}
 		return nil
 	}
-	var destinations []string
-	if err := json.Unmarshal([]byte(spec.Annotations[InternalMountsAnnotation]), &destinations); err != nil {
-		return fmt.Errorf("decoding TTC internal mounts: %w", err)
+	// The family's device mounts keep their sources, files of this node.
+	destinations, err := portableInternalDestinations(spec)
+	if err != nil {
+		return err
 	}
 	provided := make(map[string]PortableInternalMount, len(mounts))
 	for _, mount := range mounts {
@@ -3887,18 +3910,15 @@ func (s Store) loadSpecOf(info ContainerInfo, name string) (*specs.Spec, error) 
 		// and materialization installs them under the active root. Overlay those
 		// paths in memory just like the image root and volume repositories; the
 		// canonical shared OCI bundle must remain free of node-local paths.
+		// The family's device mounts keep their sources, files of this node.
 		internalDir := filepath.Join(s.activeContainerDir(info.ID), "internal-mounts")
 		if _, err := os.Stat(internalDir); err == nil {
 			if spec.Annotations == nil || spec.Annotations[InternalMountsAnnotation] == "" {
 				return nil, fmt.Errorf("container %q has node-local internal mounts but no declaration", info.Name)
 			}
-			var destinations []string
-			if err := json.Unmarshal([]byte(spec.Annotations[InternalMountsAnnotation]), &destinations); err != nil {
-				return nil, fmt.Errorf("decoding TTC internal mounts: %w", err)
-			}
-			declared := make(map[string]struct{}, len(destinations))
-			for _, destination := range destinations {
-				declared[filepath.Clean(destination)] = struct{}{}
+			declared, err := portableInternalDestinations(&spec)
+			if err != nil {
+				return nil, err
 			}
 			rewritten := 0
 			for i := range spec.Mounts {
