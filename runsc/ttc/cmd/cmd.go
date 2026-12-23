@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -8295,6 +8296,63 @@ func (b *runtimeBackend) inspectImage(identifier string) (ImageInspectInfo, erro
 	return result, nil
 }
 
+// commitConfig returns the configuration of an image committed from
+// container, whose spec is spec, as Docker's commit takes the container's
+// own: base, its image's, with the user, environment, entrypoint, command,
+// working directory, labels and stop signal that the container runs with,
+// the anonymous volumes it mounts and the ports it publishes. A working
+// directory of "/" and the default stop signal, which a run takes when
+// neither it nor its image sets one, stay unset in the image too.
+func commitConfig(base ocispec.ImageConfig, container ttcbundle.ContainerInfo, spec *specs.Spec) ocispec.ImageConfig {
+	if spec == nil || spec.Process == nil {
+		return base
+	}
+	config := base
+	process := spec.Process
+	config.User = inspectUser(process.User)
+	if user, ok := spec.Annotations["dev.timetravelcontainer.config.user"]; ok {
+		config.User = user
+	}
+	config.Env = ttcbundle.ConfigEnv(spec)
+	config.Entrypoint, config.Cmd = nil, append([]string(nil), process.Args...)
+	entrypoint, hasEntrypoint := spec.Annotations["dev.timetravelcontainer.config.entrypoint"]
+	cmd, hasCmd := spec.Annotations["dev.timetravelcontainer.config.cmd"]
+	if hasEntrypoint && hasCmd {
+		config.Entrypoint, config.Cmd = nil, nil
+		_ = json.Unmarshal([]byte(entrypoint), &config.Entrypoint)
+		_ = json.Unmarshal([]byte(cmd), &config.Cmd)
+	}
+	if cwd := process.Cwd; cwd != "/" || base.WorkingDir != "" {
+		config.WorkingDir = cwd
+	}
+	if labels, ok := spec.Annotations["dev.timetravelcontainer.config.labels"]; ok {
+		config.Labels = nil
+		_ = json.Unmarshal([]byte(labels), &config.Labels)
+	}
+	if signal := container.StopSignal; signal != "" && (signal != ttcbundle.DefaultStopSignal || base.StopSignal != "") {
+		config.StopSignal = signal
+	}
+	config.Volumes = maps.Clone(base.Volumes)
+	for _, volume := range container.Volumes {
+		if volume.Anonymous {
+			if config.Volumes == nil {
+				config.Volumes = make(map[string]struct{})
+			}
+			config.Volumes[volume.Destination] = struct{}{}
+		}
+	}
+	config.ExposedPorts = maps.Clone(base.ExposedPorts)
+	for _, binding := range container.PublishedPorts {
+		if binding.Branch() == defaultBranchID {
+			if config.ExposedPorts == nil {
+				config.ExposedPorts = make(map[string]struct{})
+			}
+			config.ExposedPorts[fmt.Sprintf("%d/%s", binding.ContainerPort, binding.Protocol)] = struct{}{}
+		}
+	}
+	return config
+}
+
 func (b *runtimeBackend) commit(target selector, reference string, options imageCommitOptions) (result ttcimages.Info, retErr error) {
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
@@ -8479,6 +8537,9 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 		result, commitErr = ttcimages.Commit(context.Background(), ttcimages.CommitOptions{
 			Root: b.dataRoot, BaseDigest: info.Digest, Reference: reference, Layer: reader,
 			Author: options.Author, Message: options.Message, Changes: options.Changes,
+			Configure: func(base ocispec.ImageConfig) ocispec.ImageConfig {
+				return commitConfig(base, info, spec)
+			},
 		})
 		_ = reader.Close()
 		exportErr = <-exportDone

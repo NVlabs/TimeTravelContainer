@@ -2086,6 +2086,103 @@ func TestImageInspectAndRemoveCommandRouting(t *testing.T) {
 	}
 }
 
+func TestCommitConfigIsTheContainers(t *testing.T) {
+	base := ocispec.ImageConfig{
+		Env: []string{"PATH=/default"}, Cmd: []string{"/bin/sh"}, Labels: map[string]string{"base": "kept"},
+		Volumes: map[string]struct{}{"/vol": {}}, ExposedPorts: map[string]struct{}{"9000/tcp": {}},
+		ArgsEscaped: true,
+	}
+	run := func(annotations map[string]string, process specs.Process) *specs.Spec {
+		return &specs.Spec{Process: &process, Annotations: annotations}
+	}
+	for _, test := range []struct {
+		name      string
+		base      ocispec.ImageConfig
+		container ttcbundle.ContainerInfo
+		spec      *specs.Spec
+		want      ocispec.ImageConfig
+	}{{
+		name: "run with options",
+		base: base,
+		container: ttcbundle.ContainerInfo{
+			StopSignal: "SIGUSR1",
+			Volumes: []ttcbundle.ManagedVolume{
+				{Name: "anon-1", Destination: "/data", Anonymous: true}, {Name: "named", Destination: "/nv"},
+			},
+			PublishedPorts: []ttcbundle.PortBinding{
+				{HostPort: 8080, ContainerPort: 80, Protocol: "tcp", BranchID: "main"},
+				{HostPort: 5353, ContainerPort: 53, Protocol: "udp", BranchID: "main"},
+				{HostPort: 8081, ContainerPort: 81, Protocol: "tcp", BranchID: "f1"},
+			},
+		},
+		spec: run(map[string]string{
+			"dev.timetravelcontainer.config.user":       "123:45",
+			"dev.timetravelcontainer.config.entrypoint": "null",
+			"dev.timetravelcontainer.config.cmd":        `["sh","-c","sleep 1"]`,
+			"dev.timetravelcontainer.config.labels":     `{"team":"x"}`,
+			ttcbundle.DaemonEnvAnnotation:               `["HOSTNAME"]`,
+		}, specs.Process{
+			User: specs.User{UID: 123, GID: 45}, Args: []string{"sh", "-c", "sleep 1"}, Cwd: "/srv",
+			Env: []string{"PATH=/usr/bin:/bin", "HOSTNAME=box", "A=1"},
+		}),
+		want: ocispec.ImageConfig{
+			User: "123:45", Env: []string{"PATH=/usr/bin:/bin", "A=1"}, Cmd: []string{"sh", "-c", "sleep 1"},
+			WorkingDir: "/srv", Labels: map[string]string{"team": "x"}, StopSignal: "SIGUSR1",
+			Volumes:      map[string]struct{}{"/vol": {}, "/data": {}},
+			ExposedPorts: map[string]struct{}{"9000/tcp": {}, "80/tcp": {}, "53/udp": {}},
+			ArgsEscaped:  true,
+		},
+	}, {
+		name:      "run of the image as it is",
+		base:      ocispec.ImageConfig{Env: []string{"PATH=/default"}, Cmd: []string{"sleep", "1"}},
+		container: ttcbundle.ContainerInfo{StopSignal: ttcbundle.DefaultStopSignal},
+		spec: run(map[string]string{
+			"dev.timetravelcontainer.config.user":       "",
+			"dev.timetravelcontainer.config.entrypoint": "null",
+			"dev.timetravelcontainer.config.cmd":        `["sleep","1"]`,
+			"dev.timetravelcontainer.config.labels":     `{}`,
+		}, specs.Process{Args: []string{"sleep", "1"}, Cwd: "/", Env: []string{"PATH=/default"}}),
+		want: ocispec.ImageConfig{
+			Env: []string{"PATH=/default"}, Cmd: []string{"sleep", "1"}, Labels: map[string]string{},
+		},
+	}, {
+		name: "run with the default working directory and stop signal",
+		base: ocispec.ImageConfig{
+			Entrypoint: []string{"sh", "-c"}, Cmd: []string{"exec sleep 1"}, WorkingDir: "/work", StopSignal: "SIGINT",
+		},
+		container: ttcbundle.ContainerInfo{StopSignal: "SIGTERM"},
+		spec: run(map[string]string{
+			"dev.timetravelcontainer.config.entrypoint": `["sh","-c"]`,
+			"dev.timetravelcontainer.config.cmd":        `["exec sleep 2"]`,
+		}, specs.Process{User: specs.User{UID: 7, GID: 8}, Args: []string{"sh", "-c", "exec sleep 2"}, Cwd: "/"}),
+		want: ocispec.ImageConfig{
+			User: "7:8", Entrypoint: []string{"sh", "-c"}, Cmd: []string{"exec sleep 2"}, WorkingDir: "/", StopSignal: "SIGTERM",
+		},
+	}, {
+		name:      "container from before its configuration was kept",
+		base:      ocispec.ImageConfig{Entrypoint: []string{"sh", "-c"}, Cmd: []string{"x"}, Labels: map[string]string{"base": "kept"}},
+		container: ttcbundle.ContainerInfo{},
+		spec:      run(nil, specs.Process{User: specs.User{UID: 7, GID: 8}, Args: []string{"/bin/sh", "-c", "y"}, Cwd: "/srv"}),
+		want: ocispec.ImageConfig{
+			User: "7:8", Cmd: []string{"/bin/sh", "-c", "y"}, WorkingDir: "/srv", Labels: map[string]string{"base": "kept"},
+		},
+	}, {
+		name: "no spec",
+		base: base,
+		want: base,
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := commitConfig(test.base, test.container, test.spec); !reflect.DeepEqual(got, test.want) {
+				t.Errorf("commitConfig=%+v, want %+v", got, test.want)
+			}
+		})
+	}
+	// The image's own configuration is left as it was.
+	if len(base.Volumes) != 1 || len(base.ExposedPorts) != 1 {
+		t.Errorf("base changed: %+v", base)
+	}
+}
+
 func TestImageInspectShowsTheImageConfig(t *testing.T) {
 	info := ImageInspectInfo{
 		ID:      "sha256:" + strings.Repeat("c", 64),

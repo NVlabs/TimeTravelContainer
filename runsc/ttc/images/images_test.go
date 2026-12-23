@@ -178,9 +178,19 @@ func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 	store.close()
 
 	layerData := make([]byte, 1024)
+	var configured ocispec.ImageConfig
 	info, err := Commit(ctx, CommitOptions{
 		Root: root, BaseDigest: target.Digest.String(), Reference: "session:v1",
 		Layer: bytes.NewReader(layerData), Author: "TTC Harness <ttc@example.com>", Message: "prepared session",
+		// The container's configuration takes the image's place, and the
+		// changes apply to it.
+		Configure: func(base ocispec.ImageConfig) ocispec.ImageConfig {
+			configured = base
+			base.User, base.WorkingDir, base.Entrypoint = "123:45", "/srv", []string{"sh", "-c"}
+			base.Cmd = []string{"container", "command"}
+			base.Labels = map[string]string{"base": "kept", "override": "container", "container": "label"}
+			return base
+		},
 		Changes: []string{
 			"LABEL override=new timetravel.usage=prompt",
 			"ENV SESSION_MODE=review",
@@ -190,7 +200,11 @@ func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Labels["base"] != "kept" || info.Labels["override"] != "new" || info.Labels["timetravel.usage"] != "prompt" {
+	if configured.Labels["override"] != "old" {
+		t.Fatalf("Configure was given %+v, want the base image's configuration", configured)
+	}
+	if info.Labels["base"] != "kept" || info.Labels["override"] != "new" || info.Labels["timetravel.usage"] != "prompt" ||
+		info.Labels["container"] != "label" {
 		t.Fatalf("committed labels=%v", info.Labels)
 	}
 	store, err = openNativeStore(root)
@@ -239,7 +253,9 @@ func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 		committedConfig.Config.Labels["timetravel.usage"] != "prompt" || committedConfig.Author != "TTC Harness <ttc@example.com>" ||
 		!reflect.DeepEqual(committedConfig.Config.Cmd, []string{"agent", "run"}) || !slices.Contains(committedConfig.Config.Env, "SESSION_MODE=review") ||
 		len(committedConfig.RootFS.DiffIDs) != 1 || committedConfig.RootFS.DiffIDs[0] != algorithm.FromBytes(layerData) ||
-		committedConfig.History[len(committedConfig.History)-1].Comment != "prepared session" {
+		committedConfig.History[len(committedConfig.History)-1].Comment != "prepared session" ||
+		committedConfig.Config.User != "123:45" || committedConfig.Config.WorkingDir != "/srv" ||
+		!reflect.DeepEqual(committedConfig.Config.Entrypoint, []string{"sh", "-c"}) {
 		t.Fatalf("committed config=%+v", committedConfig)
 	}
 	alias := record

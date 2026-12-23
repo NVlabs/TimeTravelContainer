@@ -187,7 +187,10 @@ type CommitOptions struct {
 	Layer      io.Reader
 	Author     string
 	Message    string
-	Changes    []string
+	// Configure, if set, gives the image's configuration from its base
+	// image's, before Changes apply to it.
+	Configure func(base ocispec.ImageConfig) ocispec.ImageConfig
+	Changes   []string
 }
 
 // PullStats summarizes committed content reuse observed during one pull.
@@ -780,8 +783,8 @@ func splitChangeWords(value string) ([]string, error) {
 }
 
 // Commit appends a TTC rootfs-upper tar stream to an existing image and stores
-// a new OCI manifest. The base image configuration is retained, including all
-// existing OCI configuration; opts.Changes apply Docker-style changes.
+// a new OCI manifest. The image takes its base image's configuration, as
+// opts.Configure gives it, and opts.Changes apply Docker-style changes to it.
 func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	if opts.Layer == nil {
 		return Info{}, errors.New("image commit requires a layer stream")
@@ -822,6 +825,9 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	var config ocispec.Image
 	if err := json.Unmarshal(configData, &config); err != nil {
 		return Info{}, fmt.Errorf("decoding base image config: %w", err)
+	}
+	if opts.Configure != nil {
+		config.Config = opts.Configure(config.Config)
 	}
 	for _, change := range opts.Changes {
 		if err := applyCommitChange(&config.Config, change); err != nil {
