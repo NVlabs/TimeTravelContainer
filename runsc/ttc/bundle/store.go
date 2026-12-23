@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcconsole "gvisor.dev/gvisor/runsc/ttc/console"
+	"gvisor.dev/gvisor/runsc/ttc/filetree"
 	"gvisor.dev/gvisor/runsc/ttc/images"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
@@ -669,8 +670,10 @@ type RestoreRepository struct {
 // RestoreHostMount identifies one manager-owned readonly bind captured in a
 // checkpoint.
 type RestoreHostMount struct {
-	MountIndex   int
-	Source       string
+	MountIndex int
+	Source     string
+	// SnapshotPath is the unpacked snapshot of the bind's files, which
+	// PrepareRestore moves into the restored container's directory.
 	SnapshotPath string
 }
 
@@ -1198,8 +1201,8 @@ func NodeInternalMounts(spec *specs.Spec) (map[string]bool, error) {
 
 // restoreMountSources points the bind mounts of spec, a restored checkpoint's,
 // at their sources on this node. A mount that the checkpoint captured, a
-// read-only host bind or a file that TTC wrote, binds its copy in
-// containerDir. A device mount (see NodeInternalMounts) binds this node's file
+// read-only host bind or a file that TTC wrote, binds its snapshot, which it
+// moves into containerDir. A device mount (see NodeInternalMounts) binds this node's file
 // at its destination, of deviceMounts, the node's for the family's GPUs. The
 // builds before 2026-12-23 captured the device mounts too, NVIDIA's drivers a
 // gigabyte, each library at up to three paths, and their restores bound the
@@ -1262,7 +1265,7 @@ func restoreMountSources(spec *specs.Spec, containerDir string, captured []Resto
 			continue
 		}
 		destination := filepath.Join(containerDir, "checkpoint-mounts", strconv.Itoa(index))
-		if err := copyRestoreHostPath(snapshot.SnapshotPath, destination); err != nil {
+		if err := moveRestoreHostPath(snapshot.SnapshotPath, destination); err != nil {
 			return fmt.Errorf("restoring host mount %q: %w", mount.Source, err)
 		}
 		mount.Source = destination
@@ -2653,94 +2656,52 @@ func (s Store) PrepareDistributedFork(ctx context.Context, opts DistributedForkO
 	return Prepared{BundleDir: target.BundleDir, RootFS: target.RootFS, Container: target}, nil
 }
 
-func copyRestoreHostPath(source, destination string) error {
+// renameRestoredHostMount renames a file, as os.Rename does; tests replace
+// it.
+var renameRestoredHostMount = os.Rename
+
+// moveRestoreHostPath moves source, the snapshot of a host mount that a
+// restore unpacked, to destination, a new path, which the restored family
+// binds: it renames the snapshot, which the restore unpacked into the
+// daemon's directory as it does destination, or else copies it, as the
+// restore unpacked it (see filetree.Copy).
+func moveRestoreHostPath(source, destination string) error {
+	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+		return err
+	}
+	err := renameRestoredHostMount(source, destination)
+	if errors.Is(err, fs.ErrPermission) {
+		// Moving a directory to another updates its "..": a daemon that is
+		// not root moves one that its mode keeps it from writing once its
+		// mode lets it, which it then restores.
+		err = renameUnwritableDirectory(source, destination)
+	}
+	if !errors.Is(err, unix.EXDEV) {
+		return err
+	}
+	return filetree.Copy(source, destination)
+}
+
+// renameUnwritableDirectory renames source, a directory whose mode keeps the
+// daemon from writing it, to destination, and gives it its mode again.
+func renameUnwritableDirectory(source, destination string) error {
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
 	}
-	if info.Mode().IsRegular() {
-		return copyRestoreHostFile(source, destination, info.Mode().Perm())
+	mode := info.Mode() & filetree.ModeBits
+	if !info.IsDir() || mode&0200 != 0 {
+		return renameRestoredHostMount(source, destination)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("checkpoint host mount snapshot has unsupported mode %v", info.Mode())
-	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+	if err := os.Chmod(source, mode|0200); err != nil {
 		return err
 	}
-	if err := os.Mkdir(destination, 0700); err != nil {
-		return err
+	moved := source
+	err = renameRestoredHostMount(source, destination)
+	if err == nil {
+		moved = destination
 	}
-	var directories []struct {
-		path string
-		mode os.FileMode
-	}
-	err = filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == source {
-			return nil
-		}
-		relative, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(destination, relative)
-		entryInfo, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		switch {
-		case entry.IsDir():
-			if err := os.Mkdir(target, 0700); err != nil {
-				return err
-			}
-			directories = append(directories, struct {
-				path string
-				mode os.FileMode
-			}{target, entryInfo.Mode().Perm()})
-			return nil
-		case entryInfo.Mode().IsRegular():
-			return copyRestoreHostFile(path, target, entryInfo.Mode().Perm())
-		case entryInfo.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
-		default:
-			return fmt.Errorf("checkpoint host mount entry %q has unsupported mode %v", path, entryInfo.Mode())
-		}
-	})
-	for index := len(directories) - 1; index >= 0; index-- {
-		if chmodErr := os.Chmod(directories[index].path, directories[index].mode); err == nil && chmodErr != nil {
-			err = chmodErr
-		}
-	}
-	if chmodErr := os.Chmod(destination, info.Mode().Perm()); err == nil && chmodErr != nil {
-		err = chmodErr
-	}
-	return err
-}
-
-func copyRestoreHostFile(source, destination string, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
-		return err
-	}
-	input, err := os.Open(source)
-	if err != nil {
-		return err
-	}
-	defer input.Close()
-	output, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(output, input); err != nil {
-		output.Close()
-		return err
-	}
-	return output.Close()
+	return errors.Join(err, os.Chmod(moved, mode))
 }
 
 func (s Store) resolveManagedVolumes(image ocispec.Image, rootfs string, opts PrepareOptions) ([]ManagedVolume, func(), error) {
@@ -6688,7 +6649,9 @@ func (s Store) removeAll(path string) error {
 	if s.removeAllPath != nil {
 		return s.removeAllPath(path)
 	}
-	return os.RemoveAll(path)
+	// A restored checkpoint's read-only host binds may have directories that
+	// a daemon that is not root may not write.
+	return filetree.RemoveAll(path)
 }
 
 func (s Store) removedContainersRoot() string {
@@ -6751,7 +6714,7 @@ func (s Store) RemoveActiveContainerState(id string) error {
 			defer backgroundRemovals.pending.Done()
 			backgroundRemovals.mu.Lock()
 			defer backgroundRemovals.mu.Unlock()
-			if err := os.RemoveAll(tombstone); err != nil {
+			if err := filetree.RemoveAll(tombstone); err != nil {
 				log.Warningf("Deleting the removed node-local state of container %q: %v", id, err)
 			}
 		}()

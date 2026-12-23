@@ -7742,55 +7742,6 @@ func TestPrepareCheckpointClientIO(t *testing.T) {
 	})
 }
 
-func TestCopyCheckpointHostDirectory(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "source")
-	if err := os.MkdirAll(filepath.Join(source, "nested"), 0750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "nested", "data"), []byte("value"), 0640); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("nested/data", filepath.Join(source, "link")); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "snapshot")
-	if err := copyCheckpointHostPath(source, destination); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(destination, "nested", "data"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "value" {
-		t.Fatalf("copied data=%q", data)
-	}
-	target, err := os.Readlink(filepath.Join(destination, "link"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if target != "nested/data" {
-		t.Fatalf("copied symlink=%q", target)
-	}
-}
-
-func TestCopyCheckpointHostFileCreatesParent(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "source")
-	if err := os.WriteFile(source, []byte("value"), 0640); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "host-mounts", "5")
-	if err := copyCheckpointHostPath(source, destination); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "value" {
-		t.Fatalf("copied data=%q", data)
-	}
-}
-
 // A checkpoint captures a family's bind mounts but for its device mounts, the
 // node's GPU drivers, which the restoring node provides: NVIDIA's are a
 // gigabyte, each library at up to three paths.

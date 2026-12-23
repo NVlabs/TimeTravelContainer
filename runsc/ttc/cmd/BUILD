@@ -97,6 +97,7 @@ go_library(
         "//runsc/ttc/cluster",
         "//runsc/ttc/console",
         "//runsc/ttc/copyhelper",
+        "//runsc/ttc/filetree",
         "//runsc/ttc/gfxrenderer",
         "//runsc/ttc/images",
         "//runsc/ttc/pflate",

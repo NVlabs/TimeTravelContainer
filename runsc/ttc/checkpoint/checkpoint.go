@@ -22,8 +22,10 @@ import (
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sparsefile"
 	"gvisor.dev/gvisor/runsc/ttc/bundle"
+	"gvisor.dev/gvisor/runsc/ttc/filetree"
 )
 
 const (
@@ -173,9 +175,9 @@ func Pack(root, destination string) error {
 const blockSize = 512
 
 // Archive is a checkpoint archive being written: first the members whose
-// content is streamed, each as it is made, then, by Finish, the other entries
-// of a staging tree, as Pack writes them. Once finished, a temporary archive
-// is published, or read and discarded.
+// content is streamed, each as it is made, and the host mounts it captures,
+// then, by Finish, the other entries of a staging tree, as Pack writes them.
+// Once finished, a temporary archive is published, or read and discarded.
 type Archive struct {
 	file *os.File
 	// temporary is set if the archive created file, which it removes unless
@@ -183,7 +185,8 @@ type Archive struct {
 	temporary bool
 	// end is where the next member begins, and once the archive is
 	// finished, its size.
-	end       int64
+	end int64
+	// streamed are the names of the members written before Finish.
 	streamed  map[string]struct{}
 	finished  bool
 	published bool
@@ -258,6 +261,135 @@ func streamedHeader(name string, mode fs.FileMode, size int64) ([]byte, error) {
 		return nil, fmt.Errorf("checkpoint archive header of %q has %d bytes", name, header.Len())
 	}
 	return header.Bytes(), nil
+}
+
+// HostMountsDirectory is the directory of the archive whose subdirectories
+// and files are host mounts that the checkpoint captured, as Capture writes
+// them (see HostMountSnapshot).
+const HostMountsDirectory = "host-mounts"
+
+// xattrRecordPrefix prefixes the PAX record of each extended attribute of a
+// file, as archive/tar's deprecated Header.Xattrs did.
+const xattrRecordPrefix = "SCHILY.xattr."
+
+// Capture writes the tree at source, a directory or a regular file, which it
+// does not resolve, as the archive's members name, of HostMountsDirectory,
+// and those beneath it, after the members written before and before
+// Finish's. Each file keeps its owner, its mode, its times to the nanosecond
+// and its extended attributes (see filetree.Metadata); a file with holes
+// takes the archive its data alone; the names in the tree of one file are
+// one member and hard links to it; and a FIFO is one. Unpack makes them so
+// again. A socket or a device in the tree makes it fail.
+func (a *Archive) Capture(name, source string) error {
+	if !validArchiveSubpath(filepath.FromSlash(name), HostMountsDirectory) {
+		return fmt.Errorf("invalid checkpoint host mount path %q", name)
+	}
+	if _, err := a.file.Seek(a.end, io.SeekStart); err != nil {
+		return err
+	}
+	writer := tar.NewWriter(a.file)
+	// The members of the files of more than one name, by the file.
+	members := make(map[filetree.Identity]string)
+	if err := filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		member := name
+		if relative != "." {
+			member = name + "/" + filepath.ToSlash(relative)
+		}
+		if _, ok := a.streamed[member]; ok {
+			return fmt.Errorf("duplicate checkpoint archive path %q", member)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		file, err := filetree.Of(path, info)
+		if err != nil {
+			return err
+		}
+		// A PAX header records the times to the nanosecond.
+		header := &tar.Header{
+			Name:       member,
+			Mode:       tarMode(file.Mode),
+			Uid:        file.UID,
+			Gid:        file.GID,
+			ModTime:    file.Mtime,
+			AccessTime: file.Atime,
+			Format:     tar.FormatPAX,
+		}
+		for attribute, value := range file.Xattrs {
+			if header.PAXRecords == nil {
+				header.PAXRecords = make(map[string]string, len(file.Xattrs))
+			}
+			header.PAXRecords[xattrRecordPrefix+attribute] = value
+		}
+		switch mode := info.Mode(); {
+		case mode.IsDir():
+			header.Typeflag = tar.TypeDir
+		case mode.IsRegular():
+			if first, ok := members[file.Identity]; ok {
+				header.Typeflag, header.Linkname = tar.TypeLink, first
+				break
+			}
+			if file.Links > 1 {
+				members[file.Identity] = member
+			}
+			header.Typeflag, header.Size = tar.TypeReg, info.Size()
+		case mode&fs.ModeSymlink != 0:
+			header.Typeflag = tar.TypeSymlink
+			if header.Linkname, err = os.Readlink(path); err != nil {
+				return err
+			}
+		case mode&fs.ModeNamedPipe != 0:
+			header.Typeflag = tar.TypeFifo
+		default:
+			return fmt.Errorf("%s has mode %v, which a checkpoint cannot hold", path, mode)
+		}
+		a.streamed[member] = struct{}{}
+		if header.Typeflag != tar.TypeReg {
+			return writer.WriteHeader(header)
+		}
+		content, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer content.Close()
+		return sparsefile.WriteTar(writer, a.file, header, content, info)
+	}); err != nil {
+		return err
+	}
+	// The last member ends, padded, where the next begins.
+	if err := writer.Flush(); err != nil {
+		return err
+	}
+	end, err := a.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	a.end = end
+	return nil
+}
+
+// tarMode returns the mode of a tar header of a file of mode, of
+// filetree.ModeBits.
+func tarMode(mode fs.FileMode) int64 {
+	bits := int64(mode.Perm())
+	if mode&fs.ModeSetuid != 0 {
+		bits |= 04000
+	}
+	if mode&fs.ModeSetgid != 0 {
+		bits |= 02000
+	}
+	if mode&fs.ModeSticky != 0 {
+		bits |= 01000
+	}
+	return bits
 }
 
 // Abort removes a temporary archive, unless it was published, and empties its
@@ -502,10 +634,46 @@ type Section struct {
 	Offset, Size int64
 }
 
+// hostMountOf returns the member of HostMountsDirectory that holds the
+// archive's member name, a slash-separated path, or "" if none does.
+func hostMountOf(name string) string {
+	parts := strings.SplitN(name, "/", 3)
+	if len(parts) < 2 || parts[0] != HostMountsDirectory || parts[1] == "" {
+		return ""
+	}
+	return parts[0] + "/" + parts[1]
+}
+
+// metadataOf returns the metadata that header gives its file.
+func metadataOf(header *tar.Header) filetree.Metadata {
+	metadata := filetree.Metadata{
+		UID:   header.Uid,
+		GID:   header.Gid,
+		Mode:  header.FileInfo().Mode() & filetree.ModeBits,
+		Atime: header.AccessTime,
+		Mtime: header.ModTime,
+	}
+	for key, value := range header.PAXRecords {
+		if attribute, ok := strings.CutPrefix(key, xattrRecordPrefix); ok {
+			if metadata.Xattrs == nil {
+				metadata.Xattrs = make(map[string]string)
+			}
+			metadata.Xattrs[attribute] = value
+		}
+	}
+	return metadata
+}
+
 // Unpack extracts the TTC checkpoint archive, a regular file, into an empty
 // destination, but for the regular files named in leave, which it leaves in
 // the archive, and returns the sections of. It accepts safe symbolic links
-// and rejects hard links, special files, duplicate paths, and traversal.
+// and rejects special files, duplicate paths, and traversal. The files of a
+// host mount the checkpoint captured (see Archive.Capture) it makes with
+// their metadata, as far as the daemon may give it (see filetree.Apply), and
+// with their hard links and FIFOs; it rejects a hard link of another host
+// mount's file or of no regular file before it. The builds before 2026-12-23
+// captured a host mount's files with the owner root, their permissions
+// alone, and the times of their copies.
 func Unpack(archive *os.File, destination string, leave ...string) (map[string]Section, error) {
 	if err := os.Mkdir(destination, 0700); err != nil {
 		return nil, err
@@ -513,7 +681,7 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 	keep := false
 	defer func() {
 		if !keep {
-			_ = os.RemoveAll(destination)
+			_ = filetree.RemoveAll(destination)
 		}
 	}()
 	info, err := archive.Stat()
@@ -526,11 +694,21 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 	reader := tar.NewReader(contents)
 	sections := make(map[string]Section, len(leave))
 	seen := make(map[string]struct{})
+	// The regular files of host mounts made so far, which hard links may
+	// name.
+	hostFiles := make(map[string]struct{})
 	type archivedSymlink struct {
 		name   string
 		target string
+		// metadata is the symbolic link's, if it is of a host mount.
+		metadata *filetree.Metadata
 	}
 	var symlinks []archivedSymlink
+	type hostDirectory struct {
+		path     string
+		metadata filetree.Metadata
+	}
+	var hostDirectories []hostDirectory
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
@@ -548,16 +726,48 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 		}
 		seen[name] = struct{}{}
 		path := filepath.Join(destination, name)
+		hostMount := hostMountOf(header.Name)
 		switch header.Typeflag {
 		case tar.TypeDir:
 			if err := ensureArchiveParents(destination, name); err != nil {
 				return nil, err
 			}
 			mode := fs.FileMode(header.Mode).Perm()
-			if mode == 0 {
+			if mode == 0 || hostMount != "" {
+				// A host mount's directory takes its own once its entries
+				// are there.
 				mode = 0700
 			}
 			if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, err
+			}
+			if hostMount != "" {
+				hostDirectories = append(hostDirectories, hostDirectory{path: path, metadata: metadataOf(header)})
+			}
+		case tar.TypeLink:
+			if hostMount == "" || hostMountOf(header.Linkname) != hostMount {
+				return nil, fmt.Errorf("checkpoint archive hard link %q to %q is not within a host mount", header.Name, header.Linkname)
+			}
+			if _, ok := hostFiles[header.Linkname]; !ok {
+				return nil, fmt.Errorf("checkpoint archive hard link %q names %q, no regular file before it", header.Name, header.Linkname)
+			}
+			if err := ensureArchiveParents(destination, name); err != nil {
+				return nil, err
+			}
+			if err := os.Link(filepath.Join(destination, filepath.FromSlash(header.Linkname)), path); err != nil {
+				return nil, err
+			}
+		case tar.TypeFifo:
+			if hostMount == "" {
+				return nil, fmt.Errorf("unsupported checkpoint archive entry %q type %d", header.Name, header.Typeflag)
+			}
+			if err := ensureArchiveParents(destination, name); err != nil {
+				return nil, err
+			}
+			if err := unix.Mkfifo(path, 0600); err != nil {
+				return nil, &fs.PathError{Op: "mkfifo", Path: path, Err: err}
+			}
+			if err := filetree.Apply(path, false, metadataOf(header)); err != nil {
 				return nil, err
 			}
 		case tar.TypeReg:
@@ -580,7 +790,7 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 				return nil, err
 			}
 			mode := fs.FileMode(header.Mode).Perm()
-			if mode == 0 {
+			if mode == 0 || hostMount != "" {
 				mode = 0600
 			}
 			output, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
@@ -601,11 +811,22 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 			if closeErr != nil {
 				return nil, closeErr
 			}
+			if hostMount != "" {
+				if err := filetree.Apply(path, false, metadataOf(header)); err != nil {
+					return nil, err
+				}
+				hostFiles[header.Name] = struct{}{}
+			}
 		case tar.TypeSymlink:
 			if header.Linkname == "" {
 				return nil, fmt.Errorf("checkpoint archive symlink %q has an empty target", header.Name)
 			}
-			symlinks = append(symlinks, archivedSymlink{name: name, target: header.Linkname})
+			link := archivedSymlink{name: name, target: header.Linkname}
+			if hostMount != "" {
+				metadata := metadataOf(header)
+				link.metadata = &metadata
+			}
+			symlinks = append(symlinks, link)
 		default:
 			return nil, fmt.Errorf("unsupported checkpoint archive entry %q type %d", header.Name, header.Typeflag)
 		}
@@ -621,7 +842,24 @@ func Unpack(archive *os.File, destination string, leave ...string) (map[string]S
 		if err := ensureArchiveParents(destination, link.name); err != nil {
 			return nil, err
 		}
-		if err := os.Symlink(link.target, filepath.Join(destination, link.name)); err != nil {
+		path := filepath.Join(destination, link.name)
+		if err := os.Symlink(link.target, path); err != nil {
+			return nil, err
+		}
+		if link.metadata != nil {
+			if err := filetree.Apply(path, true, *link.metadata); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// A host mount's directories take their metadata once all of their
+	// entries are there, the deepest first: making the entries set their
+	// times, and their modes may keep the daemon from making them.
+	sort.SliceStable(hostDirectories, func(i, j int) bool {
+		return strings.Count(hostDirectories[i].path, string(filepath.Separator)) > strings.Count(hostDirectories[j].path, string(filepath.Separator))
+	})
+	for _, directory := range hostDirectories {
+		if err := filetree.Apply(directory.path, false, directory.metadata); err != nil {
 			return nil, err
 		}
 	}

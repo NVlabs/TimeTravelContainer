@@ -6,12 +6,16 @@ package checkpoint
 import (
 	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sparsefile"
@@ -621,5 +625,358 @@ func TestReadManifestRefusesAKernelCheckpoint(t *testing.T) {
 	}
 	if _, err := ReadManifest(root); err == nil || !strings.Contains(err.Error(), "earlier TTC build") {
 		t.Fatalf("ReadManifest of a format 1 checkpoint: %v", err)
+	}
+}
+
+// fileTimes returns the access and modification times of the file at path,
+// which it does not follow.
+func fileTimes(t *testing.T, path string) (time.Time, time.Time) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	return time.Unix(stat.Atim.Unix()), time.Unix(stat.Mtim.Unix())
+}
+
+// A checkpoint's host mount restores with its files' owners, modes, special
+// bits too, times, to the nanosecond, and extended attributes, its names of
+// one file as names of one file, its FIFOs, and its sparse files' holes,
+// which the archive holds no zeros of.
+func TestCaptureKeepsHostMountMetadata(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "source")
+	for _, dir := range []string{"dir", "sticky"} {
+		if err := os.MkdirAll(filepath.Join(source, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, contents := range map[string]string{"dir/file": "file", "setuid": "setuid", "link1": "linked"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(filepath.Join(source, "link1"), filepath.Join(source, "link2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("dir/file", filepath.Join(source, "symlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(filepath.Join(source, "fifo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const sparseSize = 8 << 20
+	sparse, err := os.Create(filepath.Join(source, "sparse"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparse.WriteAt([]byte("data"), sparseSize/2); err != nil {
+		t.Fatal(err)
+	}
+	if err := sparse.Truncate(sparseSize); err != nil {
+		t.Fatal(err)
+	}
+	if err := sparse.Close(); err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]fs.FileMode{
+		".":        0750 | fs.ModeDir,
+		"dir":      0710 | fs.ModeDir,
+		"dir/file": 0640,
+		"setuid":   0755 | fs.ModeSetuid | fs.ModeSetgid,
+		"link1":    0604,
+		"sticky":   0777 | fs.ModeSticky | fs.ModeDir,
+		"fifo":     0620 | fs.ModeNamedPipe,
+		"sparse":   0644,
+	}
+	for name, mode := range modes {
+		if err := os.Chmod(filepath.Join(source, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	xattrs := true
+	if err := unix.Lsetxattr(filepath.Join(source, "dir", "file"), "user.ttc", []byte("value\x00binary"), 0); err != nil {
+		if !errors.Is(err, unix.ENOTSUP) {
+			t.Fatal(err)
+		}
+		xattrs = false
+	}
+	// Times of each file, all different, with nanoseconds, of directories
+	// once their entries are there.
+	times := make(map[string][2]time.Time)
+	for index, name := range []string{"dir/file", "setuid", "link1", "symlink", "fifo", "sparse", "sticky", "dir", "."} {
+		atime := time.Date(2001, 2, 3, 4, 5, 6, 100+index, time.UTC)
+		mtime := time.Date(2002, 3, 4, 5, 6, 7, 200+index, time.UTC)
+		ts := []unix.Timespec{unix.NsecToTimespec(atime.UnixNano()), unix.NsecToTimespec(mtime.UnixNano())}
+		if err := unix.UtimesNanoAt(unix.AT_FDCWD, filepath.Join(source, name), ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			t.Fatal(err)
+		}
+		times[name] = [2]time.Time{atime, mtime}
+	}
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, []byte("bound file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fileModified := time.Date(2003, 4, 5, 6, 7, 8, 9, time.UTC)
+	if err := os.Chtimes(file, fileModified, fileModified); err != nil {
+		t.Fatal(err)
+	}
+
+	staging := t.TempDir()
+	manifest := testManifest()
+	manifest.HostMounts = []HostMountSnapshot{
+		{MountIndex: 2, Source: "/data", Path: "host-mounts/2"},
+		{MountIndex: 5, Source: "/file", Path: "host-mounts/5"},
+	}
+	if err := WriteManifest(staging, manifest); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := CreateArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Abort()
+	if err := archive.Capture("host-mounts/2", source); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Capture("host-mounts/5", file); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Capture("host-mounts/5", file); err == nil {
+		t.Error("captured host-mounts/5 twice")
+	}
+	if err := archive.Capture("state/x", file); err == nil {
+		t.Error("captured a host mount outside host-mounts")
+	}
+	if err := archive.Finish(staging); err != nil {
+		t.Fatal(err)
+	}
+	published := filepath.Join(t.TempDir(), "checkpoint.ttc")
+	if err := archive.Publish(published); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() > 1<<20 {
+		t.Errorf("the archive has %d bytes: it holds the zeros of a sparse file", info.Size())
+	}
+
+	extracted := filepath.Join(t.TempDir(), "extracted")
+	if _, err := unpack(published, extracted); err != nil {
+		t.Fatal(err)
+	}
+	restored := filepath.Join(extracted, "host-mounts", "2")
+	for name, want := range times {
+		atime, mtime := fileTimes(t, filepath.Join(restored, name))
+		if !atime.Equal(want[0]) || !mtime.Equal(want[1]) {
+			t.Errorf("%s: times %v, %v; want %v, %v", name, atime, mtime, want[0], want[1])
+		}
+	}
+	for name, want := range modes {
+		info, err := os.Lstat(filepath.Join(restored, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode() != want {
+			t.Errorf("%s: mode %v, want %v", name, info.Mode(), want)
+		}
+		if stat := info.Sys().(*syscall.Stat_t); int(stat.Uid) != os.Geteuid() || int(stat.Gid) != os.Getegid() {
+			t.Errorf("%s: owner %d:%d, want %d:%d", name, stat.Uid, stat.Gid, os.Geteuid(), os.Getegid())
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(restored, "symlink")); err != nil || target != "dir/file" {
+		t.Errorf("symlink: (%q, %v), want dir/file", target, err)
+	}
+	link1, err := os.Lstat(filepath.Join(restored, "link1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link2, err := os.Lstat(filepath.Join(restored, "link2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(link1, link2) || link1.Sys().(*syscall.Stat_t).Nlink != 2 {
+		t.Errorf("link1 and link2 are not one file of two names")
+	}
+	if data, err := os.ReadFile(filepath.Join(restored, "link2")); err != nil || string(data) != "linked" {
+		t.Errorf("link2: (%q, %v)", data, err)
+	}
+	if extents := dataExtents(t, filepath.Join(restored, "sparse")); len(extents) != 1 || extents[0][1]-extents[0][0] > 1<<20 {
+		t.Errorf("sparse: data %v, want one extent with holes about it", extents)
+	}
+	if xattrs {
+		value, err := unix.Lgetxattr(filepath.Join(restored, "dir", "file"), "user.ttc", make([]byte, 64))
+		if err != nil || value != len("value\x00binary") {
+			t.Errorf("dir/file: user.ttc (%d bytes, %v)", value, err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(extracted, "host-mounts", "5"))
+	if err != nil || string(data) != "bound file" {
+		t.Fatalf("host-mounts/5: (%q, %v)", data, err)
+	}
+	if _, mtime := fileTimes(t, filepath.Join(extracted, "host-mounts", "5")); !mtime.Equal(fileModified) {
+		t.Errorf("host-mounts/5: modified %v, want %v", mtime, fileModified)
+	}
+	if _, err := ReadManifest(extracted); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A host mount that a checkpoint of an earlier build captured, its staged
+// copy packed with the owner root and its permissions alone, restores with
+// its permissions as they were, which the umask does not narrow, and the
+// times of the copies.
+func TestUnpackAnEarlierBuildsHostMount(t *testing.T) {
+	staging := t.TempDir()
+	mount := filepath.Join(staging, "host-mounts", "1")
+	if err := os.MkdirAll(mount, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mount, "file"), []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	copied := time.Date(2005, 6, 7, 8, 9, 10, 0, time.UTC)
+	for name, mode := range map[string]fs.FileMode{"file": 0666, ".": 0755} {
+		if err := os.Chmod(filepath.Join(mount, name), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(filepath.Join(mount, name), copied, copied); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := testManifest()
+	manifest.HostMounts = []HostMountSnapshot{{MountIndex: 1, Source: "/data", Path: "host-mounts/1"}}
+	if err := WriteManifest(staging, manifest); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "earlier.ttc")
+	if err := Pack(staging, archive); err != nil {
+		t.Fatal(err)
+	}
+	extracted := filepath.Join(t.TempDir(), "extracted")
+	if _, err := unpack(archive, extracted); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]fs.FileMode{"file": 0666, ".": 0755 | fs.ModeDir} {
+		path := filepath.Join(extracted, "host-mounts", "1", name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, mtime := fileTimes(t, path); info.Mode() != want || !mtime.Equal(copied) {
+			t.Errorf("%s: mode %v, modified %v; want %v, %v", name, info.Mode(), mtime, want, copied)
+		}
+	}
+}
+
+// writeArchive writes an archive of headers, each regular file of one byte,
+// and returns its path.
+func writeArchive(t *testing.T, headers []tar.Header) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "archive.ttc")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := tar.NewWriter(file)
+	for index := range headers {
+		header := &headers[index]
+		if header.Typeflag == tar.TypeReg {
+			header.Size = 1
+		}
+		if err := writer.WriteHeader(header); err != nil {
+			t.Fatal(err)
+		}
+		if header.Typeflag == tar.TypeReg {
+			if _, err := writer.Write([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// An archive's hard link names a regular file before it of its host mount,
+// and its FIFOs are of host mounts.
+func TestUnpackRejectsLinksBeyondAHostMount(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		headers []tar.Header
+		// want is what the refusal says.
+		want string
+	}{
+		{
+			name: "link outside the host mounts",
+			want: "not within a host mount",
+			headers: []tar.Header{
+				{Name: "state/file", Typeflag: tar.TypeReg, Mode: 0600},
+				{Name: "state/link", Typeflag: tar.TypeLink, Linkname: "state/file"},
+			},
+		},
+		{
+			name: "link to another host mount's file",
+			want: "not within a host mount",
+			headers: []tar.Header{
+				{Name: "host-mounts/1/file", Typeflag: tar.TypeReg, Mode: 0600},
+				{Name: "host-mounts/2", Typeflag: tar.TypeDir, Mode: 0700},
+				{Name: "host-mounts/2/link", Typeflag: tar.TypeLink, Linkname: "host-mounts/1/file"},
+			},
+		},
+		{
+			name: "link to a file outside the host mounts",
+			want: "not within a host mount",
+			headers: []tar.Header{
+				{Name: "manifest", Typeflag: tar.TypeReg, Mode: 0600},
+				{Name: "host-mounts/2/link", Typeflag: tar.TypeLink, Linkname: "manifest"},
+			},
+		},
+		{
+			name: "link to a symlink",
+			want: "no regular file before it",
+			headers: []tar.Header{
+				{Name: "host-mounts/1/symlink", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"},
+				{Name: "host-mounts/1/link", Typeflag: tar.TypeLink, Linkname: "host-mounts/1/symlink"},
+			},
+		},
+		{
+			name: "link to a file after it",
+			want: "no regular file before it",
+			headers: []tar.Header{
+				{Name: "host-mounts/1/link", Typeflag: tar.TypeLink, Linkname: "host-mounts/1/file"},
+				{Name: "host-mounts/1/file", Typeflag: tar.TypeReg, Mode: 0600},
+			},
+		},
+		{
+			name: "FIFO outside the host mounts",
+			want: "unsupported checkpoint archive entry",
+			headers: []tar.Header{
+				{Name: "state/fifo", Typeflag: tar.TypeFifo, Mode: 0600},
+			},
+		},
+		{
+			name: "device in a host mount",
+			want: "unsupported checkpoint archive entry",
+			headers: []tar.Header{
+				{Name: "host-mounts/1/null", Typeflag: tar.TypeChar, Mode: 0666, Devmajor: 1, Devminor: 3},
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			destination := filepath.Join(t.TempDir(), "out")
+			if _, err := unpack(writeArchive(t, test.headers), destination); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("unpacking the archive: %v, want an error that says %q", err, test.want)
+			}
+			if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+				t.Errorf("the archive left %s: %v", destination, err)
+			}
+		})
 	}
 }

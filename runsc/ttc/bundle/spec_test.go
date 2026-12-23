@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/specutils"
+	"gvisor.dev/gvisor/runsc/ttc/filetree"
 	ttcimages "gvisor.dev/gvisor/runsc/ttc/images"
 	"gvisor.dev/gvisor/runsc/ttc/ownership"
 )
@@ -266,28 +267,37 @@ func TestRestoredDeviceMountsBindTheNodesDrivers(t *testing.T) {
 		library = "/usr/lib/x86_64-linux-gnu/libcuda.so.1"
 		tool    = "/usr/lib/ttc-nvidia/cuda-checkpoint"
 	)
-	files := t.TempDir()
-	write := func(name, contents string) string {
-		path := filepath.Join(files, name)
+	write := func(t *testing.T, dir, name, contents string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
 		if err := os.WriteFile(path, []byte(contents), 0444); err != nil {
 			t.Fatal(err)
 		}
 		return path
 	}
+	files := t.TempDir()
 	nodeMounts := []HostMount{
-		{Source: write("node-libcuda", "node's library"), Destination: library},
-		{Source: write("node-tool", "node's tool"), Destination: tool},
+		{Source: write(t, files, "node-libcuda", "node's library"), Destination: library},
+		{Source: write(t, files, "node-tool", "node's tool"), Destination: tool},
 		// A file of the node's that the family never bound stays out.
-		{Source: write("node-ml", "node's other library"), Destination: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
+		{Source: write(t, files, "node-ml", "node's other library"), Destination: "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"},
 	}
-	captured := []RestoreHostMount{
-		{MountIndex: 0, Source: "/src/network/hostname", SnapshotPath: write("hostname", "restored-host\n")},
-		{MountIndex: 1, Source: "/src/data", SnapshotPath: write("data", "user's data")},
-	}
-	// What a checkpoint of an earlier build captured of the drivers too.
-	capturedDrivers := []RestoreHostMount{
-		{MountIndex: 2, Source: "/src/libcuda.so.615", SnapshotPath: write("old-libcuda", "checkpoint's library")},
-		{MountIndex: 3, Source: "/src/root/nvproxy/ttc-cuda-checkpoint", SnapshotPath: write("old-tool", "checkpoint's tool")},
+	// captured returns the snapshots that a restore unpacks of what the
+	// checkpoint captured, which it moves, and with drivers, of what a
+	// checkpoint of an earlier build captured of the drivers too.
+	captured := func(t *testing.T, drivers bool) []RestoreHostMount {
+		t.Helper()
+		unpacked := t.TempDir()
+		mounts := []RestoreHostMount{
+			{MountIndex: 0, Source: "/src/network/hostname", SnapshotPath: write(t, unpacked, "hostname", "restored-host\n")},
+			{MountIndex: 1, Source: "/src/data", SnapshotPath: write(t, unpacked, "data", "user's data")},
+		}
+		if drivers {
+			mounts = append(mounts,
+				RestoreHostMount{MountIndex: 2, Source: "/src/libcuda.so.615", SnapshotPath: write(t, unpacked, "old-libcuda", "checkpoint's library")},
+				RestoreHostMount{MountIndex: 3, Source: "/src/root/nvproxy/ttc-cuda-checkpoint", SnapshotPath: write(t, unpacked, "old-tool", "checkpoint's tool")})
+		}
+		return mounts
 	}
 	internal, err := json.Marshal([]string{"/etc/hostname", library, tool})
 	if err != nil {
@@ -306,9 +316,9 @@ func TestRestoredDeviceMountsBindTheNodesDrivers(t *testing.T) {
 		}
 	}
 	// restore restores spec's mounts and returns what each mount binds.
-	restore := func(t *testing.T, spec *specs.Spec, captured []RestoreHostMount, node []HostMount) ([]string, error) {
+	restore := func(t *testing.T, spec *specs.Spec, snapshots []RestoreHostMount, node []HostMount) ([]string, error) {
 		t.Helper()
-		if err := restoreMountSources(spec, t.TempDir(), captured, node); err != nil {
+		if err := restoreMountSources(spec, t.TempDir(), snapshots, node); err != nil {
 			return nil, err
 		}
 		if len(spec.Mounts) != 5 {
@@ -329,7 +339,7 @@ func TestRestoredDeviceMountsBindTheNodesDrivers(t *testing.T) {
 
 	t.Run("checkpoint", func(t *testing.T) {
 		spec := checkpointSpec()
-		got, err := restore(t, spec, captured, nodeMounts)
+		got, err := restore(t, spec, captured(t, false), nodeMounts)
 		if err != nil || !slices.Equal(got, nodes) {
 			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, nodes)
 		}
@@ -338,25 +348,25 @@ func TestRestoredDeviceMountsBindTheNodesDrivers(t *testing.T) {
 		}
 	})
 	t.Run("node without a driver's file", func(t *testing.T) {
-		_, err := restore(t, checkpointSpec(), captured, nodeMounts[:1])
+		_, err := restore(t, checkpointSpec(), captured(t, false), nodeMounts[:1])
 		if err == nil || !strings.Contains(err.Error(), tool) {
 			t.Fatalf("restore on a node without %s: %v", tool, err)
 		}
 	})
 	t.Run("earlier build's checkpoint", func(t *testing.T) {
-		got, err := restore(t, checkpointSpec(), append(slices.Clone(captured), capturedDrivers...), nodeMounts)
+		got, err := restore(t, checkpointSpec(), captured(t, true), nodeMounts)
 		if err != nil || !slices.Equal(got, nodes) {
 			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, nodes)
 		}
 	})
 	t.Run("earlier build's checkpoint on a node without a driver's file", func(t *testing.T) {
-		got, err := restore(t, checkpointSpec(), append(slices.Clone(captured), capturedDrivers...), nodeMounts[:1])
+		got, err := restore(t, checkpointSpec(), captured(t, true), nodeMounts[:1])
 		if err != nil || !slices.Equal(got, copies) {
 			t.Fatalf("restored mounts bind %q, %v; want %q", got, err, copies)
 		}
 	})
 	t.Run("capture of another mount", func(t *testing.T) {
-		wrong := slices.Clone(captured)
+		wrong := captured(t, false)
 		wrong[1].Source = "/src/other"
 		if _, err := restore(t, checkpointSpec(), wrong, nodeMounts); err == nil {
 			t.Fatal("restored a capture of another source")
@@ -4646,34 +4656,87 @@ func TestBuildSpecCopiedHostMount(t *testing.T) {
 	}
 }
 
-func TestCopyRestoreHostDirectory(t *testing.T) {
-	source := filepath.Join(t.TempDir(), "source")
-	if err := os.MkdirAll(filepath.Join(source, "nested"), 0750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "nested", "data"), []byte("value"), 0640); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("nested/data", filepath.Join(source, "link")); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(t.TempDir(), "restored")
-	if err := copyRestoreHostPath(source, destination); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(destination, "nested", "data"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "value" {
-		t.Fatalf("restored data=%q", data)
-	}
-	target, err := os.Readlink(filepath.Join(destination, "link"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if target != "nested/data" {
-		t.Fatalf("restored symlink=%q", target)
+// A restore moves a host mount's unpacked snapshot where the restored family
+// binds it, though a daemon that is not root may not write the snapshot's
+// directory, or, if the two are on two file systems, copies it with its
+// metadata.
+func TestMoveRestoreHostPath(t *testing.T) {
+	writable := map[string]fs.FileMode{"nested/data": 0640 | fs.ModeSetgid, "nested": 0750, ".": 0755}
+	unwritable := map[string]fs.FileMode{"nested/data": 0440, "nested": 0500, ".": 0555}
+	for _, test := range []struct {
+		name          string
+		fileSystems   int
+		modes         map[string]fs.FileMode
+		sourceRemains bool
+	}{
+		{name: "one file system", fileSystems: 1, modes: writable},
+		{name: "two file systems", fileSystems: 2, modes: writable, sourceRemains: true},
+		{name: "unwritable directories", fileSystems: 1, modes: unwritable},
+		{name: "unwritable directories on two file systems", fileSystems: 2, modes: unwritable, sourceRemains: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.fileSystems == 2 {
+				renameRestoredHostMount = func(string, string) error {
+					return &os.LinkError{Op: "rename", Err: unix.EXDEV}
+				}
+				defer func() { renameRestoredHostMount = os.Rename }()
+			}
+			unpacked, restored := t.TempDir(), t.TempDir()
+			t.Cleanup(func() {
+				for _, dir := range []string{unpacked, restored} {
+					if err := filetree.RemoveAll(dir); err != nil {
+						t.Error(err)
+					}
+				}
+			})
+			source := filepath.Join(unpacked, "source")
+			if err := os.MkdirAll(filepath.Join(source, "nested"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(source, "nested", "data"), []byte("value"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("nested/data", filepath.Join(source, "link")); err != nil {
+				t.Fatal(err)
+			}
+			modified := time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC)
+			for _, name := range []string{"nested/data", "nested", "."} {
+				path := filepath.Join(source, name)
+				if err := os.Chmod(path, test.modes[name]); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, modified, modified); err != nil {
+					t.Fatal(err)
+				}
+			}
+			destination := filepath.Join(restored, "checkpoint-mounts", "4")
+			if err := moveRestoreHostPath(source, destination); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(source); (err == nil) != test.sourceRemains {
+				t.Errorf("snapshot after the move: %v", err)
+			}
+			data, err := os.ReadFile(filepath.Join(destination, "nested", "data"))
+			if err != nil || string(data) != "value" {
+				t.Fatalf("restored data=(%q, %v)", data, err)
+			}
+			if target, err := os.Readlink(filepath.Join(destination, "link")); err != nil || target != "nested/data" {
+				t.Fatalf("restored symlink=(%q, %v)", target, err)
+			}
+			for name, mode := range test.modes {
+				want := mode
+				if name != "nested/data" {
+					want |= fs.ModeDir
+				}
+				info, err := os.Lstat(filepath.Join(destination, name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode() != want || !info.ModTime().Equal(modified) {
+					t.Errorf("restored %s: mode %v, modified %v; want %v, %v", name, info.Mode(), info.ModTime(), want, modified)
+				}
+			}
+		})
 	}
 }
 

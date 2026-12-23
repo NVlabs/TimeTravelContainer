@@ -30,6 +30,7 @@ go_library(
         "//runsc/config",
         "//runsc/specutils",
         "//runsc/ttc/console",
+        "//runsc/ttc/filetree",
         "//runsc/ttc/images",
         "//runsc/ttc/ownership",
         "@com_github_docker_go_units//:go_default_library",

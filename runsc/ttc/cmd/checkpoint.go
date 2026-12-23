@@ -22,6 +22,7 @@ import (
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	ttccheckpoint "gvisor.dev/gvisor/runsc/ttc/checkpoint"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	"gvisor.dev/gvisor/runsc/ttc/filetree"
 	"gvisor.dev/gvisor/runsc/ttc/pflate"
 
 	"github.com/klauspost/compress/flate"
@@ -330,7 +331,7 @@ func (b *runtimeBackend) checkpoint(request checkpointRequest, output io.Writer)
 		if memorySegments, err = b.saveCheckpointDehydration(info, hiddenBranch, request.compression, stateDir, archive); err != nil {
 			return fmt.Errorf("saving checkpoint state: %w", err)
 		}
-		manifestRepositories, hostMounts, err = b.saveCheckpointState(spec, hiddenInfo.FilesystemBranch, stage)
+		manifestRepositories, hostMounts, err = b.saveCheckpointState(spec, hiddenInfo.FilesystemBranch, stage, archive)
 		return err
 	}); err != nil {
 		return err
@@ -379,8 +380,9 @@ func (b *runtimeBackend) checkpoint(request checkpointRequest, output io.Writer)
 }
 
 // saveCheckpointState saves the hidden checkpoint branch's repositories, of
-// its filesystem branch persistentBranch, and host mounts in stage.
-func (b *runtimeBackend) saveCheckpointState(spec *specs.Spec, persistentBranch, stage string) (manifestRepositories []ttccheckpoint.RepositorySnapshot, hostMounts []ttccheckpoint.HostMountSnapshot, retErr error) {
+// its filesystem branch persistentBranch, in stage, and captures its host
+// mounts in archive.
+func (b *runtimeBackend) saveCheckpointState(spec *specs.Spec, persistentBranch, stage string, archive *ttccheckpoint.Archive) (manifestRepositories []ttccheckpoint.RepositorySnapshot, hostMounts []ttccheckpoint.HostMountSnapshot, retErr error) {
 	repositories, err := specutils.TTCVolumeRepositories(spec)
 	if err != nil {
 		return nil, nil, err
@@ -422,15 +424,20 @@ func (b *runtimeBackend) saveCheckpointState(spec *specs.Spec, persistentBranch,
 	}
 	for _, index := range captured {
 		mount := spec.Mounts[index]
-		sourceInfo, err := os.Stat(mount.Source)
+		// The bind mounted what its source resolves to.
+		source, err := filepath.EvalSymlinks(mount.Source)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolving checkpoint host mount %q: %w", mount.Source, err)
+		}
+		sourceInfo, err := os.Stat(source)
 		if err != nil {
 			return nil, nil, fmt.Errorf("stating checkpoint host mount %q: %w", mount.Source, err)
 		}
 		if !sourceInfo.Mode().IsRegular() && !sourceInfo.IsDir() {
 			return nil, nil, fmt.Errorf("checkpoint requires bind mount %q at %q to resolve to a regular file or directory", mount.Source, mount.Destination)
 		}
-		relative := filepath.Join("host-mounts", strconv.Itoa(index))
-		if err := copyCheckpointHostPath(mount.Source, filepath.Join(stage, relative)); err != nil {
+		relative := filepath.Join(ttccheckpoint.HostMountsDirectory, strconv.Itoa(index))
+		if err := archive.Capture(filepath.ToSlash(relative), source); err != nil {
 			return nil, nil, fmt.Errorf("capturing host mount %q: %w", mount.Source, err)
 		}
 		hostMounts = append(hostMounts, ttccheckpoint.HostMountSnapshot{
@@ -668,7 +675,7 @@ func (b *runtimeBackend) installCheckpointDehydration(info ttcbundle.ContainerIn
 	if err := writeDurableJSON(filepath.Join(stagingDir, checkpointControlName), &capture); err != nil {
 		return err
 	}
-	if err := copyCheckpointHostFile(filepath.Join(stateDir, checkpointMetadataName), filepath.Join(stagingDir, checkpointMetadataName), 0600); err != nil {
+	if err := copyCheckpointFile(filepath.Join(stateDir, checkpointMetadataName), filepath.Join(stagingDir, checkpointMetadataName), 0600); err != nil {
 		return fmt.Errorf("installing the checkpoint's kernel state: %w", err)
 	}
 	controlRoot = graphCaptureControlRootName(uint64(origin))
@@ -696,82 +703,9 @@ func (b *runtimeBackend) installCheckpointDehydration(info ttcbundle.ContainerIn
 	return nil
 }
 
-func copyCheckpointHostPath(source, destination string) error {
-	resolved, err := filepath.EvalSymlinks(source)
-	if err != nil {
-		return err
-	}
-	source = resolved
-	root, err := os.Stat(source)
-	if err != nil {
-		return err
-	}
-	if root.Mode().IsRegular() {
-		return copyCheckpointHostFile(source, destination, root.Mode().Perm())
-	}
-	if !root.IsDir() {
-		return fmt.Errorf("source has unsupported mode %v", root.Mode())
-	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
-		return err
-	}
-	if err := os.Mkdir(destination, 0700); err != nil {
-		return err
-	}
-	var directories []struct {
-		path string
-		mode os.FileMode
-	}
-	err = filepath.WalkDir(source, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == source {
-			return nil
-		}
-		relative, err := filepath.Rel(source, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(destination, relative)
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		switch {
-		case entry.IsDir():
-			if err := os.Mkdir(target, 0700); err != nil {
-				return err
-			}
-			directories = append(directories, struct {
-				path string
-				mode os.FileMode
-			}{target, info.Mode().Perm()})
-			return nil
-		case info.Mode().IsRegular():
-			return copyCheckpointHostFile(path, target, info.Mode().Perm())
-		case info.Mode()&os.ModeSymlink != 0:
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
-		default:
-			return fmt.Errorf("host mount entry %q has unsupported mode %v", path, info.Mode())
-		}
-	})
-	for index := len(directories) - 1; index >= 0; index-- {
-		if chmodErr := os.Chmod(directories[index].path, directories[index].mode); err == nil && chmodErr != nil {
-			err = chmodErr
-		}
-	}
-	if chmodErr := os.Chmod(destination, root.Mode().Perm()); err == nil && chmodErr != nil {
-		err = chmodErr
-	}
-	return err
-}
-
-func copyCheckpointHostFile(source, destination string, mode os.FileMode) error {
+// copyCheckpointFile copies the regular file at source to destination, a new
+// file of mode, and makes its parent if need be.
+func copyCheckpointFile(source, destination string, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
 		return err
 	}
@@ -800,7 +734,9 @@ func (b *runtimeBackend) restoreCheckpoint(source, name string) (id string, retE
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(stageBase)
+	// The host mounts that it unpacks may have directories that a daemon
+	// that is not root may not write.
+	defer filetree.RemoveAll(stageBase)
 	stage := filepath.Join(stageBase, "checkpoint")
 	// The memory, most of a checkpoint, is not unpacked, but imported from
 	// the archive: the file the client passed, or else the one it names, or

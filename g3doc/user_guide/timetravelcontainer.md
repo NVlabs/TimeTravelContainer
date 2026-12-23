@@ -888,6 +888,13 @@ restoring daemon binds its own, and refuses the restore if it lacks one of
 their files. Restore such a checkpoint where the GPU drivers of the host that
 made it are installed.
 
+The snapshot of a read-only host bind keeps what the family sees of the bind's
+files besides their content: their owners, modes, times, extended attributes,
+and hard links, and the bind's FIFOs. Of a sparse file it holds only the data.
+A socket or a device in a bind fails the checkpoint. A daemon that is not root
+restores the files with its own owner, and without the extended attributes
+that only root may set.
+
 Restore creates a new container ID, name, writable repositories, virtual
 network identity, and one `main` branch. It has no fork ancestry or mutable
 storage relationship with the source family. A checkpoint made from a running
