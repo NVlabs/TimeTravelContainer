@@ -4580,6 +4580,12 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ttcd: initializing disk-backed volumes: %v\n", err)
 		return 1
 	}
+	// A daemon makes and removes volumes, its node's own, only once it
+	// serves: one being made or removed was an earlier daemon's, killed
+	// before it finished.
+	if _, err := manager.RemoveAbandoned(); err != nil {
+		fmt.Fprintf(stderr, "ttcd: warning: removing the volumes an earlier daemon did not finish making or removing: %v\n", err)
+	}
 	store := ttcbundle.Store{Root: daemonDataRoot, ActiveRoot: roots.local}
 	// A standalone daemon makes no container before it serves: one being made
 	// was an earlier daemon's, killed before it finished.

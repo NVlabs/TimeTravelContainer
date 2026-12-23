@@ -1611,7 +1611,11 @@ func (m *Manager) List() ([]VolumeInfo, error) {
 			return nil, fmt.Errorf("volume repository %q uses unsupported format %q", entry.Name(), strings.TrimSpace(string(format)))
 		}
 		var info VolumeInfo
-		if err := readJSON(filepath.Join(m.volumes, entry.Name(), "volume.json"), &info); err != nil {
+		if err := readJSON(filepath.Join(m.volumes, entry.Name(), "volume.json"), &info); errors.Is(err, fs.ErrNotExist) {
+			// One whose removal in place an earlier build cut short, which
+			// RemoveAbandoned removes.
+			continue
+		} else if err != nil {
 			return nil, fmt.Errorf("loading volume repository %q: %w", entry.Name(), err)
 		}
 		if info.ID != entry.Name() || !validID(info.ID) {
@@ -1652,7 +1656,15 @@ func (m *Manager) Open(nameOrID string) (*Repository, error) {
 	return nil, fs.ErrNotExist
 }
 
-// Remove deletes an unused volume repository by name or ID.
+// removedVolumePrefix starts the name of a volume repository being removed,
+// out of the catalog: see Remove.
+const removedVolumePrefix = ".removed-"
+
+// Remove deletes an unused volume repository by name or ID. The repository
+// leaves the catalog in one rename before its files are removed: removed in
+// place, a daemon killed partway left one without its record, which failed
+// every listing of the volumes, or without its format marker, which hid its
+// files for good. RemoveAbandoned removes the files of one cut short.
 func (m *Manager) Remove(nameOrID string) error {
 	repository, err := m.Open(nameOrID)
 	if err != nil {
@@ -1663,7 +1675,64 @@ func (m *Manager) Remove(nameOrID string) error {
 	if path == "" || filepath.Dir(path) != m.volumes {
 		return errors.New("invalid volume repository path")
 	}
-	return os.RemoveAll(path)
+	removed := filepath.Join(m.volumes, removedVolumePrefix+filepath.Base(path))
+	if err := os.Rename(path, removed); err != nil {
+		return err
+	}
+	return os.RemoveAll(removed)
+}
+
+// RemoveAbandoned removes what a daemon killed while it made or removed a
+// volume left, and reports how many it removed: a repository being removed,
+// one that its format marker never committed, which no listing shows, and
+// one that has its marker but not its record, which only a removal that an
+// earlier build cut short leaves. Only a caller that knows that no volume is
+// being made or removed may call it: a daemon that is starting, holds its
+// root's lock and serves no one yet.
+func (m *Manager) RemoveAbandoned() (int, error) {
+	entries, err := os.ReadDir(m.volumes)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	var result error
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() {
+			continue
+		}
+		path := filepath.Join(m.volumes, name)
+		if strings.HasPrefix(name, ".") {
+			if !strings.HasPrefix(name, removedVolumePrefix) {
+				continue
+			}
+		} else if whole, err := wholeRepository(path); err != nil {
+			result = errors.Join(result, err)
+			continue
+		} else if whole {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			result = errors.Join(result, fmt.Errorf("removing abandoned volume repository %q: %w", name, err))
+			continue
+		}
+		removed++
+	}
+	return removed, result
+}
+
+// wholeRepository reports whether the volume repository at path has its
+// format marker, which commits it, and its record, which a removal in place
+// could take first.
+func wholeRepository(path string) (bool, error) {
+	for _, name := range []string{"format", "volume.json"} {
+		if _, err := os.Lstat(filepath.Join(path, name)); errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		} else if err != nil {
+			return false, fmt.Errorf("checking volume repository %q: %w", path, err)
+		}
+	}
+	return true, nil
 }
 
 // RemovePrivate removes a repository addressed by a trusted path beneath this

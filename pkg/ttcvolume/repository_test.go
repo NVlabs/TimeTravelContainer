@@ -1820,6 +1820,138 @@ func TestManagerRemovePrivateFinalRepository(t *testing.T) {
 	}
 }
 
+// volumeNames returns the names of the volumes manager lists, sorted.
+func volumeNames(t *testing.T, manager *Manager) []string {
+	t.Helper()
+	volumes, err := manager.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var names []string
+	for _, volume := range volumes {
+		names = append(names, volume.Name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// A volume leaves the catalog before its files are removed: a removal cut
+// short, here by a directory whose file cannot be unlinked, leaves the
+// catalog whole and the volume out of it, and RemoveAbandoned removes the
+// rest. Removed in place, a daemon killed partway left the volume without
+// its record, and every listing of the volumes failed.
+func TestManagerRemoveLeavesTheCatalogFirst(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root unlinks the files of a directory it cannot write")
+	}
+	manager := openTestManager(t)
+	for _, name := range []string{"gone", "kept"} {
+		repository, err := manager.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repository, err := manager.Open("gone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := repository.path
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	removed := filepath.Join(manager.volumes, removedVolumePrefix+filepath.Base(path))
+	if err := os.MkdirAll(filepath.Join(path, "stuck"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "stuck", "file"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(path, "stuck"), 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(path, "stuck"), 0700)
+		_ = os.Chmod(filepath.Join(removed, "stuck"), 0700)
+	})
+	if err := manager.Remove("gone"); err == nil {
+		t.Fatal("Remove removed a file it cannot unlink")
+	}
+	if got, want := volumeNames(t, manager), []string{"kept"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("volumes after a removal cut short = %v, want %v", got, want)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the removed volume's repository is still in the catalog: %v", err)
+	}
+	if err := os.Chmod(filepath.Join(removed, "stuck"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := manager.RemoveAbandoned(); err != nil || n != 1 {
+		t.Errorf("RemoveAbandoned = %d, %v, want 1", n, err)
+	}
+	if _, err := os.Lstat(removed); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the removed volume's files are still there: %v", err)
+	}
+}
+
+// RemoveAbandoned removes the repositories a killed daemon left being made
+// or removed, and keeps the volumes and the store's own files. A listing
+// passes over the ones it removes.
+func TestManagerRemoveAbandoned(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("kept")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptPath := repository.path
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One that its format marker never committed, one whose removal in
+	// place an earlier build cut short, which took its record first, one
+	// being removed, and a directory of the store's own.
+	uncommitted := filepath.Join(manager.volumes, strings.Repeat("1", 32))
+	write(filepath.Join(uncommitted, "volume.json"), "{}")
+	write(filepath.Join(uncommitted, "data", "object"), "x")
+	unrecorded := filepath.Join(manager.volumes, strings.Repeat("2", 32))
+	write(filepath.Join(unrecorded, "format"), fmt.Sprintf("%d\n", formatVersion))
+	write(filepath.Join(unrecorded, "data", "object"), "x")
+	removing := filepath.Join(manager.volumes, removedVolumePrefix+strings.Repeat("3", 32))
+	write(filepath.Join(removing, "data", "object"), "x")
+	own := filepath.Join(manager.volumes, ".own")
+	write(filepath.Join(own, "file"), "x")
+	if got, want := volumeNames(t, manager), []string{"kept"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("volumes = %v, want %v", got, want)
+	}
+	if n, err := manager.RemoveAbandoned(); err != nil || n != 3 {
+		t.Errorf("RemoveAbandoned = %d, %v, want 3", n, err)
+	}
+	for path, want := range map[string]bool{uncommitted: false, unrecorded: false, removing: false, own: true, keptPath: true} {
+		if _, err := os.Lstat(path); (err == nil) != want {
+			t.Errorf("%s exists=%v, want %v", path, err == nil, want)
+		}
+	}
+	if got, want := volumeNames(t, manager), []string{"kept"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("volumes after RemoveAbandoned = %v, want %v", got, want)
+	}
+	if repository, err := manager.Open("kept"); err != nil {
+		t.Errorf("Open(kept) after RemoveAbandoned: %v", err)
+	} else {
+		repository.Close()
+	}
+}
+
 func TestRemoveBranchAllowsMainWithSurvivingPeer(t *testing.T) {
 	manager := openTestManager(t)
 	repository, err := manager.Create("main-removal")
