@@ -2569,6 +2569,19 @@ func (f *SandboxFamily) Dehydrate(id string, metadataFile *os.File) error {
 	}
 
 	f.cancelConsoleWaits(b)
+	// With --nvproxy-fork=snapshot, the image keeps the GPUs' state as a fork
+	// does: in the memory of the processes that use them, while cuda-checkpoint
+	// has them checkpointed. The resume of the rehydrated branch restores
+	// them, as does this branch's if the capture fails.
+	if f.cudaCheckpointForFork != "" && nvproxy.AnyFrontendDevicesOpen(k.VFS()) {
+		if err := control.CheckpointCudaForFork(k, f.cudaCheckpointForFork); err != nil {
+			f.mu.Lock()
+			b.state = kernelBranchState(k)
+			f.stateChanged.Broadcast()
+			f.mu.Unlock()
+			return fmt.Errorf("checkpointing the CUDA processes of branch %q: %w", id, err)
+		}
+	}
 	if wasRunning {
 		k.Pause()
 	}

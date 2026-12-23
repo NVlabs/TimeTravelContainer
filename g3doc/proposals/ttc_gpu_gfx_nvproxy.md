@@ -914,16 +914,19 @@ NVIDIA RTX PRO 6000 Blackwell and its driver 590.08, a pre-release.*
     processes with `ttc-cuda-checkpoint`, TTC's tool that calls CUDA's
     checkpoint API, which ttcd mounts into such containers. The resumes of
     the source and of each child restore them. A paused source keeps them
-    checkpointed until it resumes, however often it forks. The GPUs' files
-    that stay open, such as those of `nvidia-smi -l`, each child opens anew,
-    through its source's connection to the device gofer, and re-creates the
-    driver's objects that they hold. In `e2e_nvproxy.sh`, a process counting
-    on the GPU, which checks its count in device memory at every step,
-    counts on from the fork in a child, two children at once, a child's
-    child, and two children of the source paused, while another process
-    holds `/dev/nvidiactl` open. A fork of a process with 64 MiB of device
-    memory took 1.2 s. As decided above, such families have only the
-    `compute` and `utility` capabilities.
+    checkpointed until it resumes, however often it forks. A dehydration
+    checkpoints them too, and the resume of the rehydrated branch, beside
+    its peers or in a new runtime, restores them. The GPUs' files that stay
+    open, such as those of `nvidia-smi -l`, each child opens anew, through
+    its source's connection to the device gofer, and re-creates the driver's
+    objects that they hold. In `e2e_nvproxy.sh`, a process counting on the
+    GPU, which checks its count in device memory at every step, counts on
+    from the fork in a child, two children at once, a child's child, and two
+    children of the source paused, while another process holds
+    `/dev/nvidiactl` open; and across the dehydrations of a branch beside
+    its peers and of a family's last branch. A fork of a process with 64 MiB
+    of device memory took 1.2 s. As decided above, such families have only
+    the `compute` and `utility` capabilities.
 *   **B6 on NVIDIA hosts:** redroid's x86-64 image boots with `--gfx`;
     SurfaceFlinger composes with ANGLE on the virtual GPU; Android's network
     validates, with `REDROID_DNS` in `e2e_redroid.sh` where the host's

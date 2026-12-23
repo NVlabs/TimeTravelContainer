@@ -12,7 +12,8 @@
 # a paused source forked twice too, while a process that is not CUDA's holds
 # the driver's control device open; and dehydrations, of a branch beside
 # its peers and of a family's last branch, which comes back in a new
-# runtime, after which new processes use the GPU.
+# runtime, after which new processes use the GPU and, with
+# --nvproxy-fork=snapshot, a process that counted counts on.
 #
 # On KVM, where a family's CUDA processes map the GPU in the Sentry's address
 # space, at the addresses that CUDA picks alike in every process, so that the
@@ -240,6 +241,10 @@ ttc pause "$SNAP@main" >/dev/null
 ttc fork "$SNAP@main" p1 >/dev/null
 ttc fork "$SNAP@main" p2 >/dev/null
 ttc resume "$SNAP@main" >/dev/null
+# A dehydration keeps the GPUs' state as a fork does: a branch dehydrated
+# beside its peers while it counts counts on when it is rehydrated.
+ttc dehydrate "$SNAP@kid" >/dev/null
+ttc rehydrate "$SNAP@kid" >/dev/null
 for target in "$SNAP@main" $(for b in $SNAP_BRANCHES; do echo "$SNAP@$b"; done); do
   wait_log "$target" "^exit=" 240
   loop_log=$(ttc exec "$target" cat /tmp/loop.log)
@@ -249,4 +254,21 @@ for target in "$SNAP@main" $(for b in $SNAP_BRANCHES; do echo "$SNAP@$b"; done);
   esac
 done
 ttc rm -f "$SNAP" >/dev/null
+
+# So does a family's last branch, which comes back in a new runtime.
+COLD="$NAME-cold"
+ttc run -d --name "$COLD" --nvproxy --nvproxy-fork=snapshot \
+  -v "$WORK_DIR:/work:ro" "$IMAGE" sleep infinity >/dev/null
+ttc exec -d "$COLD@main" sh -c 'exec 3</dev/nvidiactl; exec sleep infinity' >/dev/null
+start_loop "$COLD@main" 300
+wait_log "$COLD@main" "step 20 ok" 60
+ttc dehydrate "$COLD@main" >/dev/null
+ttc rehydrate "$COLD@main" >/dev/null
+wait_log "$COLD@main" "^exit=" 240
+loop_log=$(ttc exec "$COLD@main" cat /tmp/loop.log)
+case "$loop_log" in
+  *"step 300 ok"*"cudaloop: done"*exit=0) ;;
+  *) fail "a loop across its family's dehydration: $(echo "$loop_log" | tail -n 5)" ;;
+esac
+ttc rm -f "$COLD" >/dev/null
 echo "ttc nvproxy e2e: ok"
