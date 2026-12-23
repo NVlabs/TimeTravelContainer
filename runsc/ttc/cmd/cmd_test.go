@@ -1325,7 +1325,7 @@ func TestPsCommandLabelsAndExitedAreDockers(t *testing.T) {
 			{ID: "again", Branches: []Branch{{ID: "main", State: "running", ExitStatus: &three}}},
 		},
 		configs: map[string]familyConfig{
-			"web":  {Command: []string{"sh", "-c", `echo "two words"; exec sleep 120`}, Labels: map[string]string{"a": "2"}},
+			"web":  {Command: []string{"sh", "-c", `echo "two words" && exec sleep 120`}, Labels: map[string]string{"a": "2"}},
 			"done": {Command: []string{"sh", "-c", "exit 3"}, Labels: map[string]string{"b": "x", "a": "1"}},
 		},
 	}
@@ -1348,8 +1348,16 @@ func TestPsCommandLabelsAndExitedAreDockers(t *testing.T) {
 	if got := ps("-a", "--format", `{{.Names}}|{{.Command}}|{{.Labels}}|{{.Label "a"}}`); got != want {
 		t.Errorf("ps -a with commands and labels=\n%s\nwant\n%s", got, want)
 	}
-	if got, want := ps("--no-trunc", "--filter", "name=web", "--format", "{{.Command}}"), `"sh -c 'echo \"two words\"; exec sleep 120'"`+"\n"; got != want {
+	if got, want := ps("--no-trunc", "--filter", "name=web", "--format", "{{.Command}}"), `"sh -c 'echo \"two words\" && exec sleep 120'"`+"\n"; got != want {
 		t.Errorf("ps --no-trunc command=%q, want %q", got, want)
+	}
+	// As Docker's, the JSON of a row escapes <, > and & as HTML, and the json
+	// of a field's value does not.
+	if got, want := ps("--no-trunc", "--filter", "name=web", "--format", "{{json .Command}}"), `"\"sh -c 'echo \\\"two words\\\" && exec sleep 120'\""`+"\n"; got != want {
+		t.Errorf("ps json of a command=%q, want %q", got, want)
+	}
+	if got := ps("--no-trunc", "--filter", "name=web", "--format", "{{if .Command}}{{json .}}{{end}}"); !strings.Contains(got, `\u0026\u0026 exec sleep 120`) || strings.Contains(got, "&&") {
+		t.Errorf("ps json of a row=%q, want its & escaped", got)
 	}
 	if got, want := ps("--filter", "name=web", "--format", `table {{.Command}}\t{{.Labels}}\t{{.Label "a"}}`), "COMMAND                   LABELS    a\n"+`"sh -c 'echo \"two wo…"   a=2       2`+"\n"; got != want {
 		t.Errorf("ps table of commands and labels=%q, want %q", got, want)
@@ -1906,6 +1914,110 @@ func TestVolumeListJSON(t *testing.T) {
 	}
 	if err := runVolume([]string{"ls", "extra"}, &out, io.Discard, b); err == nil {
 		t.Error("volume ls accepted an argument")
+	}
+}
+
+// volume ls takes Docker's --quiet, --filter and --format, and volume inspect
+// Docker's --format; an inspect of volumes some of which do not exist shows
+// those that do and fails, as Docker's does.
+func TestVolumeListAndInspectAsDockers(t *testing.T) {
+	root := t.TempDir()
+	b := &runtimeBackend{dataRoot: root, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	for _, name := range []string{"web-data", "db-data", "cache"} {
+		if _, err := b.createVolume(name); err != nil {
+			t.Fatalf("creating volume %s: %v", name, err)
+		}
+	}
+	driver, err := b.volumeDriver()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A container uses db-data.
+	containerDir := filepath.Join(root, "containers", "db")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: "db", Name: "db", BundleDir: bundleDir,
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "running", CreatedAt: time.Unix(1, 0).UTC()}},
+		Volumes:  []ttcbundle.ManagedVolume{{Name: "db-data", Destination: "/data"}},
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		args   []string
+		status int
+		stdout string
+		stderr string
+	}{
+		{[]string{"ls", "-q"}, 0, "cache\ndb-data\nweb-data\n", ""},
+		{[]string{"ls", "-q", "--filter", "name=data"}, 0, "db-data\nweb-data\n", ""},
+		{[]string{"ls", "-q", "-f", "name=^web", "-f", "name=^cache$"}, 0, "cache\nweb-data\n", ""},
+		{[]string{"ls", "-q", "--filter", "dangling=true"}, 0, "cache\nweb-data\n", ""},
+		{[]string{"ls", "-q", "--filter", "dangling=false"}, 0, "db-data\n", ""},
+		{[]string{"ls", "-q", "--filter", "label=team"}, 0, "", ""},
+		{[]string{"ls", "-q", "--filter", "driver=" + driver, "--filter", "name=cache"}, 0, "cache\n", ""},
+		{[]string{"ls", "-q", "--filter", "driver=nosuch"}, 0, "", ""},
+		{[]string{"ls", "--format", "{{.Name}} {{.Scope}}", "--filter", "name=cache"}, 0, "cache local\n", ""},
+		{[]string{"ls", "--format", `table {{.Name}}\t{{.Driver}}`, "--filter", "name=cache"}, 0, "VOLUME NAME   DRIVER\ncache         " + driver + "\n", ""},
+		{[]string{"ls", "--format", `table {{.Name}}\t{{.Label "team"}}\t{{.Links}}`, "--filter", "name=cache"}, 0, "VOLUME NAME   team      LINKS\ncache                   N/A\n", ""},
+		{[]string{"ls", "--format", "json", "--filter", "name=cache"}, 0, `{"Availability":"N/A","Driver":"` + driver + `","Group":"N/A","Labels":"","Links":"N/A","Mountpoint":"","Name":"cache","Scope":"local","Size":"N/A","Status":"N/A"}` + "\n", ""},
+		// As Docker's, a format but a table's shows over --quiet.
+		{[]string{"ls", "-q", "--format", "{{.Driver}}", "--filter", "name=cache"}, 0, driver + "\n", ""},
+		{[]string{"ls", "-q", "--format", "table", "--filter", "name=cache"}, 0, "cache\n", ""},
+		{[]string{"ls", "--filter", "nosuch=1"}, 1, "", "ttc: unsupported volume ls filter \"nosuch\"\n"},
+		// As Docker's, dangling is what its values of true or false say.
+		{[]string{"ls", "-q", "--filter", "dangling=maybe", "--filter", "dangling=1"}, 0, "cache\nweb-data\n", ""},
+		{[]string{"ls", "-q", "--filter", "dangling=0"}, 0, "db-data\n", ""},
+		{[]string{"ls", "--filter", "dangling=maybe"}, 1, "", "ttc: invalid filter 'dangling=[maybe]'\n"},
+		{[]string{"ls", "--filter", "dangling=true", "--filter", "dangling=0"}, 1, "", "ttc: invalid filter 'dangling=[true 0]'\n"},
+		{[]string{"inspect", "-f", "{{.Name}} {{.Scope}}", "cache", "web-data"}, 0, "cache local\nweb-data local\n", ""},
+		{[]string{"inspect", "--format", "{{json .Labels}}", "cache"}, 0, "{}\n", ""},
+		{[]string{"inspect", "nosuch"}, 1, "[]\n", "ttc: volume \"nosuch\" does not exist\n"},
+		{[]string{"inspect", "--format", "json", "nosuch"}, 1, "[]\n", "ttc: volume \"nosuch\" does not exist\n"},
+		{[]string{"inspect", "-f", "{{.Name}}", "cache", "nosuch", "other"}, 1, "cache\n", "ttc: volume \"nosuch\" does not exist\nttc: volume \"other\" does not exist\n"},
+		// As Docker's, a format that shows none shows an empty line, and one
+		// of a field a volume has not fails.
+		{[]string{"inspect", "-f", "{{.Name}}", "nosuch"}, 1, "\n", "ttc: volume \"nosuch\" does not exist\n"},
+		{[]string{"inspect", "-f", "{{.Nosuch}}", "nosuch", "cache"}, 1, "\n", "ttc: volume \"nosuch\" does not exist\nttc: executing volume inspect format: template: volume inspect:1:2: executing \"volume inspect\" at <.Nosuch>: can't evaluate field Nosuch in type cmd.volumeInspect\n"},
+		{[]string{"inspect", "-f", "{{if eq .Name \"cache\"}}{{.Nosuch}}{{end}}{{.Name}}", "cache", "web-data"}, 1, "web-data\n", "ttc: executing volume inspect format: template: volume inspect:1:25: executing \"volume inspect\" at <.Nosuch>: can't evaluate field Nosuch in type cmd.volumeInspect\n"},
+		{[]string{"inspect", "-f", "{{.TTC.Nosuch}}", "cache"}, 0, "<no value>\n", ""},
+		{[]string{"inspect", "-f", "{{", "cache"}, 1, "", "ttc: parsing volume inspect format: template: volume inspect:1: unclosed action\n"},
+	} {
+		var stdout, stderr bytes.Buffer
+		status := runCommand(append([]string{"volume"}, test.args...), &stdout, &stderr, b)
+		if status != test.status || stdout.String() != test.stdout || stderr.String() != test.stderr {
+			t.Errorf("volume %q: status=%d, stdout=%q, stderr=%q; want %d, %q, %q", test.args, status, stdout.String(), stderr.String(), test.status, test.stdout, test.stderr)
+		}
+	}
+	// --format json gives the volumes on a line.
+	var stdout bytes.Buffer
+	if status := runCommand([]string{"volume", "inspect", "--format", "json", "cache", "web-data"}, &stdout, io.Discard, b); status != 0 {
+		t.Fatalf("volume inspect --format json: status %d", status)
+	}
+	var inspected []map[string]any
+	if err := json.Unmarshal(stdout.Bytes(), &inspected); err != nil || strings.Count(stdout.String(), "\n") != 1 {
+		t.Fatalf("volume inspect --format json: %q, %v", stdout.String(), err)
+	}
+	if len(inspected) != 2 || inspected[0]["Name"] != "cache" || inspected[1]["Name"] != "web-data" || inspected[0]["Scope"] != "local" {
+		t.Fatalf("volume inspect --format json: %v", inspected)
+	}
+	// A node of a cluster lists its own volumes that filters match, by
+	// its own containers, and asks another node to by the same filters.
+	listing, err := b.localVolumes([]string{"dangling=true", "name=data"})
+	if err != nil || !reflect.DeepEqual(listing, []clusterVolume{{Name: "web-data", Driver: driver}}) {
+		t.Fatalf("local volumes: %v, %v", listing, err)
+	}
+	if args := remoteVolumeArgs([]string{"dangling=true", "name=-x"}); !reflect.DeepEqual(args, []string{"volume", "ls", "--_local", "--filter=dangling=true", "--filter=name=-x"}) {
+		t.Fatalf("remote volume args: %q", args)
+	}
+	if args := remoteVolumeArgs(nil); !reflect.DeepEqual(args, []string{"volume", "ls", "--_local"}) {
+		t.Fatalf("remote volume args: %q", args)
 	}
 }
 

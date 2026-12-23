@@ -4493,6 +4493,14 @@ type psRow struct {
 	header     bool
 }
 
+// MarshalJSON gives the row's JSON as Docker's formats give a row's, with
+// <, > and & escaped as HTML, which their json of a field's value leaves
+// alone.
+func (r psRow) MarshalJSON() ([]byte, error) {
+	type plain psRow
+	return json.Marshal(plain(r))
+}
+
 // Label is the value of a label of the row's container, as Docker's ps
 // format has it; a table's header names the label.
 func (r psRow) Label(name string) string {
@@ -4907,65 +4915,76 @@ func writePsFormat(w io.Writer, rows []psRow, format string) error {
 		}
 		return nil
 	}
-	// As Docker's formatter takes a format: a table's begins with "table",
-	// and \t and \n are a tab and a newline, which a shell's quotes keep.
-	withHeader := strings.HasPrefix(format, "table")
-	if withHeader {
+	header := psRow{
+		ID: "CONTAINER ID", Names: "NAMES", Container: "CONTAINER", Branch: "BRANCH",
+		Image: "IMAGE", ImageID: "IMAGE ID", State: "STATE", Status: "STATUS",
+		Parent: "PARENT", CreatedAt: "CREATED AT", RunningFor: "CREATED",
+		Size: "SIZE", Command: "COMMAND", Labels: "LABELS", header: true,
+	}
+	values := make([]any, len(rows))
+	for i := range rows {
+		values[i] = rows[i]
+	}
+	return writeDockerFormat(w, "ps", format, "{{.ID}}", header, values)
+}
+
+// writeDockerFormat writes rows in format, a Go template of the command
+// name, as Docker's formatter writes them: a format that begins with
+// "table" is a table's, whose first row is header's and whose columns are
+// aligned as Docker's are, by a tabwriter of its settings; \t and \n, which
+// a shell's quotes keep, are a tab and a newline; each row ends with a
+// newline of its own; and nothing is written when a row fails the format.
+// A table of no format is one of fallback, and a format of json is a row's
+// JSON.
+func writeDockerFormat(w io.Writer, name, format, fallback string, header any, rows []any) error {
+	table := strings.HasPrefix(format, "table")
+	if table {
 		format = strings.TrimPrefix(format, "table")
+	} else if format == "json" {
+		format = "{{json .}}"
 	}
 	format = strings.NewReplacer(`\t`, "\t", `\n`, "\n").Replace(strings.Trim(format, " "))
 	if format == "" {
-		format = "{{.ID}}"
+		format = fallback
 	}
-	tmpl, err := template.New("ps").Funcs(template.FuncMap{
-		"json": func(value any) (string, error) {
-			data, err := json.Marshal(value)
-			return string(data), err
-		},
-		"lower": strings.ToLower,
-		"upper": strings.ToUpper,
-	}).Parse(format)
+	tmpl, err := template.New(name).Funcs(dockerTemplateFuncs()).Parse(format)
 	if err != nil {
-		return fmt.Errorf("parsing ps format: %w", err)
+		return fmt.Errorf("parsing %s format: %w", name, err)
 	}
-	// A table's columns are aligned as Docker's are, by a tabwriter of its
-	// settings.
 	var output bytes.Buffer
-	if withHeader {
-		header := psRow{
-			ID: "CONTAINER ID", Names: "NAMES", Container: "CONTAINER", Branch: "BRANCH",
-			Image: "IMAGE", ImageID: "IMAGE ID", State: "STATE", Status: "STATUS",
-			Parent: "PARENT", CreatedAt: "CREATED AT", RunningFor: "CREATED",
-			Size: "SIZE", Command: "COMMAND", Labels: "LABELS", header: true,
-		}
-		if err := executePsTemplate(&output, tmpl, header); err != nil {
-			return err
-		}
+	if table {
+		rows = append([]any{header}, rows...)
 	}
 	for _, row := range rows {
-		if err := executePsTemplate(&output, tmpl, row); err != nil {
-			return err
+		if err := tmpl.Execute(&output, row); err != nil {
+			return fmt.Errorf("executing %s format: %w", name, err)
 		}
+		output.WriteByte('\n')
 	}
-	if !withHeader {
+	if !table {
 		_, err := output.WriteTo(w)
 		return err
 	}
-	table := tabwriter.NewWriter(w, 10, 1, 3, ' ', 0)
-	if _, err := output.WriteTo(table); err != nil {
+	tabs := tabwriter.NewWriter(w, 10, 1, 3, ' ', 0)
+	if _, err := output.WriteTo(tabs); err != nil {
 		return err
 	}
-	return table.Flush()
+	return tabs.Flush()
 }
 
-// executePsTemplate writes a row of ps's format, which ends with a newline,
-// as each of Docker's does.
-func executePsTemplate(w *bytes.Buffer, tmpl *template.Template, row psRow) error {
-	if err := tmpl.Execute(w, row); err != nil {
-		return fmt.Errorf("executing ps format: %w", err)
+// dockerTemplateFuncs are the functions of Docker's formats, whose json is
+// inspect's, which escapes no HTML.
+func dockerTemplateFuncs() template.FuncMap {
+	return template.FuncMap{
+		"json": func(value any) (string, error) {
+			data, err := inspectJSON(value)
+			return string(data), err
+		},
+		"join":  strings.Join,
+		"lower": strings.ToLower,
+		"split": strings.Split,
+		"upper": strings.ToUpper,
 	}
-	w.WriteByte('\n')
-	return nil
 }
 
 type topColumn struct {
@@ -6837,6 +6856,151 @@ type volumeCommandBackend interface {
 	volumeDriver() (string, error)
 }
 
+// volumeRow is a volume as Docker's volume ls formats it, with the node a
+// cluster's volume is on. Its fields are in the order of Docker's JSON of a
+// row, and those of a cluster volume of Docker's, which TTC's volumes are
+// not, are N/A as Docker's are for a local volume. Nor have TTC's volumes a
+// mountpoint on the host or labels.
+type volumeRow struct {
+	Availability string
+	Driver       string
+	Group        string
+	Labels       string
+	Links        string
+	Mountpoint   string
+	Name         string
+	Node         string `json:",omitempty"`
+	Scope        string
+	Size         string
+	Status       string
+
+	header bool
+}
+
+// newVolumeRow is the row of the volume of name and driver on node, which
+// is empty outside a cluster.
+func newVolumeRow(name, driver, node string) volumeRow {
+	return volumeRow{
+		Availability: "N/A", Driver: driver, Group: "N/A", Links: "N/A",
+		Name: name, Node: node, Scope: "local", Size: "N/A", Status: "N/A",
+	}
+}
+
+// volumeHeader is the header row of a table of volume ls's format.
+var volumeHeader = volumeRow{
+	Availability: "AVAILABILITY", Driver: "DRIVER", Group: "GROUP", Labels: "LABELS",
+	Links: "LINKS", Mountpoint: "MOUNTPOINT", Name: "VOLUME NAME", Node: "NODE",
+	Scope: "SCOPE", Size: "SIZE", Status: "STATUS", header: true,
+}
+
+// Label is the value of a label of the volume, which TTC's volumes have
+// none of; a table's header names the label.
+func (r volumeRow) Label(name string) string {
+	if r.header {
+		return name
+	}
+	return ""
+}
+
+// volumeUserLister is a backend that knows which of its volumes are used.
+type volumeUserLister interface {
+	usedVolumeNames() (map[string]bool, error)
+}
+
+// usedVolumeNames names the volumes that containers use.
+func (b *runtimeBackend) usedVolumeNames() (map[string]bool, error) {
+	containers, err := ttcbundle.Store{Root: b.dataRoot}.ListContainers()
+	if err != nil {
+		return nil, err
+	}
+	used := make(map[string]bool)
+	for _, container := range containers {
+		for _, volume := range container.Volumes {
+			used[volume.Name] = true
+		}
+	}
+	return used, nil
+}
+
+// volumeFilter is the match of volume ls's filters, as Docker's: a volume
+// whose name an expression of name matches, whose driver is driver's, that
+// no container uses for dangling=true and that one uses for false; and none
+// for label, as TTC's volumes have no labels. Filters of a key match as any
+// of them does, and all keys must; as Docker's, dangling is what those of
+// its values that are true, false, 1 or 0 say, and is refused when they
+// say neither or both.
+func volumeFilter(filters []string, volumes volumeCommandBackend) (func(volumeRow) bool, error) {
+	parsed := make(map[string][]string)
+	for _, filter := range filters {
+		key, value, ok := strings.Cut(filter, "=")
+		if !ok || key == "" {
+			return nil, fmt.Errorf("invalid volume ls filter %q; want KEY=VALUE", filter)
+		}
+		switch key {
+		case "name":
+			if _, err := regexp.Compile(value); err != nil {
+				return nil, fmt.Errorf("invalid volume ls name filter %q: %w", value, err)
+			}
+		case "dangling", "driver", "label":
+		default:
+			return nil, fmt.Errorf("unsupported volume ls filter %q", key)
+		}
+		parsed[key] = append(parsed[key], value)
+	}
+	var used map[string]bool
+	dangling := false
+	if values, ok := parsed["dangling"]; ok {
+		isTrue := slices.Contains(values, "true") || slices.Contains(values, "1")
+		if isTrue == (slices.Contains(values, "false") || slices.Contains(values, "0")) {
+			return nil, fmt.Errorf("invalid filter 'dangling=%s'", values)
+		}
+		dangling = isTrue
+		lister, ok := volumes.(volumeUserLister)
+		if !ok {
+			return nil, errors.New("this backend does not know which volumes are used")
+		}
+		var err error
+		if used, err = lister.usedVolumeNames(); err != nil {
+			return nil, err
+		}
+	}
+	return func(row volumeRow) bool {
+		for key, values := range parsed {
+			matched := false
+			for _, value := range values {
+				switch key {
+				case "name":
+					matched, _ = regexp.MatchString(value, row.Name)
+				case "driver":
+					matched = row.Driver == value
+				case "dangling":
+					matched = used[row.Name] != dangling
+				}
+				if matched {
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	}, nil
+}
+
+// volumeInspect is a volume's inspect output: Docker's, without the host
+// mountpoint that TTC's volumes have none of, and TTC's own part. A format
+// of a field it has not fails, as Docker's does.
+type volumeInspect struct {
+	CreatedAt time.Time
+	Driver    string
+	Labels    map[string]string
+	Name      string
+	Options   map[string]string
+	Scope     string
+	TTC       map[string]any
+}
+
 // volumeInspectTTC is TTC's own part of a volume's inspect output. A cluster
 // node names itself: its volume is not another node's of the same name.
 func volumeInspectTTC(info ttcvolume.VolumeInfo, b volumeCommandBackend) map[string]any {
@@ -6847,9 +7011,11 @@ func volumeInspectTTC(info ttcvolume.VolumeInfo, b volumeCommandBackend) map[str
 	return result
 }
 
-// clusterVolumeBackend lists the named volumes of every node of a cluster.
+// clusterVolumeBackend lists the named volumes of every node of a cluster
+// that volume ls's filters match, which each node applies to its own: the
+// containers that use a volume are its node's.
 type clusterVolumeBackend interface {
-	clusterVolumes() ([]clusterVolume, bool, error)
+	clusterVolumes(filters []string) ([]clusterVolume, bool, error)
 }
 
 // clusterVolume is a named volume and the node whose local root holds it.
@@ -6883,56 +7049,97 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 		fs.SetOutput(io.Discard)
 		asJSON := fs.Bool("json", false, "print the volumes as a JSON array")
 		local := fs.Bool("_local", false, "list only the addressed daemon's volumes, as JSON")
+		quiet := fs.Bool("quiet", false, "only show volume names")
+		fs.BoolVar(quiet, "q", false, "only show volume names")
+		format := fs.String("format", "", "format rows using a Go template")
+		var filters stringSlice
+		fs.Var(&filters, "filter", "filter output (name, driver, dangling or label)")
+		fs.Var(&filters, "f", "filter output (name, driver, dangling or label)")
 		if err := fs.Parse(args[1:]); err != nil || fs.NArg() != 0 {
-			return errors.New("usage: ttc volume ls [--json]")
+			return errors.New("usage: ttc volume ls [--quiet] [--filter KEY=VALUE] [--format TEMPLATE] [--json]")
 		}
-		if !*local {
-			if clustered, ok := volumes.(clusterVolumeBackend); ok {
-				list, inCluster, err := clustered.clusterVolumes()
-				if err != nil {
-					return err
-				}
-				if inCluster {
-					sort.Slice(list, func(i, j int) bool {
-						return list[i].Name < list[j].Name || list[i].Name == list[j].Name && list[i].Node < list[j].Node
-					})
-					if *asJSON {
-						return json.NewEncoder(stdout).Encode(list)
-					}
-					tw := newTable(stdout)
-					fmt.Fprintln(tw, "DRIVER\tVOLUME NAME\tNODE")
-					for _, volume := range list {
-						fmt.Fprintf(tw, "%s\t%s\t%s\n", volume.Driver, volume.Name, volume.Node)
-					}
-					return tw.Flush()
+		match, err := volumeFilter(filters, volumes)
+		if err != nil {
+			return err
+		}
+		var rows []volumeRow
+		inCluster := false
+		if clustered, ok := volumes.(clusterVolumeBackend); ok && !*local {
+			list, member, err := clustered.clusterVolumes(filters)
+			if err != nil {
+				return err
+			}
+			inCluster = member
+			for _, volume := range list {
+				rows = append(rows, newVolumeRow(volume.Name, volume.Driver, volume.Node))
+			}
+		}
+		if !inCluster {
+			list, err := volumes.listVolumes()
+			if err != nil {
+				return err
+			}
+			driver, err := volumes.volumeDriver()
+			if err != nil {
+				return err
+			}
+			for _, info := range list {
+				if row := newVolumeRow(info.Name, driver, ""); match(row) {
+					rows = append(rows, row)
 				}
 			}
 		}
-		list, err := volumes.listVolumes()
-		if err != nil {
-			return err
-		}
-		driver, err := volumes.volumeDriver()
-		if err != nil {
-			return err
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-		if *local || *asJSON {
-			listing := make([]clusterVolume, 0, len(list))
-			for _, info := range list {
-				listing = append(listing, clusterVolume{Name: info.Name, Driver: driver})
+		sort.Slice(rows, func(i, j int) bool {
+			return rows[i].Name < rows[j].Name || rows[i].Name == rows[j].Name && rows[i].Node < rows[j].Node
+		})
+		switch {
+		case *local || *asJSON:
+			listing := make([]clusterVolume, 0, len(rows))
+			for _, row := range rows {
+				listing = append(listing, clusterVolume{Name: row.Name, Driver: row.Driver, Node: row.Node})
 			}
 			return json.NewEncoder(stdout).Encode(listing)
+		case *format != "" && strings.TrimSpace(*format) != "table":
+			// As Docker's, a format but a table's shows over --quiet.
+			values := make([]any, len(rows))
+			for i := range rows {
+				values[i] = rows[i]
+			}
+			return writeDockerFormat(stdout, "volume ls", *format, "{{.Name}}", volumeHeader, values)
+		case *quiet:
+			for _, row := range rows {
+				fmt.Fprintln(stdout, row.Name)
+			}
+			return nil
 		}
 		tw := newTable(stdout)
-		fmt.Fprintln(tw, "DRIVER\tVOLUME NAME")
-		for _, info := range list {
-			fmt.Fprintf(tw, "%s\t%s\n", driver, info.Name)
+		if inCluster {
+			fmt.Fprintln(tw, "DRIVER\tVOLUME NAME\tNODE")
+		} else {
+			fmt.Fprintln(tw, "DRIVER\tVOLUME NAME")
+		}
+		for _, row := range rows {
+			if inCluster {
+				fmt.Fprintf(tw, "%s\t%s\t%s\n", row.Driver, row.Name, row.Node)
+			} else {
+				fmt.Fprintf(tw, "%s\t%s\n", row.Driver, row.Name)
+			}
 		}
 		return tw.Flush()
 	case "inspect":
-		if len(args) < 2 {
-			return errors.New("usage: ttc volume inspect NAME [NAME...]")
+		fs := flag.NewFlagSet("volume inspect", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		format := fs.String("format", "", "format output using a Go template or json")
+		fs.StringVar(format, "f", "", "format output using a Go template or json")
+		if err := fs.Parse(args[1:]); err != nil || fs.NArg() == 0 {
+			return errors.New("usage: ttc volume inspect [--format TEMPLATE] NAME [NAME...]")
+		}
+		var tmpl *template.Template
+		if *format != "" && *format != "json" {
+			var err error
+			if tmpl, err = template.New("volume inspect").Funcs(dockerTemplateFuncs()).Parse(*format); err != nil {
+				return fmt.Errorf("parsing volume inspect format: %w", err)
+			}
 		}
 		list, err := volumes.listVolumes()
 		if err != nil {
@@ -6947,20 +7154,57 @@ func runVolume(args []string, stdout, stderr io.Writer, b backend) error {
 			byName[info.Name] = info
 			byName[info.ID] = info
 		}
-		result := make([]map[string]any, 0, len(args)-1)
-		for _, name := range args[1:] {
+		// As Docker's, it shows the volumes it finds and its format can show,
+		// and then says which it does not find and which the format fails.
+		result := make([]volumeInspect, 0, fs.NArg())
+		var formatted bytes.Buffer
+		var failures []error
+		for _, name := range fs.Args() {
 			info, ok := byName[name]
 			if !ok {
-				return fmt.Errorf("volume %q does not exist", name)
+				failures = append(failures, fmt.Errorf("volume %q does not exist", name))
+				continue
 			}
-			result = append(result, map[string]any{
-				"Name": info.Name, "Driver": driver,
-				"CreatedAt": info.CreatedAt, "Scope": "local",
-				"Labels": map[string]string{}, "Options": map[string]string{},
-				"TTC": volumeInspectTTC(info, volumes),
-			})
+			volume := volumeInspect{
+				CreatedAt: info.CreatedAt, Driver: driver,
+				Labels: map[string]string{}, Name: info.Name,
+				Options: map[string]string{}, Scope: "local",
+				TTC: volumeInspectTTC(info, volumes),
+			}
+			if tmpl == nil {
+				result = append(result, volume)
+				continue
+			}
+			var output bytes.Buffer
+			if err := tmpl.Execute(&output, volume); err != nil {
+				failures = append(failures, fmt.Errorf("executing volume inspect format: %w", err))
+				continue
+			}
+			formatted.Write(output.Bytes())
+			formatted.WriteByte('\n')
 		}
-		return writeInspectJSON(stdout, result)
+		switch {
+		case tmpl != nil:
+			// Docker's shows an empty line for none.
+			if formatted.Len() == 0 {
+				formatted.WriteByte('\n')
+			}
+			_, err = formatted.WriteTo(stdout)
+		case *format == "json":
+			err = writeInspectJSONLine(stdout, result)
+		default:
+			err = writeInspectJSON(stdout, result)
+		}
+		if err != nil {
+			return err
+		}
+		for i, err := range failures {
+			if i == len(failures)-1 {
+				return err
+			}
+			reportTargetError(stderr, err)
+		}
+		return nil
 	case "rm", "remove":
 		fs := flag.NewFlagSet("volume rm", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -9026,7 +9270,7 @@ func (b *runtimeBackend) listVolumes() ([]ttcvolume.VolumeInfo, error) {
 // belongs to one node: its branches there use it, and the same name on
 // another node is another volume. A node that does not answer is passed over
 // with a warning.
-func (b *runtimeBackend) clusterVolumes() ([]clusterVolume, bool, error) {
+func (b *runtimeBackend) clusterVolumes(filters []string) ([]clusterVolume, bool, error) {
 	if b.nodeID == "" || b.distributedSource == nil || b.distributedSource.directory == nil {
 		return nil, false, nil
 	}
@@ -9042,9 +9286,9 @@ func (b *runtimeBackend) clusterVolumes() ([]clusterVolume, bool, error) {
 		}
 		var listing []clusterVolume
 		if node.NodeID == b.nodeID {
-			listing, err = b.localVolumes()
+			listing, err = b.localVolumes(filters)
 		} else {
-			listing, err = b.remoteVolumes(node.NodeID)
+			listing, err = b.remoteVolumes(node.NodeID, filters)
 		}
 		if err != nil {
 			if b.stderr != nil {
@@ -9060,7 +9304,13 @@ func (b *runtimeBackend) clusterVolumes() ([]clusterVolume, bool, error) {
 	return result, true, nil
 }
 
-func (b *runtimeBackend) localVolumes() ([]clusterVolume, error) {
+// localVolumes lists the volumes of this node that volume ls's filters
+// match.
+func (b *runtimeBackend) localVolumes(filters []string) ([]clusterVolume, error) {
+	match, err := volumeFilter(filters, b)
+	if err != nil {
+		return nil, err
+	}
 	list, err := b.listVolumes()
 	if err != nil {
 		return nil, err
@@ -9071,12 +9321,17 @@ func (b *runtimeBackend) localVolumes() ([]clusterVolume, error) {
 	}
 	listing := make([]clusterVolume, 0, len(list))
 	for _, info := range list {
-		listing = append(listing, clusterVolume{Name: info.Name, Driver: driver})
+		if match(newVolumeRow(info.Name, driver, "")) {
+			listing = append(listing, clusterVolume{Name: info.Name, Driver: driver})
+		}
 	}
 	return listing, nil
 }
 
-func (b *runtimeBackend) remoteVolumes(node string) ([]clusterVolume, error) {
+// remoteVolumes lists the volumes of node that volume ls's filters match.
+// A node too old to take filters refuses them, and is passed over with a
+// warning, rather than to list volumes they do not match.
+func (b *runtimeBackend) remoteVolumes(node string, filters []string) ([]clusterVolume, error) {
 	peer, err := b.distributedSource.peer(node, false)
 	if err != nil {
 		return nil, err
@@ -9085,7 +9340,7 @@ func (b *runtimeBackend) remoteVolumes(node string) ([]clusterVolume, error) {
 	if err != nil {
 		return nil, err
 	}
-	status, output, diagnostic, err := executeRemoteDaemonCommand(context.Background(), peer, requestID, []string{"volume", "ls", "--_local"})
+	status, output, diagnostic, err := executeRemoteDaemonCommand(context.Background(), peer, requestID, remoteVolumeArgs(filters))
 	if err != nil {
 		return nil, err
 	}
@@ -9097,6 +9352,16 @@ func (b *runtimeBackend) remoteVolumes(node string) ([]clusterVolume, error) {
 		return nil, fmt.Errorf("decoding its volumes: %w", err)
 	}
 	return listing, nil
+}
+
+// remoteVolumeArgs are the arguments of the volume ls that lists the volumes
+// of a node that filters match.
+func remoteVolumeArgs(filters []string) []string {
+	args := []string{"volume", "ls", "--_local"}
+	for _, filter := range filters {
+		args = append(args, "--filter="+filter)
+	}
+	return args
 }
 
 func (b *runtimeBackend) volumeDriver() (string, error) {
