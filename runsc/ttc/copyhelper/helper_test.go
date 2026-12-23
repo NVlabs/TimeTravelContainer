@@ -39,6 +39,52 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// A copy keeps the setuid, setgid and sticky bits of the files it copies.
+func TestRoundTripKeepsSpecialModeBits(t *testing.T) {
+	// A setuid file, a setgid directory and a sticky one.
+	modes := map[string]os.FileMode{
+		"suid":   0755 | os.ModeSetuid,
+		"sgid":   os.ModeDir | 0775 | os.ModeSetgid,
+		"sticky": os.ModeDir | 0777 | os.ModeSticky,
+	}
+	source := filepath.Join(t.TempDir(), "tree")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range modes {
+		path := filepath.Join(source, name)
+		var err error
+		if mode.IsDir() {
+			err = os.Mkdir(path, 0700)
+		} else {
+			err = os.WriteFile(path, []byte(name), 0600)
+		}
+		if err == nil {
+			err = os.Chmod(path, mode)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stream bytes.Buffer
+	if err := WriteArchive(source, false, &stream); err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	if err := ExtractArchive(&stream, destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range modes {
+		info, err := os.Lstat(filepath.Join(destination, "tree", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode(); got != want {
+			t.Errorf("%s: mode %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestRejectsTraversalAndSymlinkAncestor(t *testing.T) {
 	for _, test := range []struct {
 		name    string

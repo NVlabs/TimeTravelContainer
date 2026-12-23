@@ -1132,7 +1132,10 @@ func applyCopyMetadata(target string, header *tar.Header, preserveOwner bool, de
 		return fmt.Errorf("setting ownership on %q: %w", target, err)
 	}
 	if header.Typeflag != tar.TypeSymlink {
-		if err := os.Chmod(target, os.FileMode(header.Mode)&07777); err != nil {
+		// The header's mode is a Unix one: os.Chmod would read its setuid,
+		// setgid and sticky bits as none, since an os.FileMode holds them
+		// elsewhere.
+		if err := unix.Chmod(target, uint32(header.Mode)&07777); err != nil {
 			return fmt.Errorf("setting mode on %q: %w", target, err)
 		}
 	}
