@@ -4745,6 +4745,30 @@ func TestInspectOfAPhysicalRuntimeSaysItDoesNotExist(t *testing.T) {
 	}
 }
 
+// A template addresses every key of inspect's HostConfig, as Docker's
+// templates address its typed HostConfig's every field.
+func TestInspectHostConfigTemplateValuesHaveEveryKey(t *testing.T) {
+	data, err := json.Marshal(InspectHostConfig{Tmpfs: map[string]string{"/tmp": ""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]any
+	if err := json.Unmarshal(data, &keys); err != nil {
+		t.Fatal(err)
+	}
+	values := inspectHostConfigTemplateValues(InspectHostConfig{})
+	for key := range keys {
+		if _, ok := values[key]; !ok {
+			t.Errorf("a template has no HostConfig.%s", key)
+		}
+	}
+	for key := range values {
+		if _, ok := keys[key]; !ok {
+			t.Errorf("a template has HostConfig.%s, which the JSON has not", key)
+		}
+	}
+}
+
 // writeInspectFormat writes containers as inspect --format writes them.
 func writeInspectFormat(w io.Writer, containers []InspectInfo, format string) error {
 	inspector, err := newInspectWriter("inspect", format)
@@ -5161,6 +5185,15 @@ func TestBuildInspectInfo(t *testing.T) {
 	}
 	if got, want := logTemplate.String(), "json-file|65536|3\n"; got != want {
 		t.Errorf("Docker log-config inspect template=%q, want %q", got, want)
+	}
+	// As Docker's, a container restarts by no policy unless its run gives
+	// one, which TTC's does not.
+	var restartTemplate bytes.Buffer
+	if err := writeInspectFormat(&restartTemplate, []InspectInfo{info}, `{{.HostConfig.RestartPolicy.Name}}|{{.HostConfig.RestartPolicy.MaximumRetryCount}}|{{json .HostConfig.RestartPolicy}}|{{.HostConfig.MemorySwap}}`); err != nil {
+		t.Fatalf("Docker restart-policy inspect template: %v", err)
+	}
+	if got, want := restartTemplate.String(), `no|0|{"Name":"no","MaximumRetryCount":0}|`+strconv.FormatInt(info.HostConfig.MemorySwap, 10)+"\n"; got != want {
+		t.Errorf("Docker restart-policy inspect template=%q, want %q", got, want)
 	}
 
 	if len(info.TTC.Branches) != 2 || info.TTC.Branches[0].Metadata.ID != "child" {

@@ -3290,6 +3290,7 @@ type InspectHostConfig struct {
 	Binds          []string                        `json:"Binds"`
 	NetworkMode    string                          `json:"NetworkMode"`
 	PortBindings   map[string][]InspectPortBinding `json:"PortBindings"`
+	RestartPolicy  InspectRestartPolicy            `json:"RestartPolicy"`
 	LogConfig      InspectLogConfig                `json:"LogConfig"`
 	ExtraHosts     []string                        `json:"ExtraHosts"`
 	DNS            []string                        `json:"Dns"`
@@ -3316,6 +3317,13 @@ type InspectHostConfig struct {
 	// its own, whose cgroup v2 it finds at /sys/fs/cgroup, and "host" for one
 	// made before, as Docker on a cgroup v2 and v1 host.
 	CgroupnsMode string `json:"CgroupnsMode"`
+}
+
+// InspectRestartPolicy is Docker's restart policy of a container. TTC
+// restarts none by a policy: each one's is Docker's "no".
+type InspectRestartPolicy struct {
+	Name              string `json:"Name"`
+	MaximumRetryCount int    `json:"MaximumRetryCount"`
 }
 
 // InspectMount is a Docker-compatible user mount description.
@@ -3667,6 +3675,7 @@ func inspectHostConfigTemplateValues(config InspectHostConfig) map[string]any {
 		"Binds":          config.Binds,
 		"NetworkMode":    config.NetworkMode,
 		"PortBindings":   config.PortBindings,
+		"RestartPolicy":  config.RestartPolicy,
 		"LogConfig":      config.LogConfig,
 		"ExtraHosts":     config.ExtraHosts,
 		"Dns":            config.DNS,
@@ -3677,6 +3686,7 @@ func inspectHostConfigTemplateValues(config InspectHostConfig) map[string]any {
 		"StopTimeout":    config.StopTimeout,
 		"PidsLimit":      config.PidsLimit,
 		"Memory":         config.Memory,
+		"MemorySwap":     config.MemorySwap,
 		"NanoCpus":       config.NanoCPUs,
 		"CpuShares":      config.CPUShares,
 		"CpuPeriod":      config.CPUPeriod,
@@ -12697,7 +12707,8 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			Image: container.Reference, Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
 		},
 		HostConfig: InspectHostConfig{
-			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),
+			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings,
+			RestartPolicy: InspectRestartPolicy{Name: "no"}, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),
 		},
 		Mounts: mounts,
 		TTC: TTCInspectInfo{
