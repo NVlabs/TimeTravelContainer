@@ -3456,6 +3456,31 @@ func TestExecSessionBeforeCombinedShortOptions(t *testing.T) {
 	}
 }
 
+func TestExecFailsWithDockerStatuses(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want int
+	}{
+		// Docker's CLI fails an exec whose options it cannot parse with
+		// 125, and one that names no container or command with 1.
+		{[]string{"exec", "--bogus", "demo@main", "true"}, 125},
+		{[]string{"exec", "-e", "=x", "demo@main", "true"}, 125},
+		{[]string{"exec", "--env==x"}, 125},
+		{[]string{"exec", "demo@main"}, 1},
+		{[]string{"exec", "--help"}, 0},
+		{[]string{"exec", "-e", " A=1", "-e", "B", "demo@main", "true"}, 0},
+	} {
+		b := &fakeBackend{}
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(test.args, &stdout, &stderr, b); status != test.want {
+			t.Errorf("%q: status=%d, want %d; stderr=%q", test.args, status, test.want, stderr.String())
+		}
+		if test.want != 0 && b.execRequest.target.container != "" {
+			t.Errorf("%q: reached the backend with %+v", test.args, b.execRequest)
+		}
+	}
+}
+
 func TestExecEnvironmentFile(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "env")

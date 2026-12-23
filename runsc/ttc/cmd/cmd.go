@@ -2958,8 +2958,15 @@ func runExec(args []string, stdout, stderr io.Writer, backend backend) error {
 	fs.Var(&capabilities, "cap", "add a Linux capability to the process")
 	processPath := fs.String("process", "", "OCI process JSON file (replaces command and process overrides)")
 	sessionID := fs.String("session", "", "durable branch-local exec session name")
+	// Docker's CLI fails an exec whose options it cannot parse, or whose -e
+	// names no variable, with 125.
 	if err := fs.Parse(args); err != nil {
-		return err
+		return commandStatus{code: 125, err: err}
+	}
+	for _, value := range env {
+		if name, _, _ := strings.Cut(value, "="); name == "" {
+			return commandStatus{code: 125, err: fmt.Errorf("invalid environment variable %q", value)}
+		}
 	}
 	usingProcess := *processPath != ""
 	if err := memberExecRefusal(backendRequester(backend), *processPath); err != nil {

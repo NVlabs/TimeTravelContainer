@@ -979,7 +979,8 @@ and `-e`.
 
 As Docker's, `ttc exec` exits with 127 when the container has no such command
 or working directory, with 126 when it may not run the command or use the
-directory, and with 1 when it has no such user or group. `-w` must name an
+directory, with 1 when it has no such user or group, and with 125 when its
+options cannot be parsed or an `-e` names no variable. `-w` must name an
 absolute path. `ttc run` fails with 127 or 126 when the container's command is
 missing or may not run, and otherwise with 125, and `ttc create` fails with
 125 when its options are not valid, so that neither failure reads as the
