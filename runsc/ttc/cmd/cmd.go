@@ -11891,6 +11891,10 @@ func (b *runtimeBackend) logs(target selector, options logsOptions) error {
 	// process whose console a follower could follow, and starting one failed
 	// the logs: what the branch wrote before is all there is.
 	followed, created := true, false
+	// An unplaced cluster branch, stopped or dehydrated, has the log that its
+	// publication kept: the node it ran on kept the log in its own root, which
+	// no other node reads, until it removed the family's files.
+	published := ""
 	if options.ExecID == "" {
 		if branch, branchErr := persistentBranchInfo(container, target.branch); branchErr == nil {
 			switch normalizeLifecycleState(branch.State) {
@@ -11899,9 +11903,21 @@ func (b *runtimeBackend) logs(target selector, options logsOptions) error {
 			case "dehydrating", "dehydrated":
 				followed = false
 			}
+			log, size, ok, err := b.publishedConsoleLog(container, branch)
+			if err != nil {
+				return fmt.Errorf("reading the published console log: %w", err)
+			}
+			if ok && size == 0 {
+				return nil
+			}
+			if ok {
+				published, followed = log, false
+			}
 		}
 	}
-	if !followed {
+	if published != "" {
+		paths.Log = published
+	} else if !followed {
 		paths = b.containerStore().BranchConsolePathsOf(container.ID, target.branch)
 	} else if options.ExecID == "" {
 		paths, err = b.ensureConsoleDrainIn(container, target, false)

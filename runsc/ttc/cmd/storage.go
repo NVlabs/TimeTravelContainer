@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	ttcconsole "gvisor.dev/gvisor/runsc/ttc/console"
 	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
@@ -504,6 +505,36 @@ type coldBranchManifest struct {
 	// sessions reattachable when a cold branch is claimed on another node.
 	ExecConsoleLogs []coldExecConsoleLog `json:"exec_console_logs,omitempty"`
 	ConsolePackSize uint64               `json:"console_pack_size,omitempty"`
+	// ConsoleLog is the branch's own console log, as `ttc logs` reads it,
+	// which the publication keeps beside the manifest (see
+	// captureColdConsoleLog). A publication of an older build kept none.
+	ConsoleLog *coldConsoleLog `json:"console_log,omitempty"`
+}
+
+// coldConsoleLog is a branch's console log that a publication keeps, at
+// coldConsoleLogPath: its generations' contents, oldest first, one after
+// another, unless they are empty.
+type coldConsoleLog struct {
+	// Generations are the log's files, oldest first, as the node the branch
+	// ran on kept them: each one's number, as ttcconsole.GenerationPath has
+	// it, and size.
+	Generations []coldConsoleLogGeneration `json:"generations,omitempty"`
+	// Retention is what the log's retention had dropped of it, if anything.
+	Retention *ttcconsole.RetentionStats `json:"retention,omitempty"`
+}
+
+type coldConsoleLogGeneration struct {
+	Generation int    `json:"generation"`
+	Size       uint64 `json:"size"`
+}
+
+// size is the size of the file the log is published in.
+func (l *coldConsoleLog) size() uint64 {
+	var size uint64
+	for _, generation := range l.Generations {
+		size += generation.Size
+	}
+	return size
 }
 
 type coldExecConsoleLog struct {
@@ -686,6 +717,19 @@ func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ttcstorage.Result{}, err
 	}
+	// The branch's console log is copied out as its filesystems publish, and
+	// every return waits for the copy.
+	consoleLog := make(chan capturedColdConsoleLog, 1)
+	go func(info ttcbundle.ContainerInfo, branch, manifest string) {
+		log, err := captureColdConsoleLog(store, info, branch, manifest)
+		consoleLog <- capturedColdConsoleLog{log: log, err: err}
+	}(info, branch.ID, path)
+	consoleLogPending := true
+	defer func() {
+		if consoleLogPending {
+			<-consoleLog
+		}
+	}()
 	// A branch rehydrated lazily from an older cold snapshot may still contain
 	// deferred graph nodes. Reattach their immutable shared source before
 	// sealing the next snapshot; resolver attachments are intentionally
@@ -811,6 +855,12 @@ func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent)
 	if err != nil {
 		return ttcstorage.Result{}, fmt.Errorf("capturing retained exec output: %w", err)
 	}
+	captured := <-consoleLog
+	consoleLogPending = false
+	if captured.err != nil {
+		return ttcstorage.Result{}, fmt.Errorf("capturing the branch's console log: %w", captured.err)
+	}
+	manifest.ConsoleLog = captured.log
 	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return ttcstorage.Result{}, err
@@ -836,6 +886,208 @@ func coldManifestPath(sharedRoot, container, branch, publicationID string) strin
 
 func coldConsolePackPath(manifestPath string) string {
 	return strings.TrimSuffix(manifestPath, filepath.Ext(manifestPath)) + ".console.pack"
+}
+
+// coldConsoleLogPath is where the publication whose manifest is at
+// manifestPath keeps its branch's own console log.
+func coldConsoleLogPath(manifestPath string) string {
+	return strings.TrimSuffix(manifestPath, filepath.Ext(manifestPath)) + ".console.log"
+}
+
+// capturedColdConsoleLog is what captureColdConsoleLog returned.
+type capturedColdConsoleLog struct {
+	log *coldConsoleLog
+	err error
+}
+
+// errConsoleLogRotated is a console log's generation going as it was read,
+// as one does that a follower rotates.
+var errConsoleLogRotated = errors.New("the console log rotated as it was read")
+
+// captureColdConsoleLog keeps the console log of branch, a branch of the
+// family info, beside the manifest at manifestPath (see coldConsoleLog). The
+// node a branch runs on keeps its log in the node's own root, which no other
+// node reads, and removes it with the family's files once no branch of the
+// family runs there: the logs of a stopped or dehydrated cluster branch
+// failed on every other node, "opening console log: file does not exist",
+// and on its own seconds later, and a branch rehydrated on another node went
+// on with a log that had none of what it had printed before.
+func captureColdConsoleLog(store ttcbundle.Store, info ttcbundle.ContainerInfo, branch, manifestPath string) (*coldConsoleLog, error) {
+	_, maxFiles := consoleRetentionOf(info)
+	paths := store.BranchConsolePathsOf(info.ID, branch)
+	for attempt := 1; ; attempt++ {
+		generations, err := writeColdConsoleLog(paths.Log, maxFiles, coldConsoleLogPath(manifestPath))
+		if errors.Is(err, errConsoleLogRotated) && attempt < 4 {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		log := &coldConsoleLog{Generations: generations}
+		retention, err := ttcconsole.ReadRetentionStats(paths.RetentionStats)
+		if err != nil {
+			return nil, err
+		}
+		if retention.EvictedBytes != 0 || retention.EvictedGenerations != 0 {
+			log.Retention = &retention
+		}
+		return log, nil
+	}
+}
+
+// writeColdConsoleLog writes the generations of the console log at log to
+// target, oldest first, and returns them; empty ones, or none, leave no
+// file. Each generation is copied as it was listed: one that a rotation
+// replaced or cut short meanwhile fails the copy with errConsoleLogRotated,
+// for the log to be listed again. The file's data is durable; its name is
+// once the caller's manifest, which it writes beside it after, is.
+func writeColdConsoleLog(log string, maxFiles int, target string) ([]coldConsoleLogGeneration, error) {
+	listed, err := listConsoleLogGenerations(log, maxFiles)
+	if err != nil {
+		return nil, err
+	}
+	generations := make([]coldConsoleLogGeneration, 0, len(listed))
+	var size uint64
+	for _, generation := range listed {
+		generations = append(generations, coldConsoleLogGeneration{Generation: generation.generation, Size: uint64(generation.info.Size())})
+		size += uint64(generation.info.Size())
+	}
+	if size == 0 {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return generations, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return nil, err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".tmp-")
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		_ = temporary.Close()
+		if !keep {
+			_ = os.Remove(temporary.Name())
+		}
+	}()
+	for _, generation := range listed {
+		input, err := os.Open(generation.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errConsoleLogRotated
+		}
+		if err != nil {
+			return nil, err
+		}
+		if opened, err := input.Stat(); err != nil || !os.SameFile(opened, generation.info) {
+			_ = input.Close()
+			if err != nil {
+				return nil, err
+			}
+			return nil, errConsoleLogRotated
+		}
+		copied, copyErr := io.CopyN(temporary, input, generation.info.Size())
+		closeErr := input.Close()
+		if errors.Is(copyErr, io.EOF) {
+			return nil, fmt.Errorf("%w: generation %d has %d of its %d bytes", errConsoleLogRotated, generation.generation, copied, generation.info.Size())
+		}
+		if copyErr != nil || closeErr != nil {
+			return nil, errors.Join(copyErr, closeErr)
+		}
+	}
+	if err := temporary.Sync(); err != nil {
+		return nil, err
+	}
+	if err := temporary.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(temporary.Name(), target); err != nil {
+		return nil, err
+	}
+	keep = true
+	return generations, nil
+}
+
+// installColdConsoleLog puts the console log that the publication at
+// manifestPath kept of branch, a branch of the family info, in this node's
+// root as the node it ran on kept it, generation by generation, for the
+// branch rehydrated here to go on writing it. It replaces what this node
+// holds of the branch's log from an earlier residence: the publication's is
+// the whole log of the branch's run, of which the node's is a part, or of a
+// run since left behind. A publication of an older build kept none, and
+// leaves the node's log as it is.
+//
+// What a crash of the node loses of it, the branch rehydrated here loses
+// too, and the publication has again.
+func installColdConsoleLog(store ttcbundle.Store, info ttcbundle.ContainerInfo, branch string, manifest coldBranchManifest, manifestPath string) error {
+	published := manifest.ConsoleLog
+	if published == nil {
+		return nil
+	}
+	_, maxFiles := consoleRetentionOf(info)
+	paths, err := store.BranchConsolePathsIn(info, branch)
+	if err != nil {
+		return err
+	}
+	var source *os.File
+	if published.size() != 0 {
+		if source, err = os.Open(coldConsoleLogPath(manifestPath)); err != nil {
+			return err
+		}
+		defer source.Close()
+	}
+	// The generations written, by number, each to the file renamed to it.
+	written := make(map[int]string, len(published.Generations))
+	defer func() {
+		for _, temporary := range written {
+			_ = os.Remove(temporary)
+		}
+	}()
+	for _, generation := range published.Generations {
+		if generation.Generation >= maxFiles {
+			return fmt.Errorf("the published console log has generation %d of the family's %d", generation.Generation, maxFiles)
+		}
+		temporary, err := os.CreateTemp(paths.FamilyDir, "."+filepath.Base(paths.Log)+".cold-")
+		if err != nil {
+			return err
+		}
+		written[generation.Generation] = temporary.Name()
+		var copyErr error
+		if generation.Size != 0 {
+			var copied int64
+			if copied, copyErr = io.CopyN(temporary, source, int64(generation.Size)); copyErr != nil {
+				copyErr = fmt.Errorf("copying %d of generation %d's %d bytes: %w", copied, generation.Generation, generation.Size, copyErr)
+			}
+		}
+		if err := errors.Join(copyErr, temporary.Close()); err != nil {
+			return err
+		}
+	}
+	// What retention dropped of the log is the publication's count: the
+	// node's is of the log replaced.
+	if published.Retention != nil {
+		if err := writeDurableJSON(paths.RetentionStats, published.Retention); err != nil {
+			return err
+		}
+	} else if err := os.Remove(paths.RetentionStats); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for generation := 0; generation < maxFiles; generation++ {
+		path := ttcconsole.GenerationPath(paths.Log, generation)
+		temporary, ok := written[generation]
+		if !ok {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		if err := os.Rename(temporary, path); err != nil {
+			return err
+		}
+		delete(written, generation)
+	}
+	return nil
 }
 
 func validColdExecID(value string) bool {
@@ -1312,6 +1564,9 @@ func (p *branchPublisher) Cleanup(intent ttcstorage.Intent) error {
 	}
 	if canceled && haveManifest {
 		if err := os.Remove(coldConsolePackPath(manifestPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := os.Remove(coldConsoleLogPath(manifestPath)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err := os.Remove(manifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -2407,6 +2662,25 @@ func validateColdBranchManifest(path string, manifest coldBranchManifest) (coldB
 			return coldBranchManifest{}, fmt.Errorf("cold exec console pack has size %d, want %d", packInfo.Size(), manifest.ConsolePackSize)
 		}
 	}
+	if log := manifest.ConsoleLog; log != nil {
+		// Oldest first, as a log's generations are numbered newest first.
+		var size uint64
+		for i, generation := range log.Generations {
+			if generation.Generation < 0 || (i > 0 && generation.Generation >= log.Generations[i-1].Generation) || generation.Size > math.MaxInt64-size {
+				return coldBranchManifest{}, errors.New("cold manifest has invalid console log generations")
+			}
+			size += generation.Size
+		}
+		if size != 0 {
+			logInfo, err := os.Stat(coldConsoleLogPath(path))
+			if err != nil {
+				return coldBranchManifest{}, fmt.Errorf("opening cold console log: %w", err)
+			}
+			if uint64(logInfo.Size()) != size {
+				return coldBranchManifest{}, fmt.Errorf("cold console log has size %d, want %d", logInfo.Size(), size)
+			}
+		}
+	}
 	seenMounts := make(map[string]struct{}, len(manifest.InternalMounts))
 	totalMountBytes := 0
 	for _, mount := range manifest.InternalMounts {
@@ -2690,6 +2964,11 @@ func (b *runtimeBackend) ensureLocalColdBranch(info ttcbundle.ContainerInfo, bra
 	if err := os.MkdirAll(filepath.Join(b.activeDataRoot(), "containers", info.ID), 0700); err != nil {
 		return err
 	}
+	// The branch's log goes on from what its publication kept: the node it
+	// ran on kept it in its own root.
+	if err := installColdConsoleLog(b.containerStore(), info, branch.ID, manifest, branch.StorageManifest); err != nil {
+		return fmt.Errorf("materializing the branch's console log: %w", err)
+	}
 	if len(manifest.Filesystems) == 0 {
 		return errors.New("cold manifest omits filesystem graph roots")
 	}
@@ -2755,6 +3034,33 @@ func (b *runtimeBackend) ensureLocalColdFilesystem(info ttcbundle.ContainerInfo,
 // has unplaced the branch.
 func offlineFilesystemHeldHere(node string, branch ttcbundle.BranchInfo) bool {
 	return !branch.Unplaced && branch.NodeID == node && (branch.StorageState == "local" || branch.StorageState == "publishing")
+}
+
+// publishedConsoleLog returns the console log that the publication of
+// branch, a branch of the family info, kept (see captureColdConsoleLog), its
+// size, and whether this node reads the branch's log there: an unplaced
+// branch's, which no node has held since that publication. A placed branch's
+// log is its node's, which commands on the branch are routed to. A
+// publication of an older build kept none, and the branch's log is the
+// node's, as it was.
+func (b *runtimeBackend) publishedConsoleLog(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) (string, uint64, bool, error) {
+	if b.nodeID == "" || !branch.Unplaced || branch.StorageManifest == "" {
+		return "", 0, false, nil
+	}
+	if err := validateColdManifestPath(b.dataRoot, branch.StorageManifest); err != nil {
+		return "", 0, false, err
+	}
+	manifest, err := readColdBranchManifest(branch.StorageManifest)
+	if err != nil {
+		return "", 0, false, err
+	}
+	if err := validateColdManifestIdentity(info, branch, manifest); err != nil {
+		return "", 0, false, err
+	}
+	if manifest.ConsoleLog == nil {
+		return "", 0, false, nil
+	}
+	return coldConsoleLogPath(branch.StorageManifest), manifest.ConsoleLog.size(), true, nil
 }
 
 // readyOfflineFilesystem readies, on this node, the filesystem of branch,
@@ -3400,13 +3706,17 @@ func collectColdStorageOlderThan(sharedRoot, localRoot string, publications *ttc
 		if err := os.Remove(coldConsolePackPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if err := os.Remove(coldConsoleLogPath(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		return os.Remove(path)
 	}); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// A crash may leave a fully-written console pack before its manifest was
-	// atomically published. Reclaim only TTC-named orphan packs after the same
-	// grace boundary used for manifests; unknown files remain untouched.
+	// A crash may leave a fully-written console pack, or console log, before
+	// its manifest was atomically published. Reclaim only TTC-named orphans
+	// after the same grace boundary used for manifests; unknown files remain
+	// untouched.
 	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, os.ErrNotExist) {
 			return nil
@@ -3414,10 +3724,18 @@ func collectColdStorageOlderThan(sharedRoot, localRoot string, publications *ttc
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".console.pack") {
+		if entry.IsDir() {
 			return nil
 		}
-		manifestPath := strings.TrimSuffix(path, ".console.pack") + ".json"
+		var manifestPath string
+		switch name := entry.Name(); {
+		case strings.HasSuffix(name, ".console.pack"):
+			manifestPath = strings.TrimSuffix(path, ".console.pack") + ".json"
+		case strings.HasSuffix(name, ".console.log"):
+			manifestPath = strings.TrimSuffix(path, ".console.log") + ".json"
+		default:
+			return nil
+		}
 		if _, err := os.Stat(manifestPath); err == nil {
 			return nil
 		} else if !errors.Is(err, os.ErrNotExist) {
