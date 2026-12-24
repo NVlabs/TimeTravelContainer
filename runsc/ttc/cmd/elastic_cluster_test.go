@@ -1969,6 +1969,136 @@ exit 2
 	}
 }
 
+// A pause records its branch paused before the branch's placement follows.
+// A node whose daemon was killed in between proposed the placement's new
+// state as it joined, which the authority refuses a node without execution
+// authority, "placement owner: node state joining has no execution
+// authority": the node did not start again. The joining node leaves the
+// change to its reconciliation once admitted.
+func TestJoiningNodeLeavesAPlacementStateToItsReadyPass(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", NodeID: "node-a",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "paused", CreatedAt: time.Unix(1, 0).UTC()}},
+	}
+	containerDir := filepath.Join(root, "containers", "web")
+	info.BundleDir = filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	// The runtime lists the sandbox of the Sentry whose PID is in "$0.pid".
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+shift 2
+case "$1" in
+list)
+	printf '[{"id":"web","pid":%s,"status":"running"}]\n' "$(cat "$0.pid")"
+	exit 0 ;;
+timetravel)
+	[ "$3" = branches ] && { echo '[{"ID":"main","State":"paused"}]'; exit 0; } ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// A stand-in Sentry of the container, of shell builtins alone.
+	stdin, hold, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	defer stdin.Close()
+	sentry := exec.Command("bash", "-c", "exec -a 'ttc-sentry[web]' bash -c 'while :; do read -t 30 || :; done' -- --root="+runtimeRoot+" web")
+	sentry.Stdin = stdin
+	if err := sentry.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = sentry.Process.Kill()
+		_ = sentry.Wait()
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		processes, err := sentryProcessesForRuntimeRoot(runtimeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(processes) == 1 && processes[0].PID == sentry.Process.Pid {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the stand-in Sentry %d was not found: %+v", sentry.Process.Pid, processes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := os.WriteFile(runsc+".pid", []byte(fmt.Sprint(sentry.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: node.Incarnation, State: cluster.PlacementRunning,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{
+		root: runtimeRoot, runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{directory: directory, placements: placements, transactions: &listedTransactions{}},
+	}
+	// Each step records the branch as given, and the placement follows the
+	// record once the node executes.
+	for _, step := range []struct {
+		node   cluster.NodeState
+		record string
+		want   cluster.PlacementState
+	}{
+		{cluster.NodeJoining, "paused", cluster.PlacementRunning},
+		{cluster.NodeReady, "paused", cluster.PlacementPaused},
+		{cluster.NodePressured, "running", cluster.PlacementRunning},
+		{cluster.NodeDraining, "paused", cluster.PlacementPaused},
+	} {
+		if step.node != node.State {
+			if node, err = directory.Transition(node.NodeID, node.Incarnation, step.node, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := backend.containerStore().UpdateBranchState("web", "main", step.record); err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.reconcilePlacementCatalog(); err != nil {
+			t.Fatalf("reconcilePlacementCatalog while %s: %v", step.node, err)
+		}
+		record, err := placements.Lookup("web", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record.State != step.want {
+			t.Errorf("placement %s while the node is %s, want %s", record.State, step.node, step.want)
+		}
+	}
+}
+
 // A cluster node's daemon killed in a dehydration, before the dehydration
 // queued its publication, left its branch dehydrating in its record, as no
 // command could take it: the node's reconciliation rolls it back as the

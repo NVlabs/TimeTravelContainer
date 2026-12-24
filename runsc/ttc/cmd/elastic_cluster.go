@@ -1254,7 +1254,15 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 			// in the desired stable state but the branch authority at the terminal
 			// publication state. Re-propose the idempotent stable placement update
 			// when either view differs; the authority then repairs both atomically.
-			if record.State != state || (authorityKnown && branchAuthority.Lifecycle != string(state)) {
+			//
+			// Only a node with execution authority may change a placement's
+			// state, which a joining node has not: it leaves the change to
+			// its pass once admitted. Proposed, the authority refused it,
+			// "placement owner: node state joining has no execution
+			// authority", and a node whose ttcd was killed in a pause, after
+			// the branch's record and before its placement, did not start.
+			executes := current.State == cluster.NodeReady || current.State == cluster.NodePressured || current.State == cluster.NodeDraining
+			if executes && (record.State != state || (authorityKnown && branchAuthority.Lifecycle != string(state))) {
 				if _, err := placements.UpdateStableState(placementFamily, placementBranch, b.nodeID, current.Incarnation, record.Generation, state, now); err != nil {
 					result = errors.Join(result, fmt.Errorf("updating placement state for %s@%s: %w", info.ID, branch.ID, err))
 				}
