@@ -638,7 +638,7 @@ func TestPrepareImageArchiveIOPassesRegularFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(args, " "); got != "image load --platform linux/amd64" || string(data) != "archive-input" {
@@ -657,7 +657,7 @@ func TestPrepareImageArchiveIOPassesRegularFiles(t *testing.T) {
 	if _, err := io.WriteString(archive, "archive-output"); err != nil {
 		t.Fatal(err)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	data, err = os.ReadFile(outputPath)
@@ -679,7 +679,7 @@ func TestPrepareImageArchiveIOStreamsOtherFiles(t *testing.T) {
 	if file, ok := input.(*os.File); !ok || file.Name() != os.DevNull || archive != nil || output != io.Discard || !commandUsesStdin(args) {
 		t.Fatalf("load input=%v archive=%v stdin=%t, want %s streamed", input, archive, commandUsesStdin(args), os.DevNull)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	args, input, output, archive, closeArchive, err = prepareImageArchiveIO(
@@ -690,7 +690,7 @@ func TestPrepareImageArchiveIOStreamsOtherFiles(t *testing.T) {
 	if file, ok := output.(*os.File); !ok || file.Name() != os.DevNull || archive != nil || input == nil {
 		t.Fatalf("save output=%v archive=%v, want %s streamed", output, archive, os.DevNull)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(args, " "); got != "save busybox:1.36" {
@@ -715,7 +715,7 @@ func TestPrepareCheckpointArchiveIOPassesRegularFiles(t *testing.T) {
 	if _, err := io.WriteString(archive, "checkpoint-output"); err != nil {
 		t.Fatal(err)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(outputPath)
@@ -742,7 +742,7 @@ func TestPrepareCheckpointArchiveIOPassesRegularFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(args, " "); got != "restore --node node-b --name copy -" || string(data) != "checkpoint-input" {
@@ -760,7 +760,7 @@ func TestPrepareCheckpointArchiveIOStreamsOtherFiles(t *testing.T) {
 	if file, ok := output.(*os.File); !ok || file.Name() != os.DevNull || archive != nil || input == nil {
 		t.Fatalf("checkpoint output=%v archive=%v, want %s streamed", output, archive, os.DevNull)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(args, " "); got != "checkpoint demo@main -" {
@@ -774,8 +774,228 @@ func TestPrepareCheckpointArchiveIOStreamsOtherFiles(t *testing.T) {
 	if file, ok := input.(*os.File); !ok || file.Name() != os.DevNull || archive != nil || output != io.Discard || !commandUsesStdin(args) {
 		t.Fatalf("restore input=%v archive=%v stdin=%t, want %s streamed", input, archive, commandUsesStdin(args), os.DevNull)
 	}
-	if err := closeArchive(); err != nil {
+	if err := closeArchive(true); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A checkpoint's or an image save's output file was opened, and truncated,
+// before the daemon ran the command: one refused, a checkpoint of an exited
+// branch or a save of a missing image, left an empty file at a new path, and
+// emptied an older checkpoint or archive at the path. The output is written
+// beside its path and takes its place only if the command succeeds, as
+// Docker's save does; a symlink's target is replaced, with its permissions.
+func TestArchiveOutputTakesItsPathOnlyOnSuccess(t *testing.T) {
+	for _, command := range []string{"checkpoint", "save"} {
+		prepare := func(path string) (*os.File, func(bool) error) {
+			t.Helper()
+			var archive *os.File
+			var finish func(bool) error
+			var err error
+			if command == "checkpoint" {
+				_, _, _, archive, finish, err = prepareCheckpointArchiveIO([]string{"checkpoint", "demo@main", path}, strings.NewReader(""), io.Discard)
+			} else {
+				_, _, _, archive, finish, err = prepareImageArchiveIO([]string{"save", "-o", path, "busybox:1.36"}, strings.NewReader(""), io.Discard)
+			}
+			if err != nil {
+				t.Fatalf("%s to %s: %v", command, path, err)
+			}
+			if archive == nil {
+				t.Fatalf("%s to %s passes no file", command, path)
+			}
+			if _, err := io.WriteString(archive, "new"); err != nil {
+				t.Fatal(err)
+			}
+			return archive, finish
+		}
+		entries := func(dir string) []string {
+			t.Helper()
+			list, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, entry := range list {
+				names = append(names, entry.Name())
+			}
+			return names
+		}
+		check := func(path, want string, mode os.FileMode) {
+			t.Helper()
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatalf("%s: %s: %v", command, path, err)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != want || info.Mode().Perm() != mode {
+				t.Errorf("%s: %s holds %q (%v), mode %v; want %q, mode %v", command, path, data, err, info.Mode().Perm(), want, mode)
+			}
+		}
+		dir := t.TempDir()
+		older := filepath.Join(dir, "older")
+		if err := os.WriteFile(older, []byte("older"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(older, 0640); err != nil {
+			t.Fatal(err)
+		}
+		_, finish := prepare(older)
+		check(older, "older", 0640)
+		if err := finish(false); err != nil {
+			t.Fatal(err)
+		}
+		check(older, "older", 0640)
+		fresh := filepath.Join(dir, "fresh")
+		_, finish = prepare(fresh)
+		if err := finish(false); err != nil {
+			t.Fatal(err)
+		}
+		if got := entries(dir); !slices.Equal(got, []string{"older"}) {
+			t.Errorf("%s: failed commands left %q", command, got)
+		}
+		_, finish = prepare(older)
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+		check(older, "new", 0640)
+		_, finish = prepare(fresh)
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+		check(fresh, "new", 0600)
+		targets := t.TempDir()
+		target := filepath.Join(targets, "target")
+		if err := os.WriteFile(target, []byte("older"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		_, finish = prepare(link)
+		// The new file is beside the file it is to replace, in its
+		// filesystem.
+		if got := entries(targets); len(got) != 2 {
+			t.Errorf("%s: through %s wrote %q beside its target", command, link, got)
+		}
+		if err := finish(true); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s: through %s replaced the symlink: %v", command, link, err)
+		}
+		check(target, "new", 0600)
+		if got := entries(dir); !slices.Equal(got, []string{"fresh", "link", "older"}) {
+			t.Errorf("%s: left %q", command, got)
+		}
+		if got := entries(targets); !slices.Equal(got, []string{"target"}) {
+			t.Errorf("%s: left %q beside the symlink's target", command, got)
+		}
+	}
+}
+
+// serveArchiveCommand answers one command on listener as ttcd answers a
+// checkpoint or an image save that it runs or refuses: it writes the
+// archive file the request passed, and exits with status.
+func serveArchiveCommand(listener net.Listener, status int) <-chan error {
+	served := make(chan error, 1)
+	go func() {
+		served <- func() error {
+			conn, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			header := make([]byte, 64<<10)
+			oob := make([]byte, syscall.CmsgSpace(4))
+			n, oobn, _, _, err := conn.(*net.UnixConn).ReadMsgUnix(header, oob)
+			if err != nil {
+				return err
+			}
+			messages, err := syscall.ParseSocketControlMessage(oob[:oobn])
+			if err != nil || len(messages) != 1 {
+				return fmt.Errorf("the request passed %d control messages: %v", len(messages), err)
+			}
+			fds, err := syscall.ParseUnixRights(&messages[0])
+			if err != nil || len(fds) != 1 {
+				return fmt.Errorf("the request passed %d files: %v", len(fds), err)
+			}
+			archive := os.NewFile(uintptr(fds[0]), "archive")
+			defer archive.Close()
+			line := header[:n]
+			if !bytes.HasSuffix(line, []byte("\n")) {
+				rest, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err != nil {
+					return err
+				}
+				line = append(line, rest...)
+			}
+			var req request
+			if err := json.Unmarshal(line, &req); err != nil {
+				return err
+			}
+			if !req.ArchiveFile {
+				return fmt.Errorf("request %q does not say it passes its archive file", req.Args)
+			}
+			if _, err := archive.WriteString("new"); err != nil {
+				return err
+			}
+			var writeMu sync.Mutex
+			if status != 0 {
+				if err := writeFrame(conn, &writeMu, daemonFrameStderr, []byte("ttc: refused\n")); err != nil {
+					return err
+				}
+			}
+			var encoded [4]byte
+			binary.BigEndian.PutUint32(encoded[:], uint32(status))
+			return writeFrame(conn, &writeMu, daemonFrameStatus, encoded[:])
+		}()
+	}()
+	return served
+}
+
+// The client puts an archive output in its path's place by the status of the
+// command that wrote it: one refused, as a checkpoint of an exited branch
+// is, leaves an older file there whole, though ttcd wrote some of the
+// output.
+func TestRunPutsAnArchiveOutputInPlaceOnlyOnSuccess(t *testing.T) {
+	for _, test := range []struct {
+		args   []string
+		status int
+		want   string
+	}{
+		{[]string{"checkpoint", "demo@x"}, 1, "older"},
+		{[]string{"save", "nosuch:none", "-o"}, 1, "older"},
+		{[]string{"checkpoint", "demo@main"}, 0, "new"},
+		{[]string{"save", "busybox:1.36", "-o"}, 0, "new"},
+	} {
+		socket := filepath.Join(shortSocketDir(t), "ttcd.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		path := filepath.Join(dir, "out")
+		if err := os.WriteFile(path, []byte("older"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		served := serveArchiveCommand(listener, test.status)
+		args := append(append([]string{"--daemon-socket", socket}, test.args...), path)
+		var stdout, stderr bytes.Buffer
+		status := Run(args, strings.NewReader(""), &stdout, &stderr)
+		err = <-served
+		listener.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status != test.status {
+			t.Errorf("Run(%q) = %d, want %d: %s", args, status, test.status, stderr.String())
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != test.want {
+			t.Errorf("Run(%q) left %q (%v), want %q", args, data, err, test.want)
+		}
+		if list, err := os.ReadDir(dir); err != nil || len(list) != 1 {
+			t.Errorf("Run(%q) left %d files beside %s: %v", args, len(list), path, err)
+		}
 	}
 }
 

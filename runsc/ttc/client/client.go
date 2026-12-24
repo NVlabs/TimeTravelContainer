@@ -136,7 +136,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	args, stdin, stdout, checkpoint, closeCheckpoint, err := prepareCheckpointArchiveIO(args, stdin, stdout)
 	if err != nil {
-		_ = closeArchive()
+		_ = closeArchive(false)
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
 		return failureStatus(err)
 	}
@@ -155,19 +155,22 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		args, stdin, stdout, finishCopy, err = prepareMemberCopy(args, stdin, stdout, stderr)
 	}
 	if err != nil {
-		_ = closeCheckpoint()
-		_ = closeArchive()
+		_ = closeCheckpoint(false)
+		_ = closeArchive(false)
 		fmt.Fprintf(stderr, "ttc: %v\n", err)
 		return failureStatus(err)
 	}
 	if opts.requestID != "" && (!commandCanRetry(args) || commandUsesStdin(args) && archive == nil) {
-		_ = closeCheckpoint()
-		_ = closeArchive()
+		_ = closeCheckpoint(false)
+		_ = closeArchive(false)
 		fmt.Fprintf(stderr, "ttc: --request-id applies to a command that ttcd can answer again from its record, not to %q\n", args[0])
 		return 2
 	}
 	status, err := runCommand(opts.socket, args, stdin, stdout, stderr, archive, opts.requestID)
-	closeErr := errors.Join(closeCheckpoint(), closeArchive())
+	// An archive output takes the place of its path's file only if the
+	// command made it.
+	succeeded := err == nil && status == 0
+	closeErr := errors.Join(closeCheckpoint(succeeded), closeArchive(succeeded))
 	if err != nil {
 		fmt.Fprintf(stderr, "ttc: daemon transport: %v\n", err)
 		return 1
@@ -205,9 +208,11 @@ func openFailure(err error) error {
 // filesystem namespace. A regular file is opened here and passed to the
 // daemon, which writes or reads it in place, and streams it on to a node it
 // routes the command to; anything else is streamed as standard output/input.
-func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]string, io.Reader, io.Writer, *os.File, func() error, error) {
+// The function returned closes the file, and puts a checkpoint's in its
+// path's place if the command succeeded; see openArchiveOutput.
+func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]string, io.Reader, io.Writer, *os.File, func(succeeded bool) error, error) {
 	result := append([]string(nil), args...)
-	closeArchive := func() error { return nil }
+	closeArchive := func(bool) error { return nil }
 	if len(result) == 0 {
 		return result, stdin, stdout, nil, closeArchive, nil
 	}
@@ -217,15 +222,15 @@ func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer
 			return result, stdin, stdout, nil, closeArchive, nil
 		}
 		path := result[len(result)-1]
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		file, finish, err := openArchiveOutput(path)
 		if err != nil {
 			return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening checkpoint output: %w", err))
 		}
 		result[len(result)-1] = "-"
 		if regularFile(file) {
-			return result, stdin, stdout, file, file.Close, nil
+			return result, stdin, stdout, file, finish, nil
 		}
-		return result, stdin, file, nil, file.Close, nil
+		return result, stdin, file, nil, finish, nil
 	case "restore":
 		if len(result) < 2 || result[len(result)-1] == "-" {
 			return result, stdin, stdout, nil, closeArchive, nil
@@ -237,12 +242,71 @@ func prepareCheckpointArchiveIO(args []string, stdin io.Reader, stdout io.Writer
 		}
 		result[len(result)-1] = "-"
 		if regularFile(file) {
-			return result, stdin, stdout, file, file.Close, nil
+			return result, stdin, stdout, file, closing(file), nil
 		}
-		return result, file, stdout, nil, file.Close, nil
+		return result, file, stdout, nil, closing(file), nil
 	default:
 		return result, stdin, stdout, nil, closeArchive, nil
 	}
+}
+
+// closing returns the function that finishes with an archive input, file,
+// which closes it whether its command succeeded or not.
+func closing(file *os.File) func(succeeded bool) error {
+	return func(bool) error { return file.Close() }
+}
+
+// openArchiveOutput opens path, a checkpoint's or an image save's output, as
+// Docker's client does a save's: a regular file, or a path with no file yet,
+// is written as a new file beside it, which finish puts in its place only if
+// the command succeeded, and otherwise removes. A command that fails then
+// leaves no file at path, and an older file there whole, where writing path
+// in place left an empty file or truncated the older one. A symlink's target
+// is the file replaced, and a replaced file's permissions are kept. Anything
+// else, a device or a pipe, is written in place, as is a file in a directory
+// that cannot take a new one.
+func openArchiveOutput(path string) (*os.File, func(succeeded bool) error, error) {
+	target := path
+	info, err := os.Stat(path)
+	if err == nil && !info.Mode().IsRegular() || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return openArchiveOutputInPlace(path)
+	}
+	if link, err := os.Lstat(path); err == nil && link.Mode()&os.ModeSymlink != 0 {
+		if target, err = filepath.EvalSymlinks(path); err != nil {
+			return openArchiveOutputInPlace(path)
+		}
+	}
+	file, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+".ttc-tmp-")
+	if err != nil {
+		return openArchiveOutputInPlace(path)
+	}
+	if info != nil {
+		// Best effort: the new file is the user's either way.
+		_ = file.Chmod(info.Mode().Perm())
+	}
+	finish := func(succeeded bool) error {
+		err := file.Close()
+		if succeeded && err == nil {
+			if err = os.Rename(file.Name(), target); err == nil {
+				return nil
+			}
+		}
+		if removeErr := os.Remove(file.Name()); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			err = errors.Join(err, removeErr)
+		}
+		return err
+	}
+	return file, finish, nil
+}
+
+// openArchiveOutputInPlace opens path, an archive output, to be written in
+// place.
+func openArchiveOutputInPlace(path string) (*os.File, func(succeeded bool) error, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return nil, nil, err
+	}
+	return file, closing(file), nil
 }
 
 // regularFile reports whether file is a regular file.
@@ -256,13 +320,15 @@ func regularFile(file *os.File) bool {
 // especially through a control-only gateway whose filesystem differs from
 // the user's login node: a regular file is opened here and passed to it, as
 // prepareCheckpointArchiveIO passes one, and anything else is streamed.
-func prepareImageArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]string, io.Reader, io.Writer, *os.File, func() error, error) {
+// The function returned closes the file, and puts a save's in its path's
+// place if the command succeeded; see openArchiveOutput.
+func prepareImageArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]string, io.Reader, io.Writer, *os.File, func(succeeded bool) error, error) {
 	result := append([]string(nil), args...)
 	command, start := result[0], 1
 	if command == "image" && len(result) > 1 {
 		command, start = result[1], 2
 	}
-	closeArchive := func() error { return nil }
+	closeArchive := func(bool) error { return nil }
 	var short, long string
 	switch command {
 	case "load":
@@ -308,18 +374,18 @@ func prepareImageArchiveIO(args []string, stdin io.Reader, stdout io.Writer) ([]
 			return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening image archive: %w", err))
 		}
 		if regularFile(file) {
-			return result, stdin, stdout, file, file.Close, nil
+			return result, stdin, stdout, file, closing(file), nil
 		}
-		return result, file, stdout, nil, file.Close, nil
+		return result, file, stdout, nil, closing(file), nil
 	}
-	file, err := os.OpenFile(value, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	file, finish, err := openArchiveOutput(value)
 	if err != nil {
 		return nil, stdin, stdout, nil, closeArchive, openFailure(fmt.Errorf("opening image archive output: %w", err))
 	}
 	if regularFile(file) {
-		return result, stdin, stdout, file, file.Close, nil
+		return result, stdin, stdout, file, finish, nil
 	}
-	return result, stdin, file, nil, file.Close, nil
+	return result, stdin, file, nil, finish, nil
 }
 
 func parseGlobal(args []string, stdout io.Writer) (options, []string, bool, error) {
