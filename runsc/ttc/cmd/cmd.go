@@ -22367,6 +22367,19 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 			return fmt.Errorf("removing persistent artifacts for %s: %w", target, err)
 		}
 		if err := store.RemoveBranchRecord(target.container, target.branch); err != nil {
+			if errors.Is(err, ttcbundle.ErrLastPhysicalBranch) {
+				// The runtime's other branches went after this removal read its
+				// record, as a removal on another node takes a cold one, and
+				// the record holds this branch alone: it goes whole, as when
+				// the branch was its only one to begin with (see above). The
+				// removal failed instead, "cannot retain an empty physical
+				// container record", having destroyed the branch's runtime,
+				// which the node's reconciliation then took for lost: the
+				// branch stayed, corrupted, and its runtime's record for good.
+				if removed, removeErr := b.removeEmptiedPhysicalRuntime(target, logicalFamily, requested); removed || removeErr != nil {
+					return removeErr
+				}
+			}
 			if portErr != nil {
 				return fmt.Errorf("persisting deletion of %s: %w (stopping published ports also failed: %v)", target, err, portErr)
 			}
@@ -22407,6 +22420,25 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		}
 	}
 	return portErr
+}
+
+// removeEmptiedPhysicalRuntime removes the physical runtime whose record has
+// the branch of target, which destroy removes, as its last, with the branch,
+// as destroy removes one whose only branch the branch was when it began: it
+// reports whether it did. It does not if an import is going into the runtime,
+// or a branch came into its record since.
+func (b *runtimeBackend) removeEmptiedPhysicalRuntime(target selector, logicalFamily string, requested selector) (bool, error) {
+	latest, err := b.containerStore().LoadRuntimeContainer(target.container)
+	if err != nil || !latest.IsDistributedPhysicalRuntime() || len(latest.DistributedForkImports) != 0 {
+		return false, nil
+	}
+	if len(latest.Branches) != 1 || latest.Branches[0].ID != target.branch {
+		return false, nil
+	}
+	if err := b.removeFamily(target.container, true, false, &latest); err != nil {
+		return true, err
+	}
+	return true, b.removeLogicalBranchPlacement(logicalFamily, requested.branch)
 }
 
 func branchRemovalRequiresForce(state string, corrupted bool) bool {

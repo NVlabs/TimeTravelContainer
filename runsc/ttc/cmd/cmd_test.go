@@ -8974,6 +8974,146 @@ exit 2
 	}
 }
 
+// The removal of the branch a remote fork's runtime runs, beside a cold one
+// that a removal on another node takes meanwhile, removes the runtime's record
+// with the branch, as when the branch was its only one: it failed, "cannot
+// retain an empty physical container record", having destroyed the branch's
+// runtime, and the branch stayed, corrupted, with its runtime's record.
+func TestRemovalOfARuntimesBranchAsAnotherNodeRemovesItsColdOne(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	// The runtime, fork-x, runs b; a is cold. Its deletion makes
+	// runsc+".deleting", waits for runsc+".go", and leaves runsc+".deleted".
+	script := `#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+if [ "$3" = "list" ]; then
+	if [ -e "$0.deleted" ]; then
+		echo '[]'
+	else
+		printf '[{"id":"fork-x","pid":%s,"status":"running"}]\n' "$PPID"
+	fi
+	exit 0
+fi
+if [ "$3" = "timetravel" ] && [ "$4" = "fork-x" ] && [ "$5" = "branches" ]; then
+	echo '[{"ID":"b","ParentID":"","State":"running","ForkMetrics":{"SourceDowntime":0,"Kernel":{"Total":0},"Total":0}}]'
+	exit 0
+fi
+if [ "$3" = "timetravel" ] && [ "$4" = "fork-x" ] && [ "$5" = "prepare-stop" ] && [ "$6" = "b" ]; then
+	exit 0
+fi
+if [ "$3" = "delete" ] && [ "$4" = "--force" ] && [ "$5" = "fork-x" ]; then
+	: > "$0.deleting"
+	i=0
+	while [ ! -e "$0.go" ] && [ $i -lt 2000 ]; do
+		sleep 0.01
+		i=$((i + 1))
+	done
+	: > "$0.deleted"
+	exit 0
+fi
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake runsc: %v", err)
+	}
+	dataRoot := filepath.Join(dir, "data")
+	write := func(info ttcbundle.ContainerInfo) {
+		t.Helper()
+		bundleDir := filepath.Join(dataRoot, "containers", info.ID, "bundle")
+		if err := os.MkdirAll(bundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		info.BundleDir = bundleDir
+		if err := writeCurrentBundleFixture(filepath.Join(dataRoot, "containers", info.ID, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(ttcbundle.ContainerInfo{
+		ID: "family", Name: "web", State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: defaultBranchID, NodeID: "node-b", State: "running"}},
+	})
+	write(ttcbundle.ContainerInfo{
+		ID: "fork-x", Name: "fork-x", State: "running",
+		DistributedFamilyID: "family", DistributedPhysicalRuntime: true,
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "a", ParentID: defaultBranchID, State: "dehydrated"},
+			{ID: "b", ParentID: "a", NodeID: "node-a", State: "running"},
+		},
+	})
+	placements, err := cluster.OpenPlacementStore(filepath.Join(dataRoot, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	placed := make(map[string]*cluster.PlacementRecord)
+	for _, branch := range []string{"a", "b"} {
+		record, err := placements.Create(cluster.PlacementRecord{
+			FamilyID: "family", FamilyName: "web", BranchID: branch,
+			PhysicalContainer: "fork-x", PhysicalBranch: branch,
+			OwnerNode: "node-a", OwnerIncarnation: "inc-a", State: cluster.PlacementRunning,
+		}, time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		placed[branch] = record
+	}
+	b := &runtimeBackend{
+		root: "/runtime", runsc: runsc, dataRoot: dataRoot, localRoot: t.TempDir(), nodeID: "node-a",
+		stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}},
+	}
+	removed := make(chan error, 1)
+	go func() {
+		removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+	}()
+	// Another node removes a while b's runtime goes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(runsc + ".deleting"); err == nil {
+			break
+		}
+		select {
+		case err := <-removed:
+			t.Fatalf("the removal of b returned before it deleted its runtime: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the removal of b did not delete its runtime")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	store := ttcbundle.Store{Root: dataRoot}
+	if err := store.RemoveBranchRecord("fork-x", "a"); err != nil {
+		t.Fatalf("removing a, as another node does: %v", err)
+	}
+	if err := placements.Remove("family", "a", placed["a"].Generation); err != nil {
+		t.Fatalf("removing the placement of a: %v", err)
+	}
+	if err := os.WriteFile(runsc+".go", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing b: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the removal of b did not return")
+	}
+	if info, err := store.LoadRuntimeContainer("fork-x"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the runtime's record remains, with branches %+v (%v)", info.Branches, err)
+	}
+	if record, err := placements.Lookup("family", "b"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the placement of b remains: %+v (%v)", record, err)
+	}
+}
+
 // interruptedDehydrationFixture is a standalone family, web, whose branch main
 // is recorded as dehydrating while its Sentry holds a capture that was never
 // made durable: what ttcd leaves if it dies in the middle of a dehydration.

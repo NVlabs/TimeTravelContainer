@@ -165,6 +165,39 @@ func TestCompareAndSwapBranchNodeIDDoesNotInheritFamilyOwner(t *testing.T) {
 	}
 }
 
+// The record of a physical runtime keeps its last branch, with which it goes
+// whole: a removal of the branch's record is refused as ErrLastPhysicalBranch,
+// which tells destroy to remove the runtime's record instead.
+func TestRemoveBranchRecordKeepsAPhysicalRuntimesLastBranch(t *testing.T) {
+	root := t.TempDir()
+	id := "fork-f886bebbd48d849a6a46affa8ffd2e77"
+	containerDir := filepath.Join(root, "containers", id)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentContainerFixture(filepath.Join(containerDir, "container.json"), &ContainerInfo{
+		ID: id, Name: id, BundleDir: bundleDir, DistributedFamilyID: "family-id", DistributedPhysicalRuntime: true, State: "running",
+		Branches: []BranchInfo{{ID: "a", State: "dehydrated"}, {ID: "b", ParentID: "a", State: "running"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	if err := store.RemoveBranchRecord(id, "a"); err != nil {
+		t.Fatalf("removing a branch beside another: %v", err)
+	}
+	if err := store.RemoveBranchRecord(id, "b"); !errors.Is(err, ErrLastPhysicalBranch) {
+		t.Fatalf("removing the last branch: %v, want ErrLastPhysicalBranch", err)
+	}
+	info, err := store.LoadRuntimeContainer(id)
+	if err != nil || len(info.Branches) != 1 || info.Branches[0].ID != "b" {
+		t.Fatalf("after the refusal, branches %+v (%v), want b alone", info.Branches, err)
+	}
+}
+
 func TestClearBranchMemoryGraphIfIsGenerationFenced(t *testing.T) {
 	root := t.TempDir()
 	containerDir := filepath.Join(root, "containers", "container-id")

@@ -6135,6 +6135,10 @@ func (s Store) ReconcileNodeRuntimeUnavailable(name, nodeID string, loss Runtime
 	})
 }
 
+// ErrLastPhysicalBranch is RemoveBranchRecord's refusal to remove the last
+// branch of a physical runtime's record, which goes whole with it instead.
+var ErrLastPhysicalBranch = errors.New("cannot retain an empty physical container record")
+
 // RemoveBranchRecord removes a branch from persistent metadata and splices its
 // direct children to its parent. No tombstone is retained, so branch IDs are
 // reusable and metadata size tracks live branches rather than branch history.
@@ -6163,7 +6167,7 @@ func (s Store) RemoveBranchRecord(name, branchID string) error {
 		info.Branches = append(info.Branches[:index], info.Branches[index+1:]...)
 		if len(info.Branches) == 0 {
 			if info.IsDistributedPhysicalRuntime() {
-				return false, errors.New("cannot retain an empty physical container record")
+				return false, ErrLastPhysicalBranch
 			}
 			info.DistributedCatalogOnly = true
 		}
