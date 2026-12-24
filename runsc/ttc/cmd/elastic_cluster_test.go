@@ -2165,13 +2165,13 @@ func TestClaimUnplacedLifecycleTargetRecordsSelectedNode(t *testing.T) {
 	}
 }
 
-// A rehydration routed here that a removal of its branch raced, which removed
-// the branch after the command was routed, was refused naming the branch
-// alone, `branch "gone" does not exist`. It names it as the client did, as a
-// command routed after the removal is refused.
-func TestClaimOfABranchRemovedSinceNamesItAsGiven(t *testing.T) {
+// coldClaimFixture is cluster node node-a, whose family web, of an ID that is
+// not its name, has one branch, main, dehydrated and unplaced. The node's
+// backend reads placements through what wrap makes of the store, if wrap is
+// not nil.
+func coldClaimFixture(t *testing.T, wrap func(cluster.PlacementCatalog) cluster.PlacementCatalog) (*daemonServer, *runtimeBackend, *cluster.PlacementStore, string) {
+	t.Helper()
 	root := t.TempDir()
-	// The family's ID is not the name the client gives.
 	const id = "5b1f0c2e7a9d4e6f8a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f"
 	containerDir := filepath.Join(root, "containers", id)
 	bundleDir := filepath.Join(containerDir, "bundle")
@@ -2187,11 +2187,11 @@ func TestClaimOfABranchRemovedSinceNamesItAsGiven(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	store, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := placements.Create(cluster.PlacementRecord{FamilyID: id, BranchID: "main", State: cluster.PlacementUnplaced}, time.Now()); err != nil {
+	if _, err := store.Create(cluster.PlacementRecord{FamilyID: id, BranchID: "main", State: cluster.PlacementUnplaced}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
@@ -2206,14 +2206,120 @@ func TestClaimOfABranchRemovedSinceNamesItAsGiven(t *testing.T) {
 	if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
 		t.Fatal(err)
 	}
+	var placements cluster.PlacementCatalog = store
+	if wrap != nil {
+		placements = wrap(store)
+	}
 	server := &daemonServer{clusterDirectory: directory, clusterCapabilities: &node.Capabilities}
 	backend := &runtimeBackend{
 		dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
 		distributedSource: &distributedSourceRuntime{directory: directory, placements: placements},
 	}
-	err = server.claimUnplacedLifecycleTargets(backend, []string{"rehydrate", "web@gone"})
+	return server, backend, store, id
+}
+
+// A rehydration routed here that a removal of its branch raced, which removed
+// the branch after the command was routed, was refused naming the branch
+// alone, `branch "gone" does not exist`. It names it as the client did, as a
+// command routed after the removal is refused.
+func TestClaimOfABranchRemovedSinceNamesItAsGiven(t *testing.T) {
+	server, backend, _, _ := coldClaimFixture(t, nil)
+	err := server.claimUnplacedLifecycleTargets(backend, []string{"rehydrate", "web@gone"})
 	if err == nil || err.Error() != "branch web@gone does not exist" || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rehydration of a branch removed since: %v, want that web@gone does not exist", err)
+	}
+}
+
+// racingPlacements is a placement catalog in which another node acts on a
+// placement as a command reads it: after the first lookup, or before the first
+// claim.
+type racingPlacements struct {
+	cluster.PlacementCatalog
+	afterLookup, beforeClaim func()
+}
+
+// Lookup implements cluster.PlacementCatalog.Lookup.
+func (p *racingPlacements) Lookup(family, branch string) (*cluster.PlacementRecord, error) {
+	record, err := p.PlacementCatalog.Lookup(family, branch)
+	if hook := p.afterLookup; hook != nil {
+		p.afterLookup = nil
+		hook()
+	}
+	return record, err
+}
+
+// ClaimUnplaced implements cluster.PlacementCatalog.ClaimUnplaced.
+func (p *racingPlacements) ClaimUnplaced(family, branch, owner, incarnation, physicalContainer, physicalBranch string, generation uint64, state cluster.PlacementState, now time.Time) (*cluster.PlacementRecord, error) {
+	if hook := p.beforeClaim; hook != nil {
+		p.beforeClaim = nil
+		hook()
+	}
+	return p.PlacementCatalog.ClaimUnplaced(family, branch, owner, incarnation, physicalContainer, physicalBranch, generation, state, now)
+}
+
+// A start or a rehydration of a cold branch that another node claims after
+// the command resolved it, as a removal there claims it, found the placement
+// the other node's and was refused, "cold-branch placement for fc@c1r41
+// belongs to n1/...". It is refused as routed stale, as a command that
+// resolved the branch there is, naming the node, whether the claim finds the
+// placement the other node's or loses its own to the other's; its router then
+// sends it on. A placement claimed but owned by no node is refused as before.
+func TestClaimOfABranchAnotherNodeClaimsMeanwhile(t *testing.T) {
+	for _, when := range []string{"resolved", "claiming", "unowned"} {
+		t.Run(when, func(t *testing.T) {
+			var racing *racingPlacements
+			server, backend, store, id := coldClaimFixture(t, func(store cluster.PlacementCatalog) cluster.PlacementCatalog {
+				racing = &racingPlacements{PlacementCatalog: store}
+				return racing
+			})
+			// node-b claims the branch, as its removal there would.
+			claim := func() {
+				record, err := store.Lookup(id, "main")
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := store.ClaimUnplaced(id, "main", "node-b", "boot-b", id, "main", record.Generation, cluster.PlacementMaterializing, time.Now()); err != nil {
+					t.Error(err)
+				}
+			}
+			switch when {
+			case "resolved":
+				racing.afterLookup = claim
+			case "claiming":
+				racing.beforeClaim = claim
+			case "unowned":
+				record, err := store.Lookup(id, "main")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := store.Remove(id, "main", record.Generation); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Create(cluster.PlacementRecord{FamilyID: id, BranchID: "main", State: cluster.PlacementCorrupted}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := server.claimUnplacedLifecycleTargets(backend, []string{"rehydrate", "web@main"})
+			var moved *remoteBranchOwnershipError
+			if when == "unowned" {
+				if err == nil || errors.As(err, &moved) || !strings.Contains(err.Error(), "cold-branch placement for web@main belongs to") {
+					t.Fatalf("claim of a branch claimed by no node: %v, want it refused as before", err)
+				}
+				return
+			}
+			if !errors.As(err, &moved) || err.Error() != `branch web@main belongs to cluster node "node-b"` {
+				t.Fatalf("claim of a branch node-b claimed meanwhile: %v, want it refused as node-b's", err)
+			}
+			// The command claimed nothing: the branch is node-b's.
+			record, err := store.Lookup(id, "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.OwnerNode != "node-b" || record.State != cluster.PlacementMaterializing {
+				t.Errorf("placement after the refused claim: %+v, want node-b's claim", record)
+			}
+		})
 	}
 }
 

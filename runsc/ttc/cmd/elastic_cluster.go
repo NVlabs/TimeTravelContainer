@@ -2664,6 +2664,16 @@ func (s *daemonServer) claimLifecycleTargets(backend *runtimeBackend, args []str
 			}
 		}
 		if record.State != cluster.PlacementUnplaced {
+			if record.OwnerNode != "" && record.OwnerNode != node.NodeID {
+				// Another node claimed the branch since the command resolved
+				// it, as a start, a rehydration or a removal there claims a
+				// cold branch: the command, which has done nothing, is
+				// refused as routed stale, as a resolution that finds the
+				// branch there refuses it, and its router sends it on. A
+				// start beside a removal of its dehydrated branch failed,
+				// "cold-branch placement for ... belongs to n1/...".
+				return &remoteBranchOwnershipError{target: target, owner: record.OwnerNode}
+			}
 			if record.OwnerNode != node.NodeID || record.OwnerIncarnation != node.Incarnation {
 				return fmt.Errorf("cold-branch placement for %s belongs to %s/%s", target, record.OwnerNode, record.OwnerIncarnation)
 			}
@@ -2718,6 +2728,10 @@ func (s *daemonServer) claimLifecycleTargets(backend *runtimeBackend, args []str
 		}
 		claimed, err := placements.ClaimUnplaced(familyID, target.branch, node.NodeID, node.Incarnation, info.ID, resolved.branch, record.Generation, cluster.PlacementMaterializing, time.Now())
 		if err != nil {
+			// Another node's claim came first, as above.
+			if current, lookupErr := placements.Lookup(familyID, target.branch); lookupErr == nil && current.State != cluster.PlacementUnplaced && current.OwnerNode != "" && current.OwnerNode != node.NodeID {
+				return &remoteBranchOwnershipError{target: target, owner: current.OwnerNode}
+			}
 			return fmt.Errorf("claiming cold-branch placement for %s: %w", target, err)
 		}
 		// The authority publication atomically unplaces the branch before its derived
