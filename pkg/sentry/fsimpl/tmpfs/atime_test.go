@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -60,6 +62,60 @@ func TestReadUpdatesAtimeAsRelatime(t *testing.T) {
 	read()
 	if third := atime(); third <= first {
 		t.Errorf("a read after another write left atime at %d, want it after %d", third, first)
+	}
+}
+
+// A read through a noatime mount leaves atime as it is, also when relatime
+// would update it.
+func TestNoatimeMountLeavesAtime(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+		Flags: vfs.MountFlags{NoATime: true},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+	fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("file")}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0644,
+	})
+	if err != nil {
+		t.Fatalf("OpenAt: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	time.Sleep(2 * time.Millisecond)
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte("data")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite: %v", err)
+	}
+	stat := func() linux.Statx {
+		t.Helper()
+		stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_ATIME | linux.STATX_MTIME})
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		return stat
+	}
+	before := stat()
+	if before.Mtime.ToNsec() < before.Atime.ToNsec() {
+		t.Fatalf("the write left mtime %d before atime %d", before.Mtime.ToNsec(), before.Atime.ToNsec())
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := fd.PRead(ctx, usermem.BytesIOSequence(make([]byte, 4)), 0, vfs.ReadOptions{}); err != nil {
+		t.Fatalf("PRead: %v", err)
+	}
+	if after := stat(); after.Atime != before.Atime {
+		t.Errorf("a read through a noatime mount moved atime from %d to %d", before.Atime.ToNsec(), after.Atime.ToNsec())
 	}
 }
 

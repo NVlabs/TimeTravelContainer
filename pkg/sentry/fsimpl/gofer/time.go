@@ -26,13 +26,18 @@ func dentryTimestamp(t lisafs.StatxTimestamp) int64 {
 	return t.ToNsec()
 }
 
+// touchAtime updates d's atime for a read through mnt, as relatime does. The
+// relatime rule, which takes no lock, leaves the atime of most reads as it is;
+// only for a read whose atime it would update are mnt's options read, which
+// takes the mounts' lock.
+//
 // Preconditions: d.cachedMetadataAuthoritative() == true.
 func (d *dentry) touchAtime(mnt *vfs.Mount) {
-	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
-		return
-	}
 	now := d.inode.fs.clock.Now().Nanoseconds()
 	if !vfs.RelatimeUpdate(d.inode.atime.Load(), d.inode.mtime.Load(), d.inode.ctime.Load(), now) {
+		return
+	}
+	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
 		return
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {
@@ -45,13 +50,15 @@ func (d *dentry) touchAtime(mnt *vfs.Mount) {
 	mnt.EndWrite()
 }
 
+// touchAtimeLocked is touchAtime with d.inode.metadataMu locked.
+//
 // Preconditions: d.inode.metadataMu is locked. d.cachedMetadataAuthoritative() == true.
 func (d *dentry) touchAtimeLocked(mnt *vfs.Mount) {
-	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
-		return
-	}
 	now := d.inode.fs.clock.Now().Nanoseconds()
 	if !vfs.RelatimeUpdate(d.inode.atime.Load(), d.inode.mtime.Load(), d.inode.ctime.Load(), now) {
+		return
+	}
+	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
 		return
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {

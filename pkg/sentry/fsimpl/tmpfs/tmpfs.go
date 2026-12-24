@@ -1388,12 +1388,16 @@ func (i *inode) isDir() bool {
 	return mode.FileType() == linux.S_IFDIR
 }
 
+// touchAtime updates i's atime for a read through mnt, as relatime does. The
+// relatime rule, which takes no lock, leaves the atime of most reads as it is;
+// only for a read whose atime it would update are mnt's options read, which
+// takes the mounts' lock.
 func (i *inode) touchAtime(mnt *vfs.Mount) {
-	if mnt.Options().Flags.NoATime {
-		return
-	}
 	now := i.fs.clock.Now().Nanoseconds()
 	if !vfs.RelatimeUpdate(i.atime.Load(), i.mtime.Load(), i.ctime.Load(), now) {
+		return
+	}
+	if mnt.Options().Flags.NoATime {
 		return
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {
