@@ -6459,6 +6459,70 @@ func TestRecordWaitStateEndsTheBranchAnotherRuntimeRuns(t *testing.T) {
 	}
 }
 
+// TestRecordWaitStateOfABranchTheFamilyRecordLacks checks that the exit of
+// the init of a remote fork, which its hidden runtime's record alone holds,
+// and of a migrated branch, which the family's record holds by its physical
+// name, is recorded there without a warning: recorded in the family's record
+// by its logical name too, each warned `branch "x" is not recorded`.
+func TestRecordWaitStateOfABranchTheFamilyRecordLacks(t *testing.T) {
+	b, family, _ := hiddenRuntimeFixture(t)
+	store := b.containerStore()
+	fork := selector{container: "fork-x", branch: "x"}
+	migrated := selector{container: family.container, branch: "mig-y"}
+	bundleDir := filepath.Join(b.dataRoot, "containers", fork.container, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(b.dataRoot, "containers", fork.container, "container.json"), ttcbundle.ContainerInfo{
+		ID: fork.container, Name: fork.container, State: "running", BundleDir: bundleDir,
+		DistributedFamilyID: family.container, DistributedPhysicalRuntime: true,
+		Branches: []ttcbundle.BranchInfo{{ID: fork.branch, NodeID: "node-a", State: "running", StorageState: "local"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordBranch(family.container, ttcbundle.BranchInfo{
+		ID: migrated.branch, FilesystemBranch: migrated.branch, NodeID: "node-a", State: "running", StorageState: "local", DistributedMigration: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(b.dataRoot, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, placement := range []cluster.PlacementRecord{
+		{BranchID: "x", PhysicalContainer: fork.container, PhysicalBranch: fork.branch},
+		{BranchID: "y", PhysicalContainer: migrated.container, PhysicalBranch: migrated.branch},
+	} {
+		placement.FamilyID, placement.FamilyName = family.container, "web"
+		placement.OwnerNode, placement.OwnerIncarnation, placement.State = "node-a", "inc-a", cluster.PlacementRunning
+		if _, err := placements.Create(placement, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, target := range []selector{fork, migrated} {
+		var stderr bytes.Buffer
+		b.stderr = &stderr
+		b.recordWaitState(target, 3<<8)
+		if stderr.Len() != 0 {
+			t.Errorf("the exit of %s warned: %s", target, stderr.String())
+		}
+		info, err := store.LoadRuntimeContainer(target.container)
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, target.branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.State != "exited" || branch.ExitStatus == nil || *branch.ExitStatus != 3 {
+			t.Errorf("branch %s is %q with status %v, want exited with 3", target, branch.State, branch.ExitStatus)
+		}
+	}
+}
+
 // TestLogicalBranchesHideTheExitOfABranchPlacedToRun checks that a branch
 // placed to run shows no exit: its record's is of an earlier init, as one
 // that another runtime of its family ran.

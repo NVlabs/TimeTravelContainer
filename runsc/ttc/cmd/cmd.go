@@ -22751,7 +22751,23 @@ func (b *runtimeBackend) logicalBranchRunIn(target selector) (selector, bool) {
 			continue
 		}
 		logical := selector{container: record.FamilyID, branch: record.BranchID}
-		return logical, logical != target
+		if logical == target {
+			return selector{}, false
+		}
+		// The family's record holds no remote fork, which its runtime's
+		// record alone holds, and holds a migrated branch by its physical
+		// name (see logicalPersistentBranchInfos): an exit recorded there
+		// warned, `branch "x" is not recorded`, on each stop of either.
+		family, err := b.containerStore().LoadContainer(logical.container)
+		if err != nil {
+			return selector{}, false
+		}
+		for _, branch := range family.Branches {
+			if branch.ID == logical.branch {
+				return logical, true
+			}
+		}
+		return selector{}, false
 	}
 	return selector{}, false
 }
