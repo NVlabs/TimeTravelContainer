@@ -5451,6 +5451,67 @@ func TestInspectConfigKeepsADeclaredStopTimeout(t *testing.T) {
 	}
 }
 
+// Inspect shows the streams that a run attached, as Docker's Config does: a
+// detached run's none, and else its output streams and, with -i, its input,
+// which closes once its attachment ends (StdinOnce). A container made before
+// TTC recorded them shows what it showed before.
+func TestInspectConfigShowsTheStreamsARunAttached(t *testing.T) {
+	const format = "{{.Config.AttachStdin}} {{.Config.AttachStdout}} {{.Config.AttachStderr}} {{.Config.OpenStdin}} {{.Config.StdinOnce}}"
+	inspect := func(container ttcbundle.ContainerInfo, spec *specs.Spec) string {
+		t.Helper()
+		inspector, err := newInspectWriter("inspect", format)
+		if err != nil {
+			t.Fatalf("newInspectWriter: %v", err)
+		}
+		inspector.addContainer(buildInspectInfo(container, spec, nil, ""))
+		var stdout, stderr bytes.Buffer
+		if err := inspector.flush(&stdout, &stderr); err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+		return strings.TrimSuffix(stdout.String(), "\n")
+	}
+	// Docker 29.10.2's, of each.
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"run"}, "false true true false false"},
+		{[]string{"run", "-i"}, "true true true true true"},
+		{[]string{"run", "-d"}, "false false false false false"},
+		{[]string{"run", "-d", "-i"}, "false false false true false"},
+		{[]string{"run", "-dit"}, "false false false true false"},
+		{[]string{"create"}, "false true true false false"},
+		{[]string{"create", "-i"}, "true true true true true"},
+		{[]string{"create", "-it"}, "true true true true true"},
+	} {
+		b := &fakeBackend{containerID: strings.Repeat("b", 64)}
+		var stdout, stderr bytes.Buffer
+		args := append(append([]string(nil), test.args...), "busybox")
+		if status := runCommand(args, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("%q: status=%d, stderr=%q", args, status, stderr.String())
+		}
+		streams := b.runRequest.attachedStreams()
+		container := ttcbundle.ContainerInfo{ID: strings.Repeat("c", 64), Name: "demo", State: "created", OpenStdin: b.runRequest.interactive}
+		spec := &specs.Spec{
+			Process:     &specs.Process{Args: []string{"sh"}, Terminal: b.runRequest.terminal},
+			Annotations: map[string]string{ttcbundle.ConfigAttachAnnotation: streams.String()},
+		}
+		if got := inspect(container, spec); got != test.want {
+			t.Errorf("%q: %s=%q, want %q", args, format, got, test.want)
+		}
+	}
+
+	// A container made before TTC recorded them.
+	for _, openStdin := range []bool{false, true} {
+		container := ttcbundle.ContainerInfo{ID: strings.Repeat("c", 64), Name: "demo", State: "created", OpenStdin: openStdin}
+		spec := &specs.Spec{Process: &specs.Process{Args: []string{"sh"}}}
+		want := fmt.Sprintf("%t true true %t false", openStdin, openStdin)
+		if got := inspect(container, spec); got != want {
+			t.Errorf("unrecorded, OpenStdin %t: %q, want %q", openStdin, got, want)
+		}
+	}
+}
+
 // Inspect shows capabilities as Docker's HostConfig does: with CAP_, and ALL
 // as it is.
 func TestDockerCapabilities(t *testing.T) {

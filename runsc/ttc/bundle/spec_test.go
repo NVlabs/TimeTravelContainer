@@ -2113,6 +2113,48 @@ func TestBuildSpecKeepsADeclaredStopTimeout(t *testing.T) {
 	}
 }
 
+// BuildSpec records the streams that a run attached, as Docker's Config
+// keeps them, and ParseAttachedStreams reads back what it records.
+func TestBuildSpecRecordsTheAttachedStreams(t *testing.T) {
+	image := ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"true"}}}
+	for _, test := range []struct {
+		streams AttachedStreams
+		want    string
+	}{
+		{AttachedStreams{}, ""},
+		{AttachedStreams{Stdout: true, Stderr: true}, "stdout,stderr"},
+		{AttachedStreams{Stdin: true, Stdout: true, Stderr: true}, "stdin,stdout,stderr"},
+		{AttachedStreams{Stdin: true}, "stdin"},
+		{AttachedStreams{Stderr: true}, "stderr"},
+	} {
+		streams := test.streams
+		spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir(), Attached: &streams})
+		if err != nil {
+			t.Fatalf("BuildSpec: %v", err)
+		}
+		got, ok := spec.Annotations[ConfigAttachAnnotation]
+		if !ok || got != test.want {
+			t.Errorf("%+v: attach annotation %q (%t), want %q", test.streams, got, ok, test.want)
+		}
+		parsed, err := ParseAttachedStreams(got)
+		if err != nil || parsed != test.streams {
+			t.Errorf("ParseAttachedStreams(%q) = %+v, %v, want %+v", got, parsed, err, test.streams)
+		}
+	}
+	spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir()})
+	if err != nil {
+		t.Fatalf("BuildSpec: %v", err)
+	}
+	if got, ok := spec.Annotations[ConfigAttachAnnotation]; ok {
+		t.Errorf("a spec without attached streams has annotation %q", got)
+	}
+	for _, value := range []string{"stdout,", "STDOUT", "stdout,tty"} {
+		if streams, err := ParseAttachedStreams(value); err == nil {
+			t.Errorf("ParseAttachedStreams(%q) = %+v, want an error", value, streams)
+		}
+	}
+}
+
 // A container made with cgroup v2 finds its own cgroup at /sys/fs/cgroup,
 // read-only and in a cgroup namespace of its own, as under Docker on a cgroup
 // v2 host, unless the user mounts something there.

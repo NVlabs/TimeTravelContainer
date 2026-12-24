@@ -1917,6 +1917,17 @@ type runRequest struct {
 	declaredStopTimeout *int
 }
 
+// attachedStreams are the streams of the container's process that the run r
+// attaches, or that the create r's later start would, as Docker's Config
+// keeps them: none for a detached run, and else the output streams and, kept
+// open, the input.
+func (r runRequest) attachedStreams() *ttcbundle.AttachedStreams {
+	if r.detach {
+		return &ttcbundle.AttachedStreams{}
+	}
+	return &ttcbundle.AttachedStreams{Stdin: r.interactive, Stdout: true, Stderr: true}
+}
+
 // makesOnlyItsFamily reports whether making the family r asks for changes
 // nothing on its node beside the family: a named volume it would make or
 // attach, a port it would publish and a device it would take are shared with
@@ -9436,6 +9447,21 @@ func dockerCapabilities(capabilities []string) []string {
 	return shown
 }
 
+// inspectAttachedStreams is what Config shows of the streams that the run of
+// container, whose spec is spec, attached: what ConfigAttachAnnotation
+// records, and recorded is true. For a container made before TTC recorded
+// them, it is its output streams and, kept open, its input, as before.
+func inspectAttachedStreams(container ttcbundle.ContainerInfo, spec *specs.Spec) (streams ttcbundle.AttachedStreams, recorded bool) {
+	if spec != nil {
+		if value, ok := spec.Annotations[ttcbundle.ConfigAttachAnnotation]; ok {
+			if streams, err := ttcbundle.ParseAttachedStreams(value); err == nil {
+				return streams, true
+			}
+		}
+	}
+	return ttcbundle.AttachedStreams{Stdin: container.OpenStdin, Stdout: true, Stderr: true}, false
+}
+
 // declaredStopTimeout is the stop timeout that the run of the container whose
 // spec is spec gave with --stop-timeout, and nil for none.
 func declaredStopTimeout(spec *specs.Spec) *int {
@@ -10253,6 +10279,7 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 			OpenStdin:        request.interactive,
 
 			DeclaredStopTimeout: request.declaredStopTimeout,
+			Attached:            request.attachedStreams(),
 		},
 		Reference:               request.reference,
 		Image:                   image,
@@ -10437,6 +10464,7 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 			OpenStdin:        request.interactive,
 
 			DeclaredStopTimeout: request.declaredStopTimeout,
+			Attached:            request.attachedStreams(),
 		},
 		Reference:          request.reference,
 		Image:              image,
@@ -13119,6 +13147,10 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 	if container.ShmSize != nil {
 		shmSize = *container.ShmSize
 	}
+	// Docker's Config shows StdinOnce for a container whose input an
+	// attachment keeps open: its stdin closes once that attachment ends.
+	attached, recorded := inspectAttachedStreams(container, spec)
+	stdinOnce := recorded && container.OpenStdin && attached.Stdin
 	logConfig := InspectLogConfig{Type: container.LogDriver, Config: map[string]string{}}
 	for key, value := range container.LogOptions {
 		logConfig.Config[key] = value
@@ -13167,8 +13199,8 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			Data: map[string]string{"LowerDir": container.RootFS, "UpperDir": upper},
 		},
 		Config: InspectConfig{
-			Hostname: hostname, User: config.User, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
-			ExposedPorts: config.ExposedPorts, Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: config.Env, Cmd: config.Cmd,
+			Hostname: hostname, User: config.User, AttachStdin: attached.Stdin, AttachStdout: attached.Stdout, AttachStderr: attached.Stderr,
+			ExposedPorts: config.ExposedPorts, Tty: process.Terminal, OpenStdin: container.OpenStdin, StdinOnce: stdinOnce, Env: config.Env, Cmd: config.Cmd,
 			Image: familiarImageReference(container.Reference), Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
 			StopTimeout: declaredStopTimeout(spec),
 		},

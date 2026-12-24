@@ -70,6 +70,12 @@ const (
 	// a run's --stop-timeout gave, which Docker's Config keeps; a run that
 	// gives none has none.
 	ConfigStopTimeoutAnnotation = "dev.timetravelcontainer.config.declared-stop-timeout"
+	// ConfigAttachAnnotation records the streams of a container's process
+	// that its run attached, or that its create, as Docker's, would: their
+	// names, "stdin", "stdout" and "stderr", joined by commas, and "" for a
+	// detached run's. Docker's Config keeps them. A container made before
+	// TTC kept them has none.
+	ConfigAttachAnnotation = "dev.timetravelcontainer.config.attach"
 
 	// DefaultStopSignal matches Docker's default graceful-termination signal.
 	DefaultStopSignal = "SIGTERM"
@@ -159,6 +165,51 @@ type SpecOptions struct {
 	// DeclaredStopTimeout is the stop timeout that the run's --stop-timeout
 	// gave, which ConfigStopTimeoutAnnotation records, and nil for none.
 	DeclaredStopTimeout *int
+	// Attached is what ConfigAttachAnnotation records, and nil for nothing.
+	Attached *AttachedStreams
+}
+
+// AttachedStreams are the streams of a container's process that its run
+// attaches, as Docker's Config keeps them.
+type AttachedStreams struct {
+	Stdin, Stdout, Stderr bool
+}
+
+// String joins the names of the streams with commas, as
+// ConfigAttachAnnotation records them.
+func (a AttachedStreams) String() string {
+	var names []string
+	if a.Stdin {
+		names = append(names, "stdin")
+	}
+	if a.Stdout {
+		names = append(names, "stdout")
+	}
+	if a.Stderr {
+		names = append(names, "stderr")
+	}
+	return strings.Join(names, ",")
+}
+
+// ParseAttachedStreams parses what ConfigAttachAnnotation records.
+func ParseAttachedStreams(value string) (AttachedStreams, error) {
+	var streams AttachedStreams
+	if value == "" {
+		return streams, nil
+	}
+	for _, name := range strings.Split(value, ",") {
+		switch name {
+		case "stdin":
+			streams.Stdin = true
+		case "stdout":
+			streams.Stdout = true
+		case "stderr":
+			streams.Stderr = true
+		default:
+			return AttachedStreams{}, fmt.Errorf("unknown stream %q", name)
+		}
+	}
+	return streams, nil
 }
 
 // ManagedVolume is one persistent TTC volume attachment. RepositoryPath is
@@ -851,6 +902,9 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	annotations[ConfigStopSignalAnnotation] = configStopSignal
 	if opts.DeclaredStopTimeout != nil {
 		annotations[ConfigStopTimeoutAnnotation] = strconv.Itoa(*opts.DeclaredStopTimeout)
+	}
+	if opts.Attached != nil {
+		annotations[ConfigAttachAnnotation] = opts.Attached.String()
 	}
 	annotations[ConfigExposedPortsAnnotation] = string(exposedPortsJSON)
 	seenDestinations := make(map[string]struct{}, len(mounts)+len(opts.HostMounts)+len(opts.FilesystemMounts))
