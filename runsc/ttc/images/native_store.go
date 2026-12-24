@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -21,6 +22,11 @@ import (
 )
 
 const nativeCatalogVersion = 1
+
+// commitIngestPrefix starts the ref of each write a commit makes to the
+// content store: its layer's, its configuration's and its manifest's. No
+// later write resumes one (see pruneNativeIngestDirectories).
+const commitIngestPrefix = "ttc-commit-"
 
 type imageRecord struct {
 	Info   Info               `json:"info"`
@@ -135,15 +141,24 @@ func (s *nativeStore) close() {
 	// containerd's local content writer removes its ingest directory before
 	// releasing every descriptor used by that write. On NFS this may be
 	// observed as a failed rmdir even though the directory becomes empty as the
-	// writer closes. Prune only empty, direct ingest children at the outer store
-	// lifetime boundary; never hide a nonempty or malformed transaction.
-	_ = pruneEmptyNativeIngestDirectories(filepath.Join(s.root, "content", "ingest"))
+	// writer closes. Prune the direct ingest children that no write will
+	// finish at the outer store lifetime boundary, the lock still held: the
+	// empty ones, and a commit's that a killed process left.
+	_ = pruneNativeIngestDirectories(filepath.Join(s.root, "content", "ingest"))
 	_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 	_ = s.lock.Close()
 	s.lock = nil
 }
 
-func pruneEmptyNativeIngestDirectories(root string) error {
+// pruneNativeIngestDirectories removes, from the content store's ingest
+// directory root, the transactions that no write will finish: an empty one,
+// and a commit's. Its caller holds the store's lock, which every write holds
+// from its start to its end, so a commit's transaction there is one whose
+// process was killed before it ended. Under a ref of its own, a commit's
+// layer was never resumed: each such kill left up to the whole layer for
+// good. A pull's or a load's transaction stays, for the next pull or load of
+// the same content to resume it, and so does one without a ref.
+func pruneNativeIngestDirectories(root string) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -163,6 +178,11 @@ func pruneEmptyNativeIngestDirectories(root string) error {
 			continue
 		}
 		if len(children) != 0 {
+			if ref, err := os.ReadFile(filepath.Join(path, "ref")); err == nil && strings.HasPrefix(string(ref), commitIngestPrefix) {
+				if err := os.RemoveAll(path); err != nil {
+					result = errors.Join(result, err)
+				}
+			}
 			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

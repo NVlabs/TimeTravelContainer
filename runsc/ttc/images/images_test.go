@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -222,6 +223,17 @@ func TestTagNamesAStoredImageByAnotherReference(t *testing.T) {
 func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
+	var recording *refRecordingStore
+	saved := newContentStore
+	t.Cleanup(func() { newContentStore = saved })
+	newContentStore = func(root string) (content.Store, error) {
+		store, err := saved(root)
+		if err != nil {
+			return nil, err
+		}
+		recording = &refRecordingStore{Store: store}
+		return recording, nil
+	}
 	created := time.Date(2026, time.August, 1, 0, 0, 0, 0, time.UTC)
 	config := ocispec.Image{
 		Created: &created, Platform: ocispec.Platform{Architecture: "amd64", OS: "linux"},
@@ -285,6 +297,17 @@ func TestCommitAppliesDockerChangesAndArchiveRoundTrips(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Each write the commit made is one a store's close knows for a
+	// commit's, to remove it if a killed process leaves it.
+	written := slices.DeleteFunc(recording.recorded(), func(ref string) bool { return strings.HasPrefix(ref, "base-") })
+	if len(written) != 3 {
+		t.Errorf("the commit made writes %q, want its layer's, its config's and its manifest's", written)
+	}
+	for _, ref := range written {
+		if !strings.HasPrefix(ref, commitIngestPrefix) {
+			t.Errorf("the commit wrote under ref %q, which does not start with %q", ref, commitIngestPrefix)
+		}
 	}
 	if configured.Labels["override"] != "old" {
 		t.Fatalf("Configure was given %+v, want the base image's configuration", configured)
@@ -823,28 +846,110 @@ func TestDockerCredentialCallbackUsesDockerConfig(t *testing.T) {
 	}
 }
 
-func TestPruneEmptyNativeIngestDirectories(t *testing.T) {
+func TestPruneNativeIngestDirectories(t *testing.T) {
 	root := t.TempDir()
-	empty := filepath.Join(root, "empty")
-	nonempty := filepath.Join(root, "nonempty")
-	if err := os.Mkdir(empty, 0700); err != nil {
+	transaction := func(name string, files map[string]string) string {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for file, data := range files {
+			if err := os.WriteFile(filepath.Join(path, file), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return path
+	}
+	empty := transaction("empty", nil)
+	nonempty := transaction("nonempty", map[string]string{"data": "pending"})
+	pull := transaction("pull", map[string]string{"ref": "layer-sha256:0123", "data": "partial"})
+	layer := transaction("layer", map[string]string{"ref": commitIngestPrefix + "layer-1-2", "data": "partial"})
+	config := transaction("config", map[string]string{"ref": commitIngestPrefix + "config-0123", "startedat": "0"})
+	if err := pruneNativeIngestDirectories(root); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(nonempty, 0700); err != nil {
+	for _, path := range []string{empty, layer, config} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("ingest directory %s remains: %v", filepath.Base(path), err)
+		}
+	}
+	for _, path := range []string{nonempty, pull} {
+		if _, err := os.Stat(filepath.Join(path, "data")); err != nil {
+			t.Errorf("ingest transaction %s was modified: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+// A commit killed while it wrote its layer left the write's transaction in
+// the content store, which no later write resumed. The next store to close
+// removes it, and keeps a pull's for the next pull of its content.
+func TestClosingTheStoreRemovesTheWritesOfAKilledCommit(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	store, err := openNativeStore(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(nonempty, "data"), []byte("pending"), 0600); err != nil {
+	for _, ref := range []string{commitIngestPrefix + "layer-1-2", "layer-sha256:0123"} {
+		writer, err := content.OpenWriter(ctx, store.content, content.WithRef(ref))
+		if err != nil {
+			store.close()
+			t.Fatal(err)
+		}
+		// Written and closed, not committed: as a killed process leaves it.
+		if _, err := writer.Write([]byte("partial")); err != nil {
+			t.Error(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	store.close()
+	store, err = openNativeStore(root)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pruneEmptyNativeIngestDirectories(root); err != nil {
+	defer store.close()
+	statuses, err := store.content.ListStatuses(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(empty); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("empty ingest directory remains: %v", err)
+	var left []string
+	for _, status := range statuses {
+		left = append(left, status.Ref)
 	}
-	if _, err := os.Stat(filepath.Join(nonempty, "data")); err != nil {
-		t.Fatalf("nonempty ingest transaction was modified: %v", err)
+	if !slices.Equal(left, []string{"layer-sha256:0123"}) {
+		t.Errorf("transactions left: %q, want only the pull's", left)
 	}
+}
+
+// refRecordingStore is a content store that records the ref of each write.
+type refRecordingStore struct {
+	content.Store
+	mu   sync.Mutex
+	refs []string
+}
+
+// Writer implements content.Ingester.Writer.
+func (s *refRecordingStore) Writer(ctx context.Context, opts ...content.WriterOpt) (content.Writer, error) {
+	var options content.WriterOpts
+	for _, opt := range opts {
+		if err := opt(&options); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	s.refs = append(s.refs, options.Ref)
+	s.mu.Unlock()
+	return s.Store.Writer(ctx, opts...)
+}
+
+// recorded returns the refs of the writes made so far.
+func (s *refRecordingStore) recorded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.refs)
 }
 
 func TestNativeStoreKeepsOneContentStorePerRoot(t *testing.T) {

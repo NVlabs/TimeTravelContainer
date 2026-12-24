@@ -868,7 +868,7 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	// The layer is compressed into the content store as it is exported, on
 	// every processor: compressed on one into a file, which was then read
 	// back into the store, a layer of 1 GiB took 30 s.
-	ref := fmt.Sprintf("ttc-commit-layer-%d-%d", os.Getpid(), time.Now().UnixNano())
+	ref := fmt.Sprintf(commitIngestPrefix+"layer-%d-%d", os.Getpid(), time.Now().UnixNano())
 	writer, err := content.OpenWriter(ctx, store.content, content.WithRef(ref))
 	if err != nil {
 		return Info{}, fmt.Errorf("storing committed layer: %w", err)
@@ -933,7 +933,7 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 		MediaType: ocispec.MediaTypeImageConfig,
 		Digest:    algorithm.FromBytes(encodedConfig), Size: int64(len(encodedConfig)),
 	}
-	if err := content.WriteBlob(ctx, store.content, "ttc-commit-config-"+configDescriptor.Digest.Encoded(), bytes.NewReader(encodedConfig), configDescriptor); err != nil {
+	if err := content.WriteBlob(ctx, store.content, commitIngestPrefix+"config-"+configDescriptor.Digest.Encoded(), bytes.NewReader(encodedConfig), configDescriptor); err != nil {
 		return Info{}, fmt.Errorf("storing committed image config: %w", err)
 	}
 	manifest := ocispec.Manifest{
@@ -949,7 +949,7 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 		MediaType: ocispec.MediaTypeImageManifest,
 		Digest:    algorithm.FromBytes(encodedManifest), Size: int64(len(encodedManifest)),
 	}
-	if err := content.WriteBlob(ctx, store.content, "ttc-commit-manifest-"+target.Digest.Encoded(), bytes.NewReader(encodedManifest), target); err != nil {
+	if err := content.WriteBlob(ctx, store.content, commitIngestPrefix+"manifest-"+target.Digest.Encoded(), bytes.NewReader(encodedManifest), target); err != nil {
 		return Info{}, fmt.Errorf("storing committed image manifest: %w", err)
 	}
 	image := containerdimages.Image{Name: reference, Target: target}
