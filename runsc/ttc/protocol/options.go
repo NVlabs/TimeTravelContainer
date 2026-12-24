@@ -38,7 +38,7 @@ var RunValueOptions = []string{
 	"--group-add", "--cap-add", "--cap-drop", "--ulimit", "--env", "-e",
 	"--env-file", "--label", "-l", "--label-file", "--volume", "-v",
 	"--mount", "--tmpfs", "--log-driver", "--log-opt", "--gfx-fork",
-	"--nvproxy-fork", "--node",
+	"--nvproxy-fork", "--attach", "-a", "--node",
 }
 
 // ExecValueOptions are the options of exec that take a value as the next

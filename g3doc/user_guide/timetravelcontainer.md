@@ -959,6 +959,14 @@ container's init and a detached exec read end of file at once, as from
 `/dev/null`, unless they have a terminal (`-t`), and `ttc attach -i` forwards
 no input to a container made without `-i` or `-t`.
 
+`ttc run -a`/`--attach STREAM`, given for each of `STDIN`, `STDOUT` and
+`STDERR` (in any case) that it names, attaches those streams alone, as Docker's
+does: `ttc run -a stdout` prints the container's standard output but not its
+standard error, which its log keeps all the same, and `-i` attaches standard
+input too. `ttc run` refuses `-a` with `-d`, with status 1 as Docker's does.
+`ttc create -a` records the streams for `ttc inspect` alone: as with Docker,
+`ttc start -a` attaches both output streams.
+
 `-u`/`--user` names a user by name or UID, optionally followed by `:` and a
 group by name or GID, as Docker's does: `ttc run` resolves it in the image's
 `/etc/passwd` and `/etc/group`, and `ttc exec` in the container's own, so it

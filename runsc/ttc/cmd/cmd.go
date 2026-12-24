@@ -870,6 +870,22 @@ func (s *stringSlice) Set(value string) error {
 	return nil
 }
 
+// attachStreamsFlag is run's and create's --attach: the streams that the
+// run attaches, as Docker's, named in any case.
+type attachStreamsFlag []string
+
+func (f *attachStreamsFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *attachStreamsFlag) Set(value string) error {
+	stream := strings.ToLower(value)
+	switch stream {
+	case "stdin", "stdout", "stderr":
+		*f = append(*f, stream)
+		return nil
+	}
+	return errors.New("valid streams are STDIN, STDOUT and STDERR")
+}
+
 // readKeyValueFiles reads the environment or label files that a request
 // names, as ttc reads its own (see kvfile.Parse): a variable that one names
 // without a value takes what lookup, if any, finds for it, and is otherwise
@@ -1915,17 +1931,28 @@ type runRequest struct {
 	// declaredStopTimeout is stopTimeout when --stop-timeout gave it, which
 	// Docker's Config keeps, and else nil.
 	declaredStopTimeout *int
+	// attach names the streams that the run's --attach chose, "stdin",
+	// "stdout" and "stderr", and none for the run's default.
+	attach []string
 }
 
 // attachedStreams are the streams of the container's process that the run r
 // attaches, or that the create r's later start would, as Docker's Config
-// keeps them: none for a detached run, and else the output streams and, kept
-// open, the input.
+// keeps them: none for a detached run; those that its --attach names, and the
+// input if it keeps it open, as Docker's -i attaches it; and by default the
+// output streams and, kept open, the input.
 func (r runRequest) attachedStreams() *ttcbundle.AttachedStreams {
 	if r.detach {
 		return &ttcbundle.AttachedStreams{}
 	}
-	return &ttcbundle.AttachedStreams{Stdin: r.interactive, Stdout: true, Stderr: true}
+	if len(r.attach) == 0 {
+		return &ttcbundle.AttachedStreams{Stdin: r.interactive, Stdout: true, Stderr: true}
+	}
+	return &ttcbundle.AttachedStreams{
+		Stdin:  r.interactive || slices.Contains(r.attach, "stdin"),
+		Stdout: slices.Contains(r.attach, "stdout"),
+		Stderr: slices.Contains(r.attach, "stderr"),
+	}
 }
 
 // makesOnlyItsFamily reports whether making the family r asks for changes
@@ -2006,13 +2033,15 @@ func (e *runtimeStartError) Error() string {
 }
 
 // runFailure returns err, a run's failure, with the status that Docker's run
-// fails with: a container's own status as it is; when the runtime did not
-// start the container's process, 127 for want of its executable or working
-// directory and 126 for lack of permission, as Docker's CLI finds them in
-// the runtime's message; and 125 otherwise.
+// fails with: a container's own status, or that of a failure that has its
+// own, as it is; when the runtime did not start the container's process, 127
+// for want of its executable or working directory and 126 for lack of
+// permission, as Docker's CLI finds them in the runtime's message; and 125
+// otherwise.
 func runFailure(err error) error {
 	var status exitStatus
-	if err == nil || errors.Is(err, flag.ErrHelp) || errors.As(err, &status) {
+	var reported commandStatus
+	if err == nil || errors.Is(err, flag.ErrHelp) || errors.As(err, &status) || errors.As(err, &reported) {
 		return err
 	}
 	code := 125
@@ -2120,6 +2149,9 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 	fs.BoolVar(interactive, "i", false, "keep stdin open")
 	terminal := fs.Bool("tty", false, "allocate a terminal")
 	fs.BoolVar(terminal, "t", false, "allocate a terminal")
+	var attachValues attachStreamsFlag
+	fs.Var(&attachValues, "attach", "attach STDIN, STDOUT or STDERR")
+	fs.Var(&attachValues, "a", "attach STDIN, STDOUT or STDERR")
 	autoRemove := fs.Bool("rm", false, "automatically remove the container when it exits")
 	readonlyRootfs := fs.Bool("read-only", false, "mount the container root filesystem as read only")
 	stopSignal := fs.String("stop-signal", "", "signal to stop the container (defaults to image STOPSIGNAL or SIGTERM)")
@@ -2199,6 +2231,11 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 	}
 	if flagWasSet(fs, "cpus") && (flagWasSet(fs, "cpu-period") || flagWasSet(fs, "cpu-quota")) {
 		return errors.New("--cpus cannot be combined with --cpu-period or --cpu-quota")
+	}
+	if *detach && len(attachValues) != 0 {
+		// Docker's run refuses the two before it makes the container, and
+		// with 1, where it refuses other options with 125.
+		return commandStatus{code: 1, err: errors.New("conflicting options: cannot specify both --attach and --detach")}
 	}
 	if flagWasSet(fs, "stop-signal") {
 		if _, err := parseSignal(*stopSignal); err != nil {
@@ -2386,6 +2423,7 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 		detach:             *detach,
 		interactive:        *interactive,
 		terminal:           *terminal,
+		attach:             attachValues,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -2440,6 +2478,9 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 	fs.BoolVar(interactive, "i", false, "keep stdin open")
 	terminal := fs.Bool("tty", false, "allocate a terminal")
 	fs.BoolVar(terminal, "t", false, "allocate a terminal")
+	var attachValues attachStreamsFlag
+	fs.Var(&attachValues, "attach", "attach STDIN, STDOUT or STDERR")
+	fs.Var(&attachValues, "a", "attach STDIN, STDOUT or STDERR")
 	autoRemove := fs.Bool("rm", false, "automatically remove the container when it exits")
 	readonlyRootfs := fs.Bool("read-only", false, "mount the container root filesystem as read only")
 	stopSignal := fs.String("stop-signal", "", "signal to stop the container (defaults to image STOPSIGNAL or SIGTERM)")
@@ -2707,6 +2748,7 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 		logOptions:         parsedLogOptions,
 		interactive:        *interactive,
 		terminal:           *terminal,
+		attach:             attachValues,
 	}
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -10342,7 +10384,8 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 			ingressBindings = append(ingressBindings, binding)
 		}
 	}
-	status, running, err := b.launch(prepared.Container, target, prepared.Container.BundleDir, request.detach, request.interactive)
+	attached := request.attachedStreams()
+	status, running, err := b.launch(prepared.Container, target, prepared.Container.BundleDir, request.detach, ttcbundle.AttachedStreams{Stdin: request.interactive, Stdout: attached.Stdout, Stderr: attached.Stderr})
 	defer b.relockAfterAttach(target)()
 	if err != nil {
 		for _, binding := range ingressBindings {
@@ -10674,7 +10717,7 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int
 		return 1, err
 	}
 	defer cleanupBundle()
-	status, running, err := b.launch(info, target, bundleDir, detach, interactive)
+	status, running, err := b.launch(info, target, bundleDir, detach, ttcbundle.AttachedStreams{Stdin: interactive, Stdout: true, Stderr: true})
 	defer b.relockAfterAttach(target)()
 	if err == nil {
 		b.recordLaunchState(target, running, status)
@@ -14854,7 +14897,10 @@ func preflightCgroupV2Delegation(procCgroupPath, mountRoot string, required []st
 // launch starts target and reports whether it remains running when this call
 // returns. The latter is intentionally distinct from the requested detach
 // flag: an attached terminal may detach through its detach key sequence.
-func (b *runtimeBackend) launch(info ttcbundle.ContainerInfo, target selector, bundleDir string, detach, interactive bool) (status int, running bool, err error) {
+// launch creates and starts the branch target of the container info from
+// bundleDir and, unless detach, attaches to the streams of its process that
+// streams names.
+func (b *runtimeBackend) launch(info ttcbundle.ContainerInfo, target selector, bundleDir string, detach bool, streams ttcbundle.AttachedStreams) (status int, running bool, err error) {
 	name := info.ID
 	branch, err := persistentBranchInfo(info, target.branch)
 	if err != nil {
@@ -14918,7 +14964,7 @@ func (b *runtimeBackend) launch(info ttcbundle.ContainerInfo, target selector, b
 	if detach {
 		return 0, true, nil
 	}
-	waitStatus, err := b.attach(attachRequest{target: target, stdin: interactive, stdout: true, stderr: true, detachKeys: defaultDetachKeys})
+	waitStatus, err := b.attach(attachRequest{target: target, stdin: streams.Stdin, stdout: streams.Stdout, stderr: streams.Stderr, detachKeys: defaultDetachKeys})
 	if err != nil {
 		if errors.Is(err, errDetached) {
 			return 0, true, nil

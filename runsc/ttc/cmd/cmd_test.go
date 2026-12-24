@@ -5483,6 +5483,13 @@ func TestInspectConfigShowsTheStreamsARunAttached(t *testing.T) {
 		{[]string{"create"}, "false true true false false"},
 		{[]string{"create", "-i"}, "true true true true true"},
 		{[]string{"create", "-it"}, "true true true true true"},
+		{[]string{"run", "-a", "stdout"}, "false true false false false"},
+		{[]string{"run", "-a", "STDOUT", "-a", "Stderr"}, "false true true false false"},
+		{[]string{"run", "--attach=stderr"}, "false false true false false"},
+		{[]string{"run", "-i", "-a", "stderr"}, "true false true true true"},
+		{[]string{"run", "-a", "stdin", "-a", "stdout"}, "true true false false false"},
+		{[]string{"create", "-a", "stdout", "-i"}, "true true false true true"},
+		{[]string{"create", "-a", "stdin"}, "true false false false false"},
 	} {
 		b := &fakeBackend{containerID: strings.Repeat("b", 64)}
 		var stdout, stderr bytes.Buffer
@@ -5509,6 +5516,48 @@ func TestInspectConfigShowsTheStreamsARunAttached(t *testing.T) {
 		if got := inspect(container, spec); got != want {
 			t.Errorf("unrecorded, OpenStdin %t: %q, want %q", openStdin, got, want)
 		}
+	}
+}
+
+// Run and create take Docker's --attach: STDIN, STDOUT or STDERR, in any
+// case and as often as given, refusing other streams with 125. Run refuses it
+// with --detach, as Docker 29's does: with 1, before it makes anything.
+func TestRunAndCreateTakeDockersAttach(t *testing.T) {
+	for _, test := range []struct {
+		args   []string
+		status int
+		want   string
+	}{
+		{[]string{"run", "-a", "foo", "busybox"}, 125, "valid streams are STDIN, STDOUT and STDERR"},
+		{[]string{"run", "-a", "", "busybox"}, 125, "valid streams are STDIN, STDOUT and STDERR"},
+		{[]string{"create", "--attach", "tty", "busybox"}, 125, "valid streams are STDIN, STDOUT and STDERR"},
+		{[]string{"run", "-d", "-a", "stdout", "busybox"}, 1, "ttc: conflicting options: cannot specify both --attach and --detach\n"},
+		{[]string{"run", "-dit", "--attach=stdin", "busybox"}, 1, "ttc: conflicting options: cannot specify both --attach and --detach\n"},
+	} {
+		b := &fakeBackend{containerID: strings.Repeat("b", 64)}
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(test.args, &stdout, &stderr, b); status != test.status {
+			t.Errorf("%q: status=%d, want %d; stderr=%q", test.args, status, test.status, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), test.want) {
+			t.Errorf("%q: stderr=%q, want %q", test.args, stderr.String(), test.want)
+		}
+		if b.runRequest.reference != "" {
+			t.Errorf("%q: reached the backend with %+v", test.args, b.runRequest)
+		}
+	}
+
+	b := &fakeBackend{containerID: strings.Repeat("b", 64)}
+	var stdout, stderr bytes.Buffer
+	args := []string{"run", "-a", "STDOUT", "--attach", "Stderr", "-a=stdout", "busybox", "-a", "x"}
+	if status := runCommand(args, &stdout, &stderr, b); status != 0 {
+		t.Fatalf("%q: status=%d, stderr=%q", args, status, stderr.String())
+	}
+	if got, want := b.runRequest.attach, []string{"stdout", "stderr", "stdout"}; !slices.Equal(got, want) {
+		t.Errorf("%q: attach %q, want %q", args, got, want)
+	}
+	if got, want := b.runRequest.args, []string{"-a", "x"}; !slices.Equal(got, want) {
+		t.Errorf("%q: guest command %q, want %q", args, got, want)
 	}
 }
 
