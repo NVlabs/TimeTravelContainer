@@ -1153,6 +1153,17 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 			// writable repository remains authoritative across daemon restarts.
 			// Re-fence that process-free owner to the new daemon incarnation.
 			if state == "created" && found && record.State == cluster.PlacementMaterializing && record.OwnerNode == b.nodeID {
+				// But a sandbox of it the node runs as it joins, before it
+				// runs any command, is one an earlier daemon of the node
+				// left, killed in a run or a start before it recorded the
+				// branch run. It is no runtime of the branch: the record
+				// decides, as a standalone daemon's does. Left, it kept every
+				// start of the branch out, "container ... is already running".
+				if _, alive := liveSandboxes[info.ID]; alive && current.State == cluster.NodeJoining && !internalPhysical && info.DistributedFamilyID == "" {
+					if err := b.deleteRuntimeIfProcessFree(info); err != nil && b.stderr != nil {
+						fmt.Fprintf(b.stderr, "ttcd: warning: deleting the runtime an interrupted start left for %s@%s: %v\n", info.Name, branch.ID, err)
+					}
+				}
 				if record.OwnerIncarnation != current.Incarnation {
 					if _, err := placements.AdoptOwnerIncarnation(placementFamily, placementBranch, b.nodeID, record.OwnerIncarnation, current.Incarnation, record.Generation, now); err != nil {
 						result = errors.Join(result, fmt.Errorf("adopting prepared placement for %s@%s: %w", info.ID, branch.ID, err))

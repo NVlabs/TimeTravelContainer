@@ -1798,6 +1798,175 @@ func TestPlacementReconciliationLeavesABusyFamily(t *testing.T) {
 	}
 }
 
+// A node whose daemon was killed in a run, once the run had made the
+// branch's sandbox and before it recorded the branch run, deletes that
+// sandbox as it joins again: the record, which has the branch created,
+// decides. Left, the sandbox kept every start of the branch out, "container
+// ... is already running". A sandbox the node's daemon may be making itself,
+// once it is admitted, is left alone, and so is another family's runtime.
+func TestJoiningNodeDeletesTheSandboxOfAnInterruptedStart(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// ready has the node admitted, as a reconciliation after its
+		// joining one is.
+		ready bool
+		// physical has the container the runtime of another family's
+		// branch.
+		physical bool
+		// absent has the node run no sandbox of the container.
+		absent  bool
+		deleted bool
+	}{
+		{name: "interrupted", deleted: true},
+		{name: "admitted", ready: true},
+		{name: "another family's runtime", physical: true},
+		{name: "never made", absent: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root, local := t.TempDir(), t.TempDir()
+			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+			id := "web"
+			info := ttcbundle.ContainerInfo{
+				ID: id, Name: "web", NodeID: "node-a",
+				Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "created", CreatedAt: time.Unix(1, 0).UTC()}},
+			}
+			if test.physical {
+				id = "web-runtime"
+				info.ID, info.DistributedFamilyID, info.DistributedPhysicalRuntime = id, "web", true
+			}
+			containerDir := filepath.Join(root, "containers", id)
+			info.BundleDir = filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+				t.Fatal(err)
+			}
+			// The runtime lists the sandbox of the Sentry whose PID is in
+			// "$0.pid" until it deletes it, and records what it runs.
+			runsc := filepath.Join(t.TempDir(), "runsc")
+			script := `#!/bin/sh
+shift 2
+echo "$*" >>"$0.calls"
+case "$1" in
+list)
+	if [ -e "$0.pid" ] && [ ! -e "$0.gone" ]; then
+		printf '[{"id":"` + id + `","pid":%s,"status":"created"}]\n' "$(cat "$0.pid")"
+	else
+		echo '[]'
+	fi
+	exit 0 ;;
+timetravel)
+	[ "$3" = branches ] && { echo '[{"ID":"main","State":"created"}]'; exit 0; } ;;
+delete)
+	: >"$0.gone"
+	exit 0 ;;
+esac
+exit 2
+`
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if !test.absent {
+				// A stand-in Sentry of the container, of shell builtins alone.
+				stdin, hold, err := os.Pipe()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer hold.Close()
+				defer stdin.Close()
+				sentry := exec.Command("bash", "-c", "exec -a 'ttc-sentry["+id+"]' bash -c 'while :; do read -t 30 || :; done' -- --root="+runtimeRoot+" "+id)
+				sentry.Stdin = stdin
+				if err := sentry.Start(); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					_ = sentry.Process.Kill()
+					_ = sentry.Wait()
+				}()
+				deadline := time.Now().Add(5 * time.Second)
+				for {
+					processes, err := sentryProcessesForRuntimeRoot(runtimeRoot)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(processes) == 1 && processes[0].PID == sentry.Process.Pid && processes[0].ContainerID == id {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("the stand-in Sentry %d was not found: %+v", sentry.Process.Pid, processes)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if err := os.WriteFile(runsc+".pid", []byte(fmt.Sprint(sentry.Process.Pid)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.ready {
+				if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// A node's incarnation outlives its daemons.
+			if _, err := placements.Create(cluster.PlacementRecord{
+				FamilyID: "web", BranchID: "main", PhysicalContainer: id, PhysicalBranch: "main",
+				OwnerNode: "node-a", OwnerIncarnation: node.Incarnation, State: cluster.PlacementMaterializing,
+			}, now); err != nil {
+				t.Fatal(err)
+			}
+			var stderr strings.Builder
+			backend := &runtimeBackend{
+				root: runtimeRoot, runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+				operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr,
+				distributedSource: &distributedSourceRuntime{directory: directory, placements: placements, transactions: &listedTransactions{}},
+			}
+			if err := backend.reconcilePlacementCatalog(); err != nil {
+				t.Fatalf("reconcilePlacementCatalog: %v", err)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("the reconciliation warned: %s", stderr.String())
+			}
+			calls, err := os.ReadFile(runsc + ".calls")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ran := strings.Split(strings.TrimSpace(string(calls)), "\n")
+			if deleted := slices.Contains(ran, "delete --force "+id); deleted != test.deleted {
+				t.Errorf("deleted the sandbox %t, want %t; ran %q", deleted, test.deleted, ran)
+			}
+			// A branch that never started, of which the node runs no
+			// sandbox, costs the node no runtime command but its inventory.
+			if test.absent && !slices.Equal(ran, []string{"list --format=json --sandbox"}) {
+				t.Errorf("ran %q for a branch with no sandbox", ran)
+			}
+			// The branch stays the node's to start.
+			record, err := placements.Lookup("web", "main")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.State != cluster.PlacementMaterializing || record.OwnerNode != "node-a" || record.OwnerIncarnation != node.Incarnation {
+				t.Errorf("placement=%+v, want materializing on incarnation %s", record, node.Incarnation)
+			}
+		})
+	}
+}
+
 // A reconciliation of the families a command names repairs only theirs: the
 // stale placement of another family stays until a reconciliation of every
 // family.
