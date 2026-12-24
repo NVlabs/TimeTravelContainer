@@ -73,10 +73,12 @@ const removedContainerDir = "removed-containers"
 const removedActiveContainerDir = "removed-local-containers"
 
 // containerCreationMarker marks the directory of a container made in place
-// as being made. After its first line, it names the anonymous volumes made
-// for the container, each before it is made, for the discard of a container
-// whose making did not finish to remove them (see noteAnonymousVolume), and
-// goes once the container's record names its volumes.
+// as being made, or, on a node of a cluster, the node's state of a container
+// being made in the staging area. After its first line, it names the
+// anonymous volumes made for the container, each before it is made, for the
+// discard of a container whose making did not finish to remove them (see
+// noteAnonymousVolume), and goes once the container's record names its
+// volumes.
 const containerCreationMarker = ".creating"
 
 // anonymousVolumeLine starts a line of a creation marker that names an
@@ -1924,6 +1926,11 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 		s.discardIncompleteContainer(id)
 		return Prepared{}, fmt.Errorf("creating active container directory: %w", err)
 	}
+	notes, err := s.creationNotes(id, containerDir)
+	if err != nil {
+		s.discardIncompleteContainer(id)
+		return Prepared{}, err
+	}
 	keep := false
 	leaseID := ""
 	defer func() {
@@ -1939,7 +1946,7 @@ func (s Store) Prepare(ctx context.Context, opts PrepareOptions) (Prepared, erro
 	// The container's directory is made first, to list the anonymous volumes
 	// made for it before they are: see DiscardAbandonedContainerCreations.
 	var cleanupManagedVolumeSnapshots func()
-	opts.ManagedVolumes, cleanupManagedVolumeSnapshots, err = s.resolveManagedVolumes(imageInfo.Image, rootfs, opts, containerDir)
+	opts.ManagedVolumes, cleanupManagedVolumeSnapshots, err = s.resolveManagedVolumes(imageInfo.Image, rootfs, opts, notes)
 	if err != nil {
 		return Prepared{}, err
 	}
@@ -2130,6 +2137,11 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 		s.discardIncompleteContainer(id)
 		return Prepared{}, fmt.Errorf("creating active restore directory: %w", err)
 	}
+	notes, err := s.creationNotes(id, containerDir)
+	if err != nil {
+		s.discardIncompleteContainer(id)
+		return Prepared{}, err
+	}
 	keep := false
 	leaseID := ""
 	var importedVolumeIDs []string
@@ -2259,7 +2271,7 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 			continue
 		}
 		name := fmt.Sprintf("restore-%s-%d", id[:12], index)
-		if err := noteAnonymousVolume(containerDir, name); err != nil {
+		if err := noteAnonymousVolume(notes, name); err != nil {
 			return Prepared{}, err
 		}
 		imported, snapshot, err := importVolume(name, snapshotPath)
@@ -3556,6 +3568,24 @@ func (s Store) createContainerStagingDir(id string) (string, error) {
 	return dir, nil
 }
 
+// creationNotes returns the directory whose creation marker names the
+// anonymous volumes made for the container being made in containerDir, its
+// state made: containerDir, for a store that makes a container in place. A
+// node of a cluster makes one in the staging area, which has no marker: it
+// marks its own state of the container, on its own disk, and a node that
+// starts removes the volumes so named of a container whose making did not
+// finish (see DiscardAbandonedNodeCreations).
+func (s Store) creationNotes(id, containerDir string) (string, error) {
+	if s.activeRoot() == s.Root {
+		return containerDir, nil
+	}
+	dir := s.activeContainerDir(id)
+	if err := os.WriteFile(filepath.Join(dir, containerCreationMarker), []byte("in progress\n"), 0600); err != nil {
+		return "", fmt.Errorf("marking the node's state of container %q as being made: %w", id, err)
+	}
+	return dir, nil
+}
+
 // writeNewContainer makes a new container's image lease, its OCI config and
 // its record durable at once, then publishes the container. The record,
 // which names the other two, is given its name only once they are durable.
@@ -3648,6 +3678,14 @@ func (s Store) publishContainerDir(id, stagingDir string) error {
 	} else {
 		if err := s.rename(stagingDir, finalDir); err != nil {
 			return err
+		}
+		if s.activeRoot() != s.Root {
+			// The node's mark of the container as being made (see
+			// creationNotes). The container is published: one left is
+			// read by nothing.
+			if err := os.Remove(filepath.Join(s.activeContainerDir(id), containerCreationMarker)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				log.Warningf("Container %q was published but removing its node's creation marker failed: %v", id, err)
+			}
 		}
 	}
 	directory, err := os.Open(filepath.Dir(finalDir))
@@ -7064,11 +7102,9 @@ func (s Store) RecoverContainerRemovals() (int, error) {
 	return removed, errors.Join(result, sweepErr)
 }
 
-// noteAnonymousVolume names name in the creation marker of the container being
-// made in containerDir, before the anonymous volume is made: see
-// containerCreationMarker. A container made in the staging area, on a
-// cluster node, has no marker: DiscardAbandonedNodeCreations discards it
-// without its anonymous volumes.
+// noteAnonymousVolume names name in the creation marker in containerDir,
+// that creationNotes returned for the container being made, before the
+// anonymous volume is made: see containerCreationMarker.
 func noteAnonymousVolume(containerDir, name string) error {
 	file, err := os.OpenFile(filepath.Join(containerDir, containerCreationMarker), os.O_WRONLY|os.O_APPEND, 0)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -7178,15 +7214,16 @@ func (s Store) DiscardAbandonedContainerCreations() (int, error) {
 
 // DiscardAbandonedNodeCreations removes from a cluster's staging area the
 // containers whose making an earlier daemon of this node did not finish, and
-// reports how many, with the image content leased for each. Only a
-// standalone daemon discards the staging area, as another node may be making
-// a container there: a node killed while it made one left it there for good,
-// its lease holding its image's content in the shared store. The node's own
-// are those it has state for, which it makes just after a container's
-// directory in the staging area; one published under the same ID, as the
-// target of a distributed fork made again, is kept. The node's state of each
-// is left to the reclamation of orphan local state. Only a node that is
-// starting, holds its local root's lock and serves no one yet may call it.
+// reports how many, with the image content leased for each and the anonymous
+// volumes made for each. Only a standalone daemon discards the staging area,
+// as another node may be making a container there: a node killed while it
+// made one left it there for good, its lease holding its image's content in
+// the shared store. The node's own are those it has state for, which it
+// makes just after a container's directory in the staging area; one
+// published under the same ID, as the target of a distributed fork made
+// again, is kept. The node's state of each is left to the reclamation of
+// orphan local state. Only a node that is starting, holds its local root's
+// lock and serves no one yet may call it.
 func (s Store) DiscardAbandonedNodeCreations() (int, error) {
 	if s.activeRoot() == s.Root {
 		return 0, nil
@@ -7217,8 +7254,12 @@ func (s Store) DiscardAbandonedNodeCreations() (int, error) {
 			}
 			continue
 		}
-		// The lease goes first: a directory left, should this daemon be
-		// killed in between, is discarded again.
+		// The volumes and the lease go first: a directory left, should this
+		// daemon be killed in between, is discarded again.
+		if err := s.removeNotedAnonymousVolumes(s.activeContainerDir(id)); err != nil {
+			result = errors.Join(result, fmt.Errorf("discarding the volumes of unpublished container %q: %w", id, err))
+			continue
+		}
 		if err := images.DeleteContentLease(context.Background(), images.ContentLeaseOptions{Root: s.Root, LeaseID: images.ContainerLeaseID(id)}); err != nil {
 			result = errors.Join(result, fmt.Errorf("releasing the image content of unpublished container %q: %w", id, err))
 			continue

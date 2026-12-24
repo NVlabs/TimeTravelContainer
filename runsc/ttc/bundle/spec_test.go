@@ -3673,10 +3673,11 @@ func TestDiscardAbandonedContainerCreations(t *testing.T) {
 }
 
 // A cluster node killed while it made a container left it in the shared
-// staging area for good, with the lease that holds its image's content: only
-// a standalone daemon discards the staging area, as another node may be
-// making a container there. A node that starts discards those it has state
-// for, its own, and keeps another node's, and one whose ID was published.
+// staging area for good, with the lease that holds its image's content and
+// its anonymous volumes: only a standalone daemon discards the staging area,
+// as another node may be making a container there. A node that starts
+// discards those it has state for, its own, and keeps another node's, and
+// one whose ID was published.
 func TestDiscardAbandonedNodeCreations(t *testing.T) {
 	root, local := t.TempDir(), t.TempDir()
 	store := Store{Root: root, ActiveRoot: local}
@@ -3726,6 +3727,24 @@ func TestDiscardAbandonedNodeCreations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The anonymous volumes the node's marks of them name, the node's own:
+	// those of one being made, and of the one published. One named may not
+	// have been made.
+	manager, err := ttcvolume.OpenManager(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"anon-half", "anon-again", "kept"} {
+		repository, err := manager.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(store.activeContainerDir("half"), containerCreationMarker), "in progress\nanonymous-volume anon-half\nanonymous-volume anon-unmade\n")
+	write(filepath.Join(store.activeContainerDir("again"), containerCreationMarker), "in progress\nanonymous-volume anon-again\n")
 
 	discarded, err := store.DiscardAbandonedNodeCreations()
 	if err != nil || discarded != 3 {
@@ -3751,6 +3770,63 @@ func TestDiscardAbandonedNodeCreations(t *testing.T) {
 		if released := err == nil; released != want {
 			t.Errorf("lease of %s released=%v (%v), want %v", id, released, err, want)
 		}
+	}
+	volumes, err := manager.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, volume := range volumes {
+		names = append(names, volume.Name)
+	}
+	slices.Sort(names)
+	if want := []string{"anon-again", "kept"}; !slices.Equal(names, want) {
+		t.Errorf("volumes after discarding = %v, want %v", names, want)
+	}
+}
+
+// A node of a cluster makes a container in the staging area, which has no
+// marker to name the anonymous volumes made for it in: a node killed while
+// it made one left its anonymous volumes for good. The node marks its own
+// state of the container, which names them until the container is
+// published.
+func TestNodeNotesTheAnonymousVolumesOfAStagedContainer(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	node := Store{Root: root, ActiveRoot: local}
+	id, staging, err := node.createContainerDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(node.activeContainerDir(id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	notes, err := node.creationNotes(id, staging)
+	if err != nil || notes != node.activeContainerDir(id) {
+		t.Fatalf("creationNotes = %q, %v; want the node's state, %q", notes, err, node.activeContainerDir(id))
+	}
+	if err := noteAnonymousVolume(notes, "anon-staged"); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(notes, containerCreationMarker)
+	if noted, err := os.ReadFile(marker); err != nil || string(noted) != "in progress\n"+anonymousVolumeLine+"anon-staged\n" {
+		t.Errorf("the node's creation marker %q (%v)", noted, err)
+	}
+	if entries, err := os.ReadDir(staging); err != nil || len(entries) != 0 {
+		t.Errorf("staged container directory holds %v (%v)", entries, err)
+	}
+	if err := node.publishContainerDir(id, staging); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(marker); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the node's creation marker of a published container: %v", err)
+	}
+	// A store that makes a container in place marks its directory.
+	unified := Store{Root: root, ActiveRoot: root}
+	if notes, err := unified.creationNotes("other", staging); err != nil || notes != staging {
+		t.Errorf("creationNotes of a store that makes containers in place = %q, %v; want %q", notes, err, staging)
+	}
+	if _, err := os.Lstat(filepath.Join(unified.activeContainerDir("other"), containerCreationMarker)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a store that makes containers in place marked its state: %v", err)
 	}
 }
 
