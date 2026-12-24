@@ -5378,6 +5378,79 @@ func TestBuildInspectInfoOmitsDaemonEnv(t *testing.T) {
 	}
 }
 
+// TestInspectConfigKeepsADeclaredStopTimeout checks that run and create
+// declare the stop timeout of --stop-timeout, and only of it, and that
+// inspect shows the one that the spec records in Config, as Docker's does,
+// for a template too, and leaves Config without one for a run that gave none.
+func TestInspectConfigKeepsADeclaredStopTimeout(t *testing.T) {
+	seconds := func(value int) *int { return &value }
+	for _, command := range []string{"run", "create"} {
+		for _, test := range []struct {
+			args     []string
+			timeout  int
+			declared *int
+		}{
+			{nil, ttcbundle.DefaultStopTimeoutSeconds, nil},
+			{[]string{"--stop-timeout", "7"}, 7, seconds(7)},
+			{[]string{"--stop-timeout=10"}, 10, seconds(10)},
+		} {
+			b := &fakeBackend{containerID: strings.Repeat("b", 64)}
+			var stdout, stderr bytes.Buffer
+			args := append(append([]string{command}, test.args...), "busybox")
+			if status := runCommand(args, &stdout, &stderr, b); status != 0 {
+				t.Fatalf("%q: status=%d, stderr=%q", args, status, stderr.String())
+			}
+			if b.runRequest.stopTimeout != test.timeout || !reflect.DeepEqual(b.runRequest.declaredStopTimeout, test.declared) {
+				t.Errorf("%q: stop timeout %d, declared %v, want %d and %v", args, b.runRequest.stopTimeout, b.runRequest.declaredStopTimeout, test.timeout, test.declared)
+			}
+		}
+	}
+
+	stopTimeout := 7
+	container := ttcbundle.ContainerInfo{ID: strings.Repeat("c", 64), Name: "demo", State: "running", StopSignal: "SIGUSR1", StopTimeout: &stopTimeout}
+	spec := &specs.Spec{
+		Process: &specs.Process{Args: []string{"sh"}},
+		Annotations: map[string]string{
+			ttcbundle.ConfigStopSignalAnnotation:  "SIGUSR1",
+			ttcbundle.ConfigStopTimeoutAnnotation: "7",
+		},
+	}
+	info := buildInspectInfo(container, spec, nil, "")
+	if info.Config.StopTimeout == nil || *info.Config.StopTimeout != 7 {
+		t.Errorf("Config.StopTimeout=%v, want 7", info.Config.StopTimeout)
+	}
+	inspector, err := newInspectWriter("inspect", "{{.Config.StopSignal}} {{.Config.StopTimeout}} {{json .Config.StopTimeout}}")
+	if err != nil {
+		t.Fatalf("newInspectWriter: %v", err)
+	}
+	inspector.addContainer(info)
+	var stdout, stderr bytes.Buffer
+	if err := inspector.flush(&stdout, &stderr); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got, want := stdout.String(), "SIGUSR1 7 7\n"; got != want {
+		t.Errorf("formatted inspect=%q, want %q", got, want)
+	}
+
+	// A run that gave no stop timeout, as one made before Config kept it,
+	// has none in Config, and the one that applies in HostConfig.
+	delete(spec.Annotations, ttcbundle.ConfigStopTimeoutAnnotation)
+	info = buildInspectInfo(container, spec, nil, "")
+	if info.Config.StopTimeout != nil {
+		t.Errorf("Config.StopTimeout=%d, want none", *info.Config.StopTimeout)
+	}
+	if info.HostConfig.StopTimeout == nil || *info.HostConfig.StopTimeout != 7 {
+		t.Errorf("HostConfig.StopTimeout=%v, want 7", info.HostConfig.StopTimeout)
+	}
+	data, err := json.Marshal(info.Config)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(data), "StopTimeout") {
+		t.Errorf("JSON Config of a run without a stop timeout: %s", data)
+	}
+}
+
 func TestBuildInspectInfo(t *testing.T) {
 	containerID := strings.Repeat("c", 64)
 	created := time.Date(2026, 7, 17, 1, 2, 3, 4, time.UTC)

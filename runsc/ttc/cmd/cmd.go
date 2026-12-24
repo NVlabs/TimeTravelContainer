@@ -1911,6 +1911,10 @@ type runRequest struct {
 	detach             bool
 	interactive        bool
 	terminal           bool
+
+	// declaredStopTimeout is stopTimeout when --stop-timeout gave it, which
+	// Docker's Config keeps, and else nil.
+	declaredStopTimeout *int
 }
 
 // makesOnlyItsFamily reports whether making the family r asks for changes
@@ -2373,11 +2377,15 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 		terminal:           *terminal,
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "entrypoint" {
+		switch f.Name {
+		case "entrypoint":
 			request.entrypoint = []string{*entrypoint}
 			if *entrypoint == "" {
 				request.entrypoint = []string{}
 			}
+		case "stop-timeout":
+			timeout := request.stopTimeout
+			request.declaredStopTimeout = &timeout
 		}
 	})
 	result, err := backend.run(request)
@@ -2690,11 +2698,15 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 		terminal:           *terminal,
 	}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "entrypoint" {
+		switch f.Name {
+		case "entrypoint":
 			request.entrypoint = []string{*entrypoint}
 			if *entrypoint == "" {
 				request.entrypoint = []string{}
 			}
+		case "stop-timeout":
+			timeout := request.stopTimeout
+			request.declaredStopTimeout = &timeout
 		}
 	})
 	id, err := backend.create(request)
@@ -3325,6 +3337,10 @@ type InspectConfig struct {
 	Entrypoint   []string            `json:"Entrypoint"`
 	Labels       map[string]string   `json:"Labels"`
 	StopSignal   string              `json:"StopSignal,omitempty"`
+	// StopTimeout is the stop timeout that the run's --stop-timeout gave, as
+	// Docker's Config keeps it, and nil for none, as for a container made
+	// before TTC kept it. HostConfig.StopTimeout is the one that applies.
+	StopTimeout *int `json:"StopTimeout,omitempty"`
 }
 
 // InspectLogConfig is the Docker-compatible logging configuration view.
@@ -9404,6 +9420,23 @@ func (b *runtimeBackend) inspectImage(identifier string) (ImageInspectInfo, erro
 	return result, nil
 }
 
+// declaredStopTimeout is the stop timeout that the run of the container whose
+// spec is spec gave with --stop-timeout, and nil for none.
+func declaredStopTimeout(spec *specs.Spec) *int {
+	if spec == nil {
+		return nil
+	}
+	value, ok := spec.Annotations[ttcbundle.ConfigStopTimeoutAnnotation]
+	if !ok {
+		return nil
+	}
+	timeout, err := strconv.Atoi(value)
+	if err != nil {
+		return nil
+	}
+	return &timeout
+}
+
 // containerConfig returns the configuration of container, whose spec is
 // spec, as Docker's Config has it, which inspect shows and a commit stores:
 // the user, environment, entrypoint, command, working directory, labels and
@@ -10202,6 +10235,8 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 			FilesystemMounts: request.filesystemMounts,
 			ManagedVolumes:   request.managedVolumes,
 			OpenStdin:        request.interactive,
+
+			DeclaredStopTimeout: request.declaredStopTimeout,
 		},
 		Reference:               request.reference,
 		Image:                   image,
@@ -10384,6 +10419,8 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 			FilesystemMounts: request.filesystemMounts,
 			ManagedVolumes:   request.managedVolumes,
 			OpenStdin:        request.interactive,
+
+			DeclaredStopTimeout: request.declaredStopTimeout,
 		},
 		Reference:          request.reference,
 		Image:              image,
@@ -13117,6 +13154,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			Hostname: hostname, User: config.User, AttachStdin: container.OpenStdin, AttachStdout: true, AttachStderr: true,
 			ExposedPorts: config.ExposedPorts, Tty: process.Terminal, OpenStdin: container.OpenStdin, Env: config.Env, Cmd: config.Cmd,
 			Image: familiarImageReference(container.Reference), Volumes: config.Volumes, WorkingDir: config.WorkingDir, Entrypoint: config.Entrypoint, Labels: config.Labels, StopSignal: config.StopSignal,
+			StopTimeout: declaredStopTimeout(spec),
 		},
 		HostConfig: InspectHostConfig{
 			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings,

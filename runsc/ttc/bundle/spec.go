@@ -66,6 +66,10 @@ const (
 	ConfigWorkdirAnnotation      = "dev.timetravelcontainer.config.declared-workdir"
 	ConfigStopSignalAnnotation   = "dev.timetravelcontainer.config.declared-stop-signal"
 	ConfigExposedPortsAnnotation = "dev.timetravelcontainer.config.exposed-ports"
+	// ConfigStopTimeoutAnnotation records the stop timeout, in seconds, that
+	// a run's --stop-timeout gave, which Docker's Config keeps; a run that
+	// gives none has none.
+	ConfigStopTimeoutAnnotation = "dev.timetravelcontainer.config.declared-stop-timeout"
 
 	// DefaultStopSignal matches Docker's default graceful-termination signal.
 	DefaultStopSignal = "SIGTERM"
@@ -152,6 +156,9 @@ type SpecOptions struct {
 	// cgroup v2 (runsc --in-sandbox-cgroup=v2) read-only at /sys/fs/cgroup,
 	// in a cgroup namespace of its own, as Docker does on a cgroup v2 host.
 	CgroupV2 bool
+	// DeclaredStopTimeout is the stop timeout that the run's --stop-timeout
+	// gave, which ConfigStopTimeoutAnnotation records, and nil for none.
+	DeclaredStopTimeout *int
 }
 
 // ManagedVolume is one persistent TTC volume attachment. RepositoryPath is
@@ -842,6 +849,9 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	}
 	annotations[ConfigWorkdirAnnotation] = configCwd
 	annotations[ConfigStopSignalAnnotation] = configStopSignal
+	if opts.DeclaredStopTimeout != nil {
+		annotations[ConfigStopTimeoutAnnotation] = strconv.Itoa(*opts.DeclaredStopTimeout)
+	}
 	annotations[ConfigExposedPortsAnnotation] = string(exposedPortsJSON)
 	seenDestinations := make(map[string]struct{}, len(mounts)+len(opts.HostMounts)+len(opts.FilesystemMounts))
 	for _, mount := range mounts {

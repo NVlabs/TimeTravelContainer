@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -2087,6 +2088,28 @@ func TestBuildSpecKeepsTheRunsOwnConfig(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A run's --stop-timeout is kept for Docker's Config, and a run without one
+// has none there.
+func TestBuildSpecKeepsADeclaredStopTimeout(t *testing.T) {
+	image := ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"true"}}}
+	for _, declared := range []int{-1, 0, 7} {
+		spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir(), DeclaredStopTimeout: &declared})
+		if err != nil {
+			t.Fatalf("BuildSpec: %v", err)
+		}
+		if got, want := spec.Annotations[ConfigStopTimeoutAnnotation], strconv.Itoa(declared); got != want {
+			t.Errorf("stop timeout annotation %q, want %q", got, want)
+		}
+	}
+	spec, err := BuildSpec(image, SpecOptions{RootFS: t.TempDir()})
+	if err != nil {
+		t.Fatalf("BuildSpec: %v", err)
+	}
+	if got, ok := spec.Annotations[ConfigStopTimeoutAnnotation]; ok {
+		t.Errorf("a run without a stop timeout has annotation %q", got)
 	}
 }
 
