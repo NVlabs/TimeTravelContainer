@@ -3289,26 +3289,39 @@ func (b *runtimeBackend) importColdFilesystem(info ttcbundle.ContainerInfo, bran
 	return err
 }
 
-// materializeRemoteFilesystemObjects makes this node's repositories of branch
-// self-contained: what they hold of the publication the branch's manifest
-// names only as lazy placeholders, they read from its shared packs.
+// materializeRemoteFilesystemObjects makes branch self-contained in this
+// node's repositories: what they hold of the publication the branch's
+// manifest names only as lazy placeholders, they read from its shared packs.
 func (b *runtimeBackend) materializeRemoteFilesystemObjects(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) error {
 	sources, cleanup, err := b.prepareColdDirectFilesystemSources(info, branch, branch.FilesystemBranch)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	seen := make(map[*ttcvolume.Repository]struct{}, len(sources))
+	if err := materializeSourceBranches(sources); err != nil {
+		return fmt.Errorf("materializing repository for %q: %w", branch.ID, err)
+	}
+	return nil
+}
+
+// materializeSourceBranches makes the branch of each source self-contained
+// in its repository, through the source, and no other branch of the
+// repository. A source serves the publication of its branch alone, and the
+// repository's other branches may reach what the publication does not: a
+// node's import of a dehydrated branch, which a fork was taken from there,
+// reaches the branch's diff base, which no publication of the fork names.
+// The whole repository made self-contained through the fork's source was
+// refused the base, and the fork's fresh start failed, "materializing
+// repository for ...: resolving branch ... filesystem diff base: ...
+// loading deferred TTC object ...: remote filesystem source became
+// unavailable: permission denied".
+func materializeSourceBranches(sources []ttcvolume.RemoteObjectSource) error {
 	for _, source := range sources {
 		if source.Repository == nil {
 			continue
 		}
-		if _, ok := seen[source.Repository]; ok {
-			continue
-		}
-		seen[source.Repository] = struct{}{}
-		if err := source.Repository.MaterializeRemoteObjects(); err != nil {
-			return fmt.Errorf("materializing repository for %q: %w", branch.ID, err)
+		if err := source.Repository.MaterializeRemoteBranchObjects(source.Branch); err != nil {
+			return err
 		}
 	}
 	return nil

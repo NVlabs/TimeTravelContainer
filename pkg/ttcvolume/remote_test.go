@@ -2156,6 +2156,93 @@ func TestMaterializeRemoteObjectsAfterImportedBranchRemoval(t *testing.T) {
 	}
 }
 
+// A source serves the tree of the branch it was attached for, and another
+// branch of its catalog may reach more: a node's import of a dehydrated
+// branch, which a fork was taken from there, reaches the branch's diff base,
+// and a source of the fork's publication serves the fork's tree alone. The
+// repository made to stand alone through that source is refused the base.
+// The fork made to stand alone is not: it reads its files once the source is
+// gone, and the import's base stays lazy, for a source of its own to serve.
+func TestMaterializeRemoteBranchObjectsLeavesItsCatalogsOtherBranches(t *testing.T) {
+	sourceManager := openTestManager(t)
+	source, err := sourceManager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(MainBranch, RootInode, "artifact", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(MainBranch, ino, []byte("base"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// The dehydrated branch changed its file since its fork point, its diff
+	// base, and the fork's publication is its tree's, base and all.
+	if err := source.Fork(MainBranch, "dehydrated"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork("dehydrated", "published"); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot("dehydrated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.BaseRoot.IsZero() || descriptor.BaseRoot == descriptor.Root {
+		t.Fatalf("descriptor roots current=%s base=%s", descriptor.Root, descriptor.BaseRoot)
+	}
+	targetManager := openTestManager(t)
+	importAndFork := func(name string) (*Repository, <-chan error) {
+		t.Helper()
+		target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, name), name, descriptor, "imported", 100, 101)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { target.Close() })
+		tx, err := target.BeginForkWithOrigins("imported", "fork", 102, 103)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return target, attachTestRemote(t, source, target, "published", "fork", nil)
+	}
+	whole, _ := importAndFork("whole")
+	if err := whole.MaterializeRemoteObjects(); err == nil {
+		t.Fatal("the repository stood alone through a source that does not reach the import's diff base")
+	}
+	target, serverErr := importAndFork("fork")
+	if err := target.MaterializeRemoteBranchObjects("fork"); err != nil {
+		t.Fatalf("making the fork stand alone: %v", err)
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("source stream remained open after the fork stood alone")
+	}
+	if got := readAll(t, target, "fork", ino); got != "changed" {
+		t.Fatalf("the fork reads %q once its source is gone, want %q", got, "changed")
+	}
+	base, ok := target.graph.Root(graphBaseRootName("imported"))
+	if !ok {
+		t.Fatal("the import has no diff base")
+	}
+	if object, ok := target.graph.Object(base); !ok || !object.Deferred {
+		t.Fatalf("the import's diff base %s was expanded through the fork's source", base)
+	}
+	if err := target.MaterializeRemoteBranchObjects("absent"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("making an absent branch stand alone: %v, want it not to exist", err)
+	}
+}
+
 // RemoteCatalogs names, by branch, the catalog each branch of a repository
 // still expands, a local fork inheriting its source's, from the branch
 // records alone.

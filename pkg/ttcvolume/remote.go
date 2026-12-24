@@ -1023,6 +1023,27 @@ func (r *Repository) MaterializeRemoteObjects() error {
 	return r.materializeRemoteObjects(false)
 }
 
+// MaterializeRemoteBranchObjects is MaterializeRemoteObjects of branchID
+// alone: it fetches what the branch's tree and diff base still read through
+// the attached sources, and then detaches them all, but leaves lazy what
+// other branches of a catalog the branch shares reach and it does not. A
+// manager makes one branch self-contained so, for a runtime that reads no
+// other. A source serves the publication of the branch it was attached for,
+// and another branch of its catalog may reach what the publication does not:
+// a node's import of a dehydrated branch, which forks were taken from there,
+// reaches the branch's diff base, and a fork's publication does not. The
+// fork's fresh start, which made the whole repository stand alone through
+// the fork's source, was refused the base: "loading deferred TTC object
+// ...: remote filesystem source became unavailable: permission denied".
+func (r *Repository) MaterializeRemoteBranchObjects(branchID string) error {
+	if err := validateName(branchID, "branch"); err != nil {
+		return err
+	}
+	r.lockRemoteLifecycleForMaterialization()
+	defer r.remoteLifecycleMu.Unlock()
+	return r.materializeRemoteObjectsOf(false, branchID)
+}
+
 // materializeRemoteObjects implements MaterializeRemoteObjects while the
 // caller retains remoteLifecycleMu across a larger lifecycle transaction.
 // With keepShared, it leaves the catalogs that expand images of the shared
@@ -1032,12 +1053,22 @@ func (r *Repository) MaterializeRemoteObjects() error {
 //
 // +checklocks:r.remoteLifecycleMu
 func (r *Repository) materializeRemoteObjects(keepShared bool) error {
+	return r.materializeRemoteObjectsOf(keepShared, "")
+}
+
+// materializeRemoteObjectsOf is materializeRemoteObjects, of the branch
+// whose ID is only alone if only is not empty.
+//
+// Preconditions: remoteLifecycleMu is held.
+//
+// +checklocks:r.remoteLifecycleMu
+func (r *Repository) materializeRemoteObjectsOf(keepShared bool, only string) error {
 	for {
 		var work []remoteMaterialization
 		var detached []*remoteObjectClient
 		if err := r.withLock(func() error {
 			var err error
-			work, detached, err = r.materializeRemoteObjectsPassLocked(keepShared)
+			work, detached, err = r.materializeRemoteObjectsPassLocked(keepShared, only)
 			return err
 		}); err != nil {
 			return err
@@ -1079,10 +1110,16 @@ type remoteMaterialization struct {
 // materializeRemoteObjectsPassLocked expands every deferred namespace and
 // returns unresolved bulk objects. If none remain, it detaches every provider
 // while the repository mutation fence is still held. With keepShared, it
-// passes over the catalogs that expand images of the shared store.
+// passes over the catalogs that expand images of the shared store, and with
+// only not empty, over every branch but the one whose ID it is.
 //
 // Preconditions: Repository.withLock and remoteLifecycleMu are held.
-func (r *Repository) materializeRemoteObjectsPassLocked(keepShared bool) ([]remoteMaterialization, []*remoteObjectClient, error) {
+func (r *Repository) materializeRemoteObjectsPassLocked(keepShared bool, only string) ([]remoteMaterialization, []*remoteObjectClient, error) {
+	if only != "" {
+		if _, err := r.readBranch(only); err != nil {
+			return nil, nil, err
+		}
+	}
 	// Resolve every still-foreign namespace before detaching its provider.
 	// This is an explicit independence barrier and is allowed to be O(total
 	// metadata); ordinary remote start and pathname access remain lazy.
@@ -1111,7 +1148,7 @@ func (r *Repository) materializeRemoteObjectsPassLocked(keepShared bool) ([]remo
 				continue
 			}
 			id := strings.TrimSuffix(entry.Name(), ".json")
-			if validateName(id, "branch") != nil {
+			if validateName(id, "branch") != nil || only != "" && id != only {
 				continue
 			}
 			branch, err := r.readBranch(id)

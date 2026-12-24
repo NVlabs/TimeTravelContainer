@@ -1404,6 +1404,125 @@ func TestSharedRelayServesTheTreesDiffBase(t *testing.T) {
 	}
 }
 
+// A fresh start or a cp makes its branch self-contained in the node's
+// repository through the relay of the branch's publication, which serves the
+// publication's tree and diff base alone. A fork's, taken on the node from a
+// dehydrated branch the node imported, is the branch's tree, and the import
+// reaches the branch's diff base too, which the relay refuses: the
+// repository made whole through it is refused, and the fork alone is made
+// self-contained.
+func TestMaterializeSourceBranchesLeavesTheImportsBase(t *testing.T) {
+	sourceManager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := sourceManager.CreateWithOrigin("source", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(ttcvolume.MainBranch, ttcvolume.RootInode, "artifact", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(ttcvolume.MainBranch, ino, []byte("base"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// The dehydrated branch changed its file since its fork point, the diff
+	// base its capture keeps.
+	if err := source.ForkWithOrigins(ttcvolume.MainBranch, "dehydrated", 101, 102); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := source.BeginCaptureForkWithOrigins("dehydrated", "capture", 103, 104)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribePublishedSnapshot("capture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.BaseRoot.IsZero() || descriptor.BaseRoot == descriptor.Root {
+		t.Fatalf("the capture's roots: tree %s, base %s", descriptor.Root, descriptor.BaseRoot)
+	}
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origins, err := source.PrepareBranchPublication("capture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range origins {
+		if err := source.PublishOriginHandoffByReference(context.Background(), shared, origin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := source.FreezeOriginHandoff(origin); err != nil {
+			t.Fatal(err)
+		}
+		if err := source.CompleteOriginHandoff(origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	descriptor.Shared = true
+	targetRoot := t.TempDir()
+	targetManager, err := ttcvolume.OpenManager(targetRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	importAndFork := func(name string) []ttcvolume.RemoteObjectSource {
+		t.Helper()
+		target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetRoot, name), name, descriptor, "imported", 200, 201)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { target.Close() })
+		tx, err := target.BeginForkWithOrigins("imported", "fork", 202, 203)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		// The fork's publication, of the tree it was forked at: its base too,
+		// and no origin of its own.
+		relay, err := newSharedFilesystemSource(shared, descriptor.Root.String(), descriptor.Root.String(), "rootfs-upper", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := target.AttachLocalObjectSource(relay, "fork"); err != nil {
+			t.Fatal(err)
+		}
+		return []ttcvolume.RemoteObjectSource{{Key: relay.Key, Repository: target, Branch: "fork"}}
+	}
+	if err := importAndFork("whole")[0].Repository.MaterializeRemoteObjects(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("the repository made whole through the fork's relay: %v, want the import's base refused", err)
+	}
+	if err := materializeSourceBranches(importAndFork("target")); err != nil {
+		t.Fatalf("making the fork self-contained: %v", err)
+	}
+	// The fork's files are the repository's own: it opened again, with no
+	// source, reads them.
+	target, err := ttcvolume.OpenRepository(filepath.Join(targetRoot, "target"), ttcvolume.CopyModeFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	forked, err := target.Lookup("fork", ttcvolume.RootInode, "artifact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len("changed"))
+	if n, err := target.ReadAt("fork", forked, got, 0); err != nil || string(got[:n]) != "changed" {
+		t.Fatalf("the fork reads %q (%v) with no source, want %q", got[:n], err, "changed")
+	}
+}
+
 // A publication that changed nothing of its tree hands off no origin, and a
 // relay of that tree, as the next publication and a rehydration start, has
 // an empty scope: it finds every object below the root.
