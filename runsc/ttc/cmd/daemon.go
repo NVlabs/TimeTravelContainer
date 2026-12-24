@@ -9554,8 +9554,13 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	if dehydrationsErr != nil && backend.stderr != nil {
 		fmt.Fprintf(backend.stderr, "ttcd: warning: rolling back interrupted dehydrations: %v\n", dehydrationsErr)
 	}
-	lifecycleReconciled = lifecycleReconciled && dehydrationsReconciled
-	lifecycleErr = errors.Join(lifecycleErr, dehydrationsErr)
+	// Or, on a cluster node, with a commit's or a pause's branch paused.
+	pausedReconciled, pausedErr := backend.reconcileClusterPausedBranches()
+	if pausedErr != nil && backend.stderr != nil {
+		fmt.Fprintf(backend.stderr, "ttcd: warning: resuming branches the Sentry paused and the records run: %v\n", pausedErr)
+	}
+	lifecycleReconciled = lifecycleReconciled && dehydrationsReconciled && pausedReconciled
+	lifecycleErr = errors.Join(lifecycleErr, dehydrationsErr, pausedErr)
 	// listFamilies reconciles stale persisted running/paused state against runsc.
 	families, err := backend.listFamilies()
 	if err != nil {

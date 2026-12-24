@@ -9424,7 +9424,8 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 		// the branch running, as it is once the commit ends. Recorded as
 		// paused, as by a user's pause, the branch stayed paused for good
 		// when ttcd was killed before resuming it. A restart now resumes it:
-		// see reconcileRuntimeBranchesWithRecords.
+		// see reconcileRuntimeBranchesWithRecords, and on a cluster node
+		// reconcileClusterPausedBranches.
 		if _, err := b.command("timetravel", resolved.container, "pause", resolved.branch); err != nil {
 			return ttcimages.Info{}, fmt.Errorf("pausing branch for commit: %w", err)
 		}

@@ -10,11 +10,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
+	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
 // reconcileInterruptedStandaloneLifecycles repairs the two process-free
@@ -235,6 +238,151 @@ func (b *runtimeBackend) reconcileInterruptedClusterDehydrations() (bool, error)
 	return complete, nil
 }
 
+// reconcileClusterPausedBranches resumes the branches of this cluster node's
+// Sentries that the Sentry has paused but whose record runs them. A commit
+// pauses its branch in the Sentry alone (see commit), and a pause pauses it
+// before recording it: ttcd killed in between left the branch paused for
+// good, though ps listed it running, and every exec of it was refused
+// ("branch "main" is paused, not running"), and every commit, which pauses
+// it first. The record decides, as a standalone daemon's does (see
+// reconcileRuntimeBranchesWithRecords), where the cluster agrees that the
+// branch runs on this node, in this incarnation, with nothing to publish
+// (see clusterPlacesRunningHere), and no publication of it is queued. A
+// branch a command is making is the command's. A family a long operation
+// works on, or whose Sentry cannot say, and a node without execution
+// authority, are left to a later reconciliation, and it reports false.
+func (b *runtimeBackend) reconcileClusterPausedBranches() (bool, error) {
+	if b == nil || b.dataRoot == "" || b.distributedSource == nil || b.nodeID == "" {
+		return true, nil
+	}
+	runs := func(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) bool {
+		return normalizeLifecycleState(branch.State) == "running" && branch.PublicationID == "" && info.BranchNodeID(branch.ID) == b.nodeID
+	}
+	containers, err := b.containerStore().ListContainers()
+	if err != nil {
+		return false, err
+	}
+	var candidates []ttcbundle.ContainerInfo
+	for _, info := range containers {
+		if slices.ContainsFunc(info.Branches, func(branch ttcbundle.BranchInfo) bool { return runs(info, branch) }) {
+			candidates = append(candidates, info)
+		}
+	}
+	if len(candidates) == 0 {
+		return true, nil
+	}
+	sandboxes, err := b.runtimeSandboxIDs()
+	if err != nil {
+		return false, err
+	}
+	var pending []ttcstorage.Intent
+	if b.publicationQueue != nil {
+		if pending, err = b.publicationQueue.Pending(); err != nil {
+			return false, err
+		}
+	}
+	// The authority is read once, and only for a branch to resume.
+	var state *cluster.AuthorityState
+	authority := func() (*cluster.AuthorityState, error) {
+		if state != nil {
+			return state, nil
+		}
+		if b.distributedSource.authority != nil {
+			read, err := b.distributedSource.authority.AuthorityStateOf(cluster.PlacementsWithOwners)
+			if err != nil {
+				return nil, err
+			}
+			state = read
+			return state, nil
+		}
+		node, err := b.distributedSource.directory.Lookup(b.nodeID)
+		if err != nil {
+			return nil, err
+		}
+		placements, err := b.placementCatalog()
+		if err != nil {
+			return nil, err
+		}
+		records, err := placements.List()
+		if err != nil {
+			return nil, err
+		}
+		read := cluster.NewAuthorityState()
+		read.Nodes[b.nodeID] = *node
+		for _, record := range records {
+			read.Placements[record.FamilyID+"\x00"+record.BranchID] = record
+		}
+		state = read
+		return state, nil
+	}
+	complete := true
+	var result error
+	for _, info := range candidates {
+		if _, ok := sandboxes[info.ID]; !ok {
+			continue
+		}
+		if _, busy := b.operations.lookup(info.ID); busy {
+			complete = false
+			continue
+		}
+		runtimeBranches, err := b.runtimeBranches(info.ID)
+		if err != nil {
+			complete = false
+			continue
+		}
+		for _, runtime := range runtimeBranches {
+			if normalizeLifecycleState(runtime.State) != "paused" || b.operations.beingMade(info.ID, runtime.ID) {
+				continue
+			}
+			branch, err := persistentBranchInfo(info, runtime.ID)
+			if err != nil || !runs(info, branch) {
+				continue
+			}
+			if slices.ContainsFunc(pending, func(intent ttcstorage.Intent) bool {
+				return intent.Container == info.ID && intent.Branch == branch.ID
+			}) {
+				continue
+			}
+			state, err := authority()
+			if err != nil {
+				return false, fmt.Errorf("reading the placements of paused branches: %w", err)
+			}
+			node := state.Nodes[b.nodeID]
+			if node.State != cluster.NodeReady && node.State != cluster.NodePressured && node.State != cluster.NodeDraining {
+				return false, nil
+			}
+			if !clusterPlacesRunningHere(state, b.nodeID, info.ID, branch.ID) {
+				continue
+			}
+			if _, err := b.command("timetravel", info.ID, "resume", branch.ID); err != nil {
+				result = errors.Join(result, fmt.Errorf("resuming %s@%s, which its record runs: %w", info.Name, branch.ID, err))
+			}
+		}
+	}
+	return complete, result
+}
+
+// clusterPlacesRunningHere reports whether state places the branch of the
+// physical runtime container@branch running on node nodeID, in the node's
+// incarnation, with nothing to publish: what reconcileClusterPausedBranches
+// needs to resume a branch the Sentry paused.
+func clusterPlacesRunningHere(state *cluster.AuthorityState, nodeID, container, branch string) bool {
+	node, ok := state.Nodes[nodeID]
+	if !ok {
+		return false
+	}
+	family, logical, found := logicalPlacementForPhysicalRuntime(state, container, branch)
+	if !found {
+		return false
+	}
+	key := family + "\x00" + logical
+	if authority, ok := state.Branches[key]; ok && (authority.Corrupted || authority.PublicationID != "" || normalizeLifecycleState(authority.Lifecycle) != "running") {
+		return false
+	}
+	placement := state.Placements[key]
+	return placement.State == cluster.PlacementRunning && placement.OwnerNode == nodeID && placement.OwnerIncarnation == node.Incarnation
+}
+
 // reconcileRuntimeBranchesWithRecords repairs the branches of a live
 // standalone Sentry that an abrupt ttcd exit left unlike their records. A fork
 // makes its branches in the Sentry before ttcd records them, as a checkpoint
@@ -251,7 +399,8 @@ func (b *runtimeBackend) reconcileInterruptedClusterDehydrations() (bool, error)
 // dehydrated is the exception, recorded as it runs: see
 // completeInterruptedRehydration. A branch a command here is making is its
 // own, and so is a family a long operation works on. A cluster node's runtimes
-// are cleanupNonOwnedRuntimeBranches'. It reports false while a long operation
+// are cleanupNonOwnedRuntimeBranches', and their paused branches
+// reconcileClusterPausedBranches'. It reports false while a long operation
 // works, or a rehydration's runsc, which outlives ttcd, does, for the daemon
 // to reconcile again.
 func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() (bool, error) {

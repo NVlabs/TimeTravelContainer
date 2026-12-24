@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
 type transientHeartbeatCatalog struct {
@@ -2256,6 +2257,228 @@ exit 2
 	}
 	if want := []string{"timetravel web rehydrate d1", "timetravel web rehydrate d5"}; !slices.Equal(rehydrated, want) {
 		t.Errorf("rehydrated %q, want %q", rehydrated, want)
+	}
+}
+
+// A branch the Sentry paused is the cluster's to run on a node only where
+// its placement runs it there, in the node's incarnation, and the authority
+// has it running, with nothing to publish.
+func TestClusterPlacesRunningHere(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*cluster.AuthorityState)
+		want   bool
+	}{
+		{name: "running here", want: true},
+		{name: "unknown node", change: func(s *cluster.AuthorityState) { delete(s.Nodes, "node-a") }},
+		{name: "no placement", change: func(s *cluster.AuthorityState) { delete(s.Placements, "fam\x00main") }},
+		{name: "placement paused", change: func(s *cluster.AuthorityState) {
+			s.Placements["fam\x00main"] = withPlacement(s, func(p *cluster.PlacementRecord) { p.State = cluster.PlacementPaused })
+		}},
+		{name: "placement on another node", change: func(s *cluster.AuthorityState) {
+			s.Placements["fam\x00main"] = withPlacement(s, func(p *cluster.PlacementRecord) { p.OwnerNode = "node-b" })
+		}},
+		{name: "older incarnation", change: func(s *cluster.AuthorityState) {
+			s.Placements["fam\x00main"] = withPlacement(s, func(p *cluster.PlacementRecord) { p.OwnerIncarnation = "inc-0" })
+		}},
+		{name: "another physical branch", change: func(s *cluster.AuthorityState) {
+			s.Placements["fam\x00main"] = withPlacement(s, func(p *cluster.PlacementRecord) { p.PhysicalBranch = "other" })
+		}},
+		{name: "corrupted", change: func(s *cluster.AuthorityState) {
+			s.Branches["fam\x00main"] = cluster.BranchAuthority{Lifecycle: "running", Corrupted: true}
+		}},
+		{name: "publishing", change: func(s *cluster.AuthorityState) {
+			s.Branches["fam\x00main"] = cluster.BranchAuthority{Lifecycle: "running", PublicationID: "publication-1"}
+		}},
+		{name: "authority pauses it", change: func(s *cluster.AuthorityState) {
+			s.Branches["fam\x00main"] = cluster.BranchAuthority{Lifecycle: "paused"}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := cluster.NewAuthorityState()
+			state.Nodes["node-a"] = cluster.NodeRecord{NodeID: "node-a", Incarnation: "inc-a", State: cluster.NodeReady}
+			state.Placements["fam\x00main"] = cluster.PlacementRecord{
+				FamilyID: "fam", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main",
+				OwnerNode: "node-a", OwnerIncarnation: "inc-a", State: cluster.PlacementRunning,
+			}
+			state.Branches["fam\x00main"] = cluster.BranchAuthority{Lifecycle: "running"}
+			if test.change != nil {
+				test.change(state)
+			}
+			if got := clusterPlacesRunningHere(state, "node-a", "web", "main"); got != test.want {
+				t.Errorf("clusterPlacesRunningHere=%t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+// withPlacement is state's placement of fam@main, as change changes it.
+func withPlacement(state *cluster.AuthorityState, change func(*cluster.PlacementRecord)) cluster.PlacementRecord {
+	placement := state.Placements["fam\x00main"]
+	change(&placement)
+	return placement
+}
+
+// A cluster node's daemon killed in a commit, which pauses its branch in the
+// Sentry alone, or in a pause before it recorded the branch paused, left the
+// branch paused for good while its record and placement ran it: every exec
+// of it was refused. The node's reconciliation resumes such a branch, as the
+// record runs it: not one the record pauses, places on another node or has
+// publish, nor one whose publication is queued, nor one the cluster does not
+// run on the node (see TestClusterPlacesRunningHere). A family a long
+// operation works on, and a node without execution authority, are left to a
+// later reconciliation.
+func TestClusterReconciliationResumesBranchesTheSentryPaused(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	// The Sentry of "web" runs r1 and has every other branch paused until
+	// resumed.
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+shift 2
+echo "$*" >>"$0.calls"
+case "$1" in
+list)
+	echo '[{"id":"web","pid":1,"status":"running"}]'
+	exit 0 ;;
+timetravel)
+	[ "$2" = web ] || exit 2
+	case "$3" in
+	branches)
+		sep='['
+		for b in main p1 o1 d1 q1 s1 r1; do
+			state=paused
+			if [ "$b" = r1 ] || [ -e "$0.$b" ]; then
+				state=running
+			fi
+			printf '%s{"ID":"%s","State":"%s"}' "$sep" "$b" "$state"
+			sep=','
+		done
+		echo ']'
+		exit 0 ;;
+	resume)
+		: >"$0.$4"
+		exit 0 ;;
+	esac ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	branch := func(id, node, state string) ttcbundle.BranchInfo {
+		return ttcbundle.BranchInfo{ID: id, NodeID: node, FilesystemBranch: "b-" + id, State: state, CreatedAt: time.Unix(1, 0).UTC()}
+	}
+	published := branch("d1", "node-a", "running")
+	published.PublicationID = "publication-d1"
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", NodeID: "node-a", State: "running",
+		Branches: []ttcbundle.BranchInfo{
+			branch("main", "node-a", "running"), branch("p1", "node-a", "paused"), branch("o1", "node-b", "running"),
+			published, branch("q1", "node-a", "running"), branch("s1", "node-a", "running"), branch("r1", "node-a", "running"),
+		},
+	}
+	containerDir := filepath.Join(root, "containers", "web")
+	info.BundleDir = filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every branch is placed running on node a, but s1 paused.
+	for _, id := range []string{"main", "p1", "o1", "d1", "q1", "s1", "r1"} {
+		state := cluster.PlacementRunning
+		if id == "s1" {
+			state = cluster.PlacementPaused
+		}
+		if _, err := placements.Create(cluster.PlacementRecord{
+			FamilyID: "web", BranchID: id, PhysicalContainer: "web", PhysicalBranch: id,
+			OwnerNode: "node-a", OwnerIncarnation: node.Incarnation, State: state,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue, err := ttcstorage.Open(filepath.Join(local, "queue"), heldPublisher{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+	if err := queue.Enqueue(ttcstorage.Intent{Container: "web", Branch: "q1", PublicationID: "publication-q1", Kind: "stop", FilesystemBranch: "ttc-publish-q1"}); err != nil {
+		t.Fatal(err)
+	}
+	var operations familyOperations
+	backend := &runtimeBackend{
+		root: filepath.Join(t.TempDir(), "runtime"), runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		operations: &operations, publicationQueue: queue, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{directory: directory, placements: placements, transactions: &listedTransactions{}},
+	}
+	resumed := func() []string {
+		calls, err := os.ReadFile(runsc + ".calls")
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+			if strings.Contains(call, " resume ") {
+				got = append(got, call)
+			}
+		}
+		return got
+	}
+	// A joining node has no execution authority.
+	if complete, err := backend.reconcileClusterPausedBranches(); err != nil || complete {
+		t.Fatalf("while joining: complete=%t err=%v, want incomplete", complete, err)
+	}
+	if got := resumed(); len(got) != 0 {
+		t.Fatalf("while joining, resumed %q", got)
+	}
+	if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	// A family a long operation works on is left to it.
+	operation := &familyOperation{id: "web", name: "web", longOperation: longOperation{branch: "main", state: "committing"}}
+	if err := operations.begin(operation); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := backend.reconcileClusterPausedBranches(); err != nil || complete {
+		t.Fatalf("with a long operation: complete=%t err=%v, want incomplete", complete, err)
+	}
+	if got := resumed(); len(got) != 0 {
+		t.Fatalf("with a long operation, resumed %q", got)
+	}
+	operations.end(operation)
+	// A branch a command is making is the command's.
+	made := operations.beginMaking("web", "main")
+	if complete, err := backend.reconcileClusterPausedBranches(); err != nil || !complete {
+		t.Fatalf("with main being made: complete=%t err=%v, want complete", complete, err)
+	}
+	if got := resumed(); len(got) != 0 {
+		t.Fatalf("with main being made, resumed %q", got)
+	}
+	made()
+	for range 2 {
+		if complete, err := backend.reconcileClusterPausedBranches(); err != nil || !complete {
+			t.Fatalf("complete=%t err=%v, want complete", complete, err)
+		}
+		if got, want := resumed(), []string{"timetravel web resume main"}; !slices.Equal(got, want) {
+			t.Errorf("resumed %q, want %q", got, want)
+		}
 	}
 }
 
