@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package linux
 
 import (
@@ -29,7 +32,10 @@ func Uname(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	// Fill in structure fields.
 	var u linux.UtsName
 	copy(u.Sysname[:], version.LinuxSysname)
-	copy(u.Nodename[:], uts.HostName())
+	// Each name ends with a NUL even when its namespace holds a longer one
+	// than Linux does, as a namespace restored from an image saved before
+	// NewUTSNamespace cut a spec's names may.
+	copy(u.Nodename[:linux.UTSLen], uts.HostName())
 	copy(u.Release[:], version.LinuxRelease())
 	copy(u.Version[:], version.LinuxVersion)
 	// build tag above.
@@ -41,7 +47,7 @@ func Uname(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	default:
 		copy(u.Machine[:], "unknown")
 	}
-	copy(u.Domainname[:], uts.DomainName())
+	copy(u.Domainname[:linux.UTSLen], uts.DomainName())
 
 	// Copy out the result.
 	va := args[0].Pointer()

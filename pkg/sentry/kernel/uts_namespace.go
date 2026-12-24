@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package kernel
 
 import (
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -48,13 +52,24 @@ type UTSNamespace struct {
 	inode *nsfs.Inode
 }
 
-// NewUTSNamespace creates a new UTS namespace.
+// NewUTSNamespace creates a new UTS namespace. Of hostName and domainName, it
+// keeps the first linux.UTSLen bytes, the most that Linux holds of either, as
+// sethostname(2) and setdomainname(2) take no more: an OCI spec may give a
+// longer name, which uname(2) then gave without the NUL that ends it.
 func NewUTSNamespace(hostName, domainName string, userns *auth.UserNamespace) *UTSNamespace {
 	return &UTSNamespace{
-		hostName:   hostName,
-		domainName: domainName,
+		hostName:   utsName(hostName),
+		domainName: utsName(domainName),
 		userns:     userns,
 	}
+}
+
+// utsName is name cut to the most that Linux holds of a UTS name.
+func utsName(name string) string {
+	if len(name) > linux.UTSLen {
+		return name[:linux.UTSLen]
+	}
+	return name
 }
 
 // UTSNamespace returns the task's UTS namespace.
@@ -191,16 +206,16 @@ func (u *UTSNamespace) Clone(userns *auth.UserNamespace) *UTSNamespace {
 }
 
 // RestoreSpecValues updates the hostname and domainname if they haven't been
-// explicitly set by the user.
+// explicitly set by the user. It cuts them as NewUTSNamespace does.
 //
 // +checklocksexclude:u.mu
 func (u *UTSNamespace) RestoreSpecValues(hostName, domainName string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if !u.hostNameChanged {
-		u.hostName = hostName
+		u.hostName = utsName(hostName)
 	}
 	if !u.domainNameChanged {
-		u.domainName = domainName
+		u.domainName = utsName(domainName)
 	}
 }

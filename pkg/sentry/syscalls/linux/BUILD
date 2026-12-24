@@ -177,6 +177,26 @@ go_test(
 )
 
 go_test(
+    name = "uname_test",
+    size = "small",
+    srcs = ["uname_test.go"],
+    deps = [
+        ":linux",
+        "//pkg/abi",
+        "//pkg/abi/linux",
+        "//pkg/hostarch",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/fsimpl/tmpfs",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
     name = "socket_limit_test",
     size = "small",
     srcs = ["socket_limit_test.go"],
