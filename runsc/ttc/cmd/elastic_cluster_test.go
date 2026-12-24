@@ -738,10 +738,14 @@ func TestDaemonCommandPlacementFencesCatalogGeneration(t *testing.T) {
 	}
 }
 
-// A dehydration's publication may commit after a command that asks for the
-// branch back was routed to its owner. The unplaced branch is then the
-// command's to claim; any other command's claim is stale.
-func TestPlacementClaimOfABranchUnplacedSinceRoutingAdmitsAClaimingCommand(t *testing.T) {
+// A publication may commit after a command on the branch was routed to its
+// owner. The unplaced branch is then the command's to claim, if it claims
+// branches, as one that asks for a dehydrated branch back does, or to act
+// on as it is, if it admits no branch to a node, as a logs right after a
+// stop does. A command that admits a branch of its own to a node, as a
+// restore does, claims no other; nor does one in its container form, which
+// routing takes for no claimant.
+func TestPlacementClaimOfABranchUnplacedSinceRoutingAdmitsCommandsActingOnIt(t *testing.T) {
 	root := t.TempDir()
 	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
 	if err != nil {
@@ -761,13 +765,19 @@ func TestPlacementClaimOfABranchUnplacedSinceRoutingAdmitsAClaimingCommand(t *te
 	if _, err := placements.Unplace("web", "main", "node-b", "boot-b", created.Generation, time.Unix(3, 0).UTC()); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"rehydrate", "web@main"}, {"start", "web@main"}, {"restart", "web@main"}} {
+	for _, args := range [][]string{
+		{"rehydrate", "web@main"}, {"start", "web@main"}, {"restart", "web@main"},
+		{"logs", "web@main"}, {"container", "logs", "web@main"}, {"exec", "web@main", "true"},
+		{"stats", "web@main"}, {"cp", "web@main:/f", "f"}, {"rm", "web@main"},
+	} {
 		if err := validateDaemonPlacementClaimsWithCatalog(root, "node-b", args, claims, placements); err != nil {
 			t.Errorf("%v of a branch unplaced since routing: %v", args, err)
 		}
 	}
-	if err := validateDaemonPlacementClaimsWithCatalog(root, "node-b", []string{"exec", "web@main", "true"}, claims, placements); err == nil {
-		t.Error("exec's claim of a branch unplaced since routing was accepted")
+	for _, args := range [][]string{{"restore", "web.checkpoint"}, {"container", "create", "web@main"}, {"container", "start", "web@main"}} {
+		if err := validateDaemonPlacementClaimsWithCatalog(root, "node-b", args, claims, placements); err == nil {
+			t.Errorf("%v's claim of a branch unplaced since routing was accepted", args)
+		}
 	}
 }
 

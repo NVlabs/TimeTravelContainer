@@ -770,10 +770,21 @@ func daemonCommandClaimsUnplaced(args []string) bool {
 
 // daemonCommandActsOnUnplaced reports whether a command routed to the owner
 // of a branch still acts on the branch once it has become unplaced, as a
-// stop's or a dehydration's publication unplaces it: one that claims it does,
-// and so does a removal, which removes it as it is.
+// stop's or a dehydration's publication unplaces it: one that claims it
+// does, and so does any other that admits no branch to a node, which acts on
+// an unplaced branch as it is, on whichever node runs it. Refused, such a
+// command went back to its client if the owner had routed it itself, with no
+// hop to route it again: a logs of a branch right after its stop, on the
+// node it ran on, failed "stale routed command: branch ... is unplaced".
 func daemonCommandActsOnUnplaced(args []string) bool {
-	return daemonCommandClaimsUnplaced(args) || len(args) >= 2 && args[0] == "rm"
+	if daemonCommandClaimsUnplaced(args) {
+		return true
+	}
+	if len(args) >= 2 && args[0] == "container" {
+		// A command in its container form admits as the command does.
+		args = args[1:]
+	}
+	return len(args) >= 2 && !daemonCommandNeedsPlacementAdmission(args)
 }
 
 func validateDaemonPlacementClaimsWithCatalog(dataRoot, localNode string, args []string, claims []daemonPlacementClaim, placements cluster.PlacementCatalog) error {
@@ -804,9 +815,9 @@ func validateDaemonPlacementClaimsWithCatalog(dataRoot, localNode string, args [
 			// The branch's cold publication committed after the command was
 			// routed here, as it may whenever a dehydration's publication
 			// outlasts the command that asks for the branch back, or a
-			// stop's outlasts the removal that follows it. The branch has no
+			// stop's outlasts the command that follows it. The branch has no
 			// owner now: the command claims it for this node as it claims
-			// any unplaced branch, or removes it as it is.
+			// any unplaced branch, or acts on it as it is, as any node would.
 			continue
 		}
 		if record.State != cluster.PlacementRunning && record.State != cluster.PlacementPaused && !(claim.AllowMaterializing && record.State == cluster.PlacementMaterializing) {
