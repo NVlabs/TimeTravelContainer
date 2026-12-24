@@ -3161,6 +3161,56 @@ func TestFencedRuntimeRequiresEveryBranchInCurrentIncarnation(t *testing.T) {
 	}
 }
 
+// A fork records its new branches before it registers their placements. A
+// daemon killed in between left a branch that no placement names, which
+// the fence's recovery checked: the runtime failed its authority and was
+// killed, and the fork's source branch was left corrupted.
+func TestFencedRuntimeBranchesLeaveOutUnplacedBranches(t *testing.T) {
+	state := cluster.NewAuthorityState()
+	place := func(record cluster.PlacementRecord) {
+		state.Placements[record.FamilyID+"\x00"+record.BranchID] = record
+	}
+	place(cluster.PlacementRecord{
+		FamilyID: "base", BranchID: "main", PhysicalContainer: "base", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "inc-a", State: cluster.PlacementRunning,
+	})
+	place(cluster.PlacementRecord{FamilyID: "base", BranchID: "old", State: cluster.PlacementUnplaced})
+	place(cluster.PlacementRecord{
+		FamilyID: "base", BranchID: "away", PhysicalContainer: "base", PhysicalBranch: "away",
+		OwnerNode: "node-b", OwnerIncarnation: "inc-b", State: cluster.PlacementRunning,
+	})
+	info := ttcbundle.ContainerInfo{ID: "base", Name: "base", Branches: []ttcbundle.BranchInfo{
+		{ID: "main", NodeID: "node-a", State: "running"},
+		{ID: "f1", ParentID: "main", NodeID: "node-a", State: "running"},
+		{ID: "old", NodeID: "node-a", State: "exited"},
+		{ID: "away", NodeID: "node-b", State: "running"},
+	}}
+	check := func(want []string, wantAuthorized bool) {
+		t.Helper()
+		branches := fencedRuntimeBranches(state, info, "node-a")
+		family, mapped := logicalFamilyForPhysicalRuntime(state, info.ID, branches)
+		authorized := mapped && fencedRuntimeAuthorized(family, "node-a", "inc-a", state.PlacementOf)
+		if !slices.Equal(branches, want) || authorized != wantAuthorized {
+			t.Fatalf("branches=%v authorized=%t, want %v and %t", branches, authorized, want, wantAuthorized)
+		}
+	}
+	check([]string{"main"}, true)
+	// A branch whose placement another node owns, as a migration leaves its
+	// source, still fails the runtime's authority.
+	place(cluster.PlacementRecord{
+		FamilyID: "base", BranchID: "f1", PhysicalContainer: "fork-tx", PhysicalBranch: "f1",
+		OwnerNode: "node-b", OwnerIncarnation: "inc-b", State: cluster.PlacementRunning,
+	})
+	check([]string{"main", "f1"}, false)
+	// So does one a placement names only as its physical branch.
+	delete(state.Placements, "base\x00f1")
+	place(cluster.PlacementRecord{
+		FamilyID: "base", BranchID: "moved", PhysicalContainer: "base", PhysicalBranch: "f1",
+		OwnerNode: "node-b", OwnerIncarnation: "inc-b", State: cluster.PlacementRunning,
+	})
+	check([]string{"main", "f1"}, false)
+}
+
 func TestRuntimeFamiliesContainToleratesConcurrentEviction(t *testing.T) {
 	families := []Family{{ID: "other", Branches: []Branch{{ID: "main"}}}, {
 		ID: "family", Branches: []Branch{{ID: "main"}, {ID: "child"}},

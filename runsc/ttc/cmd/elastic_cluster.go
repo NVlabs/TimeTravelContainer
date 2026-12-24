@@ -7631,6 +7631,35 @@ func fencedRuntimeAuthorized(family Family, nodeID, incarnation string, lookup f
 	return true
 }
 
+// fencedRuntimeBranches returns the branches of info's runtime whose
+// authority a fence's recovery checks: those info records as running or
+// paused on this node, but for any that no placement names. A fork records
+// its new branches before it registers their placements, and nothing else
+// can hold authority over a branch no placement names, as the placement
+// enforcer holds too; the reconciliation after the resume enrolls such a
+// branch, which its record keeps. Checked, the branch of a fork whose daemon
+// was killed between the two failed its runtime's authority, and the
+// recovery killed the runtime: the fork's source was left corrupted,
+// "branch base@main is corrupted; only rm is permitted".
+func fencedRuntimeBranches(state *cluster.AuthorityState, info ttcbundle.ContainerInfo, nodeID string) []string {
+	family := logicalFamilyID(info)
+	var branches []string
+	for _, branch := range info.Branches {
+		lifecycle := normalizeLifecycleState(branch.State)
+		if info.BranchNodeID(branch.ID) != nodeID || (lifecycle != "running" && lifecycle != "paused") {
+			continue
+		}
+		if state != nil {
+			_, err := state.PlacementOf(family, branch.ID)
+			if _, _, mapped := logicalPlacementForPhysicalRuntime(state, info.ID, branch.ID); errors.Is(err, os.ErrNotExist) && !mapped {
+				continue
+			}
+		}
+		branches = append(branches, branch.ID)
+	}
+	return branches
+}
+
 // placementKeepsRuntime reports whether placement lets the node incarnation
 // keep a branch's runtime: one it runs, pauses or migrates away, or is
 // materializing, as a rehydration does, and will run once it has.
@@ -8033,11 +8062,7 @@ func resumeFencedElasticRuntimes(backend *runtimeBackend, nodeID, incarnation st
 				// the fallback to branches whose last physical owner was this node;
 				// ambiguity fails closed below.
 				if info, loadErr := backend.containerStore().LoadContainer(containerID); loadErr == nil {
-					for _, branch := range info.Branches {
-						if info.BranchNodeID(branch.ID) == nodeID && (normalizeLifecycleState(branch.State) == "running" || normalizeLifecycleState(branch.State) == "paused") {
-							physicalBranches = append(physicalBranches, branch.ID)
-						}
-					}
+					physicalBranches = fencedRuntimeBranches(authorityState, info, nodeID)
 				}
 			}
 			// The guardian records host-visible runtime identity. After migration
