@@ -12894,11 +12894,11 @@ func (b *runtimeBackend) inspectFamily(name string, all bool) (InspectInfo, erro
 	if b.nodeID != "" {
 		if b.distributedSource != nil && b.distributedSource.authority != nil {
 			if authority != nil {
-				containerInfo.Branches = logicalPersistentBranchInfos(containerInfo.Branches, authority.PlacementList(), authority.OfflineNodes(), containerInfo.ID)
+				containerInfo.Branches = logicalPersistentBranchInfos(containerInfo.Branches, authority.PlacementList(), authority.OfflineNodes(), containerInfo.ID, exitedBranches(authority)[containerInfo.ID])
 			}
 		} else if placements, openErr := b.placementCatalog(); openErr == nil {
 			if records, offlineOwners, listErr := placementsWithOfflineOwners(placements); listErr == nil {
-				containerInfo.Branches = logicalPersistentBranchInfos(containerInfo.Branches, records, offlineOwners, containerInfo.ID)
+				containerInfo.Branches = logicalPersistentBranchInfos(containerInfo.Branches, records, offlineOwners, containerInfo.ID, nil)
 			}
 		}
 	}
@@ -15231,6 +15231,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 			physicalPlacements[record.PhysicalContainer] = append(physicalPlacements[record.PhysicalContainer], record)
 		}
 	}
+	exitedByFamily := exitedBranches(snapshot)
 	byID := make(map[string]Family, len(containers)+len(runtimeFamilies))
 	// A family's record is read with all of the family's placements, those
 	// of its runtime, which name its own physical branches, and the others,
@@ -15261,7 +15262,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 			State:            state,
 			CreatedAt:        container.CreatedAt,
 			StartedAt:        container.StartedAt,
-			Branches:         persistentBranches(logicalPersistentBranchInfos(container.Branches, logicalPlacements[container.ID], offlineOwners, container.ID)),
+			Branches:         persistentBranches(logicalPersistentBranchInfos(container.Branches, logicalPlacements[container.ID], offlineOwners, container.ID, exitedByFamily[container.ID])),
 		}
 	}
 	// A single catalog snapshot is authoritative for elastically placed branches.
@@ -15473,7 +15474,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 				// placements (see above), or a physical runtime's, read with
 				// those of its branches.
 				placements := append(slices.Clip(logicalPlacements[reconciled.ID]), physicalPlacements[reconciled.ID]...)
-				family.Branches = persistentBranches(logicalPersistentBranchInfos(reconciled.Branches, placements, offlineOwners, reconciled.ID))
+				family.Branches = persistentBranches(logicalPersistentBranchInfos(reconciled.Branches, placements, offlineOwners, reconciled.ID, exitedByFamily[reconciled.ID]))
 				family.SandboxPID = 0
 				byID[displayID] = family
 			}
@@ -16189,7 +16190,10 @@ func persistentBranches(infos []ttcbundle.BranchInfo) []Branch {
 // visible only through the authority placement that currently maps it to a stable
 // logical identity. Superseded physical branches are provider/cleanup state and
 // remain hidden even while their local metadata genuinely still exists.
-func logicalPersistentBranchInfos(infos []ttcbundle.BranchInfo, placements []cluster.PlacementRecord, offlineOwners map[string]bool, physicalContainer string) []ttcbundle.BranchInfo {
+//
+// exited has the branches of the family that the authority records exited,
+// if the caller has its records (see exitedBranches).
+func logicalPersistentBranchInfos(infos []ttcbundle.BranchInfo, placements []cluster.PlacementRecord, offlineOwners map[string]bool, physicalContainer string, exited map[string]bool) []ttcbundle.BranchInfo {
 	byPhysical := make(map[string]cluster.PlacementRecord, len(placements))
 	byLogical := make(map[string]cluster.PlacementRecord, len(placements))
 	authoritativeFamily := false
@@ -16238,7 +16242,11 @@ func logicalPersistentBranchInfos(infos []ttcbundle.BranchInfo, placements []clu
 			logical.State = placementDisplayState(placement, offlineOwners)
 			// A branch placed to run has no exit: the record's is of an
 			// earlier init, as one that another runtime of the family ran.
-			if placement.State != cluster.PlacementUnplaced && placement.State != cluster.PlacementCorrupted {
+			// One that the authority records exited has its record's exit,
+			// which its stop recorded: its placement is placed until the
+			// stop's publication unplaces it, ~0.2 s later, in which a
+			// listing showed it "Exited" without its status.
+			if placement.State != cluster.PlacementUnplaced && placement.State != cluster.PlacementCorrupted && !exited[info.ID] {
 				logical.ExitStatus, logical.ExitedAt = nil, nil
 			}
 			logical.ParentID = placement.ParentBranch
@@ -16272,6 +16280,25 @@ func logicalPersistentBranchInfos(infos []ttcbundle.BranchInfo, placements []clu
 		sort.Slice(result, func(i, j int) bool { return result[i].ID < result[j].ID })
 	}
 	return result
+}
+
+// exitedBranches returns, by family, the branches that snapshot records
+// exited; nil, for a nil snapshot.
+func exitedBranches(snapshot *cluster.AuthorityState) map[string]map[string]bool {
+	if snapshot == nil {
+		return nil
+	}
+	exited := make(map[string]map[string]bool)
+	for _, branch := range snapshot.Branches {
+		if normalizeLifecycleState(branch.Lifecycle) != "exited" {
+			continue
+		}
+		if exited[branch.FamilyID] == nil {
+			exited[branch.FamilyID] = make(map[string]bool)
+		}
+		exited[branch.FamilyID][branch.BranchID] = true
+	}
+	return exited
 }
 
 func persistentBranchInfo(info ttcbundle.ContainerInfo, branchID string) (ttcbundle.BranchInfo, error) {

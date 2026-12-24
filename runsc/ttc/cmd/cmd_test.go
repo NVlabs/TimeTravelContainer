@@ -6525,22 +6525,44 @@ func TestRecordWaitStateOfABranchTheFamilyRecordLacks(t *testing.T) {
 
 // TestLogicalBranchesHideTheExitOfABranchPlacedToRun checks that a branch
 // placed to run shows no exit: its record's is of an earlier init, as one
-// that another runtime of its family ran.
+// that another runtime of its family ran. A branch placed whose exit the
+// authority records, as a stop's is until its publication unplaces the
+// branch, shows its record's.
 func TestLogicalBranchesHideTheExitOfABranchPlacedToRun(t *testing.T) {
 	status, exited := 137, time.Now()
 	infos := []ttcbundle.BranchInfo{
 		{ID: "main", State: "exited", ExitStatus: &status, ExitedAt: &exited},
 		{ID: "cold", State: "exited", ExitStatus: &status, ExitedAt: &exited},
+		{ID: "stopped", State: "exited", ExitStatus: &status, ExitedAt: &exited},
 	}
 	placements := []cluster.PlacementRecord{
 		{FamilyID: "family", BranchID: "main", PhysicalContainer: "fork-run", PhysicalBranch: "fork-run", OwnerNode: "node-a", State: cluster.PlacementRunning},
 		{FamilyID: "family", BranchID: "cold", State: cluster.PlacementUnplaced},
+		{FamilyID: "family", BranchID: "stopped", PhysicalContainer: "family", PhysicalBranch: "stopped", OwnerNode: "node-a", State: cluster.PlacementRunning},
 	}
-	for _, branch := range logicalPersistentBranchInfos(infos, placements, nil, "family") {
+	for _, branch := range logicalPersistentBranchInfos(infos, placements, nil, "family", map[string]bool{"stopped": true}) {
 		hidden := branch.ExitStatus == nil && branch.ExitedAt == nil
 		if want := branch.ID == "main"; hidden != want {
 			t.Errorf("branch %s (%s): exit hidden %t, want %t", branch.ID, branch.State, hidden, want)
 		}
+	}
+}
+
+// exitedBranches finds, by family, the branches an authority records
+// exited, and nothing without the authority's records.
+func TestExitedBranches(t *testing.T) {
+	if exited := exitedBranches(nil); exited != nil {
+		t.Errorf("exitedBranches(nil) = %v, want nil", exited)
+	}
+	snapshot := &cluster.AuthorityState{Branches: map[string]cluster.BranchAuthority{
+		"a": {FamilyID: "web", BranchID: "main", Lifecycle: "running"},
+		"b": {FamilyID: "web", BranchID: "y", Lifecycle: "exited"},
+		"c": {FamilyID: "db", BranchID: "main", Lifecycle: "exited"},
+		"d": {FamilyID: "db", BranchID: "cold", Lifecycle: "dehydrated"},
+	}}
+	want := map[string]map[string]bool{"web": {"y": true}, "db": {"main": true}}
+	if got := exitedBranches(snapshot); !reflect.DeepEqual(got, want) {
+		t.Errorf("exitedBranches = %v, want %v", got, want)
 	}
 }
 
@@ -9324,7 +9346,7 @@ func TestProjectContainerAuthorityShowsBranchLifecycles(t *testing.T) {
 		{FamilyID: "family", BranchID: "away", ParentBranch: "main", OwnerNode: "node-b", State: cluster.PlacementRunning},
 	}
 	offline := map[string]bool{"node-b": true}
-	container := ttcbundle.ContainerInfo{ID: "family", Branches: logicalPersistentBranchInfos(infos, placements, offline, "family")}
+	container := ttcbundle.ContainerInfo{ID: "family", Branches: logicalPersistentBranchInfos(infos, placements, offline, "family", nil)}
 	family := Family{ID: "family"}
 	for i, lifecycle := range []string{"dehydrated", "exited", "running"} {
 		authority := cluster.BranchAuthority{FamilyID: "family", BranchID: placements[i].BranchID, Lifecycle: lifecycle}
@@ -9359,7 +9381,7 @@ func TestLogicalPersistentBranchInfosHidesMigrationNames(t *testing.T) {
 			OwnerNode: "node-a", State: cluster.PlacementRunning, ParentBranch: "main", BranchCreatedAt: created, Quarantined: true,
 		},
 	}
-	visible := logicalPersistentBranchInfos(infos, placements, nil, "family")
+	visible := logicalPersistentBranchInfos(infos, placements, nil, "family", nil)
 	if len(visible) != 2 || visible[0].ID != "main" || visible[1].ID != "test" {
 		t.Fatalf("logical persistent branches = %+v, want main and test", visible)
 	}
@@ -9380,7 +9402,7 @@ func TestLogicalPersistentBranchInfosUsesAuthorityNames(t *testing.T) {
 		{FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main", OwnerNode: "node-a", State: cluster.PlacementRunning},
 		{FamilyID: "family", BranchID: "new-name", PhysicalContainer: "remote-physical", PhysicalBranch: "private", OwnerNode: "node-b", ParentBranch: "main", State: cluster.PlacementRunning},
 	}
-	got := logicalPersistentBranchInfos(infos, placements, nil, "family")
+	got := logicalPersistentBranchInfos(infos, placements, nil, "family", nil)
 	if len(got) != 2 || got[0].ID != "main" || got[1].ID != "new-name" {
 		t.Fatalf("logical infos=%+v, want main and new-name", got)
 	}
@@ -9402,14 +9424,14 @@ func TestLogicalPersistentBranchInfosShowsOfflineOwnersUnavailable(t *testing.T)
 		{FamilyID: "family", BranchID: "held", PhysicalContainer: "family", PhysicalBranch: "held", OwnerNode: "node-b", ParentBranch: "main", State: cluster.PlacementPaused},
 		{FamilyID: "family", BranchID: "gone", PhysicalContainer: "family", PhysicalBranch: "gone", OwnerNode: "node-b", ParentBranch: "main", State: cluster.PlacementCorrupted},
 	}
-	got := logicalPersistentBranchInfos(infos, placements, map[string]bool{"node-b": true}, "family")
+	got := logicalPersistentBranchInfos(infos, placements, map[string]bool{"node-b": true}, "family", nil)
 	want := map[string]string{"main": "unavailable", "held": "unavailable", "gone": string(cluster.PlacementCorrupted)}
 	for _, info := range got {
 		if info.State != want[info.ID] {
 			t.Errorf("branch %s is %q, want %q", info.ID, info.State, want[info.ID])
 		}
 	}
-	for _, info := range logicalPersistentBranchInfos(infos, placements, nil, "family") {
+	for _, info := range logicalPersistentBranchInfos(infos, placements, nil, "family", nil) {
 		if info.ID == "main" && info.State != string(cluster.PlacementRunning) {
 			t.Errorf("with its node online, main is %q, want running", info.State)
 		}
