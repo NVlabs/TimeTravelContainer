@@ -4593,6 +4593,9 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 		if _, err := store.DiscardAbandonedContainerCreations(); err != nil {
 			fmt.Fprintf(stderr, "ttcd: warning: discarding the containers an earlier daemon did not finish making: %v\n", err)
 		}
+	} else if _, err := store.DiscardAbandonedNodeCreations(); err != nil {
+		// Nor does a node: one being made that it has state for was its own.
+		fmt.Fprintf(stderr, "ttcd: warning: discarding the containers an earlier daemon of this node did not finish making: %v\n", err)
 	}
 	// Namespace recovery must precede every startup inventory. In particular,
 	// image-root pruning uses a conservative container scan and should never be

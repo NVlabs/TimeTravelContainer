@@ -3672,6 +3672,88 @@ func TestDiscardAbandonedContainerCreations(t *testing.T) {
 	}
 }
 
+// A cluster node killed while it made a container left it in the shared
+// staging area for good, with the lease that holds its image's content: only
+// a standalone daemon discards the staging area, as another node may be
+// making a container there. A node that starts discards those it has state
+// for, its own, and keeps another node's, and one whose ID was published.
+func TestDiscardAbandonedNodeCreations(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	store := Store{Root: root, ActiveRoot: local}
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	loaded, err := ttcimages.Load(ctx, ttcimages.LoadOptions{Root: root, Archive: strings.NewReader(string(savedImage(t, "local:1")))})
+	if err != nil {
+		t.Fatalf("loading the image: %v", err)
+	}
+	if err := ttcimages.PublishLoaded(ctx, root, loaded); err != nil {
+		t.Fatalf("publishing the image: %v", err)
+	}
+	lease := func(id string) ttcimages.ContentLeaseOptions {
+		return ttcimages.ContentLeaseOptions{Root: root, LeaseID: ttcimages.ContainerLeaseID(id), Digest: loaded[0].Info.Digest}
+	}
+	staging := filepath.Join(root, containerStagingDir)
+	// Killed writing its record, and once it had written it; another node's;
+	// and the target of a distributed fork made again under the ID of one
+	// published, which holds the lease.
+	for _, id := range []string{"half", "recorded", "theirs", "again"} {
+		if err := ttcimages.CreateContentLease(ctx, lease(id)); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(staging, id, "bundle", "config.json"), "{}\n")
+	}
+	write(filepath.Join(staging, "half", ".container.json.tmp-1"), "{")
+	if err := writeCurrentContainerFixture(filepath.Join(staging, "recorded", "container.json"), &ContainerInfo{
+		ID: "recorded", Name: "recorded", LeaseID: ttcimages.ContainerLeaseID("recorded"), State: "created", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(root, "containers", "again", "container.json"), "{}\n")
+	// Killed before it leased its image.
+	if err := os.MkdirAll(filepath.Join(staging, "early"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"half", "recorded", "early", "again"} {
+		if err := os.MkdirAll(store.activeContainerDir(id), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	discarded, err := store.DiscardAbandonedNodeCreations()
+	if err != nil || discarded != 3 {
+		t.Fatalf("DiscardAbandonedNodeCreations = %d, %v; want 3", discarded, err)
+	}
+	for path, want := range map[string]bool{
+		filepath.Join(staging, "half"):     false,
+		filepath.Join(staging, "recorded"): false,
+		filepath.Join(staging, "early"):    false,
+		filepath.Join(staging, "theirs"):   true,
+		filepath.Join(staging, "again"):    true,
+		store.activeContainerDir("half"):   true,
+		store.activeContainerDir("again"):  true,
+	} {
+		_, err := os.Lstat(path)
+		if got := err == nil; got != want {
+			t.Errorf("%s exists=%v, want %v", path, got, want)
+		}
+	}
+	// Their leases are released; a lease that is kept cannot be made again.
+	for id, want := range map[string]bool{"half": true, "recorded": true, "theirs": false, "again": false} {
+		err := ttcimages.CreateContentLease(ctx, lease(id))
+		if released := err == nil; released != want {
+			t.Errorf("lease of %s released=%v (%v), want %v", id, released, err, want)
+		}
+	}
+}
+
 // A making that fails after its volumes were made removes the anonymous
 // ones, which no one else can name, and keeps the named ones, as Docker
 // keeps the named volumes of a container it removes: a run that failed

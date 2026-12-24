@@ -7067,7 +7067,8 @@ func (s Store) RecoverContainerRemovals() (int, error) {
 // noteAnonymousVolume names name in the creation marker of the container being
 // made in containerDir, before the anonymous volume is made: see
 // containerCreationMarker. A container made in the staging area, on a
-// cluster node, has no marker, and is not discarded.
+// cluster node, has no marker: DiscardAbandonedNodeCreations discards it
+// without its anonymous volumes.
 func noteAnonymousVolume(containerDir, name string) error {
 	file, err := os.OpenFile(filepath.Join(containerDir, containerCreationMarker), os.O_WRONLY|os.O_APPEND, 0)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -7171,6 +7172,62 @@ func (s Store) DiscardAbandonedContainerCreations() (int, error) {
 		if err := s.cleanupRemovedContainer(tombstone, nil); err != nil {
 			result = errors.Join(result, fmt.Errorf("removing unfinished container %q: %w", entry.Name(), err))
 		}
+	}
+	return discarded, result
+}
+
+// DiscardAbandonedNodeCreations removes from a cluster's staging area the
+// containers whose making an earlier daemon of this node did not finish, and
+// reports how many, with the image content leased for each. Only a
+// standalone daemon discards the staging area, as another node may be making
+// a container there: a node killed while it made one left it there for good,
+// its lease holding its image's content in the shared store. The node's own
+// are those it has state for, which it makes just after a container's
+// directory in the staging area; one published under the same ID, as the
+// target of a distributed fork made again, is kept. The node's state of each
+// is left to the reclamation of orphan local state. Only a node that is
+// starting, holds its local root's lock and serves no one yet may call it.
+func (s Store) DiscardAbandonedNodeCreations() (int, error) {
+	if s.activeRoot() == s.Root {
+		return 0, nil
+	}
+	staging := filepath.Join(s.Root, containerStagingDir)
+	entries, err := readDirWithStaleRetry(staging)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	} else if err != nil {
+		return 0, fmt.Errorf("scanning unpublished containers: %w", err)
+	}
+	discarded := 0
+	var result error
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.IsDir() {
+			continue
+		}
+		if _, err := os.Lstat(s.activeContainerDir(id)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				result = errors.Join(result, fmt.Errorf("checking the node's state of unpublished container %q: %w", id, err))
+			}
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(s.Root, "containers", id)); !errors.Is(err, fs.ErrNotExist) {
+			if err != nil {
+				result = errors.Join(result, fmt.Errorf("checking for a container published as %q: %w", id, err))
+			}
+			continue
+		}
+		// The lease goes first: a directory left, should this daemon be
+		// killed in between, is discarded again.
+		if err := images.DeleteContentLease(context.Background(), images.ContentLeaseOptions{Root: s.Root, LeaseID: images.ContainerLeaseID(id)}); err != nil {
+			result = errors.Join(result, fmt.Errorf("releasing the image content of unpublished container %q: %w", id, err))
+			continue
+		}
+		if err := s.removeAll(filepath.Join(staging, id)); err != nil {
+			result = errors.Join(result, fmt.Errorf("discarding unpublished container %q: %w", id, err))
+			continue
+		}
+		discarded++
 	}
 	return discarded, result
 }
