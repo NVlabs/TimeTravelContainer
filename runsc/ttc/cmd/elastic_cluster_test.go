@@ -4684,12 +4684,17 @@ func TestFamilyRemovalWaitsForForksUnderWay(t *testing.T) {
 // the family published as it removed the others, which it had not planned
 // to, once the forks under way have published them, by a pass of its own:
 // it left the family with such a branch, and failed, "family ... still has
-// placement for branch". A removal of branches removes those alone.
-func TestFamilyRemovalSweepsBranchesForkedMeanwhile(t *testing.T) {
+// placement for branch". A removal of a family's last branch leaves the
+// family to them, and its local cleanups and finalizer, which failed so too,
+// do not run. A removal of branches removes those alone.
+func TestRemovalSettlesFamiliesForkedMeanwhile(t *testing.T) {
 	const fork = "fork-0123456789abcdef0123456789abcdef"
 	for _, test := range []struct {
 		name string
-		args []string
+		// branches has the family's branches as the removal begins: main
+		// and b1 if none.
+		branches []string
+		args     []string
 		// forked is how the fork goes as the removal removes the
 		// branches it planned to: "published" has its branch published
 		// then, and "under way" 100 ms after.
@@ -4719,6 +4724,19 @@ func TestFamilyRemovalSweepsBranchesForkedMeanwhile(t *testing.T) {
 		{name: "none", args: []string{"rm", "-f", "web"}, sent: []string{
 			"rm -f web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
 		}, stdout: "web\n"},
+		{name: "last branch, published", branches: []string{"main"}, args: []string{"rm", "-f", "web@main"}, forked: "published",
+			sent: []string{"rm -f web@main"}, stdout: "web@main\n"},
+		{name: "last branch, under way", branches: []string{"main"}, args: []string{"rm", "-f", "web@main"}, forked: "under way",
+			sent: []string{"rm -f web@main"}, stdout: "web@main\n"},
+		{name: "last branch", branches: []string{"main"}, args: []string{"rm", "-f", "web@main"}, sent: []string{
+			"rm -f web@main", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "web@main\n"},
+		// The family removed whole too is swept, and its cleanups run.
+		{name: "last branch and family", branches: []string{"main"}, args: []string{"rm", "-f", "web@main", "web"}, forked: "published", sent: []string{
+			"rm -f web@main web@main", "rm -f family@c",
+			"_reclaim-removed-family-local family family fork-c", "_remove-family-record family",
+			"_reclaim-removed-family-local family family", "_remove-family-record family", "_remove-family-record family",
+		}, stdout: "web@main\nweb\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -4757,8 +4775,13 @@ func TestFamilyRemovalSweepsBranchesForkedMeanwhile(t *testing.T) {
 					t.Error(err)
 				}
 			}
-			place("main", "family")
-			place("b1", "family")
+			branches := test.branches
+			if branches == nil {
+				branches = []string{"main", "b1"}
+			}
+			for _, branch := range branches {
+				place(branch, "family")
+			}
 			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "nodes"))
 			if err != nil {
 				t.Fatal(err)
@@ -4792,9 +4815,10 @@ func TestFamilyRemovalSweepsBranchesForkedMeanwhile(t *testing.T) {
 				requestIDs = append(requestIDs, requestID)
 				mu.Unlock()
 				switch {
-				case strings.HasPrefix(command, "rm -f web@main web@b1"):
-					unplace("b1")
-					unplace("main")
+				case strings.HasPrefix(command, "rm -f web@"):
+					for _, branch := range branches {
+						unplace(branch)
+					}
 					switch test.forked {
 					case "published":
 						publish()

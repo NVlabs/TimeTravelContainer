@@ -3775,53 +3775,81 @@ func forksUnderWay(transactions []cluster.Transaction, families map[string]struc
 	return false
 }
 
-// sweepRemovedFamilies removes from families, which a removal of them whole
-// has removed the branches of, those that remote forks of them published
-// since the removal was planned, once the forks under way have published or
-// ended, by a pass of the removal of its own: its stderr and status are the
-// sweep's. A fork begun as the removal was planned had no transaction yet to
-// wait for (see awaitForksOfRemovedFamilies), and one that captured its source
-// before the removal took it publishes its branch still: the removal left the
-// family with that branch, and failed, "family ... still has placement for
-// branch", 2 times in 16 in a probe of removals of a family racing remote
-// forks of it.
-func (s *daemonServer) sweepRemovedFamilies(request daemonRequest, mutation distributedFamilyMutation, families []ttcbundle.ContainerInfo) (int, []byte, error) {
-	ids := make(map[string]struct{}, len(families))
-	for _, info := range families {
-		ids[info.ID] = struct{}{}
+// settleRemovedFamilies settles the families that a removal has removed the
+// branches of that it planned to, before rest, its local cleanups and what
+// follows them, and returns those of rest left to run. Remote forks of the
+// families publish their branches into them still: a fork begun as the
+// removal was planned had no transaction yet to wait for (see
+// awaitForksOfRemovedFamilies), and one that captured its source before the
+// removal took it publishes its branch even so. So, once the forks under way
+// have published or ended, the branches of a family that the removal removes
+// whole, one of swept, go by a pass of the removal of its own, whose stderr
+// and status are the settling's; and a family whose last branch the removal
+// took, one of lastBranches, lives on with them, and its local cleanups and
+// finalizer do not run. Either failed its local cleanups, "family ... still
+// has placement for branch", in probes of removals racing remote forks of the
+// family: 2 times in 16 of a family, 13 in 16 of its only branch.
+func (s *daemonServer) settleRemovedFamilies(request daemonRequest, mutation distributedFamilyMutation, swept []ttcbundle.ContainerInfo, lastBranches []string, rest []distributedChild) ([]distributedChild, int, []byte, error) {
+	removedWhole := make(map[string]struct{}, len(swept))
+	families := make(map[string]struct{}, len(swept)+len(lastBranches))
+	for _, info := range swept {
+		removedWhole[info.ID] = struct{}{}
+		families[info.ID] = struct{}{}
+	}
+	for _, id := range lastBranches {
+		families[id] = struct{}{}
 	}
 	transactions, retired, err := s.familyMutationTransactions()
 	if err != nil {
-		return 1, nil, err
+		return nil, 1, nil, err
 	}
-	if _, _, err := s.awaitForksOfFamilies(ids, transactions, retired); err != nil {
-		return 1, nil, err
+	if _, _, err := s.awaitForksOfFamilies(families, transactions, retired); err != nil {
+		return nil, 1, nil, err
+	}
+	placed := make(map[string]struct{})
+	for id := range families {
+		placements, err := s.clusterPlacements.ListFamily(id)
+		if err != nil {
+			return nil, 1, nil, fmt.Errorf("listing logical branches for %q: %w", id, err)
+		}
+		if len(placements) != 0 {
+			placed[id] = struct{}{}
+		}
 	}
 	resolved := make(map[string]ttcbundle.ContainerInfo)
 	args := slices.Clone(mutation.prefix)
-	for _, info := range families {
+	for _, info := range swept {
+		if _, ok := placed[info.ID]; !ok {
+			continue
+		}
 		if _, ok := resolved[info.ID]; ok {
 			continue
 		}
-		placements, err := s.clusterPlacements.ListFamily(info.ID)
-		if err != nil {
-			return 1, nil, fmt.Errorf("listing logical branches for %q: %w", info.ID, err)
-		}
-		if len(placements) != 0 {
-			resolved[info.ID] = info
-			args = append(args, info.ID)
+		resolved[info.ID] = info
+		args = append(args, info.ID)
+	}
+	var stderr []byte
+	if len(resolved) != 0 {
+		// The pass's children have request IDs of their own, derived from
+		// the pass's, as a retry of the removal derives them again.
+		pass := request
+		pass.Args = args
+		pass.RequestID = distributedChildRequestID(request.RequestID, -1, args)
+		var status int
+		if _, status, _, stderr, err = s.executeFamilyMutationPass(pass, nil, resolved); err != nil || status != 0 {
+			return nil, status, stderr, err
 		}
 	}
-	if len(resolved) == 0 {
-		return 0, nil, nil
+	left := make([]distributedChild, 0, len(rest))
+	for _, c := range rest {
+		if _, ok := placed[c.family]; ok {
+			if _, ok := removedWhole[c.family]; !ok {
+				continue
+			}
+		}
+		left = append(left, c)
 	}
-	// The pass's children have request IDs of their own, derived from the
-	// pass's, as a retry of the removal derives them again.
-	pass := request
-	pass.Args = args
-	pass.RequestID = distributedChildRequestID(request.RequestID, -1, args)
-	_, status, _, stderr, err := s.executeFamilyMutationPass(pass, nil, resolved)
-	return status, stderr, err
+	return left, 0, stderr, nil
 }
 
 // executeDistributedFamilyMutation coordinates destructive family- and
@@ -3836,8 +3864,9 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 // resolved has, by operand, the families that a pass before this one
 // resolved, which this one does not resolve again. A first pass, with none,
 // that removes families whole removes too, after the branches it planned to,
-// those that remote forks of the families published into them since: see
-// sweepRemovedFamilies.
+// those that remote forks of the families published into them since; one that
+// removes a family's last branch leaves the family to those: see
+// settleRemovedFamilies.
 func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal *coordinatedMutation, resolved map[string]ttcbundle.ContainerInfo) (bool, int, []byte, []byte, error) {
 	mutation, ok := parseDistributedFamilyMutation(request.Args)
 	if !ok {
@@ -4070,9 +4099,11 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	var localCleanups []child
 	var finalizers []child
 	var postflight []child
-	// swept has the families that a first pass removes whole, and sweeps
-	// once it has removed their branches.
+	// swept has the families that a first pass removes whole, and
+	// lastBranches those whose last branch it removes, which it settles once
+	// it has removed their branches: see settleRemovedFamilies.
 	var swept []ttcbundle.ContainerInfo
+	var lastBranches []string
 	queuedLocalCleanup := make(map[string]struct{})
 	queueLocalCleanup := func(familyID string) error {
 		if _, ok := queuedLocalCleanup[familyID]; ok {
@@ -4093,7 +4124,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			}
 			args := append([]string{"_reclaim-removed-family-local", familyID}, physicalIDs...)
 			// Each node's cleanup is of its own state alone.
-			localCleanups = append(localCleanups, child{node: node.NodeID, args: args, concurrent: true})
+			localCleanups = append(localCleanups, child{node: node.NodeID, args: args, concurrent: true, family: familyID})
 		}
 		queuedLocalCleanup[familyID] = struct{}{}
 		return nil
@@ -4166,10 +4197,11 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 					// same empty-family result as standalone TTC. The physical target
 					// may be a migration wrapper, so it cannot remove the canonical
 					// family catalog on its own.
-					finalizers = append(finalizers, child{node: node, args: []string{"_remove-family-record", info.ID}})
+					finalizers = append(finalizers, child{node: node, args: []string{"_remove-family-record", info.ID}, family: info.ID})
 					if err := queueLocalCleanup(info.ID); err != nil {
 						return true, 1, nil, nil, fmt.Errorf("planning local cleanup for %q: %w", operand, err)
 					}
+					lastBranches = append(lastBranches, info.ID)
 				}
 			}
 			continue
@@ -4205,7 +4237,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			if mutation.removeVolumes {
 				args = append(args, "--volumes")
 			}
-			finalizers = append(finalizers, child{node: s.clusterCapabilities.NodeID, args: append(args, info.ID)})
+			finalizers = append(finalizers, child{node: s.clusterCapabilities.NodeID, args: append(args, info.ID), family: info.ID})
 			continue
 		}
 		if request.Args[0] == "rm" {
@@ -4247,7 +4279,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				args = append(args, "--volumes")
 			}
 			args = append(args, info.ID)
-			finalizers = append(finalizers, child{node: finalNode, args: args})
+			finalizers = append(finalizers, child{node: finalNode, args: args, family: info.ID})
 			if err := queueLocalCleanup(info.ID); err != nil {
 				return true, 1, nil, nil, fmt.Errorf("planning local cleanup for %q: %w", operand, err)
 			}
@@ -4294,12 +4326,12 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	if request.Args[0] == "stop" {
 		merged = concurrentNodeStops(merged)
 	}
-	// The sweep goes before the local cleanups, which fail while a branch of
-	// their family is placed. A family removed whole has a finalizer after
-	// them, so the sweep is never last.
-	sweepAt := -1
-	if len(swept) != 0 {
-		sweepAt = len(preflight) + len(merged)
+	// The families settle before the local cleanups, which fail while a
+	// branch of their family is placed. A family settled has a finalizer
+	// after them, so the loop below reaches them.
+	settleAt := -1
+	if len(swept) != 0 || len(lastBranches) != 0 {
+		settleAt = len(preflight) + len(merged)
 	}
 	children = append(append(append(append(preflight, merged...), localCleanups...), finalizers...), postflight...)
 
@@ -4328,11 +4360,15 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	}
 	var diagnostic bytes.Buffer
 	for i := 0; i < len(children); {
-		if i == sweepAt {
-			status, stderr, err := s.sweepRemovedFamilies(request, mutation, swept)
+		if i == settleAt {
+			rest, status, stderr, err := s.settleRemovedFamilies(request, mutation, swept, lastBranches, children[i:])
 			diagnostic.Write(stderr)
 			if err != nil || status != 0 {
 				return true, max(status, 1), nil, diagnostic.Bytes(), err
+			}
+			children = append(children[:i:i], rest...)
+			if i == len(children) {
+				break
 			}
 		}
 		next := i + 1
@@ -4383,6 +4419,9 @@ type distributedChild struct {
 	// split has the children that this one, a stop of several branches,
 	// stops together: each is run alone if this cannot be routed whole.
 	split []distributedChild
+	// family is the family whose removal this, a local cleanup or a
+	// finalizer of a removal, ends.
+	family string
 }
 
 // concurrentNodeStops returns children, those of a coordinated stop, with
