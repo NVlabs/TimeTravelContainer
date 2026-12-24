@@ -80,6 +80,17 @@ func Load(rootDir string, id FullID, opts LoadOpts) (*Container, error) {
 		RootDir: rootDir,
 		ID:      id,
 	}
+	if opts.Exact && !opts.ReadOnly {
+		// As the search for an inexact ID does, find the container missing
+		// before locking it: locking creates the container's lock file,
+		// which only Destroy removes. ttcd looks for a family's runtime on a
+		// node that may no longer run it, and a node kept the lock file of
+		// each runtime it had deleted and then looked for, until it
+		// restarted.
+		if _, err := state.Stat(); os.IsNotExist(err) {
+			return nil, err
+		}
+	}
 	defer state.close()
 
 	c := &Container{allowWrite: !opts.ReadOnly}

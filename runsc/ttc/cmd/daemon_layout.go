@@ -276,9 +276,10 @@ func sweepRunscRuntime(runtimeRoot string, deleteSandbox func(id string) error, 
 			}
 		}
 	}
-	// runsc removes a sandbox's lock with its state, but recreates it when
-	// asked about the sandbox afterwards. A lock that no process holds and
-	// that no state goes with is stale.
+	// runsc removes a sandbox's lock with its state, but a look for the
+	// sandbox that races the removal, or a creation cut short, leaves the
+	// lock behind. A lock that no process holds and that no state goes with
+	// is stale.
 	entries, err = os.ReadDir(runtimeRoot)
 	if err != nil {
 		return

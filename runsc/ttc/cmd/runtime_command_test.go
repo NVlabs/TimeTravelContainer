@@ -509,3 +509,74 @@ func TestEmbeddedRuntimeFamiliesLeaveSharedContainers(t *testing.T) {
 		t.Errorf("the shared container is %v after the listing, want running as its state says", c.Status)
 	}
 }
+
+// A look for a container that is not there, by its exact ID, leaves nothing
+// in the runtime's root. ttcd looks for a family's runtime on a node that may
+// no longer run it, and runsc locked the container before finding it
+// missing, which made its lock file: a node kept one for each runtime it had
+// deleted and then looked for, until it restarted.
+func TestLookingForAMissingContainerLeavesNothing(t *testing.T) {
+	root := t.TempDir()
+	id := container.FullID{SandboxID: "family", ContainerID: "family"}
+	stateFile := &container.StateFile{RootDir: root, ID: id}
+	if err := stateFile.LockForNew(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]any{
+		"id": id.ContainerID, "spec": map[string]any{}, "status": container.Running,
+		"sandbox": map[string]any{"id": id.SandboxID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stateFile.SaveLocked(json.RawMessage(data)); err != nil {
+		t.Fatal(err)
+	}
+	stateFile.UnlockOrDie()
+	// The cache holds the container, as a listing before its deletion
+	// left it; the deletion removes its state and its lock.
+	cache := embeddedContainerCache{max: 2}
+	if _, err := cache.load(root, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := stateFile.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	leftNothing := func(after string) {
+		t.Helper()
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			t.Errorf("after %s, the root holds %s", after, entry.Name())
+		}
+	}
+	leftNothing("the deletion")
+	for _, look := range []struct {
+		name string
+		load func() (*container.Container, error)
+	}{
+		{"a load of the container the cache held", func() (*container.Container, error) {
+			return cache.load(root, id)
+		}},
+		{"a shared load", func() (*container.Container, error) {
+			return loadEmbeddedContainer(root, id.ContainerID, container.LoadOpts{SkipCheck: true})
+		}},
+		{"a checked load", func() (*container.Container, error) {
+			return loadEmbeddedContainer(root, id.ContainerID, container.LoadOpts{})
+		}},
+		{"runsc's load", func() (*container.Container, error) {
+			return container.Load(root, id, container.LoadOpts{Exact: true})
+		}},
+	} {
+		if c, err := look.load(); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: %v, %v; want not exist", look.name, c, err)
+		}
+		leftNothing(look.name)
+	}
+	if families, err := embeddedRuntimeFamilies(root, []string{id.ContainerID}, true); err != nil || len(families) != 0 {
+		t.Errorf("listing: %+v, %v; want none", families, err)
+	}
+	leftNothing("a listing")
+}
