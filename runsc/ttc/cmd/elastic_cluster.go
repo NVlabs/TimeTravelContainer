@@ -2615,7 +2615,11 @@ func (s *daemonServer) claimLifecycleTargets(backend *runtimeBackend, args []str
 		}
 		branch, err := persistentBranchInfo(info, resolved.branch)
 		if err != nil {
-			return err
+			// A removal racing the command removed the branch after the
+			// command was routed here. A rehydration so refused named the
+			// branch alone, `branch "B" does not exist`, where a command
+			// that came after the removal names it as the client did.
+			return &removedClaimError{branch: target.String()}
 		}
 		familyID := logicalFamilyID(info)
 		record, err := placements.Lookup(familyID, target.branch)

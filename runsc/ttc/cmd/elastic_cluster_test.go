@@ -2165,6 +2165,58 @@ func TestClaimUnplacedLifecycleTargetRecordsSelectedNode(t *testing.T) {
 	}
 }
 
+// A rehydration routed here that a removal of its branch raced, which removed
+// the branch after the command was routed, was refused naming the branch
+// alone, `branch "gone" does not exist`. It names it as the client did, as a
+// command routed after the removal is refused.
+func TestClaimOfABranchRemovedSinceNamesItAsGiven(t *testing.T) {
+	root := t.TempDir()
+	// The family's ID is not the name the client gives.
+	const id = "5b1f0c2e7a9d4e6f8a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f"
+	containerDir := filepath.Join(root, "containers", id)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: id, Name: "web", NodeID: "node-b", BundleDir: bundleDir,
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "dehydrated", CreatedAt: time.Unix(1, 0).UTC()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{FamilyID: id, BranchID: "main", State: cluster.PlacementUnplaced}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "cluster", "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	server := &daemonServer{clusterDirectory: directory, clusterCapabilities: &node.Capabilities}
+	backend := &runtimeBackend{
+		dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
+		distributedSource: &distributedSourceRuntime{directory: directory, placements: placements},
+	}
+	err = server.claimUnplacedLifecycleTargets(backend, []string{"rehydrate", "web@gone"})
+	if err == nil || err.Error() != "branch web@gone does not exist" || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rehydration of a branch removed since: %v, want that web@gone does not exist", err)
+	}
+}
+
 // Placement reconciliation leaves alone a family that a long operation works
 // on without the lifecycle lock: its runtime and records are changing.
 func TestPlacementReconciliationLeavesABusyFamily(t *testing.T) {

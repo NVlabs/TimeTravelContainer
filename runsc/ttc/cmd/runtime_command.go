@@ -820,6 +820,17 @@ func embeddedFork(root, id, source string, destinations []string, paused, quaran
 // run it costs more than the rest of the exec. It returns the status runsc
 // exec would exit with, having written to stderr what it would.
 func embeddedExec(runtimeArgs, execArgs []string, detach bool, stdin io.Reader, stdout, stderr io.Writer, execFile *os.File) int {
+	status, err := embeddedExecFailure(runtimeArgs, execArgs, detach, stdin, stdout, stderr, execFile)
+	if err != nil && stderr != nil {
+		fmt.Fprintln(stderr, err)
+	}
+	return status
+}
+
+// embeddedExecFailure is embeddedExec, which returns the exec's failure, if it
+// failed, for its caller to report, rather than writing it to stderr. A test
+// has an exec fail.
+var embeddedExecFailure = func(runtimeArgs, execArgs []string, detach bool, stdin io.Reader, stdout, stderr io.Writer, execFile *os.File) (int, error) {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -828,13 +839,12 @@ func embeddedExec(runtimeArgs, execArgs []string, detach bool, stdin io.Reader, 
 	}
 	status, err := runEmbeddedExec(runtimeArgs, execArgs, detach, stdin, stdout, stderr, execFile)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return execFailureStatus(err)
+		return execFailureStatus(err), err
 	}
 	if status.Signaled() {
-		return 128 + int(status.Signal())
+		return 128 + int(status.Signal()), nil
 	}
-	return status.ExitStatus()
+	return status.ExitStatus(), nil
 }
 
 // execFailureStatus returns the status of an exec that failed with err, as

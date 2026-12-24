@@ -8544,6 +8544,111 @@ exit 2
 	}
 }
 
+// An exec that a removal of its branch raced, which took the branch from its
+// runtime before the exec's process ran there, failed with runsc's words and
+// 128, "executing processes for container: ... branch "x" does not exist". It
+// is refused as an exec of a branch that does not exist, which it names as
+// given, whether the removal took the branch's record or the family's, as is
+// one whose branch is gone from the family's record when the exec reads it,
+// which named the branch alone, `branch "x" does not exist`. An exec whose
+// branch is there reports its failure as before.
+func TestExecRacingItsBranchRemoval(t *testing.T) {
+	for _, removal := range []string{"branch", "family", ""} {
+		t.Run("removed="+removal, func(t *testing.T) {
+			dataRoot := t.TempDir()
+			const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+			containerDir := filepath.Join(dataRoot, "containers", id)
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := ttcbundle.ContainerInfo{
+				ID: id, Name: "demo", BundleDir: bundleDir, State: "running",
+				Branches: []ttcbundle.BranchInfo{
+					{ID: defaultBranchID, State: "running", StorageState: "local"},
+					{ID: "x", ParentID: defaultBranchID, State: "running", StorageState: "local"},
+				},
+			}
+			record := filepath.Join(containerDir, "container.json")
+			if err := writeCurrentBundleFixture(record, info); err != nil {
+				t.Fatal(err)
+			}
+			// The exec runs where its family's runtime is; here, the runtime
+			// fails it, and the removal, if any, comes first.
+			failure := errors.New(`executing processes for container: executing command "cat /lineage" in sandbox: branch "x" does not exist`)
+			previous := embeddedExecFailure
+			t.Cleanup(func() { embeddedExecFailure = previous })
+			embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+				switch removal {
+				case "branch":
+					info.Branches = info.Branches[:1]
+					if err := writeCurrentBundleFixture(record, info); err != nil {
+						t.Error(err)
+					}
+				case "family":
+					if err := os.RemoveAll(containerDir); err != nil {
+						t.Error(err)
+					}
+				}
+				return 127, failure
+			}
+			var stderr bytes.Buffer
+			b := &runtimeBackend{root: filepath.Join(dataRoot, "runsc-root"), runsc: filepath.Join(t.TempDir(), "ttcd"), dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr}
+			status, err := b.exec(execRequest{target: selector{container: "demo", branch: "x"}, args: []string{"cat", "/lineage"}})
+			if removal == "" {
+				if status != 127 || err != nil || stderr.String() != failure.Error()+"\n" {
+					t.Errorf("exec of a branch there: status=%d err=%v stderr=%q, want 127 and the runtime's failure", status, err, stderr.String())
+				}
+				return
+			}
+			if status != 1 || err == nil || err.Error() != "branch demo@x does not exist" || stderr.Len() != 0 {
+				t.Errorf("exec of a branch removed under it: status=%d err=%v stderr=%q, want 1 and that demo@x does not exist", status, err, stderr.String())
+			}
+			if removal != "branch" {
+				return
+			}
+			// Removed before the exec reads the record, the branch is refused
+			// before the runtime is asked.
+			embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+				t.Error("the runtime ran an exec of a branch removed before it")
+				return 0, nil
+			}
+			status, err = b.exec(execRequest{target: selector{container: "demo", branch: "x"}, args: []string{"true"}})
+			if status != 1 || err == nil || err.Error() != "branch demo@x does not exist" || stderr.Len() != 0 {
+				t.Errorf("exec of a branch removed before it: status=%d err=%v stderr=%q, want 1 and that demo@x does not exist", status, err, stderr.String())
+			}
+		})
+	}
+}
+
+// embeddedExec, which a cp's helper runs through, writes the failure of the
+// exec it ran to stderr, if it has one, and returns the exec's status.
+func TestEmbeddedExecWritesItsFailure(t *testing.T) {
+	failure := errors.New(`executing processes for container: executing command "/helper": permission denied`)
+	previous := embeddedExecFailure
+	t.Cleanup(func() { embeddedExecFailure = previous })
+	embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+		return 126, failure
+	}
+	var stderr bytes.Buffer
+	if status := embeddedExec(nil, nil, false, nil, nil, &stderr, nil); status != 126 || stderr.String() != failure.Error()+"\n" {
+		t.Errorf("failed exec: status=%d stderr=%q, want 126 and the failure", status, stderr.String())
+	}
+	if status := embeddedExec(nil, nil, false, nil, nil, nil, nil); status != 126 {
+		t.Errorf("failed exec without stderr: status=%d, want 126", status)
+	}
+	embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+		return 3, nil
+	}
+	stderr.Reset()
+	if status := embeddedExec(nil, nil, false, nil, nil, &stderr, nil); status != 3 || stderr.Len() != 0 {
+		t.Errorf("exec that exited 3: status=%d stderr=%q, want 3 and nothing written", status, stderr.String())
+	}
+}
+
 func TestExecUserArgs(t *testing.T) {
 	for _, tc := range []struct {
 		user     string

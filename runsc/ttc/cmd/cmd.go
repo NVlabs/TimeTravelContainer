@@ -11383,7 +11383,9 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 	if b.dataRoot != "" {
 		branch, err := persistentBranchInfo(info, request.target.branch)
 		if err != nil {
-			return 1, err
+			// As a removal racing the exec leaves it: it named the branch
+			// alone, `branch "B" does not exist`.
+			return 1, fmt.Errorf("branch %s does not exist", given)
 		}
 		if state := normalizeLifecycleState(branch.State); state != "running" {
 			return 1, fmt.Errorf("cannot exec in branch %s: branch is %s", given, state)
@@ -11481,7 +11483,22 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 		if request.interactive && !request.detach {
 			input = b.stdin
 		}
-		status = embeddedExec(controlArgs, args, request.detach, input, b.stdout, b.stderr, nil)
+		var failure error
+		status, failure = embeddedExecFailure(controlArgs, args, request.detach, input, b.stdout, b.stderr, nil)
+		if failure != nil {
+			// A removal racing the exec took the branch from its runtime
+			// before the exec's process ran there: the exec is refused as
+			// one of a branch that does not exist, as Docker refuses one of
+			// a container removed meanwhile. It failed with runsc's words,
+			// and 128, "executing processes for container: executing command
+			// ... in sandbox: branch "B" does not exist".
+			if b.branchRemovedSince(request.target) {
+				return 1, fmt.Errorf("branch %s does not exist", given)
+			}
+			if b.stderr != nil {
+				fmt.Fprintln(b.stderr, failure)
+			}
+		}
 	} else {
 		command := runscCommand(b.runsc, append(append(controlArgs, "exec"), args...)...)
 		if !request.detach && (request.interactive || request.terminal) {
@@ -16743,6 +16760,21 @@ func persistentBranchInfo(info ttcbundle.ContainerInfo, branchID string) (ttcbun
 		}
 	}
 	return ttcbundle.BranchInfo{}, fmt.Errorf("branch %q does not exist", branchID)
+}
+
+// branchRemovedSince reports whether target, a branch a command resolved, has
+// gone from its container's record since, or the record has, as a removal
+// racing the command takes them.
+func (b *runtimeBackend) branchRemovedSince(target selector) bool {
+	if b.dataRoot == "" {
+		return false
+	}
+	info, err := b.containerStore().LoadRuntimeContainer(target.container)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	_, err = persistentBranchInfo(info, target.branch)
+	return err != nil
 }
 
 func memoryBranchDir(dataRoot, containerID, kind string, branch ttcbundle.BranchInfo) string {
