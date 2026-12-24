@@ -6811,6 +6811,98 @@ func TestStartRefusalNamesTheBranchAsGiven(t *testing.T) {
 	}
 }
 
+// A pause or a resume that the runtime refuses for its branch's state, as it
+// refuses a pause of a branch it has paused, is refused as the branch's record
+// refuses one, naming the branch as the client did; its other failures stay
+// as they are.
+func TestRuntimeStateRefusalNamesTheBranchAsGiven(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	script := `#!/bin/sh
+[ "$3" = list ] && { echo '[]'; exit 0; }
+case "$3 $4 $5 $6" in
+"timetravel fam1 pause main")
+	echo 'timetravel pause failed: pausing live branch "main": branch "main" is paused, not running' >&2
+	exit 1
+	;;
+"timetravel fam1 resume main")
+	echo 'timetravel resume failed: resuming live branch "main": branch "main" is running, not paused' >&2
+	exit 1
+	;;
+"timetravel fam1 pause other")
+	echo 'timetravel pause failed: pausing live branch "other": branch "other" is the last branch in its container family' >&2
+	exit 1
+	;;
+esac
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	dataRoot := filepath.Join(dir, "data")
+	containerDir := filepath.Join(dataRoot, "containers", "fam1")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		Name: "web", BundleDir: bundleDir, State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: defaultBranchID, State: "running"}, {ID: "other", ParentID: defaultBranchID, State: "running"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	target := selector{container: "web", branch: defaultBranchID}
+	if err := b.pause(target); err == nil || err.Error() != "cannot pause web@main: branch is paused" {
+		t.Errorf("pause of a branch its runtime has paused: %v", err)
+	}
+	if err := b.resume(target); err == nil || err.Error() != "cannot resume web@main: branch is running" {
+		t.Errorf("resume of a branch its runtime runs: %v", err)
+	}
+	if err := b.pause(selector{container: "web", branch: "other"}); err == nil || strings.HasPrefix(err.Error(), "cannot") || !strings.Contains(err.Error(), `branch "other" is the last branch in its container family`) {
+		t.Errorf("pause that its runtime failed otherwise: %v", err)
+	}
+	info, err := ttcbundle.Store{Root: dataRoot}.LoadContainer("fam1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range info.Branches {
+		if branch.State != "running" {
+			t.Errorf("a refused command recorded %s %s", branch.ID, branch.State)
+		}
+	}
+}
+
+// runtimeStateRefusal rewords the runtime's refusals of a branch for its
+// state alone, of the branch as the runtime names it.
+func TestRuntimeStateRefusalWordsOnlyStateRefusals(t *testing.T) {
+	target := selector{container: "web", branch: "c1n2"}
+	for _, test := range []struct {
+		err, want string
+	}{
+		{`timetravel pause failed: pausing live branch "x": branch "x" is paused, not running`, "cannot pause web@c1n2: branch is paused"},
+		{`branch "x" is stopped, not running: exit status 1`, "cannot pause web@c1n2: branch is exited"},
+		// Not a refusal for its state, or not of the branch.
+		{`timetravel pause failed: pausing live branch "x": branch "x" is destroying`, ""},
+		{`timetravel pause failed: pausing live branch "x": branch "x" is the last one left, not removable`, ""},
+		{`timetravel pause failed: pausing live branch "x": branch "x" is , not running`, ""},
+		{`timetravel pause failed: pausing live branch "y": branch "y" is paused, not running`, ""},
+		{`timetravel pause failed: loading container: file does not exist`, ""},
+	} {
+		want := test.want
+		if want == "" {
+			want = test.err
+		}
+		if got := runtimeStateRefusal(errors.New(test.err), "pause", target, "x"); got.Error() != want {
+			t.Errorf("runtimeStateRefusal(%q) = %q, want %q", test.err, got, want)
+		}
+	}
+}
+
 // TestAttachedStartOfARunningBranchPrintsWhatComesAfterIt checks that start -a
 // of a running branch prints what the branch's init writes from then on, as
 // Docker's does, and not what it wrote before, until the init exits.

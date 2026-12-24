@@ -17502,6 +17502,27 @@ func lifecycleStateRefusal(info ttcbundle.ContainerInfo, resolved, target select
 	return nil
 }
 
+// runtimeStateRefusal returns err, the runtime's failure to verb the branch it
+// names branch, which target, as the client named it, resolved to. A refusal
+// for the branch's state reads as lifecycleStateRefusal's do. A pause of a
+// branch recorded paused, or a resume of one recorded running, which a crash
+// may have left otherwise in its runtime, is the runtime's to refuse, and the
+// client read its words, and its name of the branch: "timetravel pause
+// failed: pausing live branch "c1n2": branch "c1n2" is paused, not running".
+func runtimeStateRefusal(err error, verb string, target selector, branch string) error {
+	message := err.Error()
+	refusal := fmt.Sprintf("branch %q is ", branch)
+	at := strings.LastIndex(message, refusal)
+	if at < 0 {
+		return err
+	}
+	state, _, ok := strings.Cut(message[at+len(refusal):], ", not ")
+	if !ok || state == "" || strings.ContainsAny(state, " \"") {
+		return err
+	}
+	return fmt.Errorf("cannot %s %s: branch is %s", verb, target, normalizeLifecycleState(state))
+}
+
 func (b *runtimeBackend) pause(target selector) error {
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
@@ -17510,12 +17531,13 @@ func (b *runtimeBackend) pause(target selector) error {
 	if err := lifecycleStateRefusal(info, resolved, target, "pause", "running", "paused"); err != nil {
 		return err
 	}
-	target = resolved
-	_, err = b.command("timetravel", target.container, "pause", target.branch)
-	if err == nil && b.dataRoot != "" {
-		err = b.containerStore().UpdateBranchState(target.container, target.branch, "paused")
+	if _, err := b.command("timetravel", resolved.container, "pause", resolved.branch); err != nil {
+		return runtimeStateRefusal(err, "pause", target, resolved.branch)
 	}
-	return err
+	if b.dataRoot == "" {
+		return nil
+	}
+	return b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "paused")
 }
 
 func (b *runtimeBackend) resume(target selector) error {
@@ -17526,12 +17548,13 @@ func (b *runtimeBackend) resume(target selector) error {
 	if err := lifecycleStateRefusal(info, resolved, target, "resume", "running", "paused"); err != nil {
 		return err
 	}
-	target = resolved
-	_, err = b.command("timetravel", target.container, "resume", target.branch)
-	if err == nil && b.dataRoot != "" {
-		err = b.containerStore().UpdateBranchState(target.container, target.branch, "running")
+	if _, err := b.command("timetravel", resolved.container, "resume", resolved.branch); err != nil {
+		return runtimeStateRefusal(err, "resume", target, resolved.branch)
 	}
-	return err
+	if b.dataRoot == "" {
+		return nil
+	}
+	return b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "running")
 }
 
 func (b *runtimeBackend) setQuarantine(target selector, enabled bool) error {
