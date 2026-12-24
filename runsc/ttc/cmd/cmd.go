@@ -10557,6 +10557,11 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 }
 
 func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int, retErr error) {
+	// A refusal names the branch as the client did. Resolved, the selector
+	// names the family by its ID, or a remote fork's runtime by its own name,
+	// "fork-...", which names no family the client knows: "branch
+	// fork-77181a...@c3n47 is paused".
+	named := target
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
 		return 1, err
@@ -10583,9 +10588,9 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int
 	case "running":
 		return b.startRunning(target, detach, interactive)
 	case "dehydrated":
-		return 1, fmt.Errorf("branch %s is dehydrated; use rehydrate to preserve it or stop it before starting fresh", target)
+		return 1, fmt.Errorf("branch %s is dehydrated; use rehydrate to preserve it or stop it before starting fresh", named)
 	default:
-		return 1, fmt.Errorf("branch %s is %s", target, normalizeLifecycleState(branch.State))
+		return 1, fmt.Errorf("branch %s is %s", named, normalizeLifecycleState(branch.State))
 	}
 	// A start that fails leaves its branch exited, as it found it or as a
 	// restart's stop left it, but for the publication of the exit: the fence

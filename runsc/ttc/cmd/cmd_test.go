@@ -6795,6 +6795,22 @@ func TestStartOfARunningBranchLeavesItRunning(t *testing.T) {
 	}
 }
 
+// A start refused for its branch's state names the branch as the client did,
+// not by the family's ID, which it resolved to.
+func TestStartRefusalNamesTheBranchAsGiven(t *testing.T) {
+	for _, state := range []string{"paused", "dehydrated"} {
+		b, _ := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+			info.Name = "web"
+			info.State, info.ExitStatus = state, nil
+			info.Branches[0].State, info.Branches[0].ExitStatus = state, nil
+		})
+		_, err := b.start(selector{container: "web", branch: defaultBranchID}, true, false)
+		if want := "branch web@main is " + state; err == nil || !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("start of a %s branch: %v, want %q", state, err, want)
+		}
+	}
+}
+
 // TestAttachedStartOfARunningBranchPrintsWhatComesAfterIt checks that start -a
 // of a running branch prints what the branch's init writes from then on, as
 // Docker's does, and not what it wrote before, until the init exits.
