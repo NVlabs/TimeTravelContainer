@@ -1154,13 +1154,35 @@ func parseTmpfsMount(value string) (ttcbundle.FilesystemMount, error) {
 			}
 		}
 	}
-	mount, err := normalizeFilesystemMount("tmpfs", destination, readonly, options)
+	mount, err := normalizeFilesystemMount("tmpfs", destination, readonly, withTmpfsDefaults(options))
 	if err != nil {
 		return ttcbundle.FilesystemMount{}, err
 	}
 	mount.HostConfig = true
 	mount.InspectOptions = rawOptions
 	return mount, nil
+}
+
+// tmpfsDefaultOptions are the options that Docker's daemon gives a tmpfs mount
+// ahead of its own, each with the option that undoes it: a tmpfs honors no
+// set-user-ID bit, opens no device and runs no program unless its options say
+// suid, dev or exec.
+var tmpfsDefaultOptions = [...]struct{ option, opposite string }{
+	{"nosuid", "suid"},
+	{"nodev", "dev"},
+	{"noexec", "exec"},
+}
+
+// withTmpfsDefaults returns options after those of tmpfsDefaultOptions that
+// options set neither way, which the mount then has as Docker's would.
+func withTmpfsDefaults(options []string) []string {
+	merged := make([]string, 0, len(tmpfsDefaultOptions)+len(options))
+	for _, d := range tmpfsDefaultOptions {
+		if !slices.Contains(options, d.option) && !slices.Contains(options, d.opposite) {
+			merged = append(merged, d.option)
+		}
+	}
+	return append(merged, options...)
 }
 
 func validateTmpfsDataOption(key, value string) error {
@@ -1314,6 +1336,7 @@ func parseFilesystemLongMount(value string) (ttcbundle.FilesystemMount, error) {
 			}
 			options = append(options, "mode="+normalized)
 		}
+		options = withTmpfsDefaults(options)
 	} else if size != "" || mode != "" {
 		return ttcbundle.FilesystemMount{}, fmt.Errorf("%s mount %q does not support tmpfs options", mountType, value)
 	} else {

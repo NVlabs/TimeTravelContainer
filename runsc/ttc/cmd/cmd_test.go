@@ -3017,8 +3017,8 @@ func TestRunParsesDockerStyleOptions(t *testing.T) {
 		t.Errorf("host mounts=%+v, want %+v", b.runRequest.hostMounts, wantMounts)
 	}
 	wantFilesystems := []ttcbundle.FilesystemMount{
-		{Type: "tmpfs", Destination: "/scratch", Options: []string{"rw", "mode=0700", "size=1m"}, HostConfig: true, InspectOptions: "mode=0700,size=1m"},
-		{Type: "tmpfs", Destination: "/worktmp", Options: []string{"rw", "size=2097152", "mode=0750"}},
+		{Type: "tmpfs", Destination: "/scratch", Options: []string{"rw", "nosuid", "nodev", "noexec", "mode=0700", "size=1m"}, HostConfig: true, InspectOptions: "mode=0700,size=1m"},
+		{Type: "tmpfs", Destination: "/worktmp", Options: []string{"rw", "nosuid", "nodev", "noexec", "size=2097152", "mode=0750"}},
 		{Type: "proc", Destination: "/alt-proc", Readonly: true, Options: []string{"ro", "nosuid", "nodev", "noexec"}},
 		{Type: "sysfs", Destination: "/alt-sys", Readonly: true, Options: []string{"ro", "nosuid", "nodev", "noexec"}},
 	}
@@ -3169,8 +3169,42 @@ func TestParseTmpfsMountDockerOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("last access mode: %v", err)
 	}
-	if lastWins.Readonly || !reflect.DeepEqual(lastWins.Options, []string{"rw"}) {
+	if lastWins.Readonly || !reflect.DeepEqual(lastWins.Options, []string{"rw", "nosuid", "nodev", "noexec"}) {
 		t.Errorf("last access mode did not win: %+v", lastWins)
+	}
+}
+
+// TestTmpfsMountsHaveDockersDefaults checks that a tmpfs mount, of --tmpfs or
+// of --mount, is nosuid, nodev and noexec unless its options say suid, dev or
+// exec, as Docker's daemon makes one.
+func TestTmpfsMountsHaveDockersDefaults(t *testing.T) {
+	for _, test := range []struct {
+		flag, value string
+		want        []string
+	}{
+		{"--tmpfs", "/t", []string{"rw", "nosuid", "nodev", "noexec"}},
+		{"--tmpfs", "/t:ro", []string{"ro", "nosuid", "nodev", "noexec"}},
+		{"--tmpfs", "/t:exec", []string{"rw", "nosuid", "nodev", "exec"}},
+		{"--tmpfs", "/t:exec,suid", []string{"rw", "nodev", "exec", "suid"}},
+		{"--tmpfs", "/t:dev,size=1m", []string{"rw", "nosuid", "noexec", "dev", "size=1m"}},
+		{"--tmpfs", "/t:noexec,nosuid,nodev", []string{"rw", "noexec", "nosuid", "nodev"}},
+		{"--mount", "type=tmpfs,dst=/t", []string{"rw", "nosuid", "nodev", "noexec"}},
+		{"--mount", "type=tmpfs,dst=/t,tmpfs-size=1024,tmpfs-mode=700", []string{"rw", "nosuid", "nodev", "noexec", "size=1024", "mode=0700"}},
+	} {
+		var request mountRequests
+		var err error
+		if test.flag == "--tmpfs" {
+			request, err = parseMountRequests(nil, nil, []string{test.value})
+		} else {
+			request, err = parseMountRequests(nil, []string{test.value}, nil)
+		}
+		if err != nil {
+			t.Errorf("%s %s: %v", test.flag, test.value, err)
+			continue
+		}
+		if len(request.filesystem) != 1 || !reflect.DeepEqual(request.filesystem[0].Options, test.want) {
+			t.Errorf("%s %s: mounts %+v, want options %q", test.flag, test.value, request.filesystem, test.want)
+		}
 	}
 }
 

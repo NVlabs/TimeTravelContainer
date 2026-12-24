@@ -1197,6 +1197,10 @@ ttc run -d --name work \
   alpine:3.20 sleep 600
 ```
 
+As with Docker, a tmpfs mount honors no set-user-ID bit, opens no device and
+runs no program (`nosuid`, `nodev` and `noexec`) unless its options say `suid`,
+`dev` or `exec`, as `--tmpfs /scratch:exec` does.
+
 Managed volumes are persistent disk-backed `ttcvol` filesystems:
 
 ```shell
