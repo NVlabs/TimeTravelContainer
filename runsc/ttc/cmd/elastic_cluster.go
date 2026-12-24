@@ -614,11 +614,21 @@ func daemonCommandPlacementWithCatalog(dataRoot string, placements cluster.Place
 			continue
 		}
 		if owner != "" && owner != branchOwner {
-			return "", nil, fmt.Errorf("command spans cluster nodes %q and %q", owner, branchOwner)
+			return "", nil, &commandSpansNodesError{first: owner, second: branchOwner}
 		}
 		owner = branchOwner
 	}
 	return owner, claims, nil
+}
+
+// commandSpansNodesError refuses to route a command whose branches different
+// nodes run, first and second.
+type commandSpansNodesError struct {
+	first, second string
+}
+
+func (e *commandSpansNodesError) Error() string {
+	return fmt.Sprintf("command spans cluster nodes %q and %q", e.first, e.second)
 }
 
 // routedFamily is the family a selector of a routed command names, as its
@@ -3489,13 +3499,7 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 		return false, 0, nil, nil, nil
 	}
 	store := ttcbundle.Store{Root: s.dataRoot}
-	type child struct {
-		node   string
-		args   []string
-		claims []daemonPlacementClaim
-		// concurrent children that follow one another run at once.
-		concurrent bool
-	}
+	type child = distributedChild
 	// Settle every source transaction whose target is about to be mutated
 	// before issuing any destructive child command. The family mutation below
 	// is sequential but spans independently locked daemons; a target deleted
@@ -3913,16 +3917,30 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 		}
 		merged = append(merged, child{node: next.node, args: append([]string(nil), next.args...), claims: next.claims})
 	}
+	if request.Args[0] == "stop" {
+		merged = concurrentNodeStops(merged)
+	}
 	children = append(append(append(append(preflight, merged...), localCleanups...), finalizers...), postflight...)
 
-	type childOutcome struct {
-		status int
-		stderr string
-		err    error
-	}
+	type childOutcome = distributedChildOutcome
 	execute := func(i int, child child) childOutcome {
 		status, stderr, err := s.executeDistributedChild(request, i, child.node, child.args)
-		return childOutcome{status: status, stderr: stderr, err: err}
+		// A node's stop of several branches, one of which went to another
+		// node after the stop was planned, spans nodes: its branches are
+		// stopped one at a time, each routed as it is placed now.
+		var spans *commandSpansNodesError
+		if !errors.As(err, &spans) || len(child.split) < 2 {
+			return childOutcome{status: status, stderr: stderr, err: err}
+		}
+		outcome := childOutcome{stderr: stderr}
+		for _, one := range child.split {
+			oneStatus, oneStderr, oneErr := s.executeDistributedChild(request, i, one.node, one.args)
+			outcome.stderr += oneStderr
+			if outcome.err == nil && outcome.status == 0 {
+				outcome.status, outcome.err = oneStatus, oneErr
+			}
+		}
+		return outcome
 	}
 	if done, status, stdout, stderr, err := journal.begin(); done {
 		return true, status, stdout, stderr, err
@@ -3947,14 +3965,8 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 			}
 			running.Wait()
 		}
-		for _, outcome := range outcomes {
-			diagnostic.WriteString(outcome.stderr)
-			if outcome.err != nil {
-				return true, 1, nil, diagnostic.Bytes(), outcome.err
-			}
-			if outcome.status != 0 {
-				return true, outcome.status, nil, diagnostic.Bytes(), nil
-			}
+		if failed, status, err := reportChildOutcomes(&diagnostic, outcomes); failed {
+			return true, status, nil, diagnostic.Bytes(), err
 		}
 		i = next
 	}
@@ -3970,6 +3982,82 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 		return true, 1, []byte(output.String()), append(reported.Bytes(), diagnostic.Bytes()...), nil
 	}
 	return true, 0, []byte(output.String()), diagnostic.Bytes(), nil
+}
+
+// distributedChild is a child command of a coordinated command: node runs
+// args.
+type distributedChild struct {
+	node   string
+	args   []string
+	claims []daemonPlacementClaim
+	// concurrent children that follow one another run at once.
+	concurrent bool
+	// split has the children that this one, a stop of several branches,
+	// stops together: each is run alone if this cannot be routed whole.
+	split []distributedChild
+}
+
+// concurrentNodeStops returns children, those of a coordinated stop, with
+// the stops of branches that each node runs made one stop of them all, and
+// those run at once, before the children that are no stops, which keep their
+// order. A node's stop of several branches sends them all their stop signals
+// before it waits for any, as a standalone daemon's does (see
+// stopGroupsLifecycle), so a stop takes one grace period, as docker stop's
+// containers do. Stopped one after another, each branch whose init ignored
+// its signal held the stop for a period of its own: three such branches
+// stopped with -t 2 took 6.2 s, on one node or two, and 2.1 s on a
+// standalone daemon.
+func concurrentNodeStops(children []distributedChild) []distributedChild {
+	var stops, others []distributedChild
+	group := make(map[string]int)
+	for _, c := range children {
+		if len(c.args) < 2 || c.args[0] != "stop" {
+			others = append(others, c)
+			continue
+		}
+		// Each stop names the command's options, then its one branch.
+		options, target := c.args[:len(c.args)-1], c.args[len(c.args)-1]
+		key := c.node + "\x00" + strings.Join(options, "\x00")
+		i, ok := group[key]
+		if !ok {
+			i = len(stops)
+			group[key] = i
+			stops = append(stops, distributedChild{node: c.node, args: slices.Clone(options), concurrent: true})
+		}
+		stops[i].args = append(stops[i].args, target)
+		stops[i].claims = append(stops[i].claims, c.claims...)
+		stops[i].split = append(stops[i].split, c)
+	}
+	return append(stops, others...)
+}
+
+// distributedChildOutcome is how a child command of a coordinated command
+// ended.
+type distributedChildOutcome struct {
+	status int
+	stderr string
+	err    error
+}
+
+// reportChildOutcomes writes to diagnostic the standard error of outcomes,
+// those of children that ran at once, and reports whether one failed, with
+// the first failure's status and error. Every child's diagnostics are
+// written, as all of them ran, though one failed.
+func reportChildOutcomes(diagnostic *bytes.Buffer, outcomes []distributedChildOutcome) (bool, int, error) {
+	failed := -1
+	for i, outcome := range outcomes {
+		diagnostic.WriteString(outcome.stderr)
+		if failed < 0 && (outcome.err != nil || outcome.status != 0) {
+			failed = i
+		}
+	}
+	if failed < 0 {
+		return false, 0, nil
+	}
+	if outcomes[failed].err != nil {
+		return true, 1, outcomes[failed].err
+	}
+	return true, outcomes[failed].status, nil
 }
 
 // executeDistributedChild runs args, the ordinal-th child command of a

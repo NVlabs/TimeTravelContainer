@@ -4312,6 +4312,205 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 	}
 }
 
+// A coordinated stop stops the branches of each node with one stop, which
+// signals them all before it waits for any, and those of all nodes at once:
+// stopped one at a time, each branch whose init ignored its signal held the
+// stop for a grace period of its own. What is no stop of branches follows,
+// in its order.
+func TestConcurrentNodeStopsMakesOneStopOfEachNode(t *testing.T) {
+	stop := func(node, branch string) distributedChild {
+		return distributedChild{node: node, args: []string{"stop", "-t", "2", "web@" + branch},
+			claims: []daemonPlacementClaim{{FamilyID: "web", BranchID: branch}}}
+	}
+	children := []distributedChild{
+		stop("node-a", "main"),
+		stop("node-b", "b1"),
+		{node: "node-a", args: []string{"_remove-corrupted-branch", "web@c1"}},
+		stop("node-a", "b2"),
+		stop("node-c", "b3"),
+		{node: "node-a", args: []string{"_remove-corrupted-branch", "web@c2"}},
+		stop("node-b", "b4"),
+	}
+	describe := func(c distributedChild) string {
+		var claims, split []string
+		for _, claim := range c.claims {
+			claims = append(claims, claim.BranchID)
+		}
+		for _, one := range c.split {
+			split = append(split, strings.Join(one.args, " "))
+		}
+		return fmt.Sprintf("%s %q concurrent=%t claims=%v split=%q", c.node, c.args, c.concurrent, claims, split)
+	}
+	var got []string
+	for _, c := range concurrentNodeStops(children) {
+		got = append(got, describe(c))
+	}
+	want := []string{
+		`node-a ["stop" "-t" "2" "web@main" "web@b2"] concurrent=true claims=[main b2] split=["stop -t 2 web@main" "stop -t 2 web@b2"]`,
+		`node-b ["stop" "-t" "2" "web@b1" "web@b4"] concurrent=true claims=[b1 b4] split=["stop -t 2 web@b1" "stop -t 2 web@b4"]`,
+		`node-c ["stop" "-t" "2" "web@b3"] concurrent=true claims=[b3] split=["stop -t 2 web@b3"]`,
+		`node-a ["_remove-corrupted-branch" "web@c1"] concurrent=false claims=[] split=[]`,
+		`node-a ["_remove-corrupted-branch" "web@c2"] concurrent=false claims=[] split=[]`,
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("concurrentNodeStops:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// The children merged are left as they were.
+	if first := strings.Join(children[0].args, " "); first != "stop -t 2 web@main" {
+		t.Errorf("the first child became %q", first)
+	}
+}
+
+// The children of a coordinated command that run at once all have their
+// diagnostics reported, though one failed, and the first failure decides.
+func TestReportChildOutcomesReportsEveryChild(t *testing.T) {
+	lost := errors.New("lost")
+	for _, test := range []struct {
+		outcomes   []distributedChildOutcome
+		diagnostic string
+		failed     bool
+		status     int
+		err        error
+	}{
+		{[]distributedChildOutcome{{stderr: "a\n"}, {stderr: "b\n"}}, "a\nb\n", false, 0, nil},
+		{[]distributedChildOutcome{{stderr: "a\n"}, {status: 3, stderr: "b\n"}, {status: 4, stderr: "c\n"}}, "a\nb\nc\n", true, 3, nil},
+		{[]distributedChildOutcome{{status: 2, stderr: "a\n"}, {err: lost, stderr: "b\n"}}, "a\nb\n", true, 2, nil},
+		{[]distributedChildOutcome{{stderr: "a\n"}, {status: 1, err: lost}, {status: 5}}, "a\n", true, 1, lost},
+	} {
+		var diagnostic bytes.Buffer
+		failed, status, err := reportChildOutcomes(&diagnostic, test.outcomes)
+		if failed != test.failed || status != test.status || err != test.err || diagnostic.String() != test.diagnostic {
+			t.Errorf("reportChildOutcomes(%v) = %t, %d, %v, %q; want %t, %d, %v, %q", test.outcomes, failed, status, err, diagnostic.String(), test.failed, test.status, test.err, test.diagnostic)
+		}
+	}
+}
+
+// movedPlacements lists its families as though branch had gone to node, as a
+// migration that ends after a command is planned moves it.
+type movedPlacements struct {
+	cluster.PlacementCatalog
+	branch, node string
+}
+
+func (p movedPlacements) ListFamily(family string) ([]cluster.PlacementRecord, error) {
+	records, err := p.PlacementCatalog.ListFamily(family)
+	for i := range records {
+		if records[i].BranchID == p.branch {
+			records[i].OwnerNode = p.node
+		}
+	}
+	return records, err
+}
+
+// A stop of a family, or of several of its branches, sends the node that
+// runs them one stop of them all; one whose branches came to span nodes
+// after it was planned stops each alone, routed as it is placed then.
+func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "web")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{ID: "web", Name: "web", NodeID: "node-a", BundleDir: bundleDir}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range []string{"main", "b1", "b2"} {
+		if _, err := store.Create(cluster.PlacementRecord{
+			FamilyID: "web", FamilyName: "web", BranchID: branch, PhysicalContainer: "web", PhysicalBranch: branch,
+			OwnerNode: "node-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning,
+		}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transactions, err := cluster.OpenStore(filepath.Join(root, "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The node's daemon answers each stop it is sent: a stop that names
+	// web@main alone fails.
+	socket := shortDaemonTestSocket(t)
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var mu sync.Mutex
+	var sent []string
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				header, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var request daemonRequest
+				if err := json.Unmarshal(header, &request); err != nil {
+					return
+				}
+				command := strings.Join(request.Args, " ")
+				mu.Lock()
+				sent = append(sent, command)
+				mu.Unlock()
+				var writeMu sync.Mutex
+				if command == "stop web@main" {
+					_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte("main failed\n"))
+					_ = writeDaemonStatus(conn, &writeMu, 2)
+					return
+				}
+				_ = writeDaemonStatus(conn, &writeMu, 0)
+			}()
+		}
+	}()
+	for _, test := range []struct {
+		name       string
+		placements cluster.PlacementCatalog
+		args       []string
+		sent       []string
+		status     int
+		stdout     string
+		stderr     string
+	}{
+		{"family", store, []string{"stop", "-t", "1", "web"}, []string{"stop -t 1 web@b1 web@b2 web@main"}, 0, "web\n", ""},
+		{"branches", store, []string{"stop", "web@main", "web@b2"}, []string{"stop web@main web@b2"}, 0, "web@main\nweb@b2\n", ""},
+		{"branches moved since", movedPlacements{PlacementCatalog: store, branch: "b2", node: "node-b"}, []string{"stop", "web@b1", "web@b2"},
+			[]string{"stop web@b1", "stop web@b2"}, 0, "web@b1\nweb@b2\n", ""},
+		{"branches moved since, one failing", movedPlacements{PlacementCatalog: store, branch: "b2", node: "node-b"}, []string{"stop", "web@main", "web@b2"},
+			[]string{"stop web@main", "stop web@b2"}, 2, "", "main failed\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mu.Lock()
+			sent = nil
+			mu.Unlock()
+			server := &daemonServer{
+				dataRoot: root, socket: socket, clusterPlacements: test.placements, clusterStore: transactions,
+				clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args}, nil)
+			if err != nil || !handled || status != test.status || string(stdout) != test.stdout || string(stderr) != test.stderr {
+				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d stdout %q stderr %q", handled, status, stdout, stderr, err, test.status, test.stdout, test.stderr)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if !slices.Equal(sent, test.sent) {
+				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+		})
+	}
+}
+
 // A family's removal merges the removals of branches on one node that share
 // their flags into one command.
 func TestBranchRemovalParts(t *testing.T) {
