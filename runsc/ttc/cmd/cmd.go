@@ -9015,17 +9015,20 @@ func (b *runtimeBackend) resolveDistributedPersistentBranch(logical ttcbundle.Co
 		if authority, err := b.distributedSource.authority.Branch(logicalID, branchID); err == nil &&
 			authority.PublicationID == publicationID && authority.Roots.FilesystemRoot != "" {
 			// A start or rehydration here that the publication unplaced the
-			// branch beneath went on from it, until it claims the branch again.
+			// branch beneath went on from it, until it claims the branch again:
+			// in the family's record, or in the one the publication's manifest
+			// names, a remote fork's runtime's (see
+			// committedOrActivatedColdBranch).
 			if branch, err := persistentBranchInfo(logical, branchID); err == nil && activatedFromPublication(b.containerStore(), branch, *authority, b.nodeID) {
 				return logical, branchID, nil
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			physical, physicalBranch, waitErr := waitForCommittedColdBranchMetadata(ctx, b.containerStore(), logicalID, branchID, *authority)
+			physical, physicalBranch, waitErr := committedOrActivatedColdBranch(ctx, b.containerStore(), logicalID, branchID, *authority, b.nodeID)
 			cancel()
 			if waitErr != nil {
 				return ttcbundle.ContainerInfo{}, "", waitErr
 			}
-			return physical, physicalBranch.ID, nil
+			return physical, physicalBranch, nil
 		}
 	}
 	containers, err := familyContainersForPlacement(b.containerStore(), logicalID)

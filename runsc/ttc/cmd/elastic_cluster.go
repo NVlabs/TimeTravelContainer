@@ -2908,6 +2908,43 @@ func activatedFromPublication(store ttcbundle.Store, branch ttcbundle.BranchInfo
 	return filepath.Clean(branch.StorageManifest) == filepath.Join(store.Root, filepath.FromSlash(committed.Roots.FilesystemRoot))
 }
 
+// committedOrActivatedColdBranch is waitForCommittedColdBranchMetadata of
+// branchID, of the family containerID, which the publication that committed
+// names, and the branch's ID in its record. It also takes the branch as a
+// start or rehydration on node nodeID left it, which went on from that
+// publication (see activatedFromPublication), in the record the
+// publication's manifest names: the runtime's of a remote fork, for a branch
+// of that runtime. Its record has moved on from the publication, and the
+// authority moves on once the command claims the branch again, for which the
+// command resolves the branch: that resolution looked for an activated
+// branch in the family's own record alone, and waited for the record to be
+// rolled forward, which it never is. A rehydration of a local fork of a remote
+// fork, whose publication committed as the rehydration began, so failed its
+// claim after 30 s, "repairing committed cold branch metadata: branch ...
+// publication is "", authority has ...", and so did every later command of
+// the branch.
+func committedOrActivatedColdBranch(ctx context.Context, store ttcbundle.Store, containerID, branchID string, committed cluster.BranchAuthority, nodeID string) (ttcbundle.ContainerInfo, string, error) {
+	info, branch, err := waitForCommittedColdBranchMetadata(ctx, store, containerID, branchID, committed)
+	if err == nil {
+		return info, branch.ID, nil
+	}
+	if !errors.Is(err, errColdRecordMovedOn) {
+		return ttcbundle.ContainerInfo{}, "", err
+	}
+	manifest, readErr := readColdBranchManifest(filepath.Join(store.Root, filepath.FromSlash(committed.Roots.FilesystemRoot)))
+	if readErr != nil {
+		return ttcbundle.ContainerInfo{}, "", err
+	}
+	activated, loadErr := store.LoadRuntimeContainer(manifest.Container)
+	if loadErr != nil {
+		return ttcbundle.ContainerInfo{}, "", err
+	}
+	if branch, branchErr := persistentBranchInfo(activated, manifest.Branch); branchErr == nil && activatedFromPublication(store, branch, committed, nodeID) {
+		return activated, branch.ID, nil
+	}
+	return ttcbundle.ContainerInfo{}, "", err
+}
+
 // lifecycleCommandOperands applies the same option grammar as the command
 // implementation before cluster placement admission examines selectors. The
 // admission layer used to treat option values (for example restart --time 3)

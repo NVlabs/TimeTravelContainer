@@ -6253,6 +6253,93 @@ func TestWaitForCommittedColdBranchMetadataRefusesARecordMovedOn(t *testing.T) {
 	}
 }
 
+// A rehydration of a branch in a remote fork's runtime, whose publication
+// committed as the rehydration began, goes on from the publication; the
+// runtime's record of the branch no longer names it. The rehydration's claim
+// of the branch, which resolves it first, looked for the branch so activated
+// in the family's own record alone, and waited for the runtime's to be rolled
+// forward to the publication, which it never is: the rehydration failed after
+// 30 s, "repairing committed cold branch metadata: branch "c2n16" publication
+// is "", authority has ...", and so did every later command of the branch.
+// The branch is taken as the rehydration left it, in the runtime's record,
+// which the publication's manifest names, by the ID it has there; one that
+// moved on otherwise, or was activated on another node, is not.
+func TestCommittedOrActivatedColdBranchInARemoteForksRuntime(t *testing.T) {
+	root := t.TempDir()
+	const publicationID = "publication-1"
+	manifestPath := coldManifestPath(root, "fork-1", "transaction-1", publicationID)
+	writeRuntime := func(branch ttcbundle.BranchInfo) {
+		t.Helper()
+		containerDir := filepath.Join(root, "containers", "fork-1")
+		bundleDir := filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(bundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+			ID: "fork-1", Name: "fork-1", DistributedFamilyID: "family", DistributedPhysicalRuntime: true, BundleDir: bundleDir,
+			Branches: []ttcbundle.BranchInfo{{ID: "r", NodeID: "node-a", State: "running"}, branch},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// As the rehydration on node-a left it: paused there, from the manifest.
+	activated := ttcbundle.BranchInfo{
+		ID: "transaction-1", ParentID: "r", NodeID: "node-a", State: "paused", StorageState: "local", StorageManifest: manifestPath,
+		SnapshotID: 64,
+	}
+	writeRuntime(activated)
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(coldBranchManifest{
+		Version: 5, Container: "fork-1", Branch: "transaction-1", PublicationID: publicationID,
+		Kind: "dehydrate", MemorySnapshot: 64,
+		ControlRoot: ttcsnapshot.ObjectID{Snapshot: 64, Ordinal: 1, Kind: ttcsnapshot.ObjectKindMetadata}.String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(manifestPath, json.RawMessage(encoded)); err != nil {
+		t.Fatal(err)
+	}
+	relativeManifest, err := filepath.Rel(root, manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := cluster.BranchAuthority{
+		FamilyID: "family", BranchID: "e", PublicationID: publicationID, Lifecycle: "dehydrated",
+		Roots: cluster.DurableRoots{FilesystemRoot: relativeManifest, MemorySnapshot: 64},
+	}
+	store := ttcbundle.Store{Root: root}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	info, branch, err := committedOrActivatedColdBranch(ctx, store, "family", "e", committed, "node-a")
+	if err != nil || info.ID != "fork-1" || branch != "transaction-1" {
+		t.Fatalf("the branch the rehydration activated resolves to %s@%s, %v; want fork-1@transaction-1", info.ID, branch, err)
+	}
+	if _, _, err := committedOrActivatedColdBranch(ctx, store, "family", "e", committed, "node-b"); !errors.Is(err, errColdRecordMovedOn) {
+		t.Errorf("a branch activated on another node resolves, %v; want its record moved on", err)
+	}
+	// As a stop of the branch dehydrated leaves it before it changes the
+	// authority: the record moved on, and the authority moves next.
+	stopped := activated
+	stopped.State, stopped.NodeID, stopped.Unplaced, stopped.StorageState = "exited", "", true, "shared"
+	writeRuntime(stopped)
+	if _, _, err := committedOrActivatedColdBranch(ctx, store, "family", "e", committed, "node-a"); !errors.Is(err, errColdRecordMovedOn) {
+		t.Errorf("a branch a stop moved on resolves, %v; want its record moved on", err)
+	}
+	// As the publication leaves it: the branch is the publication's.
+	published := activated
+	published.State, published.NodeID, published.Unplaced, published.StorageState, published.PublicationID = "dehydrated", "", true, "shared", publicationID
+	writeRuntime(published)
+	if info, branch, err := committedOrActivatedColdBranch(ctx, store, "family", "e", committed, "node-a"); err != nil || info.ID != "fork-1" || branch != "transaction-1" {
+		t.Errorf("the published branch resolves to %s@%s, %v; want fork-1@transaction-1", info.ID, branch, err)
+	}
+}
+
 func TestMovedBranchEntry(t *testing.T) {
 	state := &cluster.AuthorityState{Transactions: map[string]cluster.Transaction{
 		"fork-1": {Identity: cluster.ForkIdentity{
