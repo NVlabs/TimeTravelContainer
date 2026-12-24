@@ -5580,8 +5580,9 @@ func (b *runtimeBackend) reclaimRetiringNodeRuntimes() error {
 // Shared catalog records are intentionally insufficient to retain a cache:
 // they describe cluster-visible identity, not node-local ownership. This
 // closes the race where a node is joining or temporarily unreachable while a
-// family-wide rm broadcasts its eager cache cleanup. It returns how many it
-// removed.
+// family-wide rm broadcasts its eager cache cleanup. A family the node's
+// daemon was killed making, its record published and its placement not yet
+// reserved, goes whole; see unplacedCreation. It returns how many it removed.
 func (b *runtimeBackend) reclaimOrphanLocalContainerDirs(state *cluster.AuthorityState) (int, error) {
 	if b.localRoot == "" || b.dataRoot == "" || state == nil {
 		return 0, nil
@@ -5659,7 +5660,20 @@ func (b *runtimeBackend) reclaimOrphanLocalContainerDirs(state *cluster.Authorit
 			result = errors.Join(result, fmt.Errorf("stopping orphan console followers for %q: %w", id, err))
 			continue
 		}
-		err := b.containerStore().RemoveActiveContainerState(id)
+		var err error
+		if loadErr == nil && unplacedCreation(state, sharedInfo, b.nodeID) {
+			// A family the node was making, whose daemon was killed before
+			// it placed the family, goes whole, as one whose placement could
+			// not be reserved does: its record, its image's lease and its
+			// anonymous volumes go with its node-local state. Its state
+			// alone removed, its record named a container that ps did not
+			// list, that start could not find, and whose name no run could
+			// take. No command is making it: each holds the data root that
+			// a reclamation holds alone.
+			err = b.removeNewFamily(sharedInfo)
+		} else {
+			err = b.containerStore().RemoveActiveContainerState(id)
+		}
 		done()
 		if err != nil {
 			result = errors.Join(result, fmt.Errorf("removing orphan local container %q: %w", id, err))
@@ -5668,6 +5682,28 @@ func (b *runtimeBackend) reclaimOrphanLocalContainerDirs(state *cluster.Authorit
 		removed++
 	}
 	return removed, result
+}
+
+// unplacedCreation reports whether info is the record of a family the node
+// with ID nodeID was making that the authority, in state, has not placed: a
+// run, a create or a restore killed between publishing the family's record
+// and reserving its placement leaves one. Every branch of it was made on the
+// node and has not run, and the authority knows none of them.
+func unplacedCreation(state *cluster.AuthorityState, info ttcbundle.ContainerInfo, nodeID string) bool {
+	if info.DistributedFamilyID != "" || info.DistributedForkTransactionID != "" || info.DistributedPhysicalRuntime || len(info.DistributedForkImports) != 0 || len(info.Branches) == 0 {
+		return false
+	}
+	for _, branch := range info.Branches {
+		if normalizeLifecycleState(branch.State) != "created" || branch.NodeID != nodeID {
+			return false
+		}
+	}
+	for _, placement := range state.Placements {
+		if placement.FamilyID == info.ID {
+			return false
+		}
+	}
+	return true
 }
 
 // dropSupersededCaptures destroys the captures this node's runtimes keep of

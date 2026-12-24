@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
+	"gvisor.dev/gvisor/pkg/ttcvolume"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 )
@@ -2164,6 +2165,92 @@ func TestOrphanCleanupLeavesTheStateOfAFamilyBeingMade(t *testing.T) {
 	}
 	if _, err := os.Stat(upper); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the orphan cleanup left the state of a family nothing needs: %v", err)
+	}
+}
+
+// A family a node's daemon was killed making, between publishing the
+// family's record and reserving its placement, goes whole once the orphan
+// cleanup finds its node-local state, as a family whose placement could not
+// be reserved does: with its record and its anonymous volumes. Its state
+// alone removed, its record named a container that ps did not list, that
+// start could not find, and whose name no run could take. The record of any
+// other family whose state goes stays.
+func TestOrphanCleanupRemovesAFamilyItsNodeNeverPlaced(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := ttcvolume.OpenManager(local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := ttcbundle.BranchInfo{ID: "main", NodeID: "node-a", FilesystemBranch: "main", State: "created"}
+	families := map[string]ttcbundle.ContainerInfo{
+		// The run's own.
+		"unplaced": {Branches: []ttcbundle.BranchInfo{created}},
+		// One the authority knows, though it placed it nowhere.
+		"known": {Branches: []ttcbundle.BranchInfo{created}},
+		// One that ran.
+		"ran": {Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", FilesystemBranch: "main", State: "exited"}}},
+		// One made on another node.
+		"elsewhere": {Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-b", FilesystemBranch: "main", State: "created"}}},
+		// The runtime of another family's branch.
+		"runtime": {DistributedFamilyID: "web", DistributedPhysicalRuntime: true, Branches: []ttcbundle.BranchInfo{created}},
+	}
+	for id, info := range families {
+		repository, err := manager.Create("anon-" + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info.ID, info.Name = id, id
+		info.Volumes = []ttcbundle.ManagedVolume{{Name: "anon-" + id, ID: repository.Info().ID, Destination: "/data", Anonymous: true}}
+		if err := repository.Close(); err != nil {
+			t.Fatal(err)
+		}
+		containerDir := filepath.Join(root, "containers", id)
+		info.BundleDir = filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(local, "containers", id, "rootfs-upper"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backend := &runtimeBackend{
+		root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+	}
+	state := cluster.NewAuthorityState()
+	state.Placements["known\x00main"] = cluster.PlacementRecord{FamilyID: "known", BranchID: "main", State: cluster.PlacementUnplaced}
+	if removed, err := backend.reclaimOrphanLocalContainerDirs(state); err != nil || removed != len(families) {
+		t.Fatalf("reclaimOrphanLocalContainerDirs = %d, %v; want %d, nil", removed, err, len(families))
+	}
+	volumes, err := manager.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, volume := range volumes {
+		names = append(names, volume.Name)
+	}
+	for id := range families {
+		if _, err := os.Lstat(filepath.Join(local, "containers", id)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the node-local state of %s is still there: %v", id, err)
+		}
+		_, recordErr := os.Lstat(filepath.Join(root, "containers", id))
+		if gone := errors.Is(recordErr, os.ErrNotExist); gone != (id == "unplaced") {
+			t.Errorf("the record of %s removed %t: %v", id, gone, recordErr)
+		}
+		if kept := slices.Contains(names, "anon-"+id); kept != (id != "unplaced") {
+			t.Errorf("the anonymous volume of %s kept %t: %v", id, kept, names)
+		}
 	}
 }
 
