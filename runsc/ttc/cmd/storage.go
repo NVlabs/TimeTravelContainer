@@ -3036,6 +3036,31 @@ func offlineFilesystemHeldHere(node string, branch ttcbundle.BranchInfo) bool {
 	return !branch.Unplaced && branch.NodeID == node && (branch.StorageState == "local" || branch.StorageState == "publishing")
 }
 
+// coldRecordOfPublication reports whether branch, the record of a branch
+// whose committed publication is publicationID, is that publication's
+// record for node, which a command of the branch there takes for the
+// branch's: any record if publicationID is "", one whose filesystem node
+// holds (see offlineFilesystemHeldHere), and otherwise one that the
+// publication's completion has written. Until then, the record that another
+// node publishes names an older manifest, or none: a rehydration leaves its
+// dehydration's, which a command of the branch right after its stop, on a
+// node that did not hold it, read for the branch's. A logs failed "opening
+// console log: file does not exist", and a cp "cold manifest publication is
+// ..., branch publication is ...". The branch's authority, which names the
+// publication's manifest, resolves such a record, and rolls it forward.
+func coldRecordOfPublication(node string, branch ttcbundle.BranchInfo, publicationID string) bool {
+	switch {
+	case publicationID == "":
+		return true
+	case branch.PublicationID != publicationID:
+		return false
+	case offlineFilesystemHeldHere(node, branch):
+		return true
+	default:
+		return branch.StorageManifest != "" && branch.StorageState != "publishing" && branch.StorageState != "error"
+	}
+}
+
 // publishedConsoleLog returns the console log that the publication of
 // branch, a branch of the family info, kept (see captureColdConsoleLog), its
 // size, and whether this node reads the branch's log there: an unplaced

@@ -11144,6 +11144,83 @@ func TestOfflineFilesystemIsTheHoldingNodesUntilUnplaced(t *testing.T) {
 	}
 }
 
+// A logs of a cluster branch right after its stop, on a node that did not
+// hold it, failed "opening console log: file does not exist", and a cp
+// "cold manifest publication is ..., branch publication is ...": the branch
+// had been rehydrated, which leaves its record naming its dehydration's
+// manifest, and its resolution took that record, which the stop's
+// publication, committed, had yet to complete, for the publication's. Only
+// the node that holds the branch reads such a record as it is.
+func TestColdRecordOfAPublicationIsItsCompletionsOffTheHoldingNode(t *testing.T) {
+	const here = "node-a"
+	const ancestor = "/shared/cold/manifests/ancestor.json"
+	const published = "/shared/cold/manifests/new.json"
+	for _, test := range []struct {
+		name        string
+		branch      ttcbundle.BranchInfo
+		publication string
+		want        bool
+	}{
+		{"of no publication", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "publishing", PublicationID: "new", StorageManifest: ancestor}, "", true},
+		{"of another publication", ttcbundle.BranchInfo{StorageState: "shared", Unplaced: true, PublicationID: "old", StorageManifest: ancestor}, "new", false},
+		{"publishing here", ttcbundle.BranchInfo{NodeID: here, StorageState: "publishing", PublicationID: "new", StorageManifest: ancestor}, "new", true},
+		{"first publishing here", ttcbundle.BranchInfo{NodeID: here, StorageState: "publishing", PublicationID: "new"}, "new", true},
+		{"publishing on another node", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "publishing", PublicationID: "new", StorageManifest: ancestor}, "new", false},
+		{"first publishing on another node", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "publishing", PublicationID: "new"}, "new", false},
+		{"failing to complete", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "error", PublicationID: "new", StorageManifest: ancestor}, "new", false},
+		{"failing to complete here", ttcbundle.BranchInfo{NodeID: here, StorageState: "error", PublicationID: "new", StorageManifest: ancestor}, "new", false},
+		{"published", ttcbundle.BranchInfo{StorageState: "shared", Unplaced: true, PublicationID: "new", StorageManifest: published}, "new", true},
+		{"materializing", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "materializing", PublicationID: "new", StorageManifest: published}, "new", true},
+	} {
+		test.branch.ID, test.branch.State = "x", "exited"
+		if got := coldRecordOfPublication(here, test.branch, test.publication); got != test.want {
+			t.Errorf("%s: the publication's record %t, want %t", test.name, got, test.want)
+		}
+	}
+}
+
+// The record of a family keeps its entry of a branch that moved, which the
+// branch's own record outlives. Resolved by the branch's publication, the
+// entry, which another node was still publishing from and which named an
+// older manifest, stood for the publication that the branch's own record
+// had completed. The node that holds the branch reads its entry as it is.
+func TestResolutionOfAPublicationPassesOverARecordStillPublishingIt(t *testing.T) {
+	root := t.TempDir()
+	for _, info := range []ttcbundle.ContainerInfo{{
+		ID: "family", Name: "web", State: "exited",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "exited", NodeID: "node-b", StorageState: "publishing", PublicationID: "publication-current", StorageManifest: "/shared/ancestor-manifest"}},
+	}, {
+		ID: "physical", Name: "physical", State: "exited", DistributedFamilyID: "family",
+		Branches: []ttcbundle.BranchInfo{{ID: "transaction", State: "exited", StorageState: "shared", Unplaced: true, PublicationID: "publication-current", StorageManifest: "/shared/current-manifest"}},
+	}} {
+		containerDir := filepath.Join(root, "containers", info.ID)
+		info.BundleDir = filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logical, err := ttcbundle.Store{Root: root}.LoadRuntimeContainer("family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for node, want := range map[string]string{"node-a": "physical@transaction", "node-b": "family@main"} {
+		backend := &runtimeBackend{dataRoot: root, nodeID: node}
+		physical, branch, err := backend.resolveDistributedPersistentBranch(logical, "main", "publication-current")
+		if err != nil {
+			t.Fatalf("%s: %v", node, err)
+		}
+		if got := physical.ID + "@" + branch; got != want {
+			t.Errorf("%s resolved %s, want %s", node, got, want)
+		}
+	}
+}
+
 // A commit or a diff of a cluster branch that ran on another node, and that
 // its stop had published, read the repository its runtime's spec names under
 // this node's root, which holds nothing of it: "opening rootfs upper: open

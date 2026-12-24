@@ -8855,11 +8855,8 @@ func (b *runtimeBackend) resolveDistributedPersistentBranch(logical ttcbundle.Co
 	if exact, err := b.containerStore().LoadRuntimeContainer(logicalID); err == nil {
 		logical = exact
 	}
-	if branch, err := persistentBranchInfo(logical, branchID); err == nil {
-		if publicationID == "" || (branch.PublicationID == publicationID && (branch.StorageManifest != "" ||
-			(branch.NodeID == b.nodeID && (branch.StorageState == "local" || branch.StorageState == "publishing")))) {
-			return logical, branchID, nil
-		}
+	if branch, err := persistentBranchInfo(logical, branchID); err == nil && coldRecordOfPublication(b.nodeID, branch, publicationID) {
+		return logical, branchID, nil
 	}
 	// Once authority commands publication, its filesystem root is the canonical
 	// ancestry-independent locator. Following the manifest avoids an NFS
@@ -8900,7 +8897,7 @@ func (b *runtimeBackend) resolveDistributedPersistentBranch(logical ttcbundle.Co
 			// locator for its cold record. Match the logical name only when no
 			// authoritative publication identity is available.
 			if publicationID != "" {
-				if branch.PublicationID != publicationID || branch.StorageManifest == "" {
+				if !coldRecordOfPublication(b.nodeID, branch, publicationID) || branch.StorageManifest == "" {
 					continue
 				}
 			} else if branch.ID != branchID {
