@@ -11053,6 +11053,54 @@ func TestLifecycleStateRefusal(t *testing.T) {
 	}
 }
 
+// A checkpoint of a branch that was not live named it by its family's
+// physical ID, or a remote fork's by its hidden runtime, "branch
+// 377aca74...@x does not exist or is not live", of one exited, missing or
+// with no runtime alike. It names the branch as its user did and says what
+// the branch is, as a pause does.
+func TestCheckpointRefusalNamesTheBranchAsRequested(t *testing.T) {
+	dataRoot := t.TempDir()
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	const physical = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+	containerDir := filepath.Join(dataRoot, "containers", physical)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: physical, Name: "demo", BundleDir: bundleDir, State: "running",
+		Branches: []ttcbundle.BranchInfo{
+			{ID: defaultBranchID, State: "running", StorageState: "local"},
+			{ID: "x", ParentID: defaultBranchID, State: "exited", StorageState: "local"},
+			{ID: "d", ParentID: defaultBranchID, State: "dehydrated", StorageState: "local"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{root: filepath.Join(dataRoot, "runsc-root"), runsc: runsc, dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	for branch, want := range map[string]string{
+		"x":             "cannot checkpoint demo@x: branch is exited",
+		"d":             "cannot checkpoint demo@d: branch is dehydrated",
+		"nosuch":        `branch "nosuch" does not exist`,
+		defaultBranchID: "cannot checkpoint demo@main: branch is not live",
+	} {
+		destination := filepath.Join(t.TempDir(), "checkpoint.tar")
+		err := b.checkpoint(checkpointRequest{target: selector{container: "demo", branch: branch}, destination: destination, compression: "none"}, io.Discard)
+		if err == nil || err.Error() != want {
+			t.Errorf("checkpoint of demo@%s: %v, want %q", branch, err, want)
+		}
+		if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+			t.Errorf("checkpoint of demo@%s left %s: %v", branch, destination, err)
+		}
+	}
+}
+
 // A canceled publication's cleanup canceled every handoff it began. One that
 // had reached the shared coordinator, which then held its baseline and its
 // mutations as numbered, began again from one, which the coordinator refused

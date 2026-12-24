@@ -184,8 +184,17 @@ func prepareCheckpointClientIO(args []string, stdin io.Reader, stdout io.Writer)
 }
 
 func (b *runtimeBackend) checkpoint(request checkpointRequest, output io.Writer) (retErr error) {
-	target, info, err := b.resolveSelector(request.target)
+	requested := request.target
+	target, info, err := b.resolveSelector(requested)
 	if err != nil {
+		return err
+	}
+	// The refusals name the branch as its user did, not as the family's
+	// record or a remote fork's runtime names it.
+	if _, err := persistentBranchInfo(info, target.branch); err != nil {
+		return noSuchBranchError{branch: requested.branch}
+	}
+	if err := lifecycleStateRefusal(info, target, requested, "checkpoint", "running", "paused"); err != nil {
 		return err
 	}
 	families, err := b.listRuntimeFamiliesOf(info.ID)
@@ -209,9 +218,9 @@ func (b *runtimeBackend) checkpoint(request checkpointRequest, output io.Writer)
 	}
 	if sourceState != "running" && sourceState != "paused" {
 		if sourceState == "" {
-			return fmt.Errorf("branch %s does not exist or is not live", target)
+			sourceState = "not live"
 		}
-		return fmt.Errorf("branch %s is %s, cannot checkpoint", target, sourceState)
+		return fmt.Errorf("cannot checkpoint %s: branch is %s", requested, sourceState)
 	}
 	sourceBranch, err := persistentBranchInfo(info, target.branch)
 	if err != nil {
