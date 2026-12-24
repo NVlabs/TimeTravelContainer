@@ -6513,6 +6513,11 @@ func stopBranchLifecycle(target branchOperationTarget, stopSignal, timeoutSecond
 		target.state = "dehydrated"
 		return stopBranchLifecycle(target, stopSignal, timeoutSeconds, backend, publish)
 	case "dehydrated":
+		if authority, ok := backend.(coldStopAuthorityBackend); ok {
+			if err := authority.coldStopRefusal(target.selector); err != nil {
+				return err
+			}
+		}
 		if err := backend.discard(target.selector); err != nil {
 			return fmt.Errorf("discarding execution state for %s: %w", target.selector, err)
 		}
@@ -7863,11 +7868,36 @@ type authoritativeDurabilityBackend interface {
 }
 
 type coldStopAuthorityBackend interface {
+	// coldStopRefusal refuses, before anything is discarded, the stop of a
+	// dehydrated branch that the authority cannot record.
+	coldStopRefusal(selector) error
 	finalizeColdStopAuthority(selector, string) (bool, error)
 }
 
 func (b *runtimeBackend) localStorageIsDurable() bool {
 	return b != nil && b.distributedSource == nil
+}
+
+// coldStopRefusal refuses the stop of target, a dehydrated branch, that
+// releasedDehydration holds.
+func (b *runtimeBackend) coldStopRefusal(target selector) error {
+	if b == nil || b.distributedSource == nil || b.distributedSource.authority == nil {
+		return nil
+	}
+	info, err := b.resolveContainer(target.container)
+	if err != nil {
+		return err
+	}
+	branch, err := b.distributedSource.authority.Branch(logicalFamilyID(info), target.branch)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if releasedDehydration(*branch) {
+		return fmt.Errorf("cannot stop %s: %w", target, errReleasedDehydration)
+	}
+	return nil
 }
 
 // finalizeColdStopAuthority avoids recapturing an already durable, unplaced
@@ -7903,7 +7933,7 @@ func (b *runtimeBackend) finalizeColdStopAuthority(target selector, previousStat
 		}
 		return true, nil
 	}
-	if previousState == "exited" && placement.State == cluster.PlacementUnplaced && branch.Lifecycle == "exited" && branch.Roots.FilesystemRoot != "" {
+	if previousState == "exited" && placement.State == cluster.PlacementUnplaced && authorityLifecycle(*branch) == "exited" && branch.Roots.FilesystemRoot != "" {
 		return true, nil
 	}
 	return false, nil
@@ -7928,24 +7958,21 @@ func (b *runtimeBackend) authoritativeBranchDurable(target selector) (bool, erro
 	if branch.Corrupted {
 		return false, fmt.Errorf("branch %s is corrupted: %s", target, branch.CorruptionReason)
 	}
-	if branch.Lifecycle == "running" || branch.Lifecycle == "paused" {
-		return false, fmt.Errorf("%s is %s: only a stopped or dehydrated branch has durable state to wait for", target, branch.Lifecycle)
+	lifecycle := authorityLifecycle(*branch)
+	if lifecycle == "running" || lifecycle == "paused" {
+		return false, fmt.Errorf("%s is %s: only a stopped or dehydrated branch has durable state to wait for", target, lifecycle)
 	}
-	if branch.Lifecycle != "exited" && branch.Lifecycle != "dehydrated" {
+	if lifecycle != "exited" && lifecycle != "dehydrated" {
 		return false, nil
 	}
 	if branch.PublicationID == "" {
-		// A stopped dehydrated branch deliberately drops its memory root and
-		// terminal publication history in one authority transition. Its filesystem
-		// root remains authoritative, and an unplaced generation proves that no
-		// mutable runtime can still supersede it. Do not require dead transaction
-		// metadata merely to report this stable state as durable.
+		// Do not require dead transaction metadata merely to report a stable
+		// state as durable: see unpublishedBranchDurable.
 		placement, placementErr := b.distributedSource.authority.LookupPlacement(family, target.branch)
 		if placementErr != nil {
 			return false, placementErr
 		}
-		return branch.Lifecycle == "exited" && branch.Roots.FilesystemRoot != "" &&
-			branch.Roots.MemoryRoot == "" && branch.Roots.MemorySnapshot == 0 && placement.State == cluster.PlacementUnplaced, nil
+		return unpublishedBranchDurable(*branch, *placement), nil
 	}
 	publication, ok, err := b.distributedSource.authority.Publication(family, target.branch, branch.PublicationID)
 	if err != nil {
@@ -15784,7 +15811,7 @@ func mergeAuthoritativeBranch(family Family, authority cluster.BranchAuthority, 
 		index = len(family.Branches) - 1
 	}
 	branch := &family.Branches[index]
-	branch.State = authority.Lifecycle
+	branch.State = authorityLifecycle(authority)
 	if placed && placementDisplayState(placement, offlineOwners) == "unavailable" {
 		// The authority keeps the lifecycle that a branch of an offline
 		// node had, running or paused, until the node returns or its
@@ -16461,7 +16488,7 @@ func exitedBranches(snapshot *cluster.AuthorityState) map[string]map[string]bool
 	}
 	exited := make(map[string]map[string]bool)
 	for _, branch := range snapshot.Branches {
-		if normalizeLifecycleState(branch.Lifecycle) != "exited" {
+		if authorityLifecycle(branch) != "exited" {
 			continue
 		}
 		if exited[branch.FamilyID] == nil {

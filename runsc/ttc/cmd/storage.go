@@ -2853,6 +2853,17 @@ func validateColdManifestIdentity(info ttcbundle.ContainerInfo, branch ttcbundle
 	if branch.PublicationID == "" && (branch.StorageState == "shared" || branch.StorageState == "error") && state == "exited" {
 		return nil
 	}
+	// A claim of a dehydrated branch consumes its publication, and one
+	// released before the branch's rehydration completed (see
+	// authorityLifecycle) leaves the branch dehydrated and shared, naming
+	// none. The manifest is still the branch's own if it holds the branch's
+	// process state, its memory snapshot and its control root: the branch's
+	// rehydration was refused, "cold manifest publication is ..., branch
+	// publication is ...", and it could only be removed.
+	if branch.PublicationID == "" && branch.StorageState == "shared" && state == "dehydrated" &&
+		branch.SnapshotID != 0 && manifest.MemorySnapshot == branch.SnapshotID && manifest.ControlRoot == branch.ControlRootObject {
+		return nil
+	}
 	return fmt.Errorf("cold manifest publication is %q, branch publication is %q", manifest.PublicationID, branch.PublicationID)
 }
 

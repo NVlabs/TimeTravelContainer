@@ -1761,6 +1761,229 @@ func TestWaitForCommittedColdBranchMetadataRepairsLifecycleAfterMemoryDiscard(t 
 	}
 }
 
+// A released claim leaves the authority holding a branch "unplaced", which
+// reads as what the branch's roots hold.
+func TestAuthorityLifecycleOfAReleasedClaim(t *testing.T) {
+	const unplaced = string(cluster.PlacementUnplaced)
+	filesystem := cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json"}
+	memory := cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json", MemoryRoot: "memory/main"}
+	snapshot := cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json", MemorySnapshot: 17}
+	for _, tc := range []struct {
+		name      string
+		branch    cluster.BranchAuthority
+		lifecycle string
+		released  bool
+	}{
+		{name: "running", branch: cluster.BranchAuthority{Lifecycle: "running", Roots: memory}, lifecycle: "running"},
+		{name: "stopped", branch: cluster.BranchAuthority{Lifecycle: "stopped", Roots: filesystem}, lifecycle: "exited"},
+		{name: "dehydrated", branch: cluster.BranchAuthority{Lifecycle: "dehydrated", Roots: memory}, lifecycle: "dehydrated"},
+		{name: "released start", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: filesystem}, lifecycle: "exited"},
+		{name: "released rehydration", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: memory}, lifecycle: "dehydrated", released: true},
+		{name: "released rehydration of a snapshot", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: snapshot}, lifecycle: "dehydrated", released: true},
+		{name: "released creation", branch: cluster.BranchAuthority{Lifecycle: unplaced}, lifecycle: "created"},
+	} {
+		if got := authorityLifecycle(tc.branch); got != tc.lifecycle {
+			t.Errorf("%s: authorityLifecycle = %q, want %q", tc.name, got, tc.lifecycle)
+		}
+		if got := releasedDehydration(tc.branch); got != tc.released {
+			t.Errorf("%s: releasedDehydration = %t, want %t", tc.name, got, tc.released)
+		}
+	}
+}
+
+// A branch the authority holds with no publication is durable once its
+// placement is unplaced, exited with its filesystem root alone, or as a
+// released claim left it: a wait for a branch that a released claim left to
+// be durable never returned.
+func TestUnpublishedBranchDurable(t *testing.T) {
+	const unplaced = string(cluster.PlacementUnplaced)
+	filesystem := cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json"}
+	memory := cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json", MemoryRoot: "memory/main"}
+	free := cluster.PlacementRecord{State: cluster.PlacementUnplaced}
+	claimed := cluster.PlacementRecord{State: cluster.PlacementMaterializing, OwnerNode: "node-b"}
+	for _, tc := range []struct {
+		name      string
+		branch    cluster.BranchAuthority
+		placement cluster.PlacementRecord
+		durable   bool
+	}{
+		{name: "exited", branch: cluster.BranchAuthority{Lifecycle: "exited", Roots: filesystem}, placement: free, durable: true},
+		{name: "exited, claimed", branch: cluster.BranchAuthority{Lifecycle: "exited", Roots: filesystem}, placement: claimed},
+		{name: "exited with memory", branch: cluster.BranchAuthority{Lifecycle: "exited", Roots: memory}, placement: free},
+		{name: "exited without roots", branch: cluster.BranchAuthority{Lifecycle: "exited"}, placement: free},
+		{name: "dehydrated", branch: cluster.BranchAuthority{Lifecycle: "dehydrated", Roots: memory}, placement: free},
+		{name: "released start", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: filesystem}, placement: free, durable: true},
+		{name: "released rehydration", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: memory}, placement: free, durable: true},
+		{name: "released rehydration, claimed again", branch: cluster.BranchAuthority{Lifecycle: unplaced, Roots: memory}, placement: claimed},
+		{name: "released creation", branch: cluster.BranchAuthority{Lifecycle: unplaced}, placement: free},
+	} {
+		if got := unpublishedBranchDurable(tc.branch, tc.placement); got != tc.durable {
+			t.Errorf("%s: unpublishedBranchDurable = %t, want %t", tc.name, got, tc.durable)
+		}
+	}
+}
+
+// A claim that a start or a rehydration made, released before the command
+// completed, leaves the authority holding the branch "unplaced", without its
+// publication. Its record is repaired to what the branch's roots hold, with
+// its exit and its memory snapshot: repaired to "unplaced", the branch was
+// refused by every command for good.
+func TestWaitForCommittedColdBranchMetadataReadsAReleasedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		kind, state string
+		snapshot    uint64
+	}{
+		{kind: "stop", state: "exited"},
+		{kind: "dehydrate", state: "dehydrated", snapshot: 17},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			root := t.TempDir()
+			const publicationID = "publication-cold"
+			containerDir := filepath.Join(root, "containers", "family")
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			manifestPath := coldManifestPath(root, "family", "main", publicationID)
+			if err := os.MkdirAll(filepath.Dir(manifestPath), 0700); err != nil {
+				t.Fatal(err)
+			}
+			manifest := coldBranchManifest{Version: 5, Container: "family", Branch: "main", PublicationID: publicationID, Kind: tc.kind}
+			if tc.snapshot != 0 {
+				manifest.MemorySnapshot = tc.snapshot
+				manifest.ControlRoot = ttcsnapshot.ObjectID{Snapshot: ttcsnapshot.SnapshotID(tc.snapshot), Ordinal: 1, Kind: ttcsnapshot.ObjectKindMetadata}.String()
+			}
+			encoded, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(manifestPath, append(encoded, '\n'), 0600); err != nil {
+				t.Fatal(err)
+			}
+			// The record names the node whose claim was released.
+			status := 3
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+				ID: "family", Name: "web", BundleDir: bundleDir,
+				Branches: []ttcbundle.BranchInfo{{
+					ID: "main", State: tc.state, NodeID: "node-b", ExitStatus: &status, StorageState: "shared",
+					PublicationID: publicationID, StorageManifest: manifestPath, SnapshotID: tc.snapshot,
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			relativeManifest, err := filepath.Rel(root, manifestPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			authority := cluster.BranchAuthority{
+				FamilyID: "family", BranchID: "main", Lifecycle: string(cluster.PlacementUnplaced),
+				Roots: cluster.DurableRoots{FilesystemRoot: relativeManifest, MemorySnapshot: tc.snapshot},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, branch, err := waitForCommittedColdBranchMetadata(ctx, ttcbundle.Store{Root: root}, "family", "main", authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branch.State != tc.state || branch.PublicationID != "" || !branch.Unplaced || branch.NodeID != "" ||
+				branch.ExitStatus == nil || *branch.ExitStatus != status || branch.SnapshotID != tc.snapshot {
+				t.Fatalf("repaired branch=%+v, want it %s and unplaced, with its exit and snapshot", branch, tc.state)
+			}
+		})
+	}
+}
+
+// ps and inspect list a branch that a released claim left as what its roots
+// hold, with its exit: it was listed "unplaced", with no exit status.
+func TestListingsReadAReleasedClaim(t *testing.T) {
+	released := cluster.BranchAuthority{
+		FamilyID: "family", BranchID: "main", Lifecycle: string(cluster.PlacementUnplaced),
+		Roots: cluster.DurableRoots{FilesystemRoot: "snapshot-packs/manifests/main.json"},
+	}
+	placement := cluster.PlacementRecord{FamilyID: "family", BranchID: "main", State: cluster.PlacementUnplaced}
+	got := mergeAuthoritativeBranch(Family{ID: "family"}, released, placement, true, nil, "/shared")
+	if len(got.Branches) != 1 || got.Branches[0].State != "exited" {
+		t.Fatalf("listed %+v, want main exited", got.Branches)
+	}
+	snapshot := &cluster.AuthorityState{Branches: map[string]cluster.BranchAuthority{"a": released}}
+	if exited := exitedBranches(snapshot); !exited["family"]["main"] {
+		t.Fatalf("exitedBranches = %v, want family's main", exited)
+	}
+}
+
+// releasedStopBackend's dehydrated branch is one releasedDehydration holds.
+type releasedStopBackend struct {
+	*fakeBackend
+	finalized int
+}
+
+func (b *releasedStopBackend) coldStopRefusal(target selector) error {
+	return fmt.Errorf("cannot stop %s: %w", target, errReleasedDehydration)
+}
+
+func (b *releasedStopBackend) finalizeColdStopAuthority(selector, string) (bool, error) {
+	b.finalized++
+	return true, nil
+}
+
+// A stop of a dehydrated branch that the authority cannot record is refused
+// before anything is discarded: the discard dropped the memory from the
+// branch's record, which the authority still named as the branch's, and
+// every later command of the branch failed.
+func TestStopRefusesAReleasedDehydrationBeforeDiscarding(t *testing.T) {
+	b := &releasedStopBackend{fakeBackend: &fakeBackend{}}
+	target := branchOperationTarget{selector: selector{container: "web", branch: "main"}, state: "dehydrated"}
+	if err := stopBranchLifecycle(target, 15, 10, b, true); !errors.Is(err, errReleasedDehydration) {
+		t.Fatalf("stopBranchLifecycle = %v, want the refusal", err)
+	}
+	if len(b.discards) != 0 || b.finalized != 0 {
+		t.Fatalf("discarded %v and finalized %d times, want neither", b.discards, b.finalized)
+	}
+}
+
+// A claim of a dehydrated branch consumes its publication, and one released
+// before the branch's rehydration completed leaves its record, repaired from
+// the authority, naming none: the branch's rehydration was refused, "cold
+// manifest publication is ..., branch publication is ...". The manifest is
+// the branch's own if it holds the branch's process state.
+func TestColdManifestIdentityOfAReleasedDehydration(t *testing.T) {
+	info := ttcbundle.ContainerInfo{ID: "physical"}
+	for _, tc := range []struct {
+		name string
+		edit func(*ttcbundle.BranchInfo, *coldBranchManifest)
+		ok   bool
+	}{
+		{"released", nil, true},
+		{"claimed again", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) {
+			branch.Unplaced, branch.NodeID = false, "node-a"
+		}, true},
+		{"renamed", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) { branch.ID = "renamed" }, true},
+		{"another snapshot", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) { branch.SnapshotID = 3 }, false},
+		{"another control root", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) { branch.ControlRootObject = "other" }, false},
+		{"no process state", func(branch *ttcbundle.BranchInfo, manifest *coldBranchManifest) {
+			branch.SnapshotID, branch.ControlRootObject = 0, ""
+			manifest.MemorySnapshot, manifest.ControlRoot = 0, ""
+		}, false},
+		{"being published", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) { branch.StorageState = "publishing" }, false},
+		{"another publication", func(branch *ttcbundle.BranchInfo, _ *coldBranchManifest) { branch.PublicationID = "publication-other" }, false},
+	} {
+		manifest := coldBranchManifest{Container: "physical", Branch: "main", PublicationID: "publication-cold", MemorySnapshot: 2, ControlRoot: "control"}
+		branch := ttcbundle.BranchInfo{
+			ID: "main", State: "dehydrated", StorageState: "shared", Unplaced: true,
+			SnapshotID: 2, ControlRootObject: "control", StorageManifest: "/shared/cold.json",
+		}
+		if tc.edit != nil {
+			tc.edit(&branch, &manifest)
+		}
+		if err := validateColdManifestIdentity(info, branch, manifest); (err == nil) != tc.ok {
+			t.Errorf("%s: %v, want it accepted %t", tc.name, err, tc.ok)
+		}
+	}
+}
+
 // A start or a rehydration that refuses its branch's state claims nothing: a
 // refused start of a dehydrated branch left it materializing.
 func TestLifecycleCommandAcceptsState(t *testing.T) {

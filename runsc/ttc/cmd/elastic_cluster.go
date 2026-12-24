@@ -2168,6 +2168,69 @@ func (b *runtimeBackend) awaitColdAuthorityMovedOn(family, branch string, was cl
 	}
 }
 
+// authorityLifecycle is the lifecycle that the authority holds of branch. A
+// command on the branch's placement makes the branch's lifecycle the
+// placement's state, so releasing a claim of the branch that a start or a
+// rehydration made and did not complete leaves it "unplaced": the node that
+// made the claim releases it as it drains, and the authority releases the
+// claims of a node that stops renewing its lease. The branch is then what
+// its durable roots hold: dehydrated with a memory root, exited with a
+// filesystem root alone, and created with neither. Taken as it was, no
+// command accepted the branch again: its record, repaired from the
+// authority, said it was "unplaced", which a start refused, "branch ... is
+// unplaced", as a stop did, and a wait for it to be durable never returned.
+func authorityLifecycle(branch cluster.BranchAuthority) string {
+	if branch.Lifecycle != string(cluster.PlacementUnplaced) {
+		return normalizeLifecycleState(branch.Lifecycle)
+	}
+	switch {
+	case branch.Roots.MemoryRoot != "" || branch.Roots.MemorySnapshot != 0:
+		return "dehydrated"
+	case branch.Roots.FilesystemRoot != "":
+		return "exited"
+	default:
+		return "created"
+	}
+}
+
+// releasedDehydration reports whether the authority holds branch as the
+// release of a claim leaves a dehydrated branch whose rehydration did not
+// complete (see authorityLifecycle). The authority discards the memory only
+// of a branch it holds dehydrated, while a stop or a restart drops the
+// branch's memory from its record before asking it: refused then, the
+// record no longer named the memory that the authority still held as the
+// branch's, and every later command of the branch failed, "memory snapshot
+// is 0, committed authority has ...". Rehydrated, the branch runs, and its
+// stop publishes it again.
+func releasedDehydration(branch cluster.BranchAuthority) bool {
+	return branch.Lifecycle == string(cluster.PlacementUnplaced) && authorityLifecycle(branch) == "dehydrated"
+}
+
+// errReleasedDehydration refuses a stop or a restart of a branch that
+// releasedDehydration holds.
+var errReleasedDehydration = errors.New("its rehydration did not complete, and the cluster discards its memory only once it has run again: rehydrate it, or remove it")
+
+// unpublishedBranchDurable reports whether branch, which the authority holds
+// with no publication, is durable with placement. A stop of a dehydrated
+// branch drops its memory root and its terminal publication history in one
+// authority transition, and a claim of a branch drops its publication,
+// which a release of the claim leaves it without (see authorityLifecycle).
+// The roots remain authoritative, and an unplaced placement proves that no
+// mutable runtime can still supersede them.
+func unpublishedBranchDurable(branch cluster.BranchAuthority, placement cluster.PlacementRecord) bool {
+	if placement.State != cluster.PlacementUnplaced || branch.Roots.FilesystemRoot == "" {
+		return false
+	}
+	switch authorityLifecycle(branch) {
+	case "exited":
+		return branch.Roots.MemoryRoot == "" && branch.Roots.MemorySnapshot == 0
+	case "dehydrated":
+		return branch.Lifecycle == string(cluster.PlacementUnplaced)
+	default:
+		return false
+	}
+}
+
 // waitForCommittedColdBranchMetadata closes the deliberately small gap between
 // the authoritative publication commit and its derived container.json
 // update. CommitPublication first makes the immutable roots authoritative and
@@ -2233,9 +2296,18 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 	// every other incomplete publication tail and roll the physical catalog
 	// forward to the authoritative value before claiming it.
 	activePublication := authority.PublicationID != ""
+	// The lifecycle the record is to have: the authority's (see
+	// authorityLifecycle), or the manifest's, of an authority that names none.
+	lifecycle := authorityLifecycle(authority)
+	if lifecycle == "" {
+		lifecycle = "exited"
+		if manifest.Kind == "dehydrate" {
+			lifecycle = "dehydrated"
+		}
+	}
 	metadataDrift := branch.StorageManifest == "" ||
 		filepath.Clean(branch.StorageManifest) != filepath.Clean(expectedManifest) ||
-		normalizeLifecycleState(branch.State) != normalizeLifecycleState(authority.Lifecycle) ||
+		normalizeLifecycleState(branch.State) != lifecycle ||
 		!branch.Unplaced
 	if activePublication {
 		metadataDrift = metadataDrift || branch.PublicationID != manifest.PublicationID
@@ -2243,13 +2315,6 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 		metadataDrift = metadataDrift || branch.PublicationID != ""
 	}
 	if metadataDrift {
-		lifecycle := authority.Lifecycle
-		if lifecycle == "" {
-			lifecycle = "exited"
-			if manifest.Kind == "dehydrate" {
-				lifecycle = "dehydrated"
-			}
-		}
 		if activePublication {
 			// The repair rolls the record forward to the publication it
 			// names. One that names none, or another, moved on after the
@@ -2283,7 +2348,7 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 		publicationMatches = branch.PublicationID == ""
 	}
 	if !publicationMatches || filepath.Clean(branch.StorageManifest) != filepath.Clean(expectedManifest) ||
-		normalizeLifecycleState(branch.State) != normalizeLifecycleState(authority.Lifecycle) || !branch.Unplaced {
+		normalizeLifecycleState(branch.State) != lifecycle || !branch.Unplaced {
 		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, errors.New("committed cold branch metadata did not converge")
 	}
 	if authority.Roots.MemorySnapshot != 0 && branch.SnapshotID != authority.Roots.MemorySnapshot {
@@ -2525,6 +2590,9 @@ func (s *daemonServer) claimLifecycleTargets(backend *runtimeBackend, args []str
 				committed, authorityErr := authority.Branch(familyID, target.branch)
 				if authorityErr != nil {
 					return fmt.Errorf("loading restart authority for %s: %w", target, authorityErr)
+				}
+				if releasedDehydration(*committed) {
+					return fmt.Errorf("cannot restart %s: %w", target, errReleasedDehydration)
 				}
 				if normalizeLifecycleState(committed.Lifecycle) == "dehydrated" {
 					if err := backend.discard(target); err != nil {
@@ -3468,7 +3536,7 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 		filesystemRoot := ""
 		sourceNode := ""
 		if authoritative {
-			state = normalizeLifecycleState(authority.Lifecycle)
+			state = authorityLifecycle(authority)
 			publicationID = authority.PublicationID
 			if authority.Roots.FilesystemRoot != "" {
 				storageState = "shared"
