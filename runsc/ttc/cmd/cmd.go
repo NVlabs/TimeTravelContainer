@@ -22202,6 +22202,20 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 	if latest, loadErr := b.containerStore().LoadRuntimeContainer(info.ID); loadErr == nil && len(latest.DistributedForkImports) != 0 {
 		importing = true
 	}
+	// A remote fork's runtime has a record of its own, though, which is never
+	// left without a branch: the removal waits for the imports to be
+	// published or canceled, and then takes the branch from beside those
+	// they published, or the runtime whole. Taking the branch alone, it
+	// destroyed the branch's runtime and then failed, "cannot retain an empty
+	// physical container record": the branch stayed recorded, without a
+	// runtime, until the removal was tried again, in a run of the four-client
+	// probe.
+	if remaining == 1 && importing && info.IsDistributedPhysicalRuntime() {
+		if err := b.awaitImportsBeside(info.ID, target.branch, requested); err != nil {
+			return err
+		}
+		return b.destroy(requested, force)
+	}
 	// A transaction-scoped physical container may always disappear with its
 	// final local branch: the canonical family record is a different object.
 	// The canonical physical container, however, also carries the logical
@@ -22443,6 +22457,45 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		}
 	}
 	return portErr
+}
+
+// importSettleWait bounds how long a removal waits for the imports into a
+// remote fork's runtime whose last recorded branch it removes; see
+// awaitImportsBeside.
+var importSettleWait = 30 * time.Second
+
+// awaitImportsBeside waits, for up to importSettleWait, for the imports going
+// into runtime, the physical runtime whose record has branch alone, to be
+// published beside it or canceled. It waits without the lifecycle lock, which
+// an import that must replace the runtime takes. requested is the branch as
+// the removal names it. The record may have changed, or gone, by the time it
+// returns.
+func (b *runtimeBackend) awaitImportsBeside(runtime, branch string, requested selector) error {
+	refusal := fmt.Errorf("a remote fork is importing a branch beside %s; try again when that finishes", requested)
+	if b.lifecycleLockHeld {
+		if b.lifecycleHold == nil {
+			return refusal
+		}
+		b.lifecycleHold.unlock()
+		defer b.lifecycleHold.relock()
+	}
+	deadline := time.Now().Add(importSettleWait)
+	delay := 10 * time.Millisecond
+	for {
+		latest, err := b.containerStore().LoadRuntimeContainer(runtime)
+		if err != nil || len(latest.DistributedForkImports) == 0 || len(latest.Branches) != 1 || latest.Branches[0].ID != branch {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return refusal
+		}
+		select {
+		case <-b.clientGone:
+			return fmt.Errorf("the client left while a remote fork was importing a branch beside %s", requested)
+		case <-time.After(delay):
+		}
+		delay = min(2*delay, 200*time.Millisecond)
+	}
 }
 
 // removeEmptiedPhysicalRuntime removes the physical runtime whose record has

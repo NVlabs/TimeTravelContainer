@@ -9206,6 +9206,325 @@ exit 2
 	}
 }
 
+// importingRuntimeFixture is a remote fork's runtime, fork-x, on node-a, whose
+// record has one branch, b, running, while remote forks import c, in
+// transaction tx1, and d, in tx2, into it. Its runtime runs b until
+// `timetravel fork-x destroy-reclaim b`, and c while runsc+".made-c" exists,
+// which the fixture creates: c's import is made, d's is not. `delete --force
+// fork-x` creates runsc+".deleted", after which the runtime is gone. The fake
+// runsc logs the commands it runs to runsc+".log", which runscLog returns.
+func importingRuntimeFixture(t *testing.T) (b *runtimeBackend, runsc string, store ttcbundle.Store, placements *cluster.PlacementStore, runscLog func() string) {
+	t.Helper()
+	dir := t.TempDir()
+	runsc = filepath.Join(dir, "runsc")
+	script := `#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+shift 2
+echo "$*" >> "$0.log"
+branch() {
+	printf '{"ID":"%s","ParentID":"","State":"running","ForkMetrics":{"SourceDowntime":0,"Kernel":{"Total":0},"Total":0}}' "$1"
+}
+case "$*" in
+list*)
+	if [ -e "$0.deleted" ]; then
+		echo '[]'
+	else
+		printf '[{"id":"fork-x","pid":%s,"status":"running"}]\n' "$PPID"
+	fi
+	;;
+"timetravel fork-x branches")
+	listed=""
+	if [ ! -e "$0.reclaimed" ]; then
+		listed=$(branch b)
+	fi
+	if [ -e "$0.made-c" ]; then
+		listed="$listed${listed:+,}$(branch c)"
+	fi
+	echo "[$listed]"
+	;;
+"timetravel fork-x prepare-stop b")
+	;;
+"timetravel fork-x destroy-reclaim b")
+	: > "$0.reclaimed"
+	;;
+"delete --force fork-x")
+	: > "$0.deleted"
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake runsc: %v", err)
+	}
+	if err := os.WriteFile(runsc+".made-c", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dataRoot := filepath.Join(dir, "data")
+	write := func(info ttcbundle.ContainerInfo) {
+		t.Helper()
+		bundleDir := filepath.Join(dataRoot, "containers", info.ID, "bundle")
+		if err := os.MkdirAll(bundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		info.BundleDir = bundleDir
+		if err := writeCurrentBundleFixture(filepath.Join(dataRoot, "containers", info.ID, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(ttcbundle.ContainerInfo{
+		ID: "family", Name: "web", State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: defaultBranchID, NodeID: "node-b", State: "running"}},
+	})
+	write(ttcbundle.ContainerInfo{
+		ID: "fork-x", Name: "fork-x", State: "running",
+		DistributedFamilyID: "family", DistributedPhysicalRuntime: true,
+		Branches: []ttcbundle.BranchInfo{{ID: "b", ParentID: defaultBranchID, NodeID: "node-a", State: "running"}},
+		DistributedForkImports: map[string]ttcbundle.DistributedForkImport{
+			"tx1": {
+				BranchID: "c", ParentID: defaultBranchID, FilesystemBranch: ttcvolume.ScopedBranchID("family", "c"),
+				State: "running", SourceNode: "node-b", TargetNode: "node-a",
+			},
+			"tx2": {
+				BranchID: "d", ParentID: defaultBranchID, FilesystemBranch: ttcvolume.ScopedBranchID("family", "d"),
+				State: "running", SourceNode: "node-b", TargetNode: "node-a",
+			},
+		},
+	})
+	var err error
+	placements, err = cluster.OpenPlacementStore(filepath.Join(dataRoot, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "family", FamilyName: "web", BranchID: "b",
+		PhysicalContainer: "fork-x", PhysicalBranch: "b",
+		OwnerNode: "node-a", OwnerIncarnation: "inc-a", State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	b = &runtimeBackend{
+		root: "/runtime", runsc: runsc, dataRoot: dataRoot, localRoot: t.TempDir(), nodeID: "node-a",
+		stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}},
+	}
+	runscLog = func() string {
+		data, err := os.ReadFile(runsc + ".log")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	return b, runsc, ttcbundle.Store{Root: dataRoot}, placements, runscLog
+}
+
+// destroyedAny reports whether the fake runsc of importingRuntimeFixture,
+// which logged commands, was asked to stop, destroy or delete anything.
+func destroyedAny(commands string) bool {
+	return strings.Contains(commands, "prepare-stop") || strings.Contains(commands, "destroy") || strings.Contains(commands, "delete")
+}
+
+// A removal of the last branch that a remote fork's runtime records, while
+// remote forks import branches into the runtime, waits for them without the
+// lifecycle lock, and once one is published, takes the branch from beside
+// it. Taking the branch at once, it destroyed the branch's runtime and then
+// failed, "cannot retain an empty physical container record".
+func TestRemovalBesideAnImportWaitsForItsPublication(t *testing.T) {
+	saved := importSettleWait
+	importSettleWait = 10 * time.Second
+	defer func() { importSettleWait = saved }()
+	b, _, store, placements, runscLog := importingRuntimeFixture(t)
+	// The request's lifecycle lock, which it holds.
+	var lifecycle sync.Mutex
+	lifecycle.Lock()
+	b.lifecycleLockHeld = true
+	b.lifecycleHold = &lifecycleHold{
+		acquire: func() func() {
+			lifecycle.Lock()
+			return lifecycle.Unlock
+		},
+		release: lifecycle.Unlock,
+	}
+	removed := make(chan error, 1)
+	go func() {
+		removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+	}()
+	deadline := time.Now().Add(15 * time.Second)
+	for !lifecycle.TryLock() {
+		select {
+		case err := <-removed:
+			t.Fatalf("the removal returned before the imports were published: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the removal did not give up the lifecycle lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	lifecycle.Unlock()
+	if destroyedAny(runscLog()) {
+		t.Fatalf("the removal destroyed before the imports were published:\n%s", runscLog())
+	}
+	// c's import is published; d's goes on.
+	if _, err := store.PublishDistributedForkTarget("fork-x", "tx1"); err != nil {
+		t.Fatalf("publishing c: %v", err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing b: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the removal of b did not return")
+	}
+	if lifecycle.TryLock() {
+		lifecycle.Unlock()
+		t.Error("the removal returned without the lifecycle lock")
+	} else {
+		b.lifecycleHold.unlock()
+	}
+	info, err := store.LoadRuntimeContainer("fork-x")
+	if err != nil {
+		t.Fatalf("the runtime's record went with b: %v", err)
+	}
+	var recorded []string
+	for _, branch := range info.Branches {
+		recorded = append(recorded, branch.ID)
+	}
+	if !slices.Equal(recorded, []string{"c"}) {
+		t.Errorf("the runtime's record has branches %v, want c", recorded)
+	}
+	if _, pending := info.DistributedForkImports["tx2"]; !pending || len(info.DistributedForkImports) != 1 {
+		t.Errorf("the runtime's record has imports %v, want tx2's", info.DistributedForkImports)
+	}
+	if got := runscLog(); !strings.Contains(got, "timetravel fork-x destroy-reclaim b\n") || strings.Contains(got, "delete") {
+		t.Errorf("the removal did not destroy b alone:\n%s", got)
+	}
+	if record, err := placements.Lookup("family", "b"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the placement of b remains: %+v (%v)", record, err)
+	}
+}
+
+// Once the imports going into a remote fork's runtime are canceled, a removal
+// that waited for them takes the runtime whole with its last branch.
+func TestRemovalBesideCanceledImportsRemovesTheRuntime(t *testing.T) {
+	b, runsc, store, placements, runscLog := importingRuntimeFixture(t)
+	removed := make(chan error, 1)
+	go func() {
+		removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+	}()
+	select {
+	case err := <-removed:
+		t.Fatalf("the removal returned before the imports were canceled: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if destroyedAny(runscLog()) {
+		t.Fatalf("the removal destroyed before the imports were canceled:\n%s", runscLog())
+	}
+	// The cancels release c's branch from the runtime, and the imports go.
+	if err := os.Remove(runsc + ".made-c"); err != nil {
+		t.Fatal(err)
+	}
+	for _, transaction := range []string{"tx1", "tx2"} {
+		if err := store.RemoveDistributedForkTarget("fork-x", transaction); err != nil {
+			t.Fatalf("canceling %s: %v", transaction, err)
+		}
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing b: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the removal of b did not return")
+	}
+	if info, err := store.LoadRuntimeContainer("fork-x"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the runtime's record remains, with branches %+v (%v)", info.Branches, err)
+	}
+	if got := runscLog(); !strings.Contains(got, "delete --force fork-x\n") {
+		t.Errorf("the removal did not delete the runtime:\n%s", got)
+	}
+	if record, err := placements.Lookup("family", "b"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the placement of b remains: %+v (%v)", record, err)
+	}
+}
+
+// A removal that the imports beside its branch outlast, that holds a
+// lifecycle lock it cannot give up, or whose client leaves, is refused, having
+// destroyed nothing, and holds the lock again once it returns. Holding a lock
+// it cannot give up, it is refused at once, rather than make every command of
+// the node wait for the imports.
+func TestRemovalBesideAnImportThatGoesOnIsRefused(t *testing.T) {
+	saved := importSettleWait
+	defer func() { importSettleWait = saved }()
+	const refused = "a remote fork is importing a branch beside web@b; try again when that finishes"
+	gone := make(chan struct{})
+	close(gone)
+	for _, test := range []struct {
+		name       string
+		wait       time.Duration
+		giveUpOK   bool
+		clientGone <-chan struct{}
+		want       string
+	}{
+		{name: "outlasted", wait: 300 * time.Millisecond, giveUpOK: true, want: refused},
+		{name: "lock held", wait: time.Hour, giveUpOK: false, want: refused},
+		{name: "client gone", wait: 300 * time.Millisecond, giveUpOK: true, clientGone: gone, want: "the client left while a remote fork was importing a branch beside web@b"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			importSettleWait = test.wait
+			b, _, store, _, runscLog := importingRuntimeFixture(t)
+			var lifecycle sync.Mutex
+			lifecycle.Lock()
+			b.lifecycleLockHeld = true
+			if test.giveUpOK {
+				b.lifecycleHold = &lifecycleHold{
+					acquire: func() func() {
+						lifecycle.Lock()
+						return lifecycle.Unlock
+					},
+					release: lifecycle.Unlock,
+				}
+			}
+			b.clientGone = test.clientGone
+			removed := make(chan error, 1)
+			go func() {
+				removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+			}()
+			var err error
+			select {
+			case err = <-removed:
+			case <-time.After(30 * time.Second):
+				t.Fatal("the removal of b did not return")
+			}
+			if err == nil || err.Error() != test.want {
+				t.Fatalf("removing b: %v, want %q", err, test.want)
+			}
+			if lifecycle.TryLock() {
+				t.Error("the removal returned without the lifecycle lock")
+			}
+			if destroyedAny(runscLog()) {
+				t.Errorf("the refused removal destroyed:\n%s", runscLog())
+			}
+			info, err := store.LoadRuntimeContainer("fork-x")
+			if err != nil {
+				t.Fatalf("loading the runtime's record: %v", err)
+			}
+			if len(info.Branches) != 1 || info.Branches[0].ID != "b" || len(info.DistributedForkImports) != 2 {
+				t.Errorf("the runtime's record has branches %+v and imports %v, want b's and two", info.Branches, info.DistributedForkImports)
+			}
+		})
+	}
+}
+
 // interruptedDehydrationFixture is a standalone family, web, whose branch main
 // is recorded as dehydrating while its Sentry holds a capture that was never
 // made durable: what ttcd leaves if it dies in the middle of a dehydration.
