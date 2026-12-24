@@ -17255,6 +17255,7 @@ func infoWithBranchQuarantine(info ttcbundle.ContainerInfo, branchID string, qua
 // written the sandbox is told to change back, because a family whose two halves
 // disagree about a branch's name is worse than one that never renamed it.
 func (b *runtimeBackend) renameBranch(target selector, name string) error {
+	logical := target
 	logicalBranch := target.branch
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
@@ -17267,6 +17268,19 @@ func (b *runtimeBackend) renameBranch(target selector, name string) error {
 	for _, branch := range info.Branches {
 		if branch.ID == name {
 			return fmt.Errorf("branch %q already exists", name)
+		}
+	}
+	// A cluster branch that its stop or dehydration is publishing is renamed
+	// once the publication commits or is canceled, and resolved again: the
+	// authority refuses the rename until then, "branch has an active
+	// publication", which failed a rename for a second or more after a stop,
+	// and a rename refused so had renamed the branch's record, which the
+	// publication completes, and back.
+	if b.nodeID != "" {
+		if waited, err := b.awaitBranchPublication(info, logicalFamilyID(info), logicalBranch); err != nil {
+			return err
+		} else if waited {
+			return b.renameBranch(logical, name)
 		}
 	}
 	// Every console follower is stopped first — the branch's own, and one per

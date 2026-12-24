@@ -1945,10 +1945,13 @@ func (p *branchPublisher) Complete(intent ttcstorage.Intent, result ttcstorage.R
 	if err != nil {
 		return err
 	}
-	branch, err := persistentBranchInfo(info, intent.Branch)
-	if err != nil {
-		return err
+	// The branch holds the publication under the name a rename since gave
+	// it, as its completion found it.
+	index := ttcbundle.PublishingBranch(info.Branches, intent.Branch, intent.PublicationID)
+	if index < 0 {
+		return fmt.Errorf("branch %q does not exist", intent.Branch)
 	}
+	branch := info.Branches[index]
 	transactionID := transactionIDForBranch(info, branch)
 	if transactionID == "" {
 		p.recordStorageEvent(intent, "shared", "", result.Manifest)
@@ -2493,8 +2496,17 @@ func portableInternalMountsFromColdManifest(manifest coldBranchManifest) []ttcbu
 // container and branch identity must always match; only an activated local
 // incarnation may refer to the retained manifest without retaining its
 // transaction ID.
+//
+// A branch renamed since the manifest was published is still the
+// manifest's, whose name is the old one, while it holds the manifest's
+// publication, or, once the authority consumed that, while its record,
+// unplaced and shared, names the manifest it was completed with (see
+// coldManifestBranch). A fork's record names its source's manifest too, but
+// as a local branch, of the source's name, until it publishes its own.
 func validateColdManifestIdentity(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, manifest coldBranchManifest) error {
-	if manifest.Container != info.ID || manifest.Branch != branch.ID {
+	renamed := manifest.PublicationID != "" && branch.PublicationID == manifest.PublicationID ||
+		branch.PublicationID == "" && branch.Unplaced && branch.StorageState == "shared"
+	if manifest.Container != info.ID || manifest.Branch != branch.ID && !renamed {
 		return fmt.Errorf("cold manifest belongs to %s@%s, branch is %s@%s", manifest.Container, manifest.Branch, info.ID, branch.ID)
 	}
 	if manifest.PublicationID == branch.PublicationID {

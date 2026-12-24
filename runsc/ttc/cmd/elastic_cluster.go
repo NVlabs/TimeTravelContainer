@@ -2210,7 +2210,7 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 	if err != nil {
 		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, err
 	}
-	branch, err := persistentBranchInfo(info, manifest.Branch)
+	branch, err := coldManifestBranch(info, manifest, expectedManifest)
 	if err != nil {
 		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, err
 	}
@@ -2246,19 +2246,19 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 			// the publication in the record, and only then in the authority,
 			// and a start goes on from the publication.
 			if branch.PublicationID != manifest.PublicationID {
-				return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("repairing committed cold branch metadata: branch %q publication is %q, authority has %q: %w", manifest.Branch, branch.PublicationID, manifest.PublicationID, errColdRecordMovedOn)
+				return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("repairing committed cold branch metadata: branch %q publication is %q, authority has %q: %w", branch.ID, branch.PublicationID, manifest.PublicationID, errColdRecordMovedOn)
 			}
-			if err := store.CompleteBranchPublication(manifest.Container, manifest.Branch, manifest.PublicationID, expectedManifest, lifecycle, true); err != nil {
+			if err := store.CompleteBranchPublication(manifest.Container, branch.ID, manifest.PublicationID, expectedManifest, lifecycle, true); err != nil {
 				return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("repairing committed cold branch metadata: %w", err)
 			}
-		} else if err := store.CompleteConsumedBranchPublication(manifest.Container, manifest.Branch, expectedManifest, lifecycle, true); err != nil {
+		} else if err := store.CompleteConsumedBranchPublication(manifest.Container, branch.ID, expectedManifest, lifecycle, true); err != nil {
 			return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("repairing consumed cold branch metadata: %w", err)
 		}
 		info, err = store.LoadRuntimeContainer(manifest.Container)
 		if err != nil {
 			return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, err
 		}
-		branch, err = persistentBranchInfo(info, manifest.Branch)
+		branch, err = persistentBranchInfo(info, branch.ID)
 		if err != nil {
 			return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, err
 		}
@@ -2276,12 +2276,36 @@ func waitForCommittedColdBranchMetadata(ctx context.Context, store ttcbundle.Sto
 		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, errors.New("committed cold branch metadata did not converge")
 	}
 	if authority.Roots.MemorySnapshot != 0 && branch.SnapshotID != authority.Roots.MemorySnapshot {
-		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("branch %s memory snapshot is %d, committed authority has %d", manifest.Branch, branch.SnapshotID, authority.Roots.MemorySnapshot)
+		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("branch %s memory snapshot is %d, committed authority has %d", branch.ID, branch.SnapshotID, authority.Roots.MemorySnapshot)
 	}
 	if _, err := os.Stat(expectedManifest); err != nil {
 		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("opening committed cold manifest: %w", err)
 	}
 	return info, branch, nil
+}
+
+// coldManifestBranch is the branch of info, the record that manifest, at
+// path, names, that the manifest is of: the one that holds its publication,
+// or, once the authority has consumed the publication, the one unplaced and
+// shared from it, whose record names the manifest; or else the one the
+// manifest names. A fork's record names its source's manifest as well, as a
+// local branch.
+// A rename of a branch after its publication began keeps the branch's
+// publication and record, under its new name, which the manifest, named
+// after the old one, does not know: the branch of the old name did not
+// exist, or was another that took the name since.
+func coldManifestBranch(info ttcbundle.ContainerInfo, manifest coldBranchManifest, path string) (ttcbundle.BranchInfo, error) {
+	var holders []ttcbundle.BranchInfo
+	for _, branch := range info.Branches {
+		if manifest.PublicationID != "" && branch.PublicationID == manifest.PublicationID ||
+			branch.PublicationID == "" && branch.Unplaced && branch.StorageState == "shared" && filepath.Clean(branch.StorageManifest) == filepath.Clean(path) {
+			holders = append(holders, branch)
+		}
+	}
+	if len(holders) == 1 {
+		return holders[0], nil
+	}
+	return persistentBranchInfo(info, manifest.Branch)
 }
 
 // activateMaterializedLifecycleTargets makes routable at once the placements
@@ -2617,6 +2641,59 @@ func lifecycleCommandAcceptsBranch(command string, info ttcbundle.ContainerInfo,
 		return err == nil
 	}
 	return true
+}
+
+// awaitBranchPublication waits, without the lifecycle lock of info, the
+// branch's runtime, for the publication of branch of family that the
+// authority holds under way, a stop's or a dehydration's, to commit or be
+// canceled, for up to sharedDehydrationWait. It reports whether it waited,
+// after which the branch is to be resolved again: the commit unplaced it.
+func (b *runtimeBackend) awaitBranchPublication(info ttcbundle.ContainerInfo, family, branch string) (bool, error) {
+	if b.distributedSource == nil || b.distributedSource.authority == nil {
+		return false, nil
+	}
+	authority := b.distributedSource.authority
+	underWay := func() (bool, error) {
+		committed, err := authority.Branch(family, branch)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return publicationUnderWay(committed, func(id string) (cluster.PublicationRecord, bool, error) {
+			return authority.Publication(family, branch, id)
+		})
+	}
+	if pending, err := underWay(); err != nil || !pending {
+		return false, err
+	}
+	err := b.withoutLifecycleLock(info, longOperation{branch: branch, state: "renaming"}, func() error {
+		deadline := time.Now().Add(sharedDehydrationWait)
+		for time.Now().Before(deadline) {
+			time.Sleep(50 * time.Millisecond)
+			if pending, err := underWay(); err != nil || !pending {
+				return err
+			}
+		}
+		return fmt.Errorf("the publication of branch %q is still under way after %v", branch, sharedDehydrationWait)
+	})
+	return true, err
+}
+
+// publicationUnderWay reports whether the publication that branch, a
+// branch's authority, names is under way: prepared or captured, and neither
+// committed nor canceled, nor failed, which nothing waits out. publication
+// reads a publication of the branch by its ID.
+func publicationUnderWay(branch *cluster.BranchAuthority, publication func(id string) (cluster.PublicationRecord, bool, error)) (bool, error) {
+	if branch == nil || branch.PublicationID == "" {
+		return false, nil
+	}
+	record, ok, err := publication(branch.PublicationID)
+	if err != nil || !ok {
+		return false, err
+	}
+	return record.State == cluster.PublicationPreparing || record.State == cluster.PublicationReady, nil
 }
 
 // completeCommittedPublication rolls the record of branchID in the runtime

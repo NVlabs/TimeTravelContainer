@@ -10894,6 +10894,44 @@ func TestColdManifestIdentityRetainsActivatedFilesystemAncestor(t *testing.T) {
 	}
 }
 
+// A branch renamed after its stop or dehydration began is still the
+// manifest's, which names it by the old name: its start, cp of it and a
+// fork of it were refused, "cold manifest belongs to ...@x, branch is
+// ...@y". A fork's record names its source's manifest too, as a local
+// branch of another name, which the manifest is not of.
+func TestColdManifestIdentityFollowsARenamedBranch(t *testing.T) {
+	manifest := coldBranchManifest{Container: "physical", Branch: "x", PublicationID: "publication-cold"}
+	info := ttcbundle.ContainerInfo{ID: "physical"}
+	for _, tc := range []struct {
+		name   string
+		branch ttcbundle.BranchInfo
+		ok     bool
+	}{
+		{name: "dehydrated", branch: ttcbundle.BranchInfo{ID: "y", State: "dehydrated", StorageState: "shared", PublicationID: "publication-cold", Unplaced: true}, ok: true},
+		{name: "publishing", branch: ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "publishing", PublicationID: "publication-cold"}, ok: true},
+		{name: "stopped", branch: ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "shared", Unplaced: true}, ok: true},
+		{name: "another publication", branch: ttcbundle.BranchInfo{ID: "y", State: "dehydrated", StorageState: "shared", PublicationID: "publication-other", Unplaced: true}},
+		{name: "fork", branch: ttcbundle.BranchInfo{ID: "y", State: "running", StorageState: "local"}},
+		{name: "fork exited", branch: ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "local"}},
+		{name: "stopped, placed", branch: ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "shared"}},
+		{name: "unplaced, failed", branch: ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "error", Unplaced: true}},
+		{name: "unplaced, dehydrated", branch: ttcbundle.BranchInfo{ID: "y", State: "dehydrated", StorageState: "shared", Unplaced: true}},
+	} {
+		tc.branch.StorageManifest = "/shared/cold.json"
+		err := validateColdManifestIdentity(info, tc.branch, manifest)
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+	other := manifest
+	other.Container = "other"
+	if err := validateColdManifestIdentity(info, ttcbundle.BranchInfo{
+		ID: "y", State: "exited", StorageState: "shared", StorageManifest: "/shared/cold.json", Unplaced: true,
+	}, other); err == nil {
+		t.Fatal("another container's manifest was accepted")
+	}
+}
+
 // A branch forked in a remote fork's target container names the container's
 // transaction, which the authority retires once the fork is terminal and its
 // target holds no placement. Completing the branch's dehydration made the

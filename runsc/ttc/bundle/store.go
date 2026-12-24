@@ -5592,51 +5592,74 @@ func (s Store) UpdateBranchStorage(name, branchID, publicationID, state, storage
 		return fmt.Errorf("invalid storage state %q", state)
 	}
 	return s.mutateContainer(name, func(info *ContainerInfo) (bool, error) {
-		for i := range info.Branches {
-			branch := &info.Branches[i]
-			if branch.ID != branchID {
-				continue
-			}
-			if publicationID == "" || publicationID != branch.PublicationID {
-				return false, fmt.Errorf("branch %q publication is %q, worker has %q", branchID, branch.PublicationID, publicationID)
-			}
-			branch.StorageState = state
-			branch.StorageError = storageError
-			branch.StorageRetryAt = retryAt
-			return true, nil
+		i := PublishingBranch(info.Branches, branchID, publicationID)
+		if i < 0 {
+			return false, fmt.Errorf("branch %q is not recorded", branchID)
 		}
-		return false, fmt.Errorf("branch %q is not recorded", branchID)
+		branch := &info.Branches[i]
+		if publicationID == "" || publicationID != branch.PublicationID {
+			return false, fmt.Errorf("branch %q publication is %q, worker has %q", branchID, branch.PublicationID, publicationID)
+		}
+		branch.StorageState = state
+		branch.StorageError = storageError
+		branch.StorageRetryAt = retryAt
+		return true, nil
 	})
 }
 
 // CompleteBranchPublication atomically commits shared durability and the
-// lifecycle transition that was waiting on it.
+// lifecycle transition that was waiting on it, in the record of the branch
+// that holds publicationID (see PublishingBranch).
 func (s Store) CompleteBranchPublication(name, branchID, publicationID, manifest, lifecycle string, unplace bool) error {
 	return s.mutateContainer(name, func(info *ContainerInfo) (bool, error) {
-		for i := range info.Branches {
-			branch := &info.Branches[i]
-			if branch.ID != branchID {
-				continue
-			}
-			if publicationID == "" || branch.PublicationID != publicationID {
-				return false, fmt.Errorf("branch %q publication is %q, worker has %q", branchID, branch.PublicationID, publicationID)
-			}
-			branch.StorageState = "shared"
-			branch.StorageError = ""
-			branch.StorageManifest = manifest
-			branch.StorageRetryAt = time.Time{}
-			if lifecycle != "" {
-				branch.State = lifecycle
-			}
-			if unplace {
-				branch.NodeID = ""
-				branch.Unplaced = true
-			}
-			recomputeContainerState(info)
-			return true, nil
+		i := PublishingBranch(info.Branches, branchID, publicationID)
+		if i < 0 {
+			return false, fmt.Errorf("branch %q is not recorded", branchID)
 		}
-		return false, fmt.Errorf("branch %q is not recorded", branchID)
+		branch := &info.Branches[i]
+		if publicationID == "" || branch.PublicationID != publicationID {
+			return false, fmt.Errorf("branch %q publication is %q, worker has %q", branchID, branch.PublicationID, publicationID)
+		}
+		branch.StorageState = "shared"
+		branch.StorageError = ""
+		branch.StorageManifest = manifest
+		branch.StorageRetryAt = time.Time{}
+		if lifecycle != "" {
+			branch.State = lifecycle
+		}
+		if unplace {
+			branch.NodeID = ""
+			branch.Unplaced = true
+		}
+		recomputeContainerState(info)
+		return true, nil
 	})
+}
+
+// PublishingBranch is the index in branches of the branch named branchID,
+// or, if that one does not hold publicationID, of the one branch that does:
+// a branch renamed since its publication began holds the publication under
+// its new name, which the publication, named after the old one, does not
+// know. It is -1 if there is neither.
+//
+// The completion of a cluster branch's publication found no branch of the
+// old name, and left the renamed branch's record without the publication's
+// manifest; every command of the branch then failed, "branch "x" does not
+// exist", as did a removal of a remote fork's family.
+func PublishingBranch(branches []BranchInfo, branchID, publicationID string) int {
+	named, holder, holders := -1, -1, 0
+	for i := range branches {
+		if branches[i].ID == branchID {
+			named = i
+		}
+		if publicationID != "" && branches[i].PublicationID == publicationID {
+			holder, holders = i, holders+1
+		}
+	}
+	if named >= 0 && (publicationID == "" || branches[named].PublicationID == publicationID) || holders != 1 {
+		return named
+	}
+	return holder
 }
 
 // CompleteConsumedBranchPublication rolls derived physical metadata forward

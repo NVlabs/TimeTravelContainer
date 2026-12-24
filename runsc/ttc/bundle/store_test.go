@@ -21,6 +21,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/ttc/images"
@@ -863,6 +864,90 @@ func TestAbandonBranchPublicationLeavesACommittedOne(t *testing.T) {
 	}
 	if err := store.AbandonBranchPublication("example", "main", "publication-2"); err != nil {
 		t.Fatalf("abandoning a pending publication: %v", err)
+	}
+}
+
+// A branch renamed since its publication began, whose old name another
+// branch took since, holds the publication under its new name: the
+// publication's failure and its completion, which name the old one, are
+// the branch's.
+func TestPublicationWorkerFindsABranchRenamedSince(t *testing.T) {
+	root := t.TempDir()
+	containerID := "container-id"
+	containerDir := filepath.Join(root, "containers", containerID)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := ContainerInfo{ID: containerID, Name: "example", BundleDir: bundleDir, State: "running", Branches: []BranchInfo{
+		{ID: "main", FilesystemBranch: "main", State: "running", StorageState: "local"},
+		{ID: "y", FilesystemBranch: "b-renamed", State: "exited", PublicationID: "publication-1", StorageState: "publishing", NodeID: "node-a"},
+		{ID: "x", FilesystemBranch: "b-new", State: "running", StorageState: "local", NodeID: "node-a"},
+	}}
+	if err := writeCurrentContainerFixture(filepath.Join(containerDir, "container.json"), &info); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	if err := store.UpdateBranchStorage("example", "x", "publication-1", "error", "uploading: no space", time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := store.LoadContainer("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range failed.Branches {
+		if failing := branch.ID == "y"; failing != (branch.StorageState == "error") || failing != (branch.StorageError == "uploading: no space") {
+			t.Errorf("branch %s after the publication failed = %+v", branch.ID, branch)
+		}
+	}
+	if err := store.UpdateBranchStorage("example", "x", "publication-2", "error", "uploading: no space", time.Time{}); err == nil {
+		t.Error("failed a publication that no branch holds")
+	}
+	if err := store.CompleteBranchPublication("example", "x", "publication-1", "manifest-1", "exited", true); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := store.LoadContainer("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range loaded.Branches {
+		switch branch.ID {
+		case "y":
+			if branch.StorageState != "shared" || branch.StorageManifest != "manifest-1" || !branch.Unplaced || branch.NodeID != "" {
+				t.Errorf("renamed branch after its publication's completion = %+v", branch)
+			}
+		case "x":
+			if branch.StorageState != "local" || branch.StorageManifest != "" || branch.Unplaced || branch.NodeID != "node-a" {
+				t.Errorf("branch that took the old name = %+v", branch)
+			}
+		}
+	}
+	if err := store.CompleteBranchPublication("example", "x", "publication-2", "manifest-2", "exited", true); err == nil {
+		t.Error("completed a publication that no branch holds")
+	}
+}
+
+func TestPublishingBranch(t *testing.T) {
+	branches := []BranchInfo{{ID: "main"}, {ID: "y", PublicationID: "p1"}, {ID: "x", PublicationID: "p2"}, {ID: "c", PublicationID: "p3"}, {ID: "d", PublicationID: "p3"}}
+	for _, test := range []struct {
+		branch, publication string
+		want                int
+	}{
+		{"x", "p2", 2},
+		{"x", "p1", 1},
+		{"gone", "p1", 1},
+		{"gone", "p9", -1},
+		{"x", "p9", 2},
+		{"main", "", 0},
+		{"x", "p3", 2},
+		{"gone", "p3", -1},
+	} {
+		if got := PublishingBranch(branches, test.branch, test.publication); got != test.want {
+			t.Errorf("PublishingBranch(%q, %q) = %d, want %d", test.branch, test.publication, got, test.want)
+		}
 	}
 }
 

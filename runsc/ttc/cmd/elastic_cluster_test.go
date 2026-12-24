@@ -1352,6 +1352,167 @@ func TestWaitForCommittedColdBranchMetadataRepairsPublisherCrash(t *testing.T) {
 	}
 }
 
+// A branch renamed after its stop began holds the stop's publication under
+// its new name, and the manifest the stop published names it by the old
+// one. A start of the renamed branch looked the old name up, "branch "x"
+// does not exist", and a branch that took the old name since was refused
+// for the publication, or completed with it, stopped and unplaced.
+func TestWaitForCommittedColdBranchMetadataFollowsARenamedBranch(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "family-id")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const publicationID = "publication-test"
+	manifest := coldManifestPath(root, "family-id", "x", publicationID)
+	if err := os.MkdirAll(filepath.Dir(manifest), 0700); err != nil {
+		t.Fatal(err)
+	}
+	encodedManifest, err := json.Marshal(coldBranchManifest{
+		Version: 5, Container: "family-id", Branch: "x", PublicationID: publicationID, Kind: "stop",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, append(encodedManifest, '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	relativeManifest, err := filepath.Rel(root, manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := ttcbundle.BranchInfo{ID: "main", State: "running", StorageState: "local", NodeID: "node-a"}
+	publishing := ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "publishing", PublicationID: publicationID, NodeID: "node-a"}
+	// A fork of the branch, started from the manifest, names it too.
+	taken := ttcbundle.BranchInfo{ID: "x", State: "running", StorageState: "local", StorageManifest: manifest, NodeID: "node-a"}
+	for _, tc := range []struct {
+		name        string
+		branches    []ttcbundle.BranchInfo
+		publication string
+	}{
+		{name: "publishing", branches: []ttcbundle.BranchInfo{primary, publishing}, publication: publicationID},
+		{name: "publishing, name taken", branches: []ttcbundle.BranchInfo{primary, publishing, taken}, publication: publicationID},
+		// The authority consumed the publication after its worker crashed.
+		{name: "consumed, name taken", branches: []ttcbundle.BranchInfo{primary, taken, publishing}},
+		// The worker completed the record, and the authority consumed the
+		// publication.
+		{name: "completed, name taken", branches: []ttcbundle.BranchInfo{primary, taken, {
+			ID: "y", State: "exited", StorageState: "shared", StorageManifest: manifest, Unplaced: true,
+		}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+				ID: "family-id", Name: "web", BundleDir: bundleDir, Branches: tc.branches,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			authority := cluster.BranchAuthority{
+				FamilyID: "family-id", BranchID: "y", PublicationID: tc.publication, Lifecycle: "exited",
+				Roots: cluster.DurableRoots{FilesystemRoot: relativeManifest},
+			}
+			store := ttcbundle.Store{Root: root}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, branch, err := waitForCommittedColdBranchMetadata(ctx, store, "family-id", "y", authority)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branch.ID != "y" || branch.StorageState != "shared" || branch.StorageManifest != manifest || !branch.Unplaced || branch.PublicationID != tc.publication {
+				t.Fatalf("resolved branch %+v", branch)
+			}
+			info, err := store.LoadRuntimeContainer("family-id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, recorded := range info.Branches {
+				if recorded.ID != "y" && (recorded.State != "running" || recorded.StorageState != "local" || recorded.Unplaced) {
+					t.Errorf("branch %s was completed with the publication: %+v", recorded.ID, recorded)
+				}
+			}
+		})
+	}
+}
+
+func TestColdManifestBranch(t *testing.T) {
+	const path = "/shared/cold/manifests/x/publication-1.json"
+	manifest := coldBranchManifest{Container: "family", Branch: "x", PublicationID: "publication-1"}
+	holding := ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "publishing", PublicationID: "publication-1"}
+	completed := ttcbundle.BranchInfo{ID: "y", State: "exited", StorageState: "shared", StorageManifest: "/shared/cold/manifests/x/./publication-1.json", Unplaced: true}
+	activated := ttcbundle.BranchInfo{ID: "y", State: "running", StorageState: "local", StorageManifest: path}
+	named := ttcbundle.BranchInfo{ID: "x", State: "running", StorageState: "local", StorageManifest: path}
+	for _, tc := range []struct {
+		name     string
+		branches []ttcbundle.BranchInfo
+		want     string // "" for an error
+	}{
+		{name: "not renamed", branches: []ttcbundle.BranchInfo{{ID: "main"}, {ID: "x", PublicationID: "publication-1"}}, want: "x"},
+		{name: "holds the publication", branches: []ttcbundle.BranchInfo{{ID: "main"}, holding}, want: "y"},
+		{name: "holds the publication, name taken", branches: []ttcbundle.BranchInfo{named, holding}, want: "y"},
+		{name: "completed and consumed", branches: []ttcbundle.BranchInfo{{ID: "main"}, completed}, want: "y"},
+		{name: "completed and consumed, name taken", branches: []ttcbundle.BranchInfo{named, completed}, want: "y"},
+		// An activated branch names the manifest as its ancestor, which
+		// does not make it the manifest's.
+		{name: "activated", branches: []ttcbundle.BranchInfo{{ID: "main"}, activated}},
+		{name: "activated, name taken", branches: []ttcbundle.BranchInfo{named, activated}, want: "x"},
+		// A fork that its node gave up names its source's manifest.
+		{name: "unplaced fork", branches: []ttcbundle.BranchInfo{{ID: "main"}, {
+			ID: "y", State: "exited", StorageState: "local", StorageManifest: path, Unplaced: true,
+		}}},
+		{name: "completed elsewhere", branches: []ttcbundle.BranchInfo{{ID: "main"}, {
+			ID: "y", State: "exited", StorageState: "shared", StorageManifest: "/shared/cold/manifests/x/publication-0.json", Unplaced: true,
+		}}},
+		{name: "two hold it", branches: []ttcbundle.BranchInfo{{ID: "main"}, holding, {ID: "z", PublicationID: "publication-1"}}},
+		{name: "two hold it, one by the name", branches: []ttcbundle.BranchInfo{{ID: "x", PublicationID: "publication-1"}, holding}, want: "x"},
+	} {
+		branch, err := coldManifestBranch(ttcbundle.ContainerInfo{ID: "family", Branches: tc.branches}, manifest, path)
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("%s: resolved %q", tc.name, branch.ID)
+			}
+			continue
+		}
+		if err != nil || branch.ID != tc.want {
+			t.Errorf("%s: resolved %q, %v; want %q", tc.name, branch.ID, err, tc.want)
+		}
+	}
+}
+
+func TestPublicationUnderWay(t *testing.T) {
+	errRead := errors.New("reading the publication")
+	for _, tc := range []struct {
+		name    string
+		branch  *cluster.BranchAuthority
+		state   cluster.PublicationState
+		missing bool
+		err     error
+		want    bool
+	}{
+		{name: "no branch"},
+		{name: "no publication", branch: &cluster.BranchAuthority{}, state: cluster.PublicationPreparing},
+		{name: "preparing", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationPreparing, want: true},
+		{name: "captured", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationReady, want: true},
+		{name: "committed", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationCommitted},
+		{name: "canceled", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationCanceled},
+		{name: "failed", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationFailed},
+		{name: "missing", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationPreparing, missing: true},
+		{name: "unreadable", branch: &cluster.BranchAuthority{PublicationID: "p"}, state: cluster.PublicationPreparing, err: errRead},
+	} {
+		got, err := publicationUnderWay(tc.branch, func(id string) (cluster.PublicationRecord, bool, error) {
+			if id != "p" {
+				t.Errorf("%s: read publication %q", tc.name, id)
+			}
+			return cluster.PublicationRecord{PublicationID: id, State: tc.state}, !tc.missing, tc.err
+		})
+		if got != tc.want || !errors.Is(err, tc.err) {
+			t.Errorf("%s: under way %t, %v; want %t, %v", tc.name, got, err, tc.want, tc.err)
+		}
+	}
+}
+
 func TestWaitForCommittedColdBranchMetadataWaitsForManifestVisibility(t *testing.T) {
 	root := t.TempDir()
 	const publicationID = "publication-delayed"
