@@ -1160,9 +1160,9 @@ func (r *Repository) materializeRemoteObjectsPassLocked(keepShared bool) ([]remo
 			if !ok {
 				return nil, nil, fmt.Errorf("branch %q has no filesystem diff-base root", branch)
 			}
-			// A base that is the tree itself, as a branch rehydrated and made
-			// durable again unchanged has, has no file the walk of the tree
-			// did not prepare: walking it again took 1 s for 100,000 files.
+			// A base that is the tree itself, as a fork's child has until it
+			// changes anything, has no file the walk of the tree did not
+			// prepare: walking it again took 1 s for 100,000 files.
 			if baseRoot == root {
 				continue
 			}

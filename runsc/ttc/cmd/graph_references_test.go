@@ -1265,7 +1265,7 @@ func TestSharedSnapshotReaderFindsObjectsBelowItsRoot(t *testing.T) {
 	if err := shared.Publish(context.Background(), graph, origin, local); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := newSharedSnapshotObjectReader(shared, root.String())
+	reader, err := newSharedSnapshotObjectReader(shared, root.String(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1277,6 +1277,130 @@ func TestSharedSnapshotReaderFindsObjectsBelowItsRoot(t *testing.T) {
 	}
 	if _, err := reader.RemoteObject(unrelated); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("an object outside the tree: %v, want permission denied", err)
+	}
+}
+
+// A relay serves the tree's diff base as it serves its root, though neither
+// the tree reaches the base nor did its publication make the base's origin:
+// a fork's base, the fork point, lies in an origin that the source's, a
+// sibling's, or the fork's own earlier publication made. A diff on another
+// node reads what the fork deleted there.
+func TestSharedRelayServesTheTreesDiffBase(t *testing.T) {
+	directory := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(directory, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	local, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(directory, "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(directory, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin, err := graph.AllocateWorking()
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string]ttcsnapshot.ObjectID)
+	for _, name := range []string{"kept", "deleted"} {
+		data := []byte(name)
+		file, err := graph.ReserveObject(origin, ttcsnapshot.ObjectKindFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Install(file, bytes.NewReader(data), int64(len(data))); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.CommitReservedObject(file, "construction/"+name, uint64(len(data)), nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		files[name] = file
+	}
+	// The fork point held both files, and the fork deleted one.
+	base, err := graph.CreateObject(origin, "construction/base", ttcsnapshot.ObjectKindMetadata, []byte("base"), []ttcsnapshot.Edge{{Slot: 0, Child: files["kept"]}, {Slot: 1, Child: files["deleted"]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := graph.CreateObject(origin, "construction/root", ttcsnapshot.ObjectKindMetadata, []byte("root"), []ttcsnapshot.Edge{{Slot: 0, Child: files["kept"]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated, err := graph.CreateObject(origin, "construction/unrelated", ttcsnapshot.ObjectKindMetadata, []byte("unrelated"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Seal(origin, ttcsnapshot.SnapshotSealedLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.Publish(context.Background(), graph, origin, local); err != nil {
+		t.Fatal(err)
+	}
+	var token ttcvolume.RemoteToken
+	var key ttcvolume.RemoteSourceKey
+	relay := func(base string) *sharedSnapshotObjectReader {
+		t.Helper()
+		args, err := sharedFilesystemRelayArgs(directory, root.String(), base, nil, token, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 5
+		if base != "" {
+			want = 6
+		}
+		if len(args) != want || want == 6 && args[5] != base {
+			t.Fatalf("relay arguments for base %q = %q", base, args)
+		}
+		gotRoot, gotBase, ok := sharedRelayRoots(args)
+		if !ok || gotRoot != root.String() || gotBase != base {
+			t.Fatalf("relay roots of %q = (%q, %q, %t)", args, gotRoot, gotBase, ok)
+		}
+		store, err := ttcsnapshot.OpenSharedPackStore(args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := newSharedSnapshotObjectReader(store, gotRoot, gotBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The tree's publication made none of the base's origins.
+		if reader.allowedOrigins, err = parseSharedRelayOriginScope(args[4]); err != nil {
+			t.Fatal(err)
+		}
+		return reader
+	}
+	reader := relay(base.String())
+	if _, err := reader.RemoteObject(base); err != nil {
+		t.Fatalf("reading the diff base: %v", err)
+	}
+	got := make([]byte, len("deleted"))
+	if n, err := reader.ReadObjectRange(files["deleted"].String(), got, 0); err != nil || string(got[:n]) != "deleted" {
+		t.Fatalf("reading a file only the base holds: %q, %v", got[:n], err)
+	}
+	if _, err := reader.RemoteObject(unrelated); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("an object outside the tree and its base: %v, want permission denied", err)
+	}
+	// Without a base, as a tree published before bases were, the relay
+	// serves the tree alone.
+	reader = relay("")
+	if _, err := reader.RemoteObject(base); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("the base of a relay given none: %v, want permission denied", err)
+	}
+	got = make([]byte, len("kept"))
+	if n, err := reader.ReadObjectRange(files["kept"].String(), got, 0); err != nil || string(got[:n]) != "kept" {
+		t.Fatalf("reading a file of the tree: %q, %v", got[:n], err)
+	}
+	// A base that is the tree itself, as a tree published before bases were
+	// has, adds nothing a helper of an earlier build could not take.
+	if args, err := sharedFilesystemRelayArgs(directory, root.String(), root.String(), nil, token, key); err != nil || len(args) != 5 {
+		t.Fatalf("relay arguments for a base that is the root = (%q, %v)", args, err)
+	}
+	for _, args := range [][]string{nil, make([]string, 4), make([]string, 7)} {
+		if _, _, ok := sharedRelayRoots(args); ok {
+			t.Fatalf("%d relay arguments were accepted", len(args))
+		}
 	}
 }
 

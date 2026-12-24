@@ -8517,6 +8517,20 @@ func (b *runtimeBackend) queueBranchPublication(target selector, kind string) er
 	}
 }
 
+// beginPublicationCapture begins the capture of source, a physical branch of
+// repository, as capture, for its publication, with the authority's origins
+// if there are any. The capture is the branch's tree frozen, and keeps the
+// branch's diff base, which the publication carries to the nodes that diff
+// or run the branch next: it took the tree itself for its base, as a fork
+// takes the fork point, and a stopped or dehydrated branch started or
+// rehydrated on another node showed none of the changes it had made before.
+func beginPublicationCapture(repository *ttcvolume.Repository, source, capture string, origins []uint64) (*ttcvolume.ForkTransaction, error) {
+	if len(origins) != 0 {
+		return repository.BeginCaptureForkWithOrigins(source, capture, ttcsnapshot.SnapshotID(origins[0]), ttcsnapshot.SnapshotID(origins[1]))
+	}
+	return repository.BeginCaptureFork(source, capture)
+}
+
 func (b *runtimeBackend) queueBranchPublicationOnce(target selector, kind string) error {
 	if b.publicationQueue == nil {
 		if kind == "dehydrate" && b.dataRoot != "" {
@@ -8658,13 +8672,7 @@ func (b *runtimeBackend) queueBranchPublicationOnce(target selector, kind string
 			return rollback(err)
 		}
 		repositories = append(repositories, repository)
-		var fork *ttcvolume.ForkTransaction
-		if origins := originsByRepository[repository.Info().ID]; len(origins) != 0 {
-			fork, err = repository.BeginForkWithOrigins(repositoryPhysicalBranch(config, filesystemBranch), captureBranch,
-				ttcsnapshot.SnapshotID(origins[0]), ttcsnapshot.SnapshotID(origins[1]))
-		} else {
-			fork, err = repository.BeginFork(repositoryPhysicalBranch(config, filesystemBranch), captureBranch)
-		}
+		fork, err := beginPublicationCapture(repository, repositoryPhysicalBranch(config, filesystemBranch), captureBranch, originsByRepository[repository.Info().ID])
 		if err != nil {
 			return rollback(fmt.Errorf("sealing repository %q: %w", config.Source, err))
 		}

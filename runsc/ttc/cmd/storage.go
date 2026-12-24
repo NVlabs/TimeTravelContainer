@@ -45,17 +45,39 @@ type sharedSnapshotObjectReader struct {
 	unexpanded []ttcsnapshot.ObjectID
 }
 
-func newSharedSnapshotObjectReader(store *ttcsnapshot.SharedPackStore, root string) (*sharedSnapshotObjectReader, error) {
-	id, err := ttcsnapshot.ParseObjectID(root)
-	if err != nil {
-		return nil, err
+// newSharedSnapshotObjectReader returns the reader of the tree below root in
+// store, and of its diff base below base, if base is not empty.
+//
+// A publication hands off only the origins it makes, and a base is no tree
+// root's descendant: a fork's base, its source's root at the fork, lies in
+// an origin another publication of the family made, the source's, a
+// sibling's, or the fork's own, once dehydrated, and its publication names
+// that origin no more than it reaches the base. Served by neither, the base
+// was refused: another node failed to commit the branch, to copy out of it,
+// and to diff it once it ran there, "remote filesystem source became
+// unavailable: permission denied".
+func newSharedSnapshotObjectReader(store *ttcsnapshot.SharedPackStore, root, base string) (*sharedSnapshotObjectReader, error) {
+	roots := []string{root}
+	if base != "" {
+		roots = append(roots, base)
 	}
-	return &sharedSnapshotObjectReader{store: store, view: store.View(), allowed: map[ttcsnapshot.ObjectID]struct{}{id: {}}, unexpanded: []ttcsnapshot.ObjectID{id}}, nil
+	reader := &sharedSnapshotObjectReader{store: store, view: store.View(), allowed: make(map[ttcsnapshot.ObjectID]struct{}, len(roots))}
+	for _, name := range roots {
+		id, err := ttcsnapshot.ParseObjectID(name)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := reader.allowed[id]; !ok {
+			reader.allowed[id] = struct{}{}
+			reader.unexpanded = append(reader.unexpanded, id)
+		}
+	}
+	return reader, nil
 }
 
-// authorize reports whether id is in the tree the reader serves: the root,
-// an object of an origin the tree's publication made, or an object below
-// another it allows.
+// authorize reports whether id is in the tree the reader serves: the root or
+// the diff base, an object of an origin the tree's publication made, or an
+// object below another it allows.
 func (r *sharedSnapshotObjectReader) authorize(id ttcsnapshot.ObjectID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -128,13 +150,13 @@ func (r *sharedSnapshotObjectReader) RemoteObject(id ttcsnapshot.ObjectID) (ttcs
 }
 
 // newSharedFilesystemSource returns the source a shared filesystem relay
-// serves, for the process to read itself: the tree below root in store, and
-// the origins its publication made.
-func newSharedFilesystemSource(store *ttcsnapshot.SharedPackStore, root, sourceName string, origins []uint64) (ttcvolume.RemoteObjectSource, error) {
+// serves, for the process to read itself: the tree below root in store, its
+// diff base below base, and the origins its publication made.
+func newSharedFilesystemSource(store *ttcsnapshot.SharedPackStore, root, base, sourceName string, origins []uint64) (ttcvolume.RemoteObjectSource, error) {
 	if store == nil {
 		return ttcvolume.RemoteObjectSource{}, errors.New("shared snapshot packs are unavailable")
 	}
-	reader, err := newSharedSnapshotObjectReader(store, root)
+	reader, err := newSharedSnapshotObjectReader(store, root, base)
 	if err != nil {
 		return ttcvolume.RemoteObjectSource{}, err
 	}
@@ -300,7 +322,8 @@ func startSharedMemoryRelay(sharedRoot string, objects map[ttcsnapshot.ObjectID]
 // packs over inherited fd 3. It runs in a tiny detached ttcd helper so a live
 // Sentry's lazy reads do not depend on the control daemon's process lifetime.
 func RunSharedFilesystemRelay(args []string, stderr io.Writer) int {
-	if len(args) != 5 {
+	root, base, ok := sharedRelayRoots(args)
+	if !ok {
 		fmt.Fprintln(stderr, "ttcd shared filesystem relay: invalid arguments")
 		return 2
 	}
@@ -309,7 +332,7 @@ func RunSharedFilesystemRelay(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ttcd shared filesystem relay: opening packs: %v\n", err)
 		return 1
 	}
-	reader, err := newSharedSnapshotObjectReader(store, args[1])
+	reader, err := newSharedSnapshotObjectReader(store, root, base)
 	if err != nil {
 		fmt.Fprintf(stderr, "ttcd shared filesystem relay: opening root: %v\n", err)
 		return 1
@@ -367,30 +390,59 @@ func parseSharedRelayOriginScope(encoded string) (map[ttcsnapshot.SnapshotID]str
 	return origins, nil
 }
 
-func startSharedFilesystemRelay(sharedRoot, root, sourceName string, origins []uint64, token ttcvolume.RemoteToken) (*os.File, <-chan error, error) {
+// sharedFilesystemRelayArgs returns the arguments of the shared filesystem
+// relay helper that serves, from the packs under sharedRoot, the tree below
+// root, its diff base below base, and the origins its publication made, over
+// the stream token authenticates for key. A base apart from the root follows
+// the five arguments a helper took before it served bases, which a daemon of
+// such a build still gives a helper of this one.
+func sharedFilesystemRelayArgs(sharedRoot, root, base string, origins []uint64, token ttcvolume.RemoteToken, key ttcvolume.RemoteSourceKey) ([]string, error) {
+	encodedOrigins := make([]string, len(origins))
+	for index, origin := range origins {
+		if origin == 0 {
+			return nil, errors.New("shared filesystem relay contains zero origin")
+		}
+		encodedOrigins[index] = fmt.Sprintf("%016x", origin)
+	}
+	args := []string{filepath.Join(sharedRoot, "snapshot-packs"), root, hex.EncodeToString(token[:]), hex.EncodeToString(key[:]), strings.Join(encodedOrigins, ",")}
+	if base != "" && base != root {
+		args = append(args, base)
+	}
+	return args, nil
+}
+
+// sharedRelayRoots returns the root and the diff base, if it has one, of the
+// tree that a shared filesystem relay helper started with args serves, or
+// false if args are not a relay's.
+func sharedRelayRoots(args []string) (root, base string, ok bool) {
+	switch len(args) {
+	case 5:
+		return args[1], "", true
+	case 6:
+		return args[1], args[5], true
+	}
+	return "", "", false
+}
+
+func startSharedFilesystemRelay(sharedRoot, root, base, sourceName string, origins []uint64, token ttcvolume.RemoteToken) (*os.File, <-chan error, error) {
+	key := ttcvolume.RemoteSourceKey(sha256.Sum256([]byte(sourceName)))
+	args, err := sharedFilesystemRelayArgs(sharedRoot, root, base, origins, token, key)
+	if err != nil {
+		return nil, nil, err
+	}
 	fds, err := cloexecStreamSocketpair()
 	if err != nil {
 		return nil, nil, err
 	}
 	server := os.NewFile(uintptr(fds[0]), "ttc-cold-graph-server")
 	client := os.NewFile(uintptr(fds[1]), "ttc-cold-graph-client")
-	key := ttcvolume.RemoteSourceKey(sha256.Sum256([]byte(sourceName)))
 	executable, err := os.Executable()
 	if err != nil {
 		server.Close()
 		client.Close()
 		return nil, nil, err
 	}
-	encodedOrigins := make([]string, len(origins))
-	for index, origin := range origins {
-		if origin == 0 {
-			server.Close()
-			client.Close()
-			return nil, nil, errors.New("shared filesystem relay contains zero origin")
-		}
-		encodedOrigins[index] = fmt.Sprintf("%016x", origin)
-	}
-	command := exec.Command(executable, "_shared-fs-relay", filepath.Join(sharedRoot, "snapshot-packs"), root, hex.EncodeToString(token[:]), hex.EncodeToString(key[:]), strings.Join(encodedOrigins, ","))
+	command := exec.Command(executable, append([]string{"_shared-fs-relay"}, args...)...)
 	command.ExtraFiles = []*os.File{server}
 	command.Stdin, command.Stdout, command.Stderr = nil, nil, os.Stderr
 	command.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -692,7 +744,7 @@ func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent)
 		if prior, ok := priorFilesystems[config.Source]; ok {
 			// The publisher reads the shared packs itself: what a runtime reaches
 			// through a relay process, it reads in process, as the relay would.
-			source, err := newSharedFilesystemSource(p.graphShared, prior.Root.Root, config.Source, prior.Origins)
+			source, err := newSharedFilesystemSource(p.graphShared, prior.Root.Root, prior.Root.BaseRoot, config.Source, prior.Origins)
 			if err == nil {
 				err = repository.AttachLocalObjectSource(source, physicalBranch)
 			}
@@ -3010,7 +3062,7 @@ func (b *runtimeBackend) prepareColdFilesystemRelays(info ttcbundle.ContainerInf
 		if !ok {
 			return fail(fmt.Errorf("cold manifest omits repository %q", config.Source))
 		}
-		client, done, err := startSharedFilesystemRelay(b.dataRoot, filesystem.Root.Root, config.Source, filesystem.Origins, relays.token)
+		client, done, err := startSharedFilesystemRelay(b.dataRoot, filesystem.Root.Root, filesystem.Root.BaseRoot, config.Source, filesystem.Origins, relays.token)
 		if err != nil {
 			return fail(err)
 		}
@@ -3094,7 +3146,7 @@ func (b *runtimeBackend) prepareColdDirectFilesystemSources(info ttcbundle.Conta
 			return fail(err)
 		}
 		key := ttcvolume.RemoteSourceKey(sha256.Sum256([]byte(config.Source)))
-		client, _, err := startSharedFilesystemRelay(b.dataRoot, filesystem.Root.Root, config.Source, filesystem.Origins, token)
+		client, _, err := startSharedFilesystemRelay(b.dataRoot, filesystem.Root.Root, filesystem.Root.BaseRoot, config.Source, filesystem.Origins, token)
 		if err != nil {
 			repository.Close()
 			return fail(err)

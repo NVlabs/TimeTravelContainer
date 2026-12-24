@@ -1280,6 +1280,135 @@ func TestPrepareBranchPublicationRefersToSharedImage(t *testing.T) {
 	finishTestRemote(t, target, serverErr)
 }
 
+// A publication's capture of a branch took the branch's tree for its diff
+// base, as a fork's child takes the fork point, and was published so: a
+// stopped or dehydrated branch started or rehydrated on another node showed
+// none of the changes it had made before. A capture keeps its source's base,
+// or none, and the publication hands off the base's origins too: a fork that
+// deleted what main had added before the fork reaches nothing of the origin
+// that holds its base.
+func TestPublishedCaptureKeepsItsSourcesDiffBase(t *testing.T) {
+	sourceManager := openTestManager(t)
+	source, err := sourceManager.CreateWithOrigin("source", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	create := func(branch, name string) uint64 {
+		t.Helper()
+		ino, err := source.CreateRegular(branch, RootInode, name, 0644, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := source.WriteAt(branch, ino, []byte(name), 0); err != nil {
+			t.Fatal(err)
+		}
+		return ino
+	}
+	create(MainBranch, "kept")
+	if err := source.ForkWithOrigins(MainBranch, "earlier", 101, 102); err != nil {
+		t.Fatal(err)
+	}
+	// Main's tree, the fork's base, is then of origin 101, which holds the
+	// file the fork deletes, and nothing the fork keeps once the file is
+	// reaped, as a stopped branch's are.
+	inherited := create(MainBranch, "inherited")
+	if err := source.ForkWithOrigins(MainBranch, "fork", 103, 104); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Unlink("fork", RootInode, "inherited"); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.ReapOrphan("fork", inherited); err != nil {
+		t.Fatal(err)
+	}
+	create("fork", "own")
+	if err := source.GarbageCollect(); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetManager := openTestManager(t)
+	kinds := func(changes []PathChange) []string {
+		out := make([]string, 0, len(changes))
+		for _, change := range changes {
+			out = append(out, change.Kind+" "+change.Path)
+		}
+		slices.Sort(out)
+		return out
+	}
+	origin := ttcsnapshot.SnapshotID(105)
+	for _, branch := range []string{"fork", MainBranch} {
+		changes, err := source.BranchDiff(branch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := kinds(changes)
+		if branch == "fork" && (!slices.Contains(want, "delete /inherited") || !slices.Contains(want, "add /own")) {
+			t.Fatalf("diff of the fork %v, want the inherited file deleted and its own added", want)
+		}
+		// An aborted capture leaves nothing behind, with a base or none.
+		capture := "capture-" + branch
+		tx, err := source.BeginCaptureForkWithOrigins(branch, capture, origin, origin+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Abort(); err != nil {
+			t.Fatalf("aborting the capture of %s: %v", branch, err)
+		}
+		if tx, err = source.BeginCaptureForkWithOrigins(branch, capture, origin+2, origin+3); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		origin += 4
+		if changes, err := source.BranchDiff(capture); err != nil || !slices.Equal(kinds(changes), want) {
+			t.Fatalf("diff of the capture of %s %v (%v), want %v", branch, kinds(changes), err, want)
+		}
+		descriptor, err := source.DescribePublishedSnapshot(capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if descriptor.BaseRoot.IsZero() != (branch == MainBranch) {
+			t.Fatalf("published base of the capture of %s %s, want one only for the fork", branch, descriptor.BaseRoot)
+		}
+		origins, err := source.PrepareBranchPublication(capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch == "fork" && !slices.Contains(origins, descriptor.BaseRoot.Snapshot) {
+			t.Fatalf("publication origins %v omit %d, the base's", origins, descriptor.BaseRoot.Snapshot)
+		}
+		for _, published := range origins {
+			if err := source.PublishOriginHandoffByReference(context.Background(), shared, published); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := source.FreezeOriginHandoff(published); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.CompleteOriginHandoff(published); err != nil {
+				t.Fatal(err)
+			}
+		}
+		descriptor.Shared = true
+		name := "target-" + branch
+		target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, name), name, descriptor, "imported", 200, 201)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Close()
+		if err := target.AttachImmutableMetadataSource("imported", shared.Object); err != nil {
+			t.Fatal(err)
+		}
+		if changes, err := target.BranchDiff("imported"); err != nil || !slices.Equal(kinds(changes), want) {
+			t.Fatalf("diff of %s published and imported %v (%v), want %v", branch, kinds(changes), err, want)
+		}
+	}
+}
+
 func mustParseObjectID(t *testing.T, text string) ttcsnapshot.ObjectID {
 	t.Helper()
 	id, err := ttcsnapshot.ParseObjectID(text)

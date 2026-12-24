@@ -6,6 +6,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -397,6 +398,78 @@ func TestTerminalSourceAction(t *testing.T) {
 				t.Fatalf("terminalSourceAction() = (%q, %t), want (%q, %t)", action, done, test.action, test.done)
 			}
 		})
+	}
+}
+
+// A durable branch's diff base is kept with its tree's root, though no tree
+// reaches it: a fork's, the fork point, once its source has changed and the
+// node that ran the fork has let go of its origin. A base that is the root,
+// as every manifest's was before, adds no reference, and the root's name is
+// the one it always had.
+func TestColdFilesystemReferencesKeepTheDiffBase(t *testing.T) {
+	sharedRoot := t.TempDir()
+	packs, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(sharedRoot, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := ttcsnapshot.ObjectID{Snapshot: 3, Ordinal: 0x112, Kind: ttcsnapshot.ObjectKindMetadata}
+	base := ttcsnapshot.ObjectID{Snapshot: 1, Ordinal: 6, Kind: ttcsnapshot.ObjectKindMetadata}
+	state := &cluster.AuthorityState{
+		NextSnapshotID:  8,
+		SharedOrigins:   map[uint64]bool{1: true, 3: true},
+		VolatileOrigins: map[uint64]cluster.SnapshotOriginProvider{5: {SnapshotID: 5, NodeID: "node-a"}},
+		Branches:        map[string]cluster.BranchAuthority{},
+	}
+	filesystem := func(base string) coldFilesystemSnapshot {
+		return coldFilesystemSnapshot{
+			Root: cluster.FilesystemRootDescriptor{
+				Source: "rootfs", RepositoryID: "repository", RestoreID: "repository", BranchID: "ttc-publish-1",
+				Root: root.String(), BaseRoot: base, NextInode: 10,
+			},
+			Origins: []uint64{3},
+		}
+	}
+	manifest := coldBranchManifest{
+		Version: 5, Container: "container", Branch: "fork", PublicationID: "publication-1", Kind: "stop",
+		CreatedAt: time.Now().UTC(), Filesystems: []coldFilesystemSnapshot{filesystem(base.String())},
+	}
+	path := coldManifestPath(sharedRoot, manifest.Container, manifest.Branch, manifest.PublicationID)
+	if err := writeDurableJSON(path, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(sharedRoot, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Branches["fork"] = cluster.BranchAuthority{FamilyID: "family", BranchID: "fork", PublicationID: manifest.PublicationID, Roots: cluster.DurableRoots{FilesystemRoot: relative}}
+	service := &sharedReferenceService{sharedRoot: sharedRoot, packs: packs}
+	desired, err := service.authoritativeColdReferences(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := coldBranchReferenceIdentity("family", "fork", manifest.PublicationID)
+	rootName := fmt.Sprintf("root/cold/%x", sha256.Sum256([]byte(identity+"\x00rootfs\x00"+root.String())))
+	if len(desired) != 2 || desired[rootName] != root {
+		t.Fatalf("the references of a fork's publication are %v, want its root as %q and its base", desired, rootName)
+	}
+	for name, object := range desired {
+		if name != rootName && object != base {
+			t.Fatalf("reference %q selects %s, want the base %s", name, object, base)
+		}
+	}
+	for _, test := range []struct {
+		name string
+		base string
+	}{
+		{name: "a base that is the root", base: root.String()},
+		{name: "no base", base: ""},
+		{name: "a base its provider still holds", base: ttcsnapshot.ObjectID{Snapshot: 5, Ordinal: 1, Kind: ttcsnapshot.ObjectKindMetadata}.String()},
+		{name: "a base whose origin is gone", base: ttcsnapshot.ObjectID{Snapshot: 2, Ordinal: 1, Kind: ttcsnapshot.ObjectKindMetadata}.String()},
+	} {
+		references, err := coldFilesystemRootReferences(state, identity, filesystem(test.base))
+		if err != nil || len(references) != 1 || references[rootName] != root {
+			t.Fatalf("%s: references = (%v, %v), want the root alone as %q", test.name, references, err, rootName)
+		}
 	}
 }
 

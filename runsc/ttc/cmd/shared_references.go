@@ -757,25 +757,16 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			return err
 		}
 		for _, filesystem := range manifest.Filesystems {
-			root, err := ttcsnapshot.ParseObjectID(filesystem.Root.Root)
+			references, err := coldFilesystemRootReferences(state, identity, filesystem)
 			if err != nil {
 				return err
 			}
-			if _, volatile := state.VolatileOrigins[uint64(root.Snapshot)]; volatile {
-				continue
+			for name, root := range references {
+				if coldFilesystemReferences[root.Snapshot] == nil {
+					coldFilesystemReferences[root.Snapshot] = make(map[string]ttcsnapshot.ObjectID)
+				}
+				coldFilesystemReferences[root.Snapshot][name] = root
 			}
-			if state.OriginDead(uint64(root.Snapshot)) {
-				continue
-			}
-			if coldFilesystemReferences[root.Snapshot] == nil {
-				coldFilesystemReferences[root.Snapshot] = make(map[string]ttcsnapshot.ObjectID)
-			}
-			// Include the immutable root in the name. Replacing a branch's cold
-			// generation must retain the new graph before releasing the old one;
-			// a stable branch-only name would require an unsafe in-place reference
-			// replacement in the ledger.
-			nameHash := sha256.Sum256([]byte(identity + "\x00" + filesystem.Root.Source + "\x00" + root.String()))
-			coldFilesystemReferences[root.Snapshot][fmt.Sprintf("root/cold/%x", nameHash)] = root
 		}
 		return nil
 	}
@@ -1363,6 +1354,46 @@ func coldMemoryReferenceName(origin ttcsnapshot.SnapshotID, identity, source str
 	return fmt.Sprintf("root/cold-memory/%016x/%x", uint64(origin), digest)
 }
 
+// coldFilesystemRootReferences returns, by name, the shared ledger's
+// references to filesystem, a filesystem of the cold manifest of the
+// publication identity names: to its tree's root, and to its diff base if
+// that is another object. Neither is named while its origin is still its
+// provider's, nor once the origin is gone.
+//
+// The base is no object of the tree. A fork's is its source's root at the
+// fork, which no tree reaches once the source has changed: when the node
+// that ran the fork let go of the origin holding it, nothing kept the base,
+// and another node, which materializes a branch's base with its tree, could
+// no longer read the fork.
+//
+// Each is named by the publication, the filesystem, and the object: replacing
+// a branch's cold generation must retain the new graph before releasing the
+// old one, which a stable branch-only name would make an unsafe in-place
+// replacement in the ledger. A manifest whose base is its root, as every one
+// published before its base was the branch's, names it once.
+func coldFilesystemRootReferences(state *cluster.AuthorityState, identity string, filesystem coldFilesystemSnapshot) (map[string]ttcsnapshot.ObjectID, error) {
+	encoded := []string{filesystem.Root.Root}
+	if filesystem.Root.BaseRoot != "" {
+		encoded = append(encoded, filesystem.Root.BaseRoot)
+	}
+	references := make(map[string]ttcsnapshot.ObjectID, len(encoded))
+	for _, text := range encoded {
+		root, err := ttcsnapshot.ParseObjectID(text)
+		if err != nil {
+			return nil, err
+		}
+		if _, volatile := state.VolatileOrigins[uint64(root.Snapshot)]; volatile {
+			continue
+		}
+		if state.OriginDead(uint64(root.Snapshot)) {
+			continue
+		}
+		nameHash := sha256.Sum256([]byte(identity + "\x00" + filesystem.Root.Source + "\x00" + root.String()))
+		references[fmt.Sprintf("root/cold/%x", nameHash)] = root
+	}
+	return references, nil
+}
+
 // authoritativeColdReferences derives the small mutable root set selected by
 // the authority. The immutable object graph and its per-edge counts remain outside
 // consensus; only these branch-level roots change when a durable branch is
@@ -1398,22 +1429,16 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 			return err
 		}
 		for _, filesystem := range manifest.Filesystems {
-			root, err := ttcsnapshot.ParseObjectID(filesystem.Root.Root)
+			references, err := coldFilesystemRootReferences(state, identity, filesystem)
 			if err != nil {
 				return err
 			}
-			if _, volatile := state.VolatileOrigins[uint64(root.Snapshot)]; volatile {
-				continue
+			for name, root := range references {
+				if previous, ok := desired[name]; ok && previous != root {
+					return fmt.Errorf("authority root %q selects both %s and %s", name, previous, root)
+				}
+				desired[name] = root
 			}
-			if state.OriginDead(uint64(root.Snapshot)) {
-				continue
-			}
-			nameHash := sha256.Sum256([]byte(identity + "\x00" + filesystem.Root.Source + "\x00" + root.String()))
-			name := fmt.Sprintf("root/cold/%x", nameHash)
-			if previous, ok := desired[name]; ok && previous != root {
-				return fmt.Errorf("authority root %q selects both %s and %s", name, previous, root)
-			}
-			desired[name] = root
 		}
 		return nil
 	}

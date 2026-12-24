@@ -660,6 +660,13 @@ func (r *Repository) prepareBranchPublication(branchID string, byReference bool)
 		dependencies := make(map[ttcsnapshot.SnapshotID]map[ttcsnapshot.SnapshotID]struct{})
 		seen := make(map[ttcsnapshot.ObjectID]struct{})
 		stack := []ttcsnapshot.ObjectID{root}
+		// The branch's diff base is published with it, for a diff on another
+		// node to read. A capture's is its source's, which its tree need not
+		// reach: a fork that deleted every file it inherited reaches nothing
+		// of the origin holding its base.
+		if base, ok := r.graph.Root(graphBaseRootName(branchID)); ok {
+			stack = append(stack, base)
+		}
 		for len(stack) != 0 {
 			index := len(stack) - 1
 			id := stack[index]
@@ -2866,7 +2873,7 @@ type ForkTransaction struct {
 // both branch generations ensures that either side's next regular-file write
 // clones.
 func (r *Repository) BeginFork(source, child string) (*ForkTransaction, error) {
-	return r.beginFork(source, child, nil)
+	return r.beginFork(source, child, nil, false)
 }
 
 // BeginForkWithOrigins performs the same O(1) repository fork using the exact
@@ -2875,16 +2882,35 @@ func (r *Repository) BeginForkWithOrigins(source, child string, sourceWorking, c
 	if sourceWorking == 0 || childWorking == 0 || sourceWorking == childWorking {
 		return nil, errors.New("clustered repository fork requires two distinct working snapshot origins")
 	}
-	return r.beginFork(source, child, []ttcsnapshot.SnapshotID{sourceWorking, childWorking})
+	return r.beginFork(source, child, []ttcsnapshot.SnapshotID{sourceWorking, childWorking}, false)
 }
 
-func (r *Repository) beginFork(source, child string, externalOrigins []ttcsnapshot.SnapshotID) (*ForkTransaction, error) {
+// BeginCaptureFork is BeginFork for a child that captures source, as the
+// publication of a stopped or dehydrated branch does: the child is source's
+// tree frozen, not a new branch of it, and keeps source's diff base, or none
+// if source has none, where a fork's child takes the fork point for its
+// base. Published with its tree for its base, such a branch started or
+// rehydrated on another node showed none of the changes it had made before.
+func (r *Repository) BeginCaptureFork(source, child string) (*ForkTransaction, error) {
+	return r.beginFork(source, child, nil, true)
+}
+
+// BeginCaptureForkWithOrigins is BeginCaptureFork with the exact fresh source
+// and child working origins already committed by the cluster authority.
+func (r *Repository) BeginCaptureForkWithOrigins(source, child string, sourceWorking, childWorking ttcsnapshot.SnapshotID) (*ForkTransaction, error) {
+	if sourceWorking == 0 || childWorking == 0 || sourceWorking == childWorking {
+		return nil, errors.New("clustered repository fork requires two distinct working snapshot origins")
+	}
+	return r.beginFork(source, child, []ttcsnapshot.SnapshotID{sourceWorking, childWorking}, true)
+}
+
+func (r *Repository) beginFork(source, child string, externalOrigins []ttcsnapshot.SnapshotID, capture bool) (*ForkTransaction, error) {
 	if err := validateName(child, "branch"); err != nil {
 		return nil, err
 	}
 	var tx ForkTransaction
 	err := r.withLock(func() error {
-		sealed, published, children, err := r.forkLocked(source, []string{child}, externalOrigins)
+		sealed, published, children, err := r.forkLocked(source, []string{child}, externalOrigins, capture)
 		if err != nil {
 			return err
 		}
@@ -2921,7 +2947,7 @@ func (r *Repository) ForkMany(source string, children []string) error {
 		seen[child] = struct{}{}
 	}
 	return r.withLock(func() error {
-		_, _, _, err := r.forkLocked(source, children, nil)
+		_, _, _, err := r.forkLocked(source, children, nil, false)
 		return err
 	})
 }
@@ -2929,11 +2955,12 @@ func (r *Repository) ForkMany(source string, children []string) error {
 // forkLocked forks each of children from source in one graph transaction,
 // which seals the source's working origin, gives the source and each child a
 // fresh one (externalOrigins, in that order, if given), and copies the
-// source's root to each child's; then it publishes the source's pointer and
-// each child's. It returns the source's pointer as the transaction sealed it,
-// and as it published it, and the children's. The flock and operationMu must
-// be held by the caller.
-func (r *Repository) forkLocked(source string, children []string, externalOrigins []ttcsnapshot.SnapshotID) (Branch, Branch, []Branch, error) {
+// source's root to each child's, and to its diff base, which a capture's
+// child takes from the source's instead (see BeginCaptureFork); then it
+// publishes the source's pointer and each child's. It returns the source's
+// pointer as the transaction sealed it, and as it published it, and the
+// children's. The flock and operationMu must be held by the caller.
+func (r *Repository) forkLocked(source string, children []string, externalOrigins []ttcsnapshot.SnapshotID, capture bool) (Branch, Branch, []Branch, error) {
 	sourceBranch, err := r.readBranch(source)
 	if err != nil {
 		return Branch{}, Branch{}, nil, err
@@ -2961,12 +2988,24 @@ func (r *Repository) forkLocked(source string, children []string, externalOrigin
 	}
 	sealed := sourceBranch
 	sealedOrigin := sourceBranch.WorkingSnapshot
+	// A child's diff base is the fork point, and a capture's the source's
+	// own, if it has one: the graph's, as the source's root is.
+	baseName, base := graphRootName(source), sourceBranch.Root
+	if capture {
+		baseName, base = "", ""
+		if root, ok := r.graph.Root(graphBaseRootName(source)); ok {
+			baseName, base = graphBaseRootName(source), root.String()
+		}
+	}
 	copies := make(map[string]string, 2*len(children))
 	childRoots := make([]string, 0, 2*len(children))
 	for _, child := range children {
 		copies[graphRootName(child)] = graphRootName(source)
-		copies[graphBaseRootName(child)] = graphRootName(source)
-		childRoots = append(childRoots, graphRootName(child), graphBaseRootName(child))
+		childRoots = append(childRoots, graphRootName(child))
+		if baseName != "" {
+			copies[graphBaseRootName(child)] = baseName
+			childRoots = append(childRoots, graphBaseRootName(child))
+		}
 	}
 	var working []ttcsnapshot.SnapshotID
 	if len(externalOrigins) == 0 {
@@ -2996,7 +3035,7 @@ func (r *Repository) forkLocked(source string, children []string, externalOrigin
 	childBranches := make([]Branch, len(children))
 	for i, child := range children {
 		childBranches[i] = Branch{
-			ID: child, Root: sourceBranch.Root, BaseRoot: sourceBranch.Root, WorkingSnapshot: uint64(working[i+1]),
+			ID: child, Root: sourceBranch.Root, BaseRoot: base, WorkingSnapshot: uint64(working[i+1]),
 			RemoteCatalog: sourceBranch.RemoteCatalog, RemoteCatalogSnapshot: sourceBranch.RemoteCatalogSnapshot,
 			RemoteLogicalBytes: sourceBranch.RemoteLogicalBytes, RemoteShared: sourceBranch.RemoteShared,
 			RemoteInherited: sourceBranch.RemoteCatalog != "",
@@ -3089,7 +3128,11 @@ func (tx *ForkTransaction) Abort() error {
 		if err := tx.repo.syncDirectory("branches"); err != nil {
 			return err
 		}
-		return tx.repo.graph.DeleteRoots([]string{graphRootName(tx.child.ID), graphBaseRootName(tx.child.ID)})
+		roots := []string{graphRootName(tx.child.ID)}
+		if tx.child.BaseRoot != "" {
+			roots = append(roots, graphBaseRootName(tx.child.ID))
+		}
+		return tx.repo.graph.DeleteRoots(roots)
 	})
 	if err != nil {
 		return err

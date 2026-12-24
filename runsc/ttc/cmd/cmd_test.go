@@ -11176,6 +11176,54 @@ func TestCommitReadsAPublishedBranchFromItsManifest(t *testing.T) {
 	}
 }
 
+// A publication's capture of a branch took the branch's tree for its diff
+// base, as a fork's child takes the fork point: a fork or a main branch
+// stopped on one node and started or rehydrated on another showed none of
+// the changes it had made before. The capture keeps the branch's base, or
+// none.
+func TestPublicationCaptureKeepsTheBranchsDiffBase(t *testing.T) {
+	manager, err := ttcvolume.OpenManager(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.CreateWithOrigin("rootfs", 1001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	if _, err := repository.CreateRegular(ttcvolume.MainBranch, ttcvolume.RootInode, "motd", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ForkWithOrigins(ttcvolume.MainBranch, "x", 1002, 1003); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Unlink("x", ttcvolume.RootInode, "motd"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.CreateRegular("x", ttcvolume.RootInode, "f", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	origin := uint64(1004)
+	for _, source := range []string{"x", ttcvolume.MainBranch} {
+		want, err := repository.BranchDiff(source)
+		if err != nil || len(want) == 0 {
+			t.Fatalf("diff of %s: %v, %v; want changes", source, want, err)
+		}
+		capture := "ttc-publish-" + source
+		fork, err := beginPublicationCapture(repository, source, capture, []uint64{origin, origin + 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fork.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		origin += 2
+		if got, err := repository.BranchDiff(capture); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("diff of the capture of %s: %v, %v; want %v", source, got, err, want)
+		}
+	}
+}
+
 // A canceled publication's cleanup canceled every handoff it began. One that
 // had reached the shared coordinator, which then held its baseline and its
 // mutations as numbered, began again from one, which the coordinator refused
