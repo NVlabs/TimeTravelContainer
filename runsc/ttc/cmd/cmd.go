@@ -10353,7 +10353,7 @@ func (b *runtimeBackend) create(request runRequest) (string, error) {
 	return prepared.Container.ID, nil
 }
 
-func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, error) {
+func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int, retErr error) {
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
 		return 1, err
@@ -10382,6 +10382,25 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 	default:
 		return 1, fmt.Errorf("branch %s is %s", target, normalizeLifecycleState(branch.State))
 	}
+	// A start that fails leaves its branch exited, as it found it or as a
+	// restart's stop left it, but for the publication of the exit: the fence
+	// below cancels one under way, as at a restart right after the branch
+	// exited; a restart's stop makes none; and a start of a published branch
+	// claims it for this node, which makes the branch's filesystem here. In a
+	// cluster, the branch then stayed on its node, never durable, for good: a
+	// wait for it to be durable never returned; published once before, every
+	// start of it waited two minutes for its placement's release and failed,
+	// "waiting for process-free branch placement release from node ..."; and,
+	// claimed, it was refused a stop, "branch ... is materializing on ...;
+	// only lifecycle recovery may retry it", and its node could not stop, "no
+	// ready cluster node has capacity for drain ...". Its exit is published,
+	// as its stop publishes it.
+	materialized := false
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, b.publishFailedStart(target, materialized))
+		}
+	}()
 	// A stopped branch becomes locally restartable before its immutable capture
 	// is necessarily shared. Fence that exact capture before executing a fresh
 	// process incarnation. Otherwise its late completion could still release the
@@ -10439,6 +10458,7 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 		if err != nil {
 			return 1, err
 		}
+		materialized = true
 		// The start records the branch running as it activates it, in its
 		// Sentry; recording that again cost each start a synced write.
 		if err := b.startFreshBranchBesidePeers(info, target, branch); err != nil {
@@ -10473,6 +10493,7 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 	if err != nil {
 		return 1, err
 	}
+	materialized = true
 	filesystemBranch := branch.FilesystemBranch
 	if filesystemBranch == "" {
 		if target.branch == defaultBranchID {
@@ -10495,6 +10516,65 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (int, 
 		return b.applyAutoRemove(target, running, status, err)
 	}
 	return status, err
+}
+
+// publishFailedStart publishes the exit of target, a branch of a cluster that
+// a start failed to run, as a stop of the exited branch does; see start. A
+// branch that is gone, runs, is no longer exited, is held by another node, or
+// whose exit is published or being published needs no publication, and
+// neither does one of a family removed when its branch exits (--rm). But a
+// published branch that the start claimed for this node, whose filesystem it
+// made here (materialized), is published again: only a publication releases
+// the claim of a branch made on a node and keeps the branch exited.
+func (b *runtimeBackend) publishFailedStart(target selector, materialized bool) error {
+	if b.publicationQueue == nil {
+		return nil
+	}
+	info, err := b.containerStore().LoadContainer(target.container)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	branch, err := persistentBranchInfo(info, target.branch)
+	if err != nil || info.AutoRemove || normalizeLifecycleState(branch.State) != "exited" {
+		return nil
+	}
+	if owner := info.BranchNodeID(branch.ID); b.nodeID != "" && owner != "" && owner != b.nodeID {
+		return nil
+	}
+	if branch.PublicationID != "" || branch.StorageState == "publishing" || branch.StorageState == "shared" {
+		if !materialized || branch.StorageState != "shared" || !b.materializingHere(info, target.branch) {
+			return nil
+		}
+	}
+	if state, err := b.runtimeBranchState(target); err == nil && (state == "running" || state == "paused") {
+		return nil
+	}
+	if err := stopBranchLifecycle(branchOperationTarget{selector: target, state: "exited"}, 0, 0, b, true); err != nil {
+		return fmt.Errorf("publishing the exit of %s: %w", target, err)
+	}
+	return nil
+}
+
+// materializingHere reports whether the cluster's placement of branch, a
+// physical branch of info, is claimed by this node for a start or a
+// rehydration that has not made the branch run.
+func (b *runtimeBackend) materializingHere(info ttcbundle.ContainerInfo, branch string) bool {
+	placements, err := b.placementCatalog()
+	if err != nil || b.nodeID == "" {
+		return false
+	}
+	records, err := placements.ListFamily(logicalFamilyID(info))
+	if err != nil {
+		return false
+	}
+	for _, record := range records {
+		if record.PhysicalContainer == info.ID && record.PhysicalBranch == branch {
+			return record.State == cluster.PlacementMaterializing && record.OwnerNode == b.nodeID
+		}
+	}
+	return false
 }
 
 // prepareFreshStartStorage makes the target branch's immutable image and

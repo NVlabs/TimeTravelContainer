@@ -6331,6 +6331,219 @@ exit 2
 	}
 }
 
+// capturedPublisher keeps every intent pending once it is captured: its
+// capture is available, and its publication never completes.
+type capturedPublisher struct{}
+
+func (capturedPublisher) CaptureAvailable(ttcstorage.Intent) (bool, error) { return true, nil }
+func (capturedPublisher) Publish(context.Context, ttcstorage.Intent) (ttcstorage.Result, error) {
+	return ttcstorage.Result{}, errors.New("held")
+}
+func (capturedPublisher) Complete(ttcstorage.Intent, ttcstorage.Result) error { return nil }
+func (capturedPublisher) Failed(ttcstorage.Intent, error, time.Time) error    { return nil }
+func (capturedPublisher) Cleanup(ttcstorage.Intent) error                     { return nil }
+
+// failedStartFixture is a backend with a publication queue, as a cluster
+// node's, whose family demo's main branch exited with status 3 and whose
+// publication, if publication is not "", is under way, as the stop's or
+// exit's is. Its runsc runs nothing, and can start nothing.
+func failedStartFixture(t *testing.T, publication string, edit func(*ttcbundle.ContainerInfo)) (*runtimeBackend, *ttcstorage.Queue) {
+	t.Helper()
+	dataRoot := t.TempDir()
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	containerDir := filepath.Join(dataRoot, "containers", "demo")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	status := 3
+	main := ttcbundle.BranchInfo{ID: defaultBranchID, State: "exited", ExitStatus: &status, StorageState: "local"}
+	if publication != "" {
+		main.PublicationID, main.StorageState = publication, "publishing"
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: "demo", Name: "demo", BundleDir: bundleDir, State: "exited", ExitStatus: &status,
+		Branches: []ttcbundle.BranchInfo{main},
+	}
+	if edit != nil {
+		edit(&info)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	queue, err := ttcstorage.Open(filepath.Join(t.TempDir(), "queue"), capturedPublisher{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(queue.Close)
+	if publication != "" {
+		if err := queue.Enqueue(ttcstorage.Intent{Container: "demo", Branch: defaultBranchID, PublicationID: publication, Kind: "stop", FilesystemBranch: "ttc-publish-exit"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &runtimeBackend{
+		root: filepath.Join(dataRoot, "runsc-root"), runsc: runsc, dataRoot: dataRoot, operations: &familyOperations{},
+		publicationQueue: queue, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+	}, queue
+}
+
+// stopPublications returns the IDs of the pending publications of demo's main
+// that publish a stop.
+func stopPublications(t *testing.T, queue *ttcstorage.Queue) []string {
+	t.Helper()
+	pending, err := queue.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, intent := range pending {
+		if intent.Container == "demo" && intent.Branch == defaultBranchID && intent.Kind == "stop" {
+			ids = append(ids, intent.PublicationID)
+		}
+	}
+	return ids
+}
+
+// TestFailedStartPublishesTheExit checks that a start of a branch of a cluster
+// that fails publishes the branch's exit, as its stop does. A restart right
+// after the branch exited cancels the publication of the exit under way, a
+// restart's stop makes none, and a start of a published branch claims it for
+// its node: one whose start then failed left the branch on its node, never
+// durable, for good.
+func TestFailedStartPublishesTheExit(t *testing.T) {
+	for _, publication := range []string{"publication-exit", ""} {
+		b, queue := failedStartFixture(t, publication, nil)
+		if _, err := b.start(selector{container: "demo", branch: defaultBranchID}, true, false); err == nil {
+			t.Fatalf("publication %q: start succeeded, want it to fail", publication)
+		}
+		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, defaultBranchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.State != "exited" || branch.ExitStatus == nil || *branch.ExitStatus != 3 {
+			t.Errorf("publication %q: after the failed start, the branch is %q with status %v, want exited with 3", publication, branch.State, branch.ExitStatus)
+		}
+		if branch.PublicationID == "" || branch.PublicationID == publication {
+			t.Fatalf("publication %q: after the failed start, the branch names publication %q, want a new one", publication, branch.PublicationID)
+		}
+		want := []string{branch.PublicationID}
+		if got := slices.DeleteFunc(stopPublications(t, queue), func(id string) bool { return id == publication }); !slices.Equal(got, want) {
+			t.Errorf("publication %q: pending publications %q, want %q", publication, got, want)
+		}
+		// A branch whose exit is being published needs no other publication.
+		if err := b.publishFailedStart(selector{container: "demo", branch: defaultBranchID}, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.DeleteFunc(stopPublications(t, queue), func(id string) bool { return id == publication }); !slices.Equal(got, want) {
+			t.Errorf("publication %q: published again, pending publications %q, want %q", publication, got, want)
+		}
+	}
+	// Nor does a branch that runs, one held by another node, or one of a
+	// family removed when its branch exits.
+	for name, edit := range map[string]func(*ttcbundle.ContainerInfo){
+		"running":      func(info *ttcbundle.ContainerInfo) { info.State, info.Branches[0].State = "running", "running" },
+		"another node": func(info *ttcbundle.ContainerInfo) { info.Branches[0].NodeID = "node-b" },
+		"auto-remove":  func(info *ttcbundle.ContainerInfo) { info.AutoRemove = true },
+	} {
+		b, queue := failedStartFixture(t, "", edit)
+		b.nodeID = "node-a"
+		if err := b.publishFailedStart(selector{container: "demo", branch: defaultBranchID}, true); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := stopPublications(t, queue); len(got) != 0 {
+			t.Errorf("%s: published %q", name, got)
+		}
+	}
+	// Nor one that its runtime runs, which its record has yet to say.
+	b, queue := failedStartFixture(t, "", nil)
+	script := `#!/bin/sh
+[ "$3" = list ] && { printf '[{"id":"demo","pid":%s,"status":"running"}]\n' "$PPID"; exit 0; }
+[ "$3" = timetravel ] && [ "$4" = demo ] && [ "$5" = branches ] && { echo '[{"ID":"main","State":"running"}]'; exit 0; }
+exit 2
+`
+	if err := os.WriteFile(b.runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.publishFailedStart(selector{container: "demo", branch: defaultBranchID}, true); err != nil {
+		t.Errorf("running in its runtime: %v", err)
+	}
+	if got := stopPublications(t, queue); len(got) != 0 {
+		t.Errorf("running in its runtime: published %q", got)
+	}
+	// A published branch that the start claimed for this node, and made here,
+	// is published again: nothing else releases the claim, which kept the
+	// branch on the node, never durable, and refused its stop.
+	claimed := func(owner string, state cluster.PlacementState, storage string) (*runtimeBackend, *ttcstorage.Queue) {
+		b, queue := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+			main := &info.Branches[0]
+			main.PublicationID, main.StorageState, main.NodeID = "publication-old", storage, "node-a"
+		})
+		placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := placements.Create(cluster.PlacementRecord{
+			FamilyID: "demo", BranchID: defaultBranchID, PhysicalContainer: "demo", PhysicalBranch: defaultBranchID,
+			OwnerNode: owner, OwnerIncarnation: "inc", State: state,
+		}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		b.nodeID = "node-a"
+		b.distributedSource = &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}}
+		return b, queue
+	}
+	b, queue = claimed("node-a", cluster.PlacementMaterializing, "shared")
+	if err := b.publishFailedStart(selector{container: "demo", branch: defaultBranchID}, true); err != nil {
+		t.Fatalf("claimed: %v", err)
+	}
+	info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := persistentBranchInfo(info, defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.State != "exited" || branch.ExitStatus == nil || *branch.ExitStatus != 3 {
+		t.Errorf("claimed: published, the branch is %q with status %v, want exited with 3", branch.State, branch.ExitStatus)
+	}
+	if got, want := stopPublications(t, queue), []string{branch.PublicationID}; branch.PublicationID == "publication-old" || !slices.Equal(got, want) {
+		t.Errorf("claimed: the branch names publication %q and %q are pending, want a new one pending", branch.PublicationID, got)
+	}
+	// But not one whose filesystem the start did not make here, nor one
+	// another node claimed, one placed here running, or one whose exit is
+	// being published.
+	for name, test := range map[string]struct {
+		owner        string
+		state        cluster.PlacementState
+		storage      string
+		materialized bool
+	}{
+		"not made here":   {"node-a", cluster.PlacementMaterializing, "shared", false},
+		"another node's":  {"node-b", cluster.PlacementMaterializing, "shared", true},
+		"placed running":  {"node-a", cluster.PlacementRunning, "shared", true},
+		"being published": {"node-a", cluster.PlacementMaterializing, "publishing", true},
+	} {
+		b, queue := claimed(test.owner, test.state, test.storage)
+		if err := b.publishFailedStart(selector{container: "demo", branch: defaultBranchID}, test.materialized); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got := stopPublications(t, queue); len(got) != 0 {
+			t.Errorf("%s: published %q", name, got)
+		}
+	}
+}
+
 // hiddenRuntimeFixture is a cluster node's backend with a family whose main
 // branch runs in a hidden runtime of the family, fork-run, which runsc runs.
 func hiddenRuntimeFixture(t *testing.T) (b *runtimeBackend, family, run selector) {
