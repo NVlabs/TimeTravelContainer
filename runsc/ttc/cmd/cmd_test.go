@@ -974,6 +974,120 @@ func TestProcessChildrenOfEveryThread(t *testing.T) {
 	}
 }
 
+// startOnThreadOfItsOwn starts sleep from a thread of its own, other than the
+// process's first, which the Go runtime ends once exit is closed. It returns
+// the child's PID and the thread's ID.
+func startOnThreadOfItsOwn(t *testing.T) (child, tid int, exit chan struct{}) {
+	t.Helper()
+	type started struct {
+		child, tid int
+		err        error
+	}
+	for range 100 {
+		end := make(chan struct{})
+		ready := make(chan started, 1)
+		go func() {
+			runtime.LockOSThread()
+			self, err := os.Readlink("/proc/thread-self")
+			if err != nil {
+				ready <- started{err: err}
+				return
+			}
+			tid, err := strconv.Atoi(filepath.Base(self))
+			if err != nil {
+				ready <- started{err: err}
+				return
+			}
+			if tid == os.Getpid() {
+				// The runtime does not end the first thread: try another.
+				runtime.UnlockOSThread()
+				ready <- started{}
+				return
+			}
+			sleep := exec.Command("sleep", "30")
+			if err := sleep.Start(); err != nil {
+				ready <- started{err: err}
+				return
+			}
+			t.Cleanup(func() {
+				_ = sleep.Process.Kill()
+				_ = sleep.Wait()
+			})
+			ready <- started{child: sleep.Process.Pid, tid: tid}
+			// The goroutine ends locked to the thread, which ends with it.
+			<-end
+		}()
+		s := <-ready
+		if s.err != nil {
+			t.Fatal(s.err)
+		}
+		if s.tid != 0 {
+			return s.child, s.tid, end
+		}
+	}
+	t.Fatal("no goroutine ran on a thread other than the process's first")
+	return 0, 0, nil
+}
+
+// TestProcessChildrenOfAThreadThatExits checks that the child of a thread that
+// exits as processChildrenOf reads the threads, which then moves to the
+// process's first thread, is listed once: whether the thread exits before its
+// children are read, or after. Read first to last, the threads missed the
+// child that moved to the first after it was read, and a stats left out the
+// stub processes of a Sentry's exited threads.
+func TestProcessChildrenOfAThreadThatExits(t *testing.T) {
+	if runtime.GOOS != "linux" || !threadChildrenListed() {
+		t.Skip("the children of each thread are read from /proc")
+	}
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before=%t", before), func(t *testing.T) {
+			child, tid, exit := startOnThreadOfItsOwn(t)
+			thread := filepath.Join("/proc", strconv.Itoa(os.Getpid()), "task", strconv.Itoa(tid), "children")
+			read := readThreadChildren
+			t.Cleanup(func() { readThreadChildren = read })
+			exited := false
+			exitThread := func() {
+				exited = true
+				close(exit)
+				// The thread's children have moved once it is gone.
+				deadline := time.Now().Add(10 * time.Second)
+				for {
+					if _, err := os.Stat(filepath.Dir(thread)); errors.Is(err, os.ErrNotExist) {
+						return
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("thread %d did not exit", tid)
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+			readThreadChildren = func(path string) ([]byte, error) {
+				if path == thread && before && !exited {
+					exitThread()
+				}
+				listed, err := read(path)
+				if path == thread && !before && !exited {
+					exitThread()
+				}
+				return listed, err
+			}
+			children := processChildrenOf(os.Getpid())
+			if !exited {
+				t.Fatalf("the children of thread %d were not read", tid)
+			}
+			listed := 0
+			for _, pid := range children {
+				if pid == child {
+					listed++
+				}
+			}
+			if listed != 1 {
+				t.Fatalf("children %v list %d %d times, want once", children, child, listed)
+			}
+		})
+	}
+}
+
 func TestParseSelector(t *testing.T) {
 	tests := []struct {
 		input string

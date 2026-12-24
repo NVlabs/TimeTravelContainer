@@ -47,25 +47,42 @@ func (b *runtimeBackend) applicationHugePages(id string) (mapped, huge uint64, o
 	return mapped, huge, ok
 }
 
+// readThreadChildren reads a thread's children file; a test has a thread exit
+// as the threads are read.
+var readThreadChildren = os.ReadFile
+
 // processChildrenOf returns the children of process pid. Each of its threads
 // lists the children it started, in /proc/PID/task/TID/children; only on a
 // kernel without those files does a scan of every process's parent find them.
 // The scan, which read the stat of each of the host's processes, 470 on a
 // developer's machine, was a third of what a stats of a family of 300
 // branches cost ttcd.
+//
+// A thread that exits hands its children to the first of the process's live
+// threads in the order the process lists them: to the first thread, while it
+// lives, as a Go program's does. The threads are read last to first, so that a
+// child that moves as they are read moves to a thread yet to be read. Read
+// first to last, a child whose thread exited after the first thread was read,
+// and before its own was, was listed by neither, and left out.
 func processChildrenOf(pid int) []int {
 	if !threadChildrenListed() {
 		return processChildren()[pid]
 	}
 	taskDir := filepath.Join("/proc", strconv.Itoa(pid), "task")
-	tasks, err := os.ReadDir(taskDir)
+	dir, err := os.Open(taskDir)
+	if err != nil {
+		return nil
+	}
+	// In the order the process lists them, which os.ReadDir sorts by name.
+	tasks, err := dir.Readdirnames(-1)
+	dir.Close()
 	if err != nil {
 		return nil
 	}
 	var children []int
-	for _, task := range tasks {
+	for _, task := range slices.Backward(tasks) {
 		// A thread that exited meanwhile has none: they are another's.
-		listed, err := os.ReadFile(filepath.Join(taskDir, task.Name(), "children"))
+		listed, err := readThreadChildren(filepath.Join(taskDir, task, "children"))
 		if err != nil {
 			continue
 		}
@@ -75,7 +92,7 @@ func processChildrenOf(pid int) []int {
 			}
 		}
 	}
-	// A child whose thread exited between the reads is listed by both.
+	// A child whose thread exited after it was read is listed again.
 	slices.Sort(children)
 	return slices.Compact(children)
 }
