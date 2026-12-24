@@ -319,10 +319,10 @@ func TestCommandRefusedAsRoutedStaleGoesAgain(t *testing.T) {
 	}
 }
 
-// ttcd killed while it held a mutating command left it unanswered, and was
-// gone when the command went again: the failure said only that ttcd was not
-// running. The command may have run, so the failure names its request.
-func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
+// dyingDaemon listens as ttcd that reads a command and dies before answering
+// it, its socket with it. It returns the socket, and a function that returns
+// the command once ttcd is gone.
+func dyingDaemon(t *testing.T) (string, func() request) {
 	socket := filepath.Join(shortSocketDir(t), "ttcd.sock")
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
@@ -331,8 +331,6 @@ func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
 	requests := make(chan request, 1)
 	serverErr := make(chan error, 1)
 	go func() {
-		// ttcd reads the command and dies before answering it, its socket
-		// with it.
 		conn, err := listener.Accept()
 		listener.Close()
 		if err != nil {
@@ -353,13 +351,40 @@ func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
 		requests <- req
 		serverErr <- nil
 	}()
-	status, err := runCommand(socket, []string{"stop", "web@main"}, strings.NewReader(""), io.Discard, io.Discard, nil, "")
-	if serveErr := <-serverErr; serveErr != nil {
-		t.Fatal(serveErr)
+	return socket, func() request {
+		t.Helper()
+		if err := <-serverErr; err != nil {
+			t.Fatal(err)
+		}
+		return <-requests
 	}
-	req := <-requests
+}
+
+// ttcd killed while it held a mutating command left it unanswered, and was
+// gone when the command went again: the failure said only that ttcd was not
+// running. The command may have run, so the failure names its request.
+func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
+	socket, received := dyingDaemon(t)
+	status, err := runCommand(socket, []string{"stop", "web@main"}, strings.NewReader(""), io.Discard, io.Discard, nil, "")
+	req := received()
 	if status != 1 || req.RequestID == "" || err == nil || !strings.Contains(err.Error(), "daemon mutation request "+req.RequestID+": ") || !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), "ttcd is not running") {
 		t.Fatalf("a stop whose ttcd died unanswered: status %d, %v; sent as request %q", status, err, req.RequestID)
+	}
+}
+
+// A command that ttcd keeps no record of goes once, with no request ID: its
+// lost answer was reported as that of "daemon mutation request ", which named
+// no request, and a query too.
+func TestCommandWithoutARequestIDLosesItsAnswerPlainly(t *testing.T) {
+	for _, args := range [][]string{{"volume", "create", "data"}, {"ps"}} {
+		socket, received := dyingDaemon(t)
+		status, err := runCommand(socket, args, strings.NewReader(""), io.Discard, io.Discard, nil, "")
+		if req := received(); req.RequestID != "" {
+			t.Fatalf("%q went as request %q", args, req.RequestID)
+		}
+		if status != 1 || !errors.Is(err, io.EOF) || strings.Contains(err.Error(), "request") {
+			t.Errorf("%q whose ttcd died unanswered: status %d, %v", args, status, err)
+		}
 	}
 }
 

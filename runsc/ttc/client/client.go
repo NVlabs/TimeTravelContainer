@@ -1006,6 +1006,10 @@ func runCommand(socket string, args []string, stdin io.Reader, stdout, stderr io
 		}
 		return status, nil
 	}
+	if req.RequestID == "" {
+		// A command that ttcd keeps no record of went once, as no request.
+		return 1, lastErr
+	}
 	return 1, fmt.Errorf("daemon mutation request %s: %w", req.RequestID, lastErr)
 }
 
