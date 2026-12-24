@@ -3977,7 +3977,10 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 				placement, placementErr = s.clusterPlacements.Lookup(info.ID, selected.branch)
 			}
 			if errors.Is(placementErr, os.ErrNotExist) {
-				missing = append(missing, fmt.Errorf("branch %s does not exist: %w", selected, placementErr))
+				// As a command routed alone is refused (see
+				// daemonCommandPlacementWithCatalog): it read "branch
+				// fc@c1n0 does not exist: file does not exist".
+				missing = append(missing, fmt.Errorf("branch %s does not exist", selected))
 				continue
 			}
 			if placementErr != nil {

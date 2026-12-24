@@ -4716,8 +4716,8 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 	if len(stdout) != 0 {
 		t.Errorf("stdout=%q, want nothing removed", stdout)
 	}
-	if want := "branch web@gone does not exist"; !strings.Contains(string(stderr), want) {
-		t.Errorf("stderr=%q, want %s", stderr, want)
+	if want := "ttc: branch web@gone does not exist\n"; string(stderr) != want {
+		t.Errorf("stderr=%q, want %q", stderr, want)
 	}
 	if placements.lookups != 0 || placements.listings != 1 {
 		t.Errorf("the removal made %d lookups and %d listings, want one listing", placements.lookups, placements.listings)
