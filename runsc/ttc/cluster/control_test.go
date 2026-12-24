@@ -586,6 +586,7 @@ type testTargetRuntime struct {
 	canceled      int
 	independent   int
 	prepareErr    error
+	publishErr    error
 	handoffErr    error
 	cancelErr     error
 }
@@ -686,7 +687,7 @@ func (r *testTargetRuntime) Publish(_ context.Context, _ *Transaction, paused bo
 	defer r.mu.Unlock()
 	r.published++
 	r.publishPaused = append(r.publishPaused, paused)
-	return nil
+	return r.publishErr
 }
 
 func (r *testTargetRuntime) PublishedTarget(tx *Transaction) (family, branch, physicalContainer, physicalBranch, incarnation string, err error) {
@@ -948,6 +949,56 @@ func TestCancelFailedPreparationReclaimsTargetWithoutRewritingFailure(t *testing
 	defer runtime.mu.Unlock()
 	if runtime.canceled != 1 {
 		t.Fatalf("target cleanup calls=%d, want 1", runtime.canceled)
+	}
+}
+
+// A publication whose target is gone fails its transaction, which its source
+// finds at once: it tried the publication again until its fork gave up, two
+// minutes on. Any other failure of a publication leaves it to be tried again.
+func TestPublicationOfATargetGoneFailsItsTransaction(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &testTargetRuntime{publishErr: errors.New("resuming distributed target: exit status 1")}
+	control := &ControlPlane{
+		AuthToken: testClusterToken, Capabilities: testCapabilities("target"), Store: store, MaxTransactions: 1,
+		Now: time.Now, TargetRuntime: runtime,
+	}
+	server := httptest.NewServer(control)
+	defer server.Close()
+	client, err := NewPlainClient(server.URL, "source", testClusterToken, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := client.Reserve(context.Background(), ReserveRequest{SourceCapabilities: testCapabilities("source"), Identity: testForkIdentity(), Family: testRemoteFamilyDescriptor()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := tx.Identity.TransactionID
+	session := RemoteSessionDescriptor{
+		Address: "10.0.0.1:12345", SnapshotToken: strings.Repeat("ab", 16),
+		MetadataBytes: 1 << 20, StreamBytes: 8 << 20, MaxTransferBytes: 64 << 10,
+	}
+	prepared, err := client.Prepare(context.Background(), id, tx.Revision, session)
+	if err != nil || prepared.State != TransactionTargetPaused {
+		t.Fatalf("prepared transaction=%+v err=%v", prepared, err)
+	}
+	if _, err := client.Publish(context.Background(), id, prepared.Revision, false); err == nil {
+		t.Fatal("a failed publication succeeded")
+	}
+	if current, err := client.Status(context.Background(), id); err != nil || current.State != TransactionTargetPaused || current.Revision != prepared.Revision {
+		t.Fatalf("the transaction of a publication to try again: %+v, %v", current, err)
+	}
+	runtime.mu.Lock()
+	runtime.publishErr = errors.Join(ErrTargetGone, errors.New(`distributed fork transaction "fork-1" target: file does not exist`))
+	runtime.mu.Unlock()
+	if _, err := client.Publish(context.Background(), id, prepared.Revision, false); err == nil {
+		t.Fatal("the publication of a target gone succeeded")
+	}
+	failed, err := client.Status(context.Background(), id)
+	if err != nil || failed.State != TransactionFailed || !strings.Contains(failed.Failure, "target is gone") {
+		t.Fatalf("the transaction of a publication whose target is gone: %+v, %v", failed, err)
 	}
 }
 

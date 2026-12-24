@@ -595,6 +595,31 @@ func TestCancelOfATargetWithoutRuntime(t *testing.T) {
 	}
 }
 
+// A publication of a remote fork whose target is gone, as a removal can take
+// it, fails as gone, which fails the fork's transaction (see
+// cluster.ErrTargetGone): its source tried the publication again until the
+// fork gave up, two minutes on. A target that cannot be read is not gone.
+func TestPublicationOfATargetGoneIsFinal(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	tx := &cluster.Transaction{Identity: cluster.ForkIdentity{TransactionID: id, TargetContainer: "family"}}
+	r := &daemonTargetRuntime{backend: &runtimeBackend{dataRoot: t.TempDir(), root: t.TempDir()}}
+	if err := r.Publish(context.Background(), tx, true); !errors.Is(err, cluster.ErrTargetGone) {
+		t.Errorf("the publication of a target gone: %v", err)
+	}
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", id)
+	if err := os.MkdirAll(containerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(containerDir, "container.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r = &daemonTargetRuntime{backend: &runtimeBackend{dataRoot: root, root: t.TempDir()}}
+	if err := r.Publish(context.Background(), tx, true); err == nil || errors.Is(err, cluster.ErrTargetGone) {
+		t.Errorf("the publication of a target that cannot be read: %v", err)
+	}
+}
+
 func TestDistributedTargetGone(t *testing.T) {
 	for _, test := range []struct {
 		err  error

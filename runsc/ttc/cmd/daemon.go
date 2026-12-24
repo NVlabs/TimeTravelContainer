@@ -1779,6 +1779,9 @@ func (r *daemonTargetRuntime) Publish(_ context.Context, tx *cluster.Transaction
 	defer ft.mark("return")
 	defer r.lockTarget(tx.Identity.TargetContainer)()
 	info, branch, _, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %w", cluster.ErrTargetGone, err)
+	}
 	if err != nil {
 		return err
 	}

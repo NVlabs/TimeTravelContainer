@@ -478,6 +478,10 @@ type TargetRuntime interface {
 	MarkIndependent(context.Context, *Transaction) error
 }
 
+// ErrTargetGone is what a TargetRuntime's Publish fails with when the target
+// it publishes is gone, which no retry of the publication brings back.
+var ErrTargetGone = errors.New("distributed target is gone")
+
 // PublishedTargetIdentity reports the immutable physical identity created by
 // a target runtime. Logical target names are insufficient because TTC assigns
 // a random family ID when a remote fork creates a new family.
@@ -1565,6 +1569,12 @@ func (c *ControlPlane) publish(w http.ResponseWriter, r *http.Request, id, peer 
 		runtimePaused = true
 	}
 	if err := c.TargetRuntime.Publish(r.Context(), tx, runtimePaused); err != nil {
+		if errors.Is(err, ErrTargetGone) {
+			// The transaction fails, which its source finds at once. It
+			// tried the publication again until its fork gave up, two
+			// minutes on, its target removed.
+			_, _ = c.Store.Advance(id, tx.Revision, TransactionFailed, err.Error(), c.Now())
+		}
 		writeControlError(w, http.StatusConflict, err.Error())
 		return
 	}
