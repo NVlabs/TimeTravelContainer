@@ -50,10 +50,14 @@ const recordJournalName = "container.journal"
 
 // minRecordJournalCompaction is the size up to which a record's journal may
 // grow, however small the snapshot, before a change compacts it. A load reads
-// the journal with the snapshot, and so takes up to twice as long as the
-// snapshot's alone, a small one's a little more: up to 64 KiB, a small
-// family's journal made listing and inspecting it 15-19% slower.
-var minRecordJournalCompaction = 4 << 10
+// the journal with the snapshot, and decodes its changes, those of a record of
+// 8 KiB or more only once (see recordDecodings). A pause or a resume of a
+// small family's main appends 1.4 KB, the family's fields and the branch: at
+// 4 KiB, every third change compacted, at 16 KiB every twelfth, which took
+// 13-16% off a pause on average and 23% off a resume, and listing 40 such
+// families took as long. Before the record cache, a journal of up to 64 KiB
+// made listing and inspecting a small family 15-19% slower.
+var minRecordJournalCompaction = 16 << 10
 
 // recordJournalReserve is how far past its changes a journal that grows
 // keeps zeros, up to the size that it may reach before a change compacts it:

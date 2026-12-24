@@ -280,6 +280,8 @@ func TestRecordJournalRandomChanges(t *testing.T) {
 // over, and that the change after a compaction writes over the changes of
 // the previous snapshot, from the journal's start, and zeros what follows.
 func TestRecordJournalKeepsItsSpace(t *testing.T) {
+	defer func(saved int) { minRecordJournalCompaction = saved }(minRecordJournalCompaction)
+	minRecordJournalCompaction = 4 << 10
 	store, dir := newJournalFamily(t, 3)
 	if !store.localRecords() {
 		t.Fatal("a standalone store's records are not its own")
