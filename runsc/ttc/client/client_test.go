@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -315,6 +316,50 @@ func TestCommandRefusedAsRoutedStaleGoesAgain(t *testing.T) {
 	first, second := <-requests, <-requests
 	if first.RequestID == "" || first.RequestID != second.RequestID {
 		t.Fatalf("the stop went again as request %q, first sent as %q", second.RequestID, first.RequestID)
+	}
+}
+
+// ttcd killed while it held a mutating command left it unanswered, and was
+// gone when the command went again: the failure said only that ttcd was not
+// running. The command may have run, so the failure names its request.
+func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
+	socket := filepath.Join(shortSocketDir(t), "ttcd.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan request, 1)
+	serverErr := make(chan error, 1)
+	go func() {
+		// ttcd reads the command and dies before answering it, its socket
+		// with it.
+		conn, err := listener.Accept()
+		listener.Close()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		header, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		var req request
+		if err := json.Unmarshal(header, &req); err != nil {
+			serverErr <- err
+			return
+		}
+		requests <- req
+		serverErr <- nil
+	}()
+	status, err := runCommand(socket, []string{"stop", "web@main"}, strings.NewReader(""), io.Discard, io.Discard, nil, "")
+	if serveErr := <-serverErr; serveErr != nil {
+		t.Fatal(serveErr)
+	}
+	req := <-requests
+	if status != 1 || req.RequestID == "" || err == nil || !strings.Contains(err.Error(), "daemon mutation request "+req.RequestID+": ") || !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), "ttcd is not running") {
+		t.Fatalf("a stop whose ttcd died unanswered: status %d, %v; sent as request %q", status, err, req.RequestID)
 	}
 }
 

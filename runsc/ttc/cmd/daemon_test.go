@@ -1187,6 +1187,50 @@ func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
 	}
 }
 
+// ttcd killed while it held a mutating command left it unanswered, and was
+// gone when the command went again: the failure said only that ttcd was not
+// running. The command may have run, so the failure names its request.
+func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan daemonRequest, 1)
+	serverErr := make(chan error, 1)
+	go func() {
+		// ttcd reads the command and dies before answering it, its socket
+		// with it.
+		conn, err := listener.Accept()
+		listener.Close()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		header, err := bufio.NewReader(conn).ReadBytes('\n')
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		var request daemonRequest
+		if err := json.Unmarshal(header, &request); err != nil {
+			serverErr <- err
+			return
+		}
+		requests <- request
+		serverErr <- nil
+	}()
+	status, err := runViaDaemon(options{daemonSocket: socket}, []string{"stop", "web@main"}, strings.NewReader(""), io.Discard, io.Discard)
+	if serveErr := <-serverErr; serveErr != nil {
+		t.Fatal(serveErr)
+	}
+	request := <-requests
+	if status != 1 || request.RequestID == "" || err == nil || !strings.Contains(err.Error(), "daemon mutation request "+request.RequestID+": ") || !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), "ttcd is not running") {
+		t.Fatalf("a stop whose ttcd died unanswered: status %d, %v; sent as request %q", status, err, request.RequestID)
+	}
+}
+
 func TestClientRequiresExplicitDaemonStart(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "runtime", "ttcd.sock")
 	var stdout, stderr bytes.Buffer

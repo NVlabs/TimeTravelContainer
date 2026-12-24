@@ -9788,6 +9788,11 @@ func runViaDaemon(opts options, args []string, stdin io.Reader, stdout, stderr i
 	for attempt := 0; attempt < attempts; attempt++ {
 		conn, err := connectRunningDaemon(opts.daemonSocket)
 		if err != nil {
+			if lastErr != nil {
+				// ttcd died with the command unanswered: the command may have
+				// run, which its request ID tells once ttcd runs again.
+				return 1, fmt.Errorf("daemon mutation request %s: %w; retrying it: %w", request.RequestID, lastErr, err)
+			}
 			return 1, err
 		}
 		commandStdout, commandStderr := stdout, stderr

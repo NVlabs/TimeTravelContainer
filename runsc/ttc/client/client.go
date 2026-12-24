@@ -964,6 +964,11 @@ func runCommand(socket string, args []string, stdin io.Reader, stdout, stderr io
 	for attempt := 0; attempt < attempts; attempt++ {
 		conn, err := connect(socket)
 		if err != nil {
+			if lastErr != nil {
+				// ttcd died with the command unanswered: the command may have
+				// run, which its request ID tells once ttcd runs again.
+				return 1, fmt.Errorf("daemon mutation request %s: %w; retrying it: %w", req.RequestID, lastErr, err)
+			}
 			return 1, err
 		}
 		out, errOut := stdout, stderr
