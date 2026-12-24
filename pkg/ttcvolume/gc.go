@@ -173,7 +173,7 @@ func (r *Repository) garbageCollectLocked(full bool) error {
 		return err
 	}
 	liveBranchIDs := make(map[string]struct{})
-	var workingSnapshots []ttcsnapshot.SnapshotID
+	var retainedOrigins []ttcsnapshot.SnapshotID
 	for _, name := range names {
 		if !strings.HasSuffix(name, ".json") {
 			continue
@@ -187,7 +187,17 @@ func (r *Repository) garbageCollectLocked(full bool) error {
 			return err
 		}
 		liveBranchIDs[id] = struct{}{}
-		workingSnapshots = append(workingSnapshots, ttcsnapshot.SnapshotID(branch.WorkingSnapshot))
+		retainedOrigins = append(retainedOrigins, ttcsnapshot.SnapshotID(branch.WorkingSnapshot))
+		// The origin a branch expands its lazy catalog into owns no object
+		// once the branch's writes have copied out all it reached of the
+		// catalog, but the branch names it still, and every later attachment
+		// of the catalog needs it working. Collected, the restart of a branch
+		// of a cluster family right after it exited failed, as did every
+		// later one, and the branch's next publication retried for good,
+		// "deferred TTC catalog expansion origin N is not working".
+		if branch.RemoteCatalogSnapshot != 0 {
+			retainedOrigins = append(retainedOrigins, ttcsnapshot.SnapshotID(branch.RemoteCatalogSnapshot))
+		}
 	}
 	if len(liveBranchIDs) == 0 {
 		return ErrEmptyRepository
@@ -211,7 +221,7 @@ func (r *Repository) garbageCollectLocked(full bool) error {
 			break
 		}
 	}
-	if _, err := r.graph.CollectEmptySnapshots(workingSnapshots); err != nil {
+	if _, err := r.graph.CollectEmptySnapshots(retainedOrigins); err != nil {
 		return err
 	}
 	// A repository's graph commits are durable only at a sync: make the

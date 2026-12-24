@@ -1616,6 +1616,139 @@ func TestDeferredMetadataObservationDoesNotRequireBulkTransport(t *testing.T) {
 	}
 }
 
+// importCatalogOriginTestBranch imports a branch, "imported", lazily into a
+// repository of targetManager at path, from an empty repository, with the
+// branch's working origin 100 and catalog origin 101, and creates a file,
+// "local", in it: the branch's tree is copied out of the catalog, of which
+// it reaches nothing after. It imports the branch as a durable publication
+// of a container's writable layer is, shared and with no diff base, which
+// would reach the catalog.
+func importCatalogOriginTestBranch(t *testing.T, targetManager *Manager, path string) (*Repository, *Repository) {
+	t.Helper()
+	source, err := openTestManager(t).Create("source-catalog-origin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { source.Close() })
+	if err := source.Fork(MainBranch, "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot("sealed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor.BaseRoot = ttcsnapshot.ObjectID{}
+	descriptor.Shared = true
+	target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(path, filepath.Base(path), descriptor, "imported", 100, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attachTestRemote(t, source, target, "sealed", "imported", nil)
+	if _, err := target.CreateRegular("imported", RootInode, "local", 0644, 0, 0); err != nil {
+		target.Close()
+		t.Fatal(err)
+	}
+	return source, target
+}
+
+// A collection keeps the origin a branch expands its lazy catalog into while
+// the branch names it, though the branch reaches nothing of the catalog any
+// more and the origin owns no object: the next attachment of the catalog
+// needs it. Collected, the restart of a cluster branch right after it exited
+// failed for good, "deferred TTC catalog expansion origin N is not working".
+func TestCollectionKeepsTheCatalogOriginABranchNames(t *testing.T) {
+	targetManager := openTestManager(t)
+	source, target := importCatalogOriginTestBranch(t, targetManager, filepath.Join(targetManager.root, "target-catalog-origin"))
+	defer target.Close()
+	collected, err := target.GarbageCollectIdle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !collected {
+		t.Fatal("the collection passed over the repository")
+	}
+	if snapshot, ok := target.graph.Snapshot(101); !ok || snapshot.State != ttcsnapshot.SnapshotWorking {
+		t.Fatalf("catalog origin 101 after the collection: %+v, %v; want it working", snapshot, ok)
+	}
+	if err := target.AttachImmutableMetadataSource("imported", source.graph.ResolveObject); err != nil {
+		t.Fatalf("attaching the catalog after the collection: %v", err)
+	}
+	if _, err := target.CreateRegular("imported", RootInode, "after", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An open retires the catalog of a branch whose catalog origin a collection
+// that did not keep it removed: the branch reaches nothing of the catalog,
+// and attaching it failed every start of the branch.
+func TestOpenRetiresTheCatalogOfACollectedOrigin(t *testing.T) {
+	targetManager := openTestManager(t)
+	path := filepath.Join(targetManager.root, "target-collected-origin")
+	source, target := importCatalogOriginTestBranch(t, targetManager, path)
+	// The collection as it was: it kept only the branch's working origin.
+	if err := target.withLock(func() error {
+		if err := target.flushAllMetadataBatchesLocked(); err != nil {
+			return err
+		}
+		for {
+			collected, err := target.graph.Collect(1024)
+			if err != nil {
+				return err
+			}
+			if collected == 0 {
+				break
+			}
+		}
+		if _, err := target.graph.CollectEmptySnapshots([]ttcsnapshot.SnapshotID{100}); err != nil {
+			return err
+		}
+		return target.graph.Sync()
+	}); err != nil {
+		target.Close()
+		t.Fatal(err)
+	}
+	if _, ok := target.graph.Snapshot(101); ok {
+		target.Close()
+		t.Fatal("the collection kept catalog origin 101")
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := targetManager.OpenPrivate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	branch, err := reopened.Branch("imported")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.RemoteCatalog != "" || branch.RemoteCatalogSnapshot != 0 || branch.RemoteShared || branch.RemoteLogicalBytes != 0 {
+		t.Fatalf("branch after the open: %+v, want its catalog retired", branch)
+	}
+	if err := reopened.AttachImmutableMetadataSource("imported", source.graph.ResolveObject); err != nil {
+		t.Fatalf("attaching the branch's source after the open: %v", err)
+	}
+	if _, err := reopened.CreateRegular("imported", RootInode, "after", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := reopened.BranchDiff("imported")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// With no diff base, the branch's whole tree is its change.
+	var paths []string
+	for _, change := range changes {
+		if change.Kind != "add" {
+			t.Fatalf("changes=%+v, want additions only", changes)
+		}
+		paths = append(paths, change.Path)
+	}
+	if !slices.Equal(paths, []string{"/", "/after", "/local"}) {
+		t.Fatalf("changes=%+v, want the root, after and local", changes)
+	}
+}
+
 // An export of a lazily imported branch, whose repository reads pending
 // objects through a reader of its own, holds the files' bytes, read from
 // their source, and installs none of them: the process that runs the branch

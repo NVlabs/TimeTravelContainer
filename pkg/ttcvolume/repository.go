@@ -2433,6 +2433,24 @@ func (r *Repository) recoverGraphState() error {
 				branch.Generation++
 				changed = true
 			}
+			// A collection before it retained the origins of catalogs (see
+			// garbageCollectLocked) removed one a branch still named, once
+			// the branch reached no object of it. No object outlives its
+			// origin, so the branch reads nothing of its catalog: retire the
+			// catalog, as a publication does an independent branch's.
+			// Attaching it failed every restart and publication of the
+			// branch, "deferred TTC catalog expansion origin N is not
+			// working".
+			if branch.RemoteCatalogSnapshot != 0 {
+				if _, ok := r.graph.Snapshot(ttcsnapshot.SnapshotID(branch.RemoteCatalogSnapshot)); !ok {
+					branch.RemoteCatalog = ""
+					branch.RemoteCatalogSnapshot = 0
+					branch.RemoteLogicalBytes = 0
+					branch.RemoteShared = false
+					branch.RemoteInherited = false
+					changed = true
+				}
+			}
 			if changed {
 				if err := r.writeBranch(branch); err != nil {
 					return err
