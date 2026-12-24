@@ -743,8 +743,7 @@ func TestDaemonCommandPlacementFencesCatalogGeneration(t *testing.T) {
 // branches, as one that asks for a dehydrated branch back does, or to act
 // on as it is, if it admits no branch to a node, as a logs right after a
 // stop does. A command that admits a branch of its own to a node, as a
-// restore does, claims no other; nor does one in its container form, which
-// routing takes for no claimant.
+// restore or a create does, claims no other.
 func TestPlacementClaimOfABranchUnplacedSinceRoutingAdmitsCommandsActingOnIt(t *testing.T) {
 	root := t.TempDir()
 	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
@@ -774,7 +773,7 @@ func TestPlacementClaimOfABranchUnplacedSinceRoutingAdmitsCommandsActingOnIt(t *
 			t.Errorf("%v of a branch unplaced since routing: %v", args, err)
 		}
 	}
-	for _, args := range [][]string{{"restore", "web.checkpoint"}, {"container", "create", "web@main"}, {"container", "start", "web@main"}} {
+	for _, args := range [][]string{{"restore", "web.checkpoint"}, {"container", "create", "web@main"}} {
 		if err := validateDaemonPlacementClaimsWithCatalog(root, "node-b", args, claims, placements); err == nil {
 			t.Errorf("%v's claim of a branch unplaced since routing was accepted", args)
 		}

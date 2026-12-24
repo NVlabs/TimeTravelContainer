@@ -2723,6 +2723,32 @@ func TestDaemonVersionedCommandTransport(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("idempotent replay recorded %d mutations, want 1", len(records))
 	}
+	// A command in its container form runs, and is journaled, in its bare
+	// form, which a cluster routes (see bareDaemonCommand).
+	containerRequestID, err := newDaemonRequestID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(daemonRequest{
+		Version: daemonAPIVersion, Action: "command", RequestID: containerRequestID,
+		Args: []string{"container", "stop", "missing@main"},
+	})
+	records, err = listDaemonMutations(dataRoot, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	journaled := false
+	for _, record := range records {
+		if record.RequestID == containerRequestID {
+			journaled = true
+			if want := []string{"stop", "missing@main"}; !reflect.DeepEqual(record.Command, want) {
+				t.Fatalf("container stop was journaled as %q, want %q", record.Command, want)
+			}
+		}
+	}
+	if !journaled {
+		t.Fatalf("container stop was not journaled: %+v", records)
+	}
 
 	status, _, stderr = exchange(daemonRequest{Version: daemonAPIVersion + 1, Action: "ping"})
 	if status != 1 || !strings.Contains(stderr, "unsupported API version") {
@@ -2740,6 +2766,30 @@ func TestDaemonVersionedCommandTransport(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("daemon did not stop")
+	}
+}
+
+func TestBareDaemonCommand(t *testing.T) {
+	for _, test := range []struct {
+		args, want []string
+	}{
+		{args: []string{"container", "start", "--node=node-c", "demo@main"}, want: []string{"start", "--node=node-c", "demo@main"}},
+		{args: []string{"container", "restart", "-t", "1", "demo@x"}, want: []string{"restart", "-t", "1", "demo@x"}},
+		{args: []string{"container", "run", "-d", "alpine"}, want: []string{"run", "-d", "alpine"}},
+		{args: []string{"container", "stop", "demo@x"}, want: []string{"stop", "demo@x"}},
+		{args: []string{"container", "ps", "-a"}, want: []string{"ps", "-a"}},
+		// Bare, these are other commands: inspect of anything, ls of
+		// families.
+		{args: []string{"container", "inspect", "demo"}, want: []string{"container", "inspect", "demo"}},
+		{args: []string{"container", "ls", "-a"}, want: []string{"container", "ls", "-a"}},
+		{args: []string{"container"}, want: []string{"container"}},
+		{args: []string{"start", "demo@main"}, want: []string{"start", "demo@main"}},
+		{args: []string{"volume", "rm", "data"}, want: []string{"volume", "rm", "data"}},
+		{args: []string{"image", "rm", "alpine"}, want: []string{"image", "rm", "alpine"}},
+	} {
+		if got := bareDaemonCommand(test.args); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("bareDaemonCommand(%q)=%q, want %q", test.args, got, test.want)
+		}
 	}
 }
 

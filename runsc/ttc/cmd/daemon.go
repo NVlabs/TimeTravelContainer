@@ -227,6 +227,27 @@ type daemonPlacementClaim struct {
 	AllowMaterializing bool `json:"allow_materializing,omitempty"`
 }
 
+// bareDaemonCommand returns the bare form of a container command, "start
+// ..." for "container start ...", whose handler is the same: a cluster
+// routes, admits and claims by the bare form. In its container form, the
+// start of a stopped branch of a cluster neither waited for the branch's
+// publication nor claimed its placement, so the branch ran on the entry node
+// while its placement stayed unplaced; ps listed it exited, and its next
+// start failed, "repairing committed cold branch metadata". The container
+// commands whose bare form is another command, inspect and ls, keep their
+// form.
+func bareDaemonCommand(args []string) []string {
+	if len(args) < 2 || args[0] != "container" {
+		return args
+	}
+	switch args[1] {
+	case "run", "create", "start", "attach", "logs", "exec", "rm", "ps", "top", "pause", "unpause", "kill", "stop", "wait", "restart":
+		return args[1:]
+	default:
+		return args
+	}
+}
+
 // extractPlacementNode removes the user-facing --node admission constraint
 // from commands whose execution location is selected before command parsing.
 // Fork and migrate consume --node themselves because their source must first
@@ -8030,6 +8051,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		}
 	}()
 	if request.Action == "command" {
+		request.Args = bareDaemonCommand(request.Args)
 		cleanArgs, placementNode, err := extractPlacementNode(request.Args)
 		if err != nil {
 			writeError(err)
