@@ -1037,6 +1037,10 @@ persistent logs:
 ttc logs --follow --tail 100 web@test-b
 ```
 
+As with Docker, `ttc start` of a running branch leaves it running and prints
+its name, and `ttc start -a` of one attaches to its init console, as
+`ttc attach` does.
+
 ## Copy files between the host and a branch
 
 `ttc cp` uses Docker-compatible endpoint syntax. Exactly one operand must be a

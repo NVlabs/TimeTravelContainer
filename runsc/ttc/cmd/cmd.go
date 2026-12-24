@@ -10404,6 +10404,8 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int
 	}
 	switch normalizeLifecycleState(branch.State) {
 	case "created", "exited", "failed", "dead":
+	case "running":
+		return b.startRunning(target, detach, interactive)
 	case "dehydrated":
 		return 1, fmt.Errorf("branch %s is dehydrated; use rehydrate to preserve it or stop it before starting fresh", target)
 	default:
@@ -11012,6 +11014,29 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID string, expo
 	capture.SnapshotID = uint64(origin)
 	return capture, metadata, nil
 }
+
+// startRunning answers a start of target, a running branch, as docker start
+// answers one of a running container: it leaves the branch running and,
+// attached, attaches to its init console, as attach does, until the branch
+// exits or the client detaches. A start of a running branch was refused,
+// "branch ... is running".
+func (b *runtimeBackend) startRunning(target selector, detach, interactive bool) (int, error) {
+	if detach {
+		return 0, nil
+	}
+	// The attachment lasts as long as the branch runs: it holds no lock, as
+	// an attached start's does not once its branch runs.
+	b.signalLifecycleReady()
+	waitStatus, err := b.attach(attachRequest{target: target, stdin: interactive, stdout: true, stderr: true, detachKeys: defaultDetachKeys})
+	if errors.Is(err, errDetached) {
+		return 0, nil
+	}
+	if err != nil {
+		return 1, err
+	}
+	return waitStatusExitCode(waitStatus), nil
+}
+
 func (b *runtimeBackend) finishPreservedPeerStart(info ttcbundle.ContainerInfo, target selector, detach, interactive bool) (int, error) {
 	b.signalLifecycleReady()
 	if detach {

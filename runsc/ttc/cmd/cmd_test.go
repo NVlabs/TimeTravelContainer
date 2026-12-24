@@ -6410,6 +6410,34 @@ func stopPublications(t *testing.T, queue *ttcstorage.Queue) []string {
 	return ids
 }
 
+// A start of a running branch leaves it running and succeeds, as docker
+// start of a running container does: it was refused, "branch ... is
+// running". The fixture's runsc refuses every command but list, so a start
+// that launched anything would fail.
+func TestStartOfARunningBranchLeavesItRunning(t *testing.T) {
+	b, queue := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+		info.State, info.ExitStatus = "running", nil
+		info.Branches[0].State, info.Branches[0].ExitStatus = "running", nil
+	})
+	if status, err := b.start(selector{container: "demo", branch: defaultBranchID}, true, false); status != 0 || err != nil {
+		t.Fatalf("start of a running branch = %d, %v; want 0, nil", status, err)
+	}
+	info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := persistentBranchInfo(info, defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.State != "running" || branch.ExitStatus != nil {
+		t.Errorf("after the start, the branch is %q with status %v, want running", branch.State, branch.ExitStatus)
+	}
+	if pending := stopPublications(t, queue); len(pending) != 0 {
+		t.Errorf("the start queued publications %v, want none", pending)
+	}
+}
+
 // TestFailedStartPublishesTheExit checks that a start of a branch of a cluster
 // that fails publishes the branch's exit, as its stop does. A restart right
 // after the branch exited cancels the publication of the exit under way, a
