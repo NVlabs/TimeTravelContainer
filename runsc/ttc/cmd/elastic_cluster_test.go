@@ -689,6 +689,35 @@ func TestCommandOfManyBranchesReadsTheirPlacementsOnce(t *testing.T) {
 	}
 }
 
+// A command routed to a branch that a removal racing it has removed since is
+// refused as one of a branch that does not exist, which it names as the
+// client did: the client read "validating placement <family ID>@<branch>:
+// file does not exist".
+func TestRoutedCommandOfARemovedBranchNamesItAsGiven(t *testing.T) {
+	store, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := daemonPlacementClaim{FamilyID: "0f3a9c", BranchID: "c2n1", OwnerNode: "node-b", OwnerIncarnation: "boot-b"}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"stop", "-t", "1", "fc@c2n1"}, "branch fc@c2n1 does not exist"},
+		{[]string{"fork", "fc@c2n1", "c3n4"}, "branch fc@c2n1 does not exist"},
+		{[]string{"cp", "fc@c2n1:/etc/hosts", "hosts"}, "branch fc@c2n1 does not exist"},
+		{[]string{"rm", "-f", "gc@c3n4", "fc@c2n1"}, "branch fc@c2n1 does not exist"},
+		// Branches of two families have the claim's name: which family's
+		// the claim is, the arguments do not say.
+		{[]string{"rm", "-f", "fc@c2n1", "gc@c2n1"}, "branch 0f3a9c@c2n1 does not exist"},
+	} {
+		err := validateDaemonPlacementClaimsWithCatalog(t.TempDir(), "node-b", test.args, []daemonPlacementClaim{claim}, store)
+		if err == nil || err.Error() != test.want || !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("validating the claim of %v: %v, want %q, not existing", test.args, err, test.want)
+		}
+	}
+}
+
 func TestDaemonCommandPlacementFencesCatalogGeneration(t *testing.T) {
 	root := t.TempDir()
 	containerDir := filepath.Join(root, "containers", "web")

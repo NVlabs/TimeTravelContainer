@@ -516,16 +516,8 @@ func daemonCommandPlacementWithCatalog(dataRoot string, placements cluster.Place
 	selectors := make([]selector, 0, len(args)-1)
 	named := make(map[string]int)
 	for _, arg := range args[1:] {
-		candidate := arg
-		if colon := strings.IndexByte(candidate, ':'); colon >= 0 {
-			candidate = candidate[:colon]
-		}
-		at := strings.LastIndexByte(candidate, '@')
-		if at <= 0 || at == len(candidate)-1 {
-			continue
-		}
-		selected, err := parseSelector(candidate)
-		if err != nil {
+		selected, ok := routedSelector(arg)
+		if !ok {
 			continue
 		}
 		selectors = append(selectors, selected)
@@ -787,6 +779,55 @@ func daemonCommandActsOnUnplaced(args []string) bool {
 	return len(args) >= 2 && !daemonCommandNeedsPlacementAdmission(args)
 }
 
+// routedSelector returns the branch that arg, an argument of a routed
+// command, names: NAME@BRANCH, or cp's NAME@BRANCH:PATH.
+func routedSelector(arg string) (selector, bool) {
+	candidate := arg
+	if colon := strings.IndexByte(candidate, ':'); colon >= 0 {
+		candidate = candidate[:colon]
+	}
+	at := strings.LastIndexByte(candidate, '@')
+	if at <= 0 || at == len(candidate)-1 {
+		return selector{}, false
+	}
+	selected, err := parseSelector(candidate)
+	return selected, err == nil
+}
+
+// removedClaimError refuses a command routed to a branch that has been
+// removed since. It is os.ErrNotExist.
+type removedClaimError struct {
+	branch string
+}
+
+// Error implements error.Error.
+func (e *removedClaimError) Error() string {
+	return fmt.Sprintf("branch %s does not exist", e.branch)
+}
+
+// Unwrap returns os.ErrNotExist.
+func (e *removedClaimError) Unwrap() error {
+	return os.ErrNotExist
+}
+
+// claimedBranchName names the branch of claim as the command's arguments do,
+// if only one of them names a branch of its name; otherwise by its family's
+// ID.
+func claimedBranchName(args []string, claim daemonPlacementClaim) string {
+	name, found := claim.FamilyID+"@"+claim.BranchID, false
+	for _, arg := range args[1:] {
+		selected, ok := routedSelector(arg)
+		if !ok || selected.branch != claim.BranchID {
+			continue
+		}
+		if found {
+			return claim.FamilyID + "@" + claim.BranchID
+		}
+		name, found = selected.String(), true
+	}
+	return name
+}
+
 func validateDaemonPlacementClaimsWithCatalog(dataRoot, localNode string, args []string, claims []daemonPlacementClaim, placements cluster.PlacementCatalog) error {
 	if len(claims) == 0 {
 		return nil
@@ -805,7 +846,13 @@ func validateDaemonPlacementClaimsWithCatalog(dataRoot, localNode string, args [
 	for _, claim := range claims {
 		found, err := reader.Lookup(claim.FamilyID, claim.BranchID)
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("validating placement %s@%s: %w", claim.FamilyID, claim.BranchID, os.ErrNotExist)
+			// A removal racing the command removed the branch after the
+			// command was routed here. The command is refused as the router
+			// refuses one of a branch it finds gone, naming the branch as
+			// the client did: it read "validating placement <family
+			// ID>@<branch>: file does not exist", as if the cluster's
+			// records were damaged.
+			return &removedClaimError{branch: claimedBranchName(args, claim)}
 		}
 		if err != nil {
 			return fmt.Errorf("loading placement authority: %w", err)
