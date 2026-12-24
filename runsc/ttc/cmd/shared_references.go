@@ -1240,6 +1240,22 @@ func (s *sharedReferenceService) mutateRoots(snapshot ttcsnapshot.SnapshotID, op
 	if err != nil {
 		return err
 	}
+	return mutateSharedRoots(s.reconcileAuthoritativeColdReferences, s.withLedger, roots, retain)
+}
+
+// mutateSharedRoots retains or releases roots, a node's claims on a shared
+// origin's objects, in the ledger withLedger lends. A release first installs
+// the roots the authority selects, by reconcile, as the release of a
+// publication bridge does. A node releases its claims once its repository no
+// longer holds their objects, and a pass installs the authority's roots only
+// from time to time: a publication of a tree unchanged since a canceled
+// publication's origin was rolled forward to shared storage names that
+// origin's objects and has no bridge of its own, and its node released its
+// claim on them once it had published. The tree's root, its last reference
+// gone, was reclaimed before any pass retained it for the publication, and
+// every pass after failed, "owned object ... cannot be retained", as the stop
+// of the coordinator's node then did.
+func mutateSharedRoots(reconcile func() error, withLedger func(func(*ttcsnapshot.ReferenceLedger) error) error, roots map[string]ttcsnapshot.ObjectID, retain bool) error {
 	names := make([]string, 0, len(roots))
 	for name := range roots {
 		names = append(names, name)
@@ -1248,8 +1264,10 @@ func (s *sharedReferenceService) mutateRoots(snapshot ttcsnapshot.SnapshotID, op
 	action := "release"
 	if retain {
 		action = "retain"
+	} else if err := reconcile(); err != nil {
+		return fmt.Errorf("reconciling replacement roots: %w", err)
 	}
-	return s.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+	return withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
 		return applySharedRootMutation(ledger, names, roots, action, retain)
 	})
 }
@@ -1498,12 +1516,19 @@ func (s *sharedReferenceService) reconcileAuthoritativeColdReferences() error {
 	if err != nil {
 		return err
 	}
+	return s.reconcileColdReferencesOf(state, s.withLedger)
+}
+
+// reconcileColdReferencesOf is a pass of reconcileAuthoritativeColdReferences,
+// which holds coldMu, over state, the authority's, in the ledger withLedger
+// lends.
+func (s *sharedReferenceService) reconcileColdReferencesOf(state *cluster.AuthorityState, withLedger func(func(*ttcsnapshot.ReferenceLedger) error) error) error {
 	desired, err := s.authoritativeColdReferences(state)
 	if err != nil {
 		return err
 	}
 	var current map[string]ttcsnapshot.ObjectID
-	if err := s.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+	if err := withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
 		current = ledger.References()
 		return nil
 	}); err != nil {
@@ -1558,12 +1583,12 @@ func (s *sharedReferenceService) reconcileAuthoritativeColdReferences() error {
 	}
 	sort.Strings(retain)
 	sort.Strings(release)
-	if err := s.importMissedSharedOrigins(state, desired, retain); err != nil {
+	if err := s.importMissedSharedOrigins(state, desired, retain, withLedger); err != nil {
 		return err
 	}
 	s.coldPass++
 	mutations := coldReferenceMutations(desired, current, retain, release, s.coldPass)
-	return s.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+	return withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
 		return applySharedReferenceBatches(ledger, mutations)
 	})
 }
@@ -1577,9 +1602,9 @@ func (s *sharedReferenceService) reconcileAuthoritativeColdReferences() error {
 // roots, "owned object ... cannot be retained", a node's stop with them. The
 // origin's live manifest references and the names retain selects in it are
 // its baseline, so that no object reachable from them is imported unreferenced.
-func (s *sharedReferenceService) importMissedSharedOrigins(state *cluster.AuthorityState, desired map[string]ttcsnapshot.ObjectID, retain []string) error {
+func (s *sharedReferenceService) importMissedSharedOrigins(state *cluster.AuthorityState, desired map[string]ttcsnapshot.ObjectID, retain []string, withLedger func(func(*ttcsnapshot.ReferenceLedger) error) error) error {
 	var owned []ttcsnapshot.SnapshotID
-	if err := s.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+	if err := withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
 		owned = ledger.Origins()
 		return nil
 	}); err != nil {
@@ -1604,7 +1629,7 @@ func (s *sharedReferenceService) importMissedSharedOrigins(state *cluster.Author
 		if err != nil {
 			return err
 		}
-		if err := s.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+		if err := withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
 			return ledger.ImportOrigin(origin, objects, references)
 		}); err != nil {
 			return fmt.Errorf("importing shared origin %d the ledger missed: %w", origin, err)

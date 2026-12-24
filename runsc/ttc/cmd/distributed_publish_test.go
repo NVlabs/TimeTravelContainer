@@ -376,6 +376,114 @@ func TestReconciliationImportsAnOriginTheLedgerMissed(t *testing.T) {
 	}
 }
 
+// A node releases its claims on a shared origin's objects once its repository
+// no longer holds them, and a pass installs the roots the authority selects
+// only from time to time. A publication of a tree unchanged since a canceled
+// publication's origin was rolled forward to shared storage names that
+// origin's objects, with no bridge of its own: once its node released its
+// claim, the tree's root was reclaimed before any pass retained it, and every
+// pass after failed, "owned object ... cannot be retained". A release installs
+// the authority's roots first; a retain, which takes no reference away, waits
+// for no pass.
+func TestClaimReleaseKeepsAPublishedRoot(t *testing.T) {
+	sharedRoot := t.TempDir()
+	packs, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(sharedRoot, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &sharedReferenceService{sharedRoot: sharedRoot, packs: packs}
+	root := ttcsnapshot.ObjectID{Snapshot: 9, Ordinal: 0x0f, Kind: ttcsnapshot.ObjectKindMetadata}
+	claim := func(operation string) map[string]ttcsnapshot.ObjectID {
+		roots, err := graphReferenceRoots(9, operation, []cluster.SnapshotRootBinding{{Object: root.String()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return roots
+	}
+	// The canceled publication's origin, with its provider's baseline and
+	// the claim of the node that kept its tree.
+	kept := claim("branch-kept")
+	references := providerBaselineReferences(9, map[string]ttcsnapshot.ObjectID{"root/filesystem/main": root})
+	for name, object := range kept {
+		references[name] = object
+	}
+	ledger := ttcsnapshot.NewReferenceLedger()
+	if err := ledger.ImportOrigin(9, []ttcsnapshot.Object{{ID: root, State: ttcsnapshot.ObjectLive}}, references); err != nil {
+		t.Fatal(err)
+	}
+	withLedger := func(fn func(*ttcsnapshot.ReferenceLedger) error) error { return fn(ledger) }
+	// Shared, the origin is no longer its provider's: a pass releases the
+	// provider's baseline, and the claim is the root's last reference.
+	state := &cluster.AuthorityState{NextSnapshotID: 10, SharedOrigins: map[uint64]bool{9: true}, Branches: map[string]cluster.BranchAuthority{}}
+	if err := service.reconcileColdReferencesOf(state, withLedger); err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.References(); len(got) != 1 {
+		t.Fatalf("once the origin is shared, references are %v, want the claim alone", got)
+	}
+	// The publication of the unchanged tree commits.
+	manifest := coldBranchManifest{
+		Version: 5, Container: "family", Branch: "main", PublicationID: "publication-2", Kind: "stop",
+		CreatedAt: time.Now().UTC(), Filesystems: []coldFilesystemSnapshot{{
+			Root: cluster.FilesystemRootDescriptor{
+				Source: "rootfs", RepositoryID: "repository", RestoreID: "repository", BranchID: "ttc-publish-2",
+				Root: root.String(), NextInode: 10,
+			},
+			Origins: []uint64{9},
+		}},
+	}
+	path := coldManifestPath(sharedRoot, manifest.Container, manifest.Branch, manifest.PublicationID)
+	if err := writeDurableJSON(path, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(sharedRoot, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Branches["main"] = cluster.BranchAuthority{FamilyID: "family", BranchID: "main", PublicationID: manifest.PublicationID, Roots: cluster.DurableRoots{FilesystemRoot: relative}}
+	passes := 0
+	reconcile := func() error {
+		passes++
+		return service.reconcileColdReferencesOf(state, withLedger)
+	}
+	// A release whose pass fails releases nothing.
+	failing := func() error { return errors.New("authority unavailable") }
+	if err := mutateSharedRoots(failing, withLedger, kept, false); err == nil || !strings.Contains(err.Error(), "authority unavailable") {
+		t.Fatalf("a release whose pass failed = %v, want its error", err)
+	}
+	for name, object := range kept {
+		if ledger.References()[name] != object {
+			t.Fatalf("a release whose pass failed took the claim %q", name)
+		}
+	}
+	if err := mutateSharedRoots(reconcile, withLedger, kept, false); err != nil {
+		t.Fatalf("releasing the node's claim: %v", err)
+	}
+	if passes != 1 {
+		t.Fatalf("the release made %d passes first, want 1", passes)
+	}
+	if collected, err := ledger.Collect(16); err != nil || collected != 0 {
+		t.Fatalf("collection after the claim's release = (%d, %v), want nothing", collected, err)
+	}
+	if err := service.reconcileColdReferencesOf(state, withLedger); err != nil {
+		t.Fatalf("a pass after the claim's release: %v", err)
+	}
+	identity := coldBranchReferenceIdentity("family", "main", manifest.PublicationID)
+	rootName := fmt.Sprintf("root/cold/%x", sha256.Sum256([]byte(identity+"\x00rootfs\x00"+root.String())))
+	if got := ledger.References(); len(got) != 1 || got[rootName] != root {
+		t.Fatalf("references are %v, want the publication's root alone as %q", got, rootName)
+	}
+	fork := claim("fork")
+	if err := mutateSharedRoots(reconcile, withLedger, fork, true); err != nil || passes != 1 {
+		t.Fatalf("retaining a claim = %v after %d passes, want it retained after the release's one", err, passes)
+	}
+	for name, object := range fork {
+		if ledger.References()[name] != object {
+			t.Fatalf("the retained claim %q is not the ledger's", name)
+		}
+	}
+}
+
 func TestTerminalSourceAction(t *testing.T) {
 	tests := []struct {
 		name   string
