@@ -5358,10 +5358,14 @@ func psRows(families []Family, now time.Time, noTrunc bool) []psRow {
 			id := displayContainerID(family.ID, noTrunc) + "@" + branch.ID
 			name := displayName + "@" + branch.ID
 			runningFor := formatImageAge(now, created)
-			// As Docker's ps says: up since the branch started, which a
-			// fork did when it was made, and exited how long ago.
+			// As Docker's ps says: up since the branch last started, or,
+			// a fork that has not since, when it was made, and exited how
+			// long ago. A record of an earlier build has main's start
+			// only.
 			started := created
-			if branch.ID == defaultBranchID && family.StartedAt != nil {
+			if branch.StartedAt != nil {
+				started = *branch.StartedAt
+			} else if branch.ID == defaultBranchID && family.StartedAt != nil {
 				started = *family.StartedAt
 			}
 			status := branch.State
@@ -7082,6 +7086,7 @@ type Branch struct {
 	State                       string     `json:"state"`
 	ExitStatus                  *int       `json:"exit_status,omitempty"`
 	ExitedAt                    *time.Time `json:"exited_at,omitempty"`
+	StartedAt                   *time.Time `json:"started_at,omitempty"`
 	StorageState                string     `json:"storage_state"`
 	PublicationID               string     `json:"publication_id,omitempty"`
 	StorageError                string     `json:"storage_error,omitempty"`
@@ -12641,6 +12646,25 @@ func inspectMounts(spec *specs.Spec) ([]InspectMount, []string, map[string]strin
 	return mounts, binds, tmpfs
 }
 
+// inspectMainBranch is the main branch of the family that container records
+// and family lists, as family lists it, if it does, which a live runtime
+// gives the state of.
+func inspectMainBranch(container ttcbundle.ContainerInfo, family *Family) (Branch, bool) {
+	if family != nil {
+		for _, branch := range family.Branches {
+			if branch.ID == defaultBranchID {
+				return branch, true
+			}
+		}
+	}
+	for _, branch := range container.Branches {
+		if branch.ID == defaultBranchID {
+			return persistentBranchView(branch), true
+		}
+	}
+	return Branch{}, false
+}
+
 func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, family *Family, runtimeErr string) InspectInfo {
 	container.State = normalizeLifecycleState(container.State)
 	for i := range container.Branches {
@@ -12663,6 +12687,19 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 	exitCode := 0
 	if container.ExitStatus != nil {
 		exitCode = *container.ExitStatus
+	}
+	// The state is main's, and so are the times and the exit code, as
+	// Docker's are its container's: the family's exit is its last branch's,
+	// and it had none while another branch ran, and so inspect gave exit
+	// code 0 of a main that exited with 3.
+	startedAt, finishedAt := container.StartedAt, container.ExitedAt
+	if main, ok := inspectMainBranch(container, family); ok {
+		if main.StartedAt != nil {
+			startedAt = main.StartedAt
+		}
+		if state == "exited" && main.ExitStatus != nil {
+			exitCode, finishedAt = *main.ExitStatus, main.ExitedAt
+		}
 	}
 	sandboxPID := 0
 	stateError := runtimeErr
@@ -12812,7 +12849,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		State: InspectState{
 			Status: state, Running: state == "running" || state == "paused", Paused: state == "paused",
 			OOMKilled: state == "exited" && container.OOMKilled, Dead: state == "failed" || state == "destroying", Pid: sandboxPID, ExitCode: exitCode,
-			Error: stateError, StartedAt: inspectTimestamp(container.StartedAt), FinishedAt: inspectTimestamp(container.ExitedAt),
+			Error: stateError, StartedAt: inspectTimestamp(startedAt), FinishedAt: inspectTimestamp(finishedAt),
 		},
 		Image: container.Digest, Name: "/" + container.Name, Driver: driver,
 		Platform: container.Platform, RestartCount: 0,
@@ -15393,6 +15430,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 				family.LiveForkEligible = persistent.LiveForkEligible
 				family.LiveForkWaiver = persistent.LiveForkWaiver
 				family.CreatedAt = persistent.CreatedAt
+				family.StartedAt = persistent.StartedAt
 				liveLocal := make([]Branch, 0, len(family.Branches))
 				persistentByID := make(map[string]Branch, len(persistent.Branches))
 				for _, branch := range persistent.Branches {
@@ -15469,7 +15507,11 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 					continue
 				}
 				family.State = normalizeLifecycleState(reconciled.State)
-				family.StartedAt = reconciled.StartedAt
+				// A runtime's start is of a branch of the family that it
+				// holds, not main's.
+				if !reconciled.IsDistributedPhysicalRuntime() {
+					family.StartedAt = reconciled.StartedAt
+				}
 				// The record is a family's, read with all of the family's
 				// placements (see above), or a physical runtime's, read with
 				// those of its branches.
@@ -16157,7 +16199,7 @@ func normalizeLifecycleState(state string) string {
 func persistentBranchView(info ttcbundle.BranchInfo) Branch {
 	return Branch{
 		ID: info.ID, NodeID: info.NodeID, ParentID: info.ParentID, Quarantined: info.Quarantined, State: normalizeLifecycleState(info.State), CreatedAt: info.CreatedAt,
-		ExitStatus: info.ExitStatus, ExitedAt: info.ExitedAt, StorageState: info.StorageState, PublicationID: info.PublicationID, StorageError: info.StorageError,
+		ExitStatus: info.ExitStatus, ExitedAt: info.ExitedAt, StartedAt: info.StartedAt, StorageState: info.StorageState, PublicationID: info.PublicationID, StorageError: info.StorageError,
 		StorageManifest: info.StorageManifest, SnapshotID: info.SnapshotID, MemoryRoots: append([]string(nil), info.MemoryRoots...),
 		MemoryRootObjects: append([]string(nil), info.MemoryRootObjects...),
 		ControlRoot:       info.ControlRoot, ControlRootObject: info.ControlRootObject,
@@ -16338,6 +16380,9 @@ func mergeBranchHistory(history, live []Branch) []Branch {
 			// Sentry, whose cached BranchInfo is not authoritative.
 			branch.Quarantined = recorded.Quarantined
 			branch.NodeID = recorded.NodeID
+			// The runtime's branch was made when it last started, but a
+			// rehydration keeps when the branch it captured was.
+			branch.StartedAt = recorded.StartedAt
 			branch.StorageState = recorded.StorageState
 			branch.PublicationID = recorded.PublicationID
 			branch.StorageError = recorded.StorageError

@@ -951,6 +951,65 @@ func TestPublishingBranch(t *testing.T) {
 	}
 }
 
+// A branch's start, or rehydration, is its own, and the family's is its main
+// branch's, which ps lists main up since and inspect gives: another branch's
+// start moved the family's, and main was listed up since then.
+func TestBranchStartIsTheBranchs(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "container-id")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	familyStarted := time.Date(2026, time.December, 24, 1, 0, 0, 0, time.UTC)
+	info := ContainerInfo{ID: "container-id", Name: "example", BundleDir: bundleDir, State: "running", StartedAt: &familyStarted, Branches: []BranchInfo{
+		{ID: "main", FilesystemBranch: "main", State: "running", StorageState: "local"},
+		{ID: "y", FilesystemBranch: "b-y", State: "exited", StorageState: "local"},
+	}}
+	if err := writeCurrentContainerFixture(filepath.Join(containerDir, "container.json"), &info); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	load := func() ContainerInfo {
+		t.Helper()
+		loaded, err := store.LoadContainer("example")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loaded
+	}
+	before := time.Now().UTC()
+	if err := store.RecordBranchStart("example", "y", ""); err != nil {
+		t.Fatal(err)
+	}
+	loaded := load()
+	if started := loaded.Branches[1].StartedAt; started == nil || started.Before(before) {
+		t.Errorf("the branch's start is %v, want after %v", started, before)
+	}
+	if loaded.StartedAt == nil || !loaded.StartedAt.Equal(familyStarted) || loaded.Branches[0].StartedAt != nil {
+		t.Errorf("a branch's start moved main's to %v, the family's to %v", loaded.Branches[0].StartedAt, loaded.StartedAt)
+	}
+	if err := store.RecordBranchActivation("example", "main", "paused", ""); err != nil {
+		t.Fatal(err)
+	}
+	loaded = load()
+	if started := loaded.Branches[0].StartedAt; started == nil || started.Before(before) || loaded.StartedAt == nil || !loaded.StartedAt.Equal(*started) {
+		t.Errorf("main's rehydration started it at %v, the family at %v", started, loaded.StartedAt)
+	}
+	// A checkpoint's restore starts main.
+	afterRehydration := time.Now().UTC()
+	if err := store.UpdateState("example", "running", nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded = load()
+	if started := loaded.Branches[0].StartedAt; started == nil || started.Before(afterRehydration) || loaded.StartedAt == nil || !loaded.StartedAt.Equal(*started) {
+		t.Errorf("a restore started main at %v, the family at %v", started, loaded.StartedAt)
+	}
+}
+
 // A name that resolved once resolves again without a full listing, and still
 // follows the records when a family is renamed, removed, or its name reused.
 // A container's name never changes, but it can be removed, and its name taken

@@ -766,6 +766,10 @@ type BranchInfo struct {
 	State                              string     `json:"state"`
 	ExitStatus                         *int       `json:"exit_status,omitempty"`
 	ExitedAt                           *time.Time `json:"exited_at,omitempty"`
+	// StartedAt is when the branch last started: a start, a restart or a
+	// rehydration. A branch that has not since its fork has none: it
+	// started when it was made, at CreatedAt.
+	StartedAt *time.Time `json:"started_at,omitempty"`
 	// StorageState describes where the authoritative captured snapshot is.
 	// It is independent of the process lifecycle in State. StorageResident
 	// marks a dehydrated branch whose capture only its family's Sentry holds.
@@ -4998,6 +5002,10 @@ func (s Store) UpdateState(name, state string, exitStatus *int) error {
 		for i := range info.Branches {
 			if info.Branches[i].ID == "main" {
 				updateBranchLifecycle(&info.Branches[i], state, exitStatus, now)
+				if state == "running" {
+					started := now
+					info.Branches[i].StartedAt = &started
+				}
 				found = true
 				break
 			}
@@ -5917,7 +5925,14 @@ func (s Store) RecordBranchActivation(name, branchID, state, nodeID string) erro
 			branch.StorageState = "local"
 			branch.StorageError = ""
 			branch.StorageRetryAt = time.Time{}
-			info.StartedAt = &now
+			started := now
+			branch.StartedAt = &started
+			// The family's start is its main branch's, whose state inspect
+			// gives: another branch's start, or rehydration, moved it, and
+			// main was listed up since then.
+			if branchID == "main" {
+				info.StartedAt = &now
+			}
 			info.ExitStatus = nil
 			info.ExitedAt = nil
 			recomputeContainerState(info)

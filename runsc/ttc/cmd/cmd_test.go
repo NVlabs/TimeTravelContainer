@@ -1445,12 +1445,13 @@ func TestPsFormatIsDockers(t *testing.T) {
 	}
 }
 
-// A branch's status is Docker's: up for how long since it started, a fork
-// since it was made, and paused as well, or exited with its status how long
-// ago; and its age is as Docker's.
+// A branch's status is Docker's: up for how long since it last started, a
+// fork that has not since it was made, and paused as well, or exited with its
+// status how long ago; and its age is as Docker's.
 func TestPsStatusIsDockers(t *testing.T) {
 	now := time.Date(2026, time.December, 24, 12, 0, 0, 0, time.UTC)
 	started := now.Add(-5 * time.Second)
+	restarted := now.Add(-30 * time.Second)
 	exited := now.Add(-90 * time.Second)
 	status := 3
 	families := []Family{{
@@ -1461,6 +1462,7 @@ func TestPsStatusIsDockers(t *testing.T) {
 			{ID: "done", State: "exited", ExitStatus: &status, ExitedAt: &exited, CreatedAt: now.Add(-3 * 24 * time.Hour)},
 			{ID: "old", State: "exited", ExitStatus: &status, CreatedAt: now.Add(-500 * time.Millisecond)},
 			{ID: "made", State: "created", CreatedAt: now.Add(-time.Second)},
+			{ID: "again", State: "running", CreatedAt: now.Add(-time.Hour), StartedAt: &restarted},
 		},
 	}}
 	var got []string
@@ -1473,9 +1475,20 @@ func TestPsStatusIsDockers(t *testing.T) {
 		"web@done|Exited (3) About a minute ago|3 days ago",
 		"web@old|Exited (3)|Less than a second ago",
 		"web@made|Created|1 second ago",
+		"web@again|Up 30 seconds|About an hour ago",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ps rows=%q, want %q", got, want)
+	}
+	// Main's start is its own, as a fork's is, before the family's, which
+	// a record of an earlier build has of main alone.
+	families[0].Branches[0].StartedAt = &restarted
+	if rows := psRows(families, now, false); rows[0].Status != "Up 30 seconds" {
+		t.Errorf("main branch status after its start=%q, want Up 30 seconds", rows[0].Status)
+	}
+	families[0].Branches[0].StartedAt = nil
+	if view := persistentBranchView(ttcbundle.BranchInfo{ID: "again", State: "running", StartedAt: &restarted}); view.StartedAt == nil || !view.StartedAt.Equal(restarted) {
+		t.Errorf("a branch's view has started at %v, want %v", view.StartedAt, restarted)
 	}
 	// The branches ps lists have their exits' times from their records.
 	if view := persistentBranchView(ttcbundle.BranchInfo{ID: "done", State: "exited", ExitStatus: &status, ExitedAt: &exited}); view.ExitedAt == nil || !view.ExitedAt.Equal(exited) {
@@ -10329,12 +10342,70 @@ func TestManagedVolumeMountParsing(t *testing.T) {
 	}
 }
 
+// inspect's state is the family's main branch's, as Docker's is its
+// container's: its start, and, exited, its exit code and time. The family's
+// start was the last of any branch's, and its exit its last branch's, or
+// none while another branch ran: inspect gave exit code 0 of a main that
+// exited with 3.
+func TestInspectStateIsMains(t *testing.T) {
+	at := func(seconds int) *time.Time {
+		value := time.Date(2026, time.December, 24, 1, 0, seconds, 0, time.UTC)
+		return &value
+	}
+	three, nine := 3, 9
+	primary := ttcbundle.BranchInfo{ID: "main", State: "exited", ExitStatus: &three, ExitedAt: at(30), StartedAt: at(10)}
+	running := ttcbundle.BranchInfo{ID: "y", State: "running", StartedAt: at(40)}
+	exited := ttcbundle.BranchInfo{ID: "y", State: "exited", ExitStatus: &nine, ExitedAt: at(50), StartedAt: at(40)}
+	for _, tc := range []struct {
+		name      string
+		container ttcbundle.ContainerInfo
+		listed    bool
+		want      InspectState
+	}{
+		{
+			name:      "main exited, y running",
+			container: ttcbundle.ContainerInfo{State: "running", StartedAt: at(40), Branches: []ttcbundle.BranchInfo{primary, running}},
+			listed:    true,
+			want:      InspectState{Status: "exited", ExitCode: 3, StartedAt: inspectTimestamp(at(10)), FinishedAt: inspectTimestamp(at(30))},
+		},
+		{
+			name:      "all exited, y last, unlisted",
+			container: ttcbundle.ContainerInfo{State: "exited", StartedAt: at(40), ExitStatus: &nine, ExitedAt: at(50), Branches: []ttcbundle.BranchInfo{primary, exited}},
+			want:      InspectState{Status: "exited", ExitCode: 3, StartedAt: inspectTimestamp(at(10)), FinishedAt: inspectTimestamp(at(30))},
+		},
+		{
+			// A record of an earlier build has the family's start alone.
+			name: "main running, its start unrecorded",
+			container: ttcbundle.ContainerInfo{State: "running", StartedAt: at(40), Branches: []ttcbundle.BranchInfo{
+				{ID: "main", State: "running"}, running,
+			}},
+			listed: true,
+			want:   InspectState{Status: "running", Running: true, StartedAt: inspectTimestamp(at(40)), FinishedAt: inspectTimestamp(nil)},
+		},
+	} {
+		tc.container.ID, tc.container.Name = "web", "web"
+		var family *Family
+		if tc.listed {
+			family = &Family{ID: "web", Name: "web", State: tc.container.State, StartedAt: tc.container.StartedAt, Branches: persistentBranches(tc.container.Branches)}
+		}
+		state := buildInspectInfo(tc.container, nil, family, "").State
+		if state.Status != tc.want.Status || state.Running != tc.want.Running || state.ExitCode != tc.want.ExitCode ||
+			state.StartedAt != tc.want.StartedAt || state.FinishedAt != tc.want.FinishedAt {
+			t.Errorf("%s: state=%+v, want %+v", tc.name, state, tc.want)
+		}
+	}
+}
+
 func TestMergeBranchHistoryUsesPersistedReparenting(t *testing.T) {
 	now := time.Now().UTC()
+	rehydrated := now.Add(time.Minute)
 	merged := mergeBranchHistory(
-		[]Branch{{ID: "child", ParentID: "", Quarantined: true, State: "running", CreatedAt: now, SnapshotID: 41, MemoryRoots: []string{"memory/41/root"}, MemoryRootObjects: []string{"0000000000000029-03-0000000000000001"}}},
+		[]Branch{{ID: "child", ParentID: "", Quarantined: true, State: "running", CreatedAt: now, StartedAt: &rehydrated, SnapshotID: 41, MemoryRoots: []string{"memory/41/root"}, MemoryRootObjects: []string{"0000000000000029-03-0000000000000001"}}},
 		[]Branch{{ID: "child", ParentID: "removed-parent", State: "paused", CreatedAt: now}},
 	)
+	if len(merged) != 1 || merged[0].StartedAt == nil || !merged[0].StartedAt.Equal(rehydrated) {
+		t.Fatalf("merged branch=%+v, want the recorded start", merged)
+	}
 	if len(merged) != 1 || merged[0].ParentID != "" || !merged[0].Quarantined || merged[0].State != "paused" ||
 		merged[0].SnapshotID != 41 || !slices.Equal(merged[0].MemoryRoots, []string{"memory/41/root"}) || !slices.Equal(merged[0].MemoryRootObjects, []string{"0000000000000029-03-0000000000000001"}) {
 		t.Fatalf("merged branch=%+v, want persisted parent and live state", merged)
