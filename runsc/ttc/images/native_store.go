@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	containerdimages "github.com/containerd/containerd/v2/core/images"
@@ -27,6 +28,11 @@ const nativeCatalogVersion = 1
 // content store: its layer's, its configuration's and its manifest's. No
 // later write resumes one (see pruneNativeIngestDirectories).
 const commitIngestPrefix = "ttc-commit-"
+
+// staleIngestAge is how long a pull's or a load's transaction may go
+// unwritten before a store removes it: a day, as containerd keeps one for
+// the lease of the pull that made it.
+const staleIngestAge = 24 * time.Hour
 
 type imageRecord struct {
 	Info   Info               `json:"info"`
@@ -143,8 +149,9 @@ func (s *nativeStore) close() {
 	// observed as a failed rmdir even though the directory becomes empty as the
 	// writer closes. Prune the direct ingest children that no write will
 	// finish at the outer store lifetime boundary, the lock still held: the
-	// empty ones, and a commit's that a killed process left.
-	_ = pruneNativeIngestDirectories(filepath.Join(s.root, "content", "ingest"))
+	// empty ones, a commit's that a killed process left, and the ones no
+	// write has touched for a day.
+	_ = pruneNativeIngestDirectories(filepath.Join(s.root, "content", "ingest"), time.Now())
 	_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 	_ = s.lock.Close()
 	s.lock = nil
@@ -152,13 +159,15 @@ func (s *nativeStore) close() {
 
 // pruneNativeIngestDirectories removes, from the content store's ingest
 // directory root, the transactions that no write will finish: an empty one,
-// and a commit's. Its caller holds the store's lock, which every write holds
-// from its start to its end, so a commit's transaction there is one whose
-// process was killed before it ended. Under a ref of its own, a commit's
-// layer was never resumed: each such kill left up to the whole layer for
-// good. A pull's or a load's transaction stays, for the next pull or load of
-// the same content to resume it, and so does one without a ref.
-func pruneNativeIngestDirectories(root string) error {
+// a commit's, and one that no write has touched for staleIngestAge before
+// now. Its caller holds the store's lock, which every write holds from its
+// start to its end, so a transaction there is one whose process was killed
+// before it ended, or whose write failed. Under a ref of its own, a
+// commit's layer was never resumed: each such kill left up to the whole
+// layer for good. The next pull or load of the same content resumes a
+// pull's or a load's, but none may come: a pull that failed, was killed or
+// was cancelled left its partial layers for good. One without a ref stays.
+func pruneNativeIngestDirectories(root string, now time.Time) error {
 	entries, err := os.ReadDir(root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -178,10 +187,15 @@ func pruneNativeIngestDirectories(root string) error {
 			continue
 		}
 		if len(children) != 0 {
-			if ref, err := os.ReadFile(filepath.Join(path, "ref")); err == nil && strings.HasPrefix(string(ref), commitIngestPrefix) {
-				if err := os.RemoveAll(path); err != nil {
-					result = errors.Join(result, err)
-				}
+			ref, err := os.ReadFile(filepath.Join(path, "ref"))
+			if err != nil {
+				continue
+			}
+			if !strings.HasPrefix(string(ref), commitIngestPrefix) && now.Sub(lastWritten(children, now)) < staleIngestAge {
+				continue
+			}
+			if err := os.RemoveAll(path); err != nil {
+				result = errors.Join(result, err)
 			}
 			continue
 		}
@@ -190,6 +204,23 @@ func pruneNativeIngestDirectories(root string) error {
 		}
 	}
 	return result
+}
+
+// lastWritten returns the newest modification time of a transaction's
+// files, entries: its data's is that of its last write. A file that cannot
+// be read counts as written now.
+func lastWritten(entries []os.DirEntry, now time.Time) time.Time {
+	var last time.Time
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil {
+			return now
+		}
+		if info.ModTime().After(last) {
+			last = info.ModTime()
+		}
+	}
+	return last
 }
 
 func newNativeCatalog() nativeCatalog {

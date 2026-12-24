@@ -861,20 +861,40 @@ func TestPruneNativeIngestDirectories(t *testing.T) {
 		}
 		return path
 	}
+	now := time.Now()
+	old := now.Add(-staleIngestAge - time.Minute)
 	empty := transaction("empty", nil)
 	nonempty := transaction("nonempty", map[string]string{"data": "pending"})
 	pull := transaction("pull", map[string]string{"ref": "layer-sha256:0123", "data": "partial"})
 	layer := transaction("layer", map[string]string{"ref": commitIngestPrefix + "layer-1-2", "data": "partial"})
 	config := transaction("config", map[string]string{"ref": commitIngestPrefix + "config-0123", "startedat": "0"})
-	if err := pruneNativeIngestDirectories(root); err != nil {
+	// A pull's transaction is kept for a day after its last write, judged by
+	// its newest file, and one without a ref is kept however old.
+	stale := transaction("stale", map[string]string{"ref": "layer-sha256:4567", "data": "partial"})
+	recent := transaction("recent", map[string]string{"ref": "layer-sha256:89ab", "data": "partial"})
+	resumed := transaction("resumed", map[string]string{"ref": "layer-sha256:cdef", "data": "partial"})
+	orphan := transaction("orphan", map[string]string{"data": "partial"})
+	for path, written := range map[string]time.Time{
+		filepath.Join(stale, "ref"):   old,
+		filepath.Join(stale, "data"):  old,
+		filepath.Join(recent, "ref"):  now.Add(-staleIngestAge + time.Minute),
+		filepath.Join(recent, "data"): now.Add(-staleIngestAge + time.Minute),
+		filepath.Join(resumed, "ref"): old,
+		filepath.Join(orphan, "data"): old,
+	} {
+		if err := os.Chtimes(path, written, written); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pruneNativeIngestDirectories(root, now); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{empty, layer, config} {
+	for _, path := range []string{empty, layer, config, stale} {
 		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("ingest directory %s remains: %v", filepath.Base(path), err)
 		}
 	}
-	for _, path := range []string{nonempty, pull} {
+	for _, path := range []string{nonempty, pull, recent, resumed, orphan} {
 		if _, err := os.Stat(filepath.Join(path, "data")); err != nil {
 			t.Errorf("ingest transaction %s was modified: %v", filepath.Base(path), err)
 		}
@@ -882,16 +902,17 @@ func TestPruneNativeIngestDirectories(t *testing.T) {
 }
 
 // A commit killed while it wrote its layer left the write's transaction in
-// the content store, which no later write resumed. The next store to close
-// removes it, and keeps a pull's for the next pull of its content.
-func TestClosingTheStoreRemovesTheWritesOfAKilledCommit(t *testing.T) {
+// the content store, which no later write resumed, and so did a pull whose
+// content no pull came for. The next store to close removes them, and keeps
+// a pull's that the next pull of its content may still resume.
+func TestClosingTheStoreRemovesTransactionsNoWriteWillFinish(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	store, err := openNativeStore(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range []string{commitIngestPrefix + "layer-1-2", "layer-sha256:0123"} {
+	for _, ref := range []string{commitIngestPrefix + "layer-1-2", "layer-sha256:0123", "layer-sha256:4567"} {
 		writer, err := content.OpenWriter(ctx, store.content, content.WithRef(ref))
 		if err != nil {
 			store.close()
@@ -903,6 +924,28 @@ func TestClosingTheStoreRemovesTheWritesOfAKilledCommit(t *testing.T) {
 		}
 		if err := writer.Close(); err != nil {
 			t.Error(err)
+		}
+	}
+	// The second pull's transaction was last written over a day ago.
+	ingest := filepath.Join(root, "image-store", "content", "ingest")
+	transactions, err := os.ReadDir(ingest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-staleIngestAge - time.Minute)
+	for _, transaction := range transactions {
+		path := filepath.Join(ingest, transaction.Name())
+		if ref, err := os.ReadFile(filepath.Join(path, "ref")); err != nil || string(ref) != "layer-sha256:4567" {
+			continue
+		}
+		files, err := os.ReadDir(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if err := os.Chtimes(filepath.Join(path, file.Name()), old, old); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	store.close()
@@ -920,7 +963,7 @@ func TestClosingTheStoreRemovesTheWritesOfAKilledCommit(t *testing.T) {
 		left = append(left, status.Ref)
 	}
 	if !slices.Equal(left, []string{"layer-sha256:0123"}) {
-		t.Errorf("transactions left: %q, want only the pull's", left)
+		t.Errorf("transactions left: %q, want only the recent pull's", left)
 	}
 }
 
