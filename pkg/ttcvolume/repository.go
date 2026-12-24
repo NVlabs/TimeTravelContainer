@@ -2473,16 +2473,18 @@ func (r *Repository) recoverGraphState() error {
 
 		pinNames := make([]string, 0, len(inspection.Pins))
 		for name := range inspection.Pins {
-			// Observation pins are process-scoped read leases. A clean reader
-			// removes its pin before closing the repository; seeing one while a
-			// repository is reopened means its daemon operation was interrupted.
+			// Observation pins are process-scoped read leases, and
+			// construction pins write leases. A clean handle removes its pins
+			// before it closes the repository; seeing one while the repository
+			// is reopened means its operation was interrupted, unless its
+			// handle is open still (see releaseInterruptedPins).
 			if strings.HasPrefix(name, "construct/") || strings.HasPrefix(name, "observe/") {
 				pinNames = append(pinNames, name)
 			}
 		}
 		sort.Strings(pinNames)
-		if err := r.graph.DeletePins(pinNames); err != nil && !errors.Is(err, ttcsnapshot.ErrSnapshotLedgerFrozen) {
-			return fmt.Errorf("releasing interrupted construction pins: %w", err)
+		if err := r.releaseInterruptedPins(pinNames); err != nil {
+			return err
 		}
 		// Recovery has already paid the cost of replaying the selected WAL. Seal
 		// that work into a compact generation before making the repository
@@ -2497,6 +2499,41 @@ func (r *Repository) recoverGraphState() error {
 		}
 		return nil
 	})
+}
+
+// releaseInterruptedPins releases the observation and construction pins
+// names, left by handles that no longer hold the repository open, if no handle
+// holds the repository's lifecycle lease. A handle that does may hold them
+// still: a runtime's, which holds the lease for as long as it holds the
+// repository open, or one that a diff or stats opens as a runtime does
+// (OpenRepositoryFD), which pins the roots it reads. Released beneath such a
+// reader, its pins were gone when it ended its read, which then failed "file
+// does not exist": a diff or stats of a branch right after its stop failed
+// so whenever the stop's publication opened the repository meanwhile. While
+// the lease is held, the pins of an interrupted operation wait for an open
+// that finds it free, as a collection of what they hold waits (see
+// GarbageCollectIdle). The caller holds the repository lock.
+func (r *Repository) releaseInterruptedPins(names []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	fd, err := unix.Openat(int(r.dir.Fd()), "active.lock", unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("opening repository lifecycle lock: %w", err)
+	}
+	active := os.NewFile(uintptr(fd), "ttc-volume-active")
+	defer active.Close()
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil
+		}
+		return fmt.Errorf("probing repository lifecycle lock: %w", err)
+	}
+	defer func() { _ = unix.Flock(fd, unix.LOCK_UN) }()
+	if err := r.graph.DeletePins(names); err != nil && !errors.Is(err, ttcsnapshot.ErrSnapshotLedgerFrozen) {
+		return fmt.Errorf("releasing interrupted construction pins: %w", err)
+	}
+	return nil
 }
 
 // BranchNeedsWorkingOrigin reports whether branch is immutable and must be

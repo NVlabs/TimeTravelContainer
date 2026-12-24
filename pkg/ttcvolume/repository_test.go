@@ -2158,6 +2158,104 @@ func TestOpenReleasesInterruptedConstructionPins(t *testing.T) {
 	}
 }
 
+// An open of a repository releases the observation and construction pins of
+// interrupted operations, but not those of a handle that holds it open, as a
+// runtime, a diff or a stats does: a diff right after a branch's stop failed
+// "file does not exist" as it ended its read, its observation pins released
+// beneath it by the open of the stop's publication.
+func TestOpenKeepsThePinsOfAnOpenHandle(t *testing.T) {
+	manager := openTestManager(t)
+	repository, err := manager.Create("open-handle-pins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0); err != nil {
+		repository.Close()
+		t.Fatal(err)
+	}
+	if err := repository.SyncMetadata(); err != nil {
+		repository.Close()
+		t.Fatal(err)
+	}
+	path := repository.path
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	openHandle := func() *Repository {
+		t.Helper()
+		directory, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer directory.Close()
+		handle, err := OpenRepositoryFD(directory, CopyModeFull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handle
+	}
+	reader := openHandle()
+	defer func() {
+		if reader != nil {
+			reader.Close()
+		}
+	}()
+	_, pins, err := reader.pinGraphRoots([]string{graphRootName(MainBranch)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := reader.Branch(MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var constructed ttcsnapshot.ObjectID
+	if err := reader.withLock(func() error {
+		var createErr error
+		constructed, createErr = reader.graph.CreateObject(ttcsnapshot.SnapshotID(branch.WorkingSnapshot), "construct/open-handle", ttcsnapshot.ObjectKindFile, nil, nil)
+		return createErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another handle opens the repository while the reader holds its pins.
+	other, err := manager.Open("open-handle-pins")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.releaseGraphObservation(pins); err != nil {
+		t.Fatalf("releasing the reader's observation pins after another open: %v", err)
+	}
+	if err := reader.withLock(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reader.graph.Inspect().Pins["construct/open-handle"]; !ok {
+		t.Fatal("another open released the construction pin of a handle still open")
+	}
+	// Closed without releasing them, the reader leaves its pins to the next
+	// open, which releases them as an interrupted operation's.
+	if _, pins, err = reader.pinGraphRoots([]string{graphRootName(MainBranch)}); err != nil {
+		t.Fatal(err)
+	}
+	closeErr := reader.Close()
+	reader = nil
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	recovered := openHandle()
+	defer recovered.Close()
+	inspection := recovered.graph.Inspect()
+	for _, pin := range append(pins, "construct/open-handle") {
+		if _, ok := inspection.Pins[pin]; ok {
+			t.Fatalf("interrupted pin %q survived recovery", pin)
+		}
+	}
+	if object, ok := recovered.graph.Object(constructed); ok {
+		t.Fatalf("interrupted object survived its pin's release: %+v", object)
+	}
+}
+
 func TestOriginHandoffUsesRepositoryWriterFence(t *testing.T) {
 	manager := openTestManager(t)
 	repository, err := manager.CreateWithOrigin("handoff-fence", 100)
