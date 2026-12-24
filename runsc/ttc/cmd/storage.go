@@ -2767,6 +2767,24 @@ func offlineFilesystemHeldHere(node string, branch ttcbundle.BranchInfo) bool {
 // "cold manifest publication is ..., branch publication is ...". It returns
 // the family's record and the branch's, refreshed if they were.
 func (b *runtimeBackend) readyOfflineFilesystem(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) (ttcbundle.ContainerInfo, ttcbundle.BranchInfo, error) {
+	return b.readyOfflineBranch(info, branch, true)
+}
+
+// readyOfflineMetadata is readyOfflineFilesystem for a command that reads the
+// metadata of the branch's filesystem alone, as a diff does: of a durable
+// branch's cold manifest, it imports the roots, below which the command
+// reads the metadata from the shared packs as it walks them (see
+// ttcvolume.Repository.AttachImmutableMetadataSource), and none of the
+// files' data. Readied as readyOfflineFilesystem readies it, a branch would
+// be pulled whole to be diffed on a node that did not hold it: 256 MiB to
+// list 2,001 changed paths.
+func (b *runtimeBackend) readyOfflineMetadata(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) (ttcbundle.ContainerInfo, ttcbundle.BranchInfo, error) {
+	return b.readyOfflineBranch(info, branch, false)
+}
+
+// readyOfflineBranch is readyOfflineFilesystem, which readies the data of the
+// branch's files too if data, and readyOfflineMetadata otherwise.
+func (b *runtimeBackend) readyOfflineBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, data bool) (ttcbundle.ContainerInfo, ttcbundle.BranchInfo, error) {
 	if b.nodeID == "" || branch.StorageManifest == "" || offlineFilesystemHeldHere(b.nodeID, branch) {
 		return info, branch, nil
 	}
@@ -2786,8 +2804,14 @@ func (b *runtimeBackend) readyOfflineFilesystem(info ttcbundle.ContainerInfo, br
 	// not whether the durable immutable backing ceased to exist. A cold fork
 	// can leave its dehydrated source marked materializing while the child
 	// starts from the same lazy repository. Offline helpers have no donated
-	// relay FDs, so always make a manifested cold branch self-contained.
-	if err := b.materializeColdFilesystem(refreshed, branch); err != nil {
+	// relay FDs, so a command that reads the files of a manifested cold
+	// branch makes it self-contained; one that reads the metadata alone
+	// reads it from the shared packs.
+	ready := b.materializeColdFilesystem
+	if !data {
+		ready = b.importColdFilesystem
+	}
+	if err := ready(refreshed, branch); err != nil {
 		return info, branch, fmt.Errorf("materializing filesystem for durable branch %q: %w", branch.ID, err)
 	}
 	return refreshed, branch, nil
@@ -2877,6 +2901,25 @@ func (b *runtimeBackend) materializeColdFilesystem(info ttcbundle.ContainerInfo,
 	if branch.StorageManifest == "" {
 		return nil
 	}
+	if err := b.importColdFilesystem(info, branch); err != nil {
+		return err
+	}
+	// An ordinary rehydrated Sentry receives shared-pack relay FDs and keeps
+	// this imported repository lazy. The short-lived offline cp helper has no
+	// control RPC before its init process starts, so make its host repository
+	// self-contained first. Whole-file materialization preserves repository
+	// identity and CoW metadata; only this explicit management path pays the
+	// recursive cost.
+	return b.materializeRemoteFilesystemObjects(info, branch)
+}
+
+// importColdFilesystem is materializeColdFilesystem, but leaves what the
+// node's repositories import of the snapshot lazy: the roots of its
+// filesystems, below which the shared packs hold the rest.
+func (b *runtimeBackend) importColdFilesystem(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) error {
+	if branch.StorageManifest == "" {
+		return nil
+	}
 	if err := validateColdManifestPath(b.dataRoot, branch.StorageManifest); err != nil {
 		return err
 	}
@@ -2900,16 +2943,8 @@ func (b *runtimeBackend) materializeColdFilesystem(info ttcbundle.ContainerInfo,
 	if err := b.discardSupersededBranchFilesystems(info, branch, coldFilesystemRoots(manifest)); err != nil {
 		return err
 	}
-	if _, _, err := b.materializeDistributedFilesystemRoots(info, branch.FilesystemBranch, coldFilesystemRoots(manifest), true, true); err != nil {
-		return err
-	}
-	// An ordinary rehydrated Sentry receives shared-pack relay FDs and keeps
-	// this imported repository lazy. The short-lived offline cp helper has no
-	// control RPC before its init process starts, so make its host repository
-	// self-contained first. Whole-file materialization preserves repository
-	// identity and CoW metadata; only this explicit management path pays the
-	// recursive cost.
-	return b.materializeRemoteFilesystemObjects(info, branch)
+	_, _, err = b.materializeDistributedFilesystemRoots(info, branch.FilesystemBranch, coldFilesystemRoots(manifest), true, true)
+	return err
 }
 
 // materializeRemoteFilesystemObjects makes this node's repositories of branch

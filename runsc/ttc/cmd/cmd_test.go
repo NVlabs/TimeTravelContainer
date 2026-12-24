@@ -11143,13 +11143,13 @@ func TestOfflineFilesystemIsTheHoldingNodesUntilUnplaced(t *testing.T) {
 	}
 }
 
-// A commit of a cluster branch that ran on another node, and that its stop
-// had published, read the repository its runtime's spec names under this
-// node's root, which holds nothing of it: "opening rootfs upper: open
+// A commit or a diff of a cluster branch that ran on another node, and that
+// its stop had published, read the repository its runtime's spec names under
+// this node's root, which holds nothing of it: "opening rootfs upper: open
 // .../local-a/containers/fork-.../rootfs-upper: no such file or directory",
-// from any node but the one it ran on. It reads the branch from its
+// from any node but the one it ran on. They read the branch from its
 // manifest, as a cp does, which here is missing.
-func TestCommitReadsAPublishedBranchFromItsManifest(t *testing.T) {
+func TestCommitAndDiffReadAPublishedBranchFromItsManifest(t *testing.T) {
 	dataRoot := t.TempDir()
 	containerDir := filepath.Join(dataRoot, "containers", "demo")
 	bundleDir := filepath.Join(containerDir, "bundle")
@@ -11173,6 +11173,9 @@ func TestCommitReadsAPublishedBranchFromItsManifest(t *testing.T) {
 	const want = `durable branch "x"`
 	if _, err := b.commit(selector{container: "demo", branch: "x"}, "demo-x:latest", imageCommitOptions{}); err == nil || !strings.Contains(err.Error(), want) {
 		t.Errorf("commit of a published branch: %v, want its manifest read", err)
+	}
+	if _, err := b.diff(selector{container: "demo", branch: "x"}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("diff of a published branch: %v, want its manifest read", err)
 	}
 }
 

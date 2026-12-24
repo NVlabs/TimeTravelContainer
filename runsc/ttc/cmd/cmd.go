@@ -22210,6 +22210,13 @@ func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 	if err != nil {
 		return nil, err
 	}
+	// As a commit is, a branch published since it ran is diffed from its
+	// cold manifest, which carries the branch's diff base: from the
+	// metadata of the snapshot the manifest names, and none of its files'
+	// data.
+	if info, branch, err = b.readyOfflineMetadata(info, branch); err != nil {
+		return nil, err
+	}
 	if err := b.publishLiveFilesystemMetadata(resolved.container, branch); err != nil {
 		return nil, err
 	}
