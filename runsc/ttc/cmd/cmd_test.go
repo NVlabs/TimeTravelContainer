@@ -6544,6 +6544,111 @@ exit 2
 	}
 }
 
+// A start of a published branch of a cluster that failed before it made the
+// branch run, as one that could not unpack the branch's image there, left the
+// branch claimed for its node, which then could not stop: its drain refused
+// the claim, "branch ... remains transiently materializing on drained node". A
+// drain releases the claim of a branch that nothing runs and that is still as
+// the claim found it, process-free and published; the branch can start or
+// rehydrate again on any node.
+func TestDrainReleasesAClaimAFailedCommandLeft(t *testing.T) {
+	claimed := func(owner string, edit func(*ttcbundle.BranchInfo)) (*runtimeBackend, *cluster.PlacementStore) {
+		b, _ := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+			main := &info.Branches[0]
+			main.PublicationID, main.StorageState, main.NodeID = "publication-old", "shared", "node-a"
+			if edit != nil {
+				edit(main)
+			}
+		})
+		placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := placements.Create(cluster.PlacementRecord{
+			FamilyID: "demo", BranchID: defaultBranchID, PhysicalContainer: "demo", PhysicalBranch: defaultBranchID,
+			OwnerNode: owner, OwnerIncarnation: "inc", State: cluster.PlacementMaterializing,
+		}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		b.nodeID = "node-a"
+		b.distributedSource = &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}}
+		return b, placements
+	}
+	check := func(name string, b *runtimeBackend, placements *cluster.PlacementStore, release bool) {
+		t.Helper()
+		released, err := b.releaseStaleClaims()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if released != release {
+			t.Errorf("%s: released %t, want %t", name, released, release)
+		}
+		record, err := placements.Lookup("demo", defaultBranchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unplaced := record.State == cluster.PlacementUnplaced && record.OwnerNode == ""; unplaced != release {
+			t.Errorf("%s: placement %s on %q, want it unplaced %t", name, record.State, record.OwnerNode, release)
+		}
+		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, defaultBranchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unplaced := branch.Unplaced && branch.NodeID == ""; unplaced != release {
+			t.Errorf("%s: record on %q, unplaced %t, want it unplaced %t", name, branch.NodeID, branch.Unplaced, release)
+		}
+	}
+	for _, test := range []struct {
+		name    string
+		owner   string
+		edit    func(*ttcbundle.BranchInfo)
+		release bool
+	}{
+		{"exited", "node-a", nil, true},
+		{"failed", "node-a", func(branch *ttcbundle.BranchInfo) { branch.State = "failed" }, true},
+		{"dehydrated", "node-a", func(branch *ttcbundle.BranchInfo) { branch.State = "dehydrated" }, true},
+		// A daemon killed between the claim and its record left the record
+		// unplaced.
+		{"claim not recorded", "node-a", func(branch *ttcbundle.BranchInfo) { branch.NodeID, branch.Unplaced = "", true }, true},
+		// An older build repaired the record of a released claim to the
+		// authority's "unplaced", and a restart claimed it again.
+		{"repaired unplaced", "node-a", func(branch *ttcbundle.BranchInfo) { branch.State = "unplaced" }, true},
+		{"made here", "node-a", func(branch *ttcbundle.BranchInfo) { branch.StorageState = "local" }, false},
+		{"recorded running", "node-a", func(branch *ttcbundle.BranchInfo) { branch.State = "running" }, false},
+		{"recorded on another node", "node-a", func(branch *ttcbundle.BranchInfo) { branch.NodeID = "node-b" }, false},
+		{"claimed by another node", "node-b", func(branch *ttcbundle.BranchInfo) { branch.NodeID = "node-b" }, false},
+	} {
+		b, placements := claimed(test.owner, test.edit)
+		check(test.name, b, placements, test.release)
+	}
+	// Nor that of one that its runtime runs, which its record has yet to
+	// say.
+	b, placements := claimed("node-a", nil)
+	script := `#!/bin/sh
+[ "$3" = list ] && { printf '[{"id":"demo","pid":%s,"status":"running"}]\n' "$PPID"; exit 0; }
+[ "$3" = timetravel ] && [ "$4" = demo ] && [ "$5" = branches ] && { echo '[{"ID":"main","State":"running"}]'; exit 0; }
+exit 2
+`
+	if err := os.WriteFile(b.runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	check("running in its runtime", b, placements, false)
+	// Or whose runtime cannot list its branches.
+	b, placements = claimed("node-a", nil)
+	script = `#!/bin/sh
+[ "$3" = list ] && { printf '[{"id":"demo","pid":%s,"status":"running"}]\n' "$PPID"; exit 0; }
+exit 2
+`
+	if err := os.WriteFile(b.runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	check("in a runtime that cannot be listed", b, placements, false)
+}
+
 // hiddenRuntimeFixture is a cluster node's backend with a family whose main
 // branch runs in a hidden runtime of the family, fork-run, which runsc runs.
 func hiddenRuntimeFixture(t *testing.T) (b *runtimeBackend, family, run selector) {

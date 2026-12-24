@@ -7469,6 +7469,100 @@ func (b *runtimeBackend) stopLostRuntimeBranches() (bool, error) {
 	return true, nil
 }
 
+// releaseStaleClaims releases the placements this node holds claimed for a
+// start or a rehydration that did not make its branch run (see
+// claimUnplacedLifecycleTargets), and reports whether there were any. Such a
+// claim stays the node's when its command fails, so that a retry comes back
+// here, but a drain has no runtime of the branch to move: it refused the
+// claim, "branch ... remains transiently materializing on drained node", and
+// the node could not stop. The branch's record has it as the claim found it,
+// process-free and published, so that the shared root holds all of it, and
+// released, it can start or rehydrate again on any node. The caller holds the
+// data root's lock with no long operation under way, as a drain does: no
+// command is making such a branch run.
+func (b *runtimeBackend) releaseStaleClaims() (bool, error) {
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return false, err
+	}
+	records, err := placements.List()
+	if err != nil {
+		return false, err
+	}
+	store := b.containerStore()
+	released := false
+	for _, record := range records {
+		if record.OwnerNode != b.nodeID || record.State != cluster.PlacementMaterializing {
+			continue
+		}
+		physical, physicalBranch := record.PhysicalContainer, record.PhysicalBranch
+		if physical == "" {
+			physical = record.FamilyID
+		}
+		if physicalBranch == "" {
+			physicalBranch = record.BranchID
+		}
+		info, err := store.LoadContainer(physical)
+		if err != nil {
+			continue
+		}
+		branch, err := persistentBranchInfo(info, physicalBranch)
+		if err != nil || !staleClaimRecord(b.nodeID, branch) || b.runtimeMayRun(physical, physicalBranch) {
+			continue
+		}
+		name := record.FamilyName
+		if name == "" {
+			name = record.FamilyID
+		}
+		target := selector{container: name, branch: record.BranchID}
+		if _, err := placements.Unplace(record.FamilyID, record.BranchID, b.nodeID, record.OwnerIncarnation, record.Generation, time.Now()); err != nil {
+			return released, fmt.Errorf("releasing the claim of %s: %w", target, err)
+		}
+		released = true
+		// The authority first, then the record, as a publication does: a
+		// later claim reads the record's owner as it is.
+		if err := store.CompareAndSwapBranchNodeID(info.ID, physicalBranch, b.nodeID, ""); err != nil {
+			return released, fmt.Errorf("recording the release of the claim of %s: %w", target, err)
+		}
+		log.Infof("Released the claim of %s, which a start or a rehydration left", target)
+	}
+	return released, nil
+}
+
+// staleClaimRecord reports whether branch, the record of a branch whose
+// placement node holds claimed, has it as the claim found it: process-free,
+// all of its state the shared root's, and unplaced or, as the claim records
+// it, node's. A record that an older build repaired to the lifecycle that the
+// authority gives a released claim, "unplaced" (see authorityLifecycle), is
+// process-free as well, and a command's repair puts its state right again.
+func staleClaimRecord(node string, branch ttcbundle.BranchInfo) bool {
+	switch normalizeLifecycleState(branch.State) {
+	case "created", "exited", "failed", "dead", "dehydrated", string(cluster.PlacementUnplaced):
+		return branch.StorageState == "shared" && (branch.Unplaced || branch.NodeID == node)
+	}
+	return false
+}
+
+// runtimeMayRun reports whether this node's runtime of the family whose
+// runtime is physical may run branch: it lists the branch other than ended,
+// or cannot be listed.
+func (b *runtimeBackend) runtimeMayRun(physical, branch string) bool {
+	if b.runtimeGone(physical) {
+		return false
+	}
+	branches, err := b.runtimeBranches(physical)
+	if err != nil {
+		return true
+	}
+	for _, listed := range branches {
+		if listed.ID == branch {
+			state := normalizeLifecycleState(listed.State)
+			return state != "exited" && state != "dead"
+		}
+	}
+	return false
+}
+
 // drainNode implements the owner-local, restart-safe evacuation used by node
 // stop and crash recovery. It rejects new
 // placements first, then migrates active branches. Process-free durable
@@ -7525,6 +7619,11 @@ func (b *runtimeBackend) drainNode(sourceNode, targetNode string) (moved []selec
 		if err != nil {
 			return nil, fmt.Errorf("waiting for durable branch publication: %w", err)
 		}
+	}
+	// So can a branch that a start or a rehydration claimed here and did not
+	// make run.
+	if _, err := b.releaseStaleClaims(); err != nil {
+		return nil, err
 	}
 	// stop-all and dehydrate-all publish their process-free state and release
 	// placement ownership before they reach this point. An empty node can stop
