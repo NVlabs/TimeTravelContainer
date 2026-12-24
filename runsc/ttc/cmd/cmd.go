@@ -15232,6 +15232,13 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 		}
 	}
 	byID := make(map[string]Family, len(containers)+len(runtimeFamilies))
+	// A family's record is read with all of the family's placements, those
+	// of its runtime, which name its own physical branches, and the others,
+	// as inspect reads it (see logicalPersistentBranchInfos). A placement
+	// that its stop's publication unplaced, or that another runtime holds,
+	// names no physical container: read without it, the record's branch,
+	// beside one placed in the family's runtime, was dropped as no longer
+	// logical, and listed from the authority without its exit status.
 	for _, container := range containers {
 		if container.IsDistributedPhysicalRuntime() {
 			// Per-node target records are addressed through authority placement. They
@@ -15254,7 +15261,7 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 			State:            state,
 			CreatedAt:        container.CreatedAt,
 			StartedAt:        container.StartedAt,
-			Branches:         persistentBranches(logicalPersistentBranchInfos(container.Branches, physicalPlacements[container.ID], offlineOwners, container.ID)),
+			Branches:         persistentBranches(logicalPersistentBranchInfos(container.Branches, logicalPlacements[container.ID], offlineOwners, container.ID)),
 		}
 	}
 	// A single catalog snapshot is authoritative for elastically placed branches.
@@ -15462,7 +15469,11 @@ func (b *runtimeBackend) listFamiliesReading(familyID string, reads *familyReads
 				}
 				family.State = normalizeLifecycleState(reconciled.State)
 				family.StartedAt = reconciled.StartedAt
-				family.Branches = persistentBranches(logicalPersistentBranchInfos(reconciled.Branches, physicalPlacements[reconciled.ID], offlineOwners, reconciled.ID))
+				// The record is a family's, read with all of the family's
+				// placements (see above), or a physical runtime's, read with
+				// those of its branches.
+				placements := append(slices.Clip(logicalPlacements[reconciled.ID]), physicalPlacements[reconciled.ID]...)
+				family.Branches = persistentBranches(logicalPersistentBranchInfos(reconciled.Branches, placements, offlineOwners, reconciled.ID))
 				family.SandboxPID = 0
 				byID[displayID] = family
 			}

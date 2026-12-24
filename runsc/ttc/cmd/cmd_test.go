@@ -9116,6 +9116,76 @@ func TestListFamiliesIncludesRemotePlacementWithoutReconcilingIt(t *testing.T) {
 	}
 }
 
+// A branch whose stop's publication unplaced its placement is listed with
+// the exit status its record has, beside main, placed in the family's
+// runtime on another node, or on this one, which finds that runtime lost:
+// read without the unplaced placement, which names no physical container,
+// the record's branch was dropped, and listed "Exited" without its status,
+// or not at all.
+func TestListFamiliesShowsTheExitOfAnUnplacedBranchBesideAPlacedOne(t *testing.T) {
+	for _, mainNode := range []string{"node-b", "node-a"} {
+		t.Run(mainNode, func(t *testing.T) {
+			dir := t.TempDir()
+			runsc := filepath.Join(dir, "runsc")
+			if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			dataRoot := filepath.Join(dir, "data")
+			bundleDir := filepath.Join(dataRoot, "containers", "web", "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			status, exited := 3, time.Now().Add(-time.Minute).UTC()
+			if err := writeCurrentBundleFixture(filepath.Join(dataRoot, "containers", "web", "container.json"), ttcbundle.ContainerInfo{
+				ID: "web", Name: "web", NodeID: mainNode, BundleDir: bundleDir, State: "running", CreatedAt: time.Now(),
+				Branches: []ttcbundle.BranchInfo{
+					{ID: defaultBranchID, NodeID: mainNode, State: "running", CreatedAt: time.Now()},
+					{ID: "y", ParentID: defaultBranchID, State: "exited", ExitStatus: &status, ExitedAt: &exited, CreatedAt: time.Now()},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			placements, err := cluster.OpenPlacementStore(filepath.Join(dataRoot, "cluster", "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, placement := range []cluster.PlacementRecord{
+				{FamilyID: "web", FamilyName: "web", BranchID: defaultBranchID, PhysicalContainer: "web", PhysicalBranch: defaultBranchID,
+					OwnerNode: mainNode, OwnerIncarnation: "inc", State: cluster.PlacementRunning},
+				{FamilyID: "web", FamilyName: "web", BranchID: "y", ParentBranch: defaultBranchID, State: cluster.PlacementUnplaced},
+			} {
+				if _, err := placements.Create(placement, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b := &runtimeBackend{
+				root: "/runtime", runsc: runsc, dataRoot: dataRoot, nodeID: "node-a",
+				distributedSource: &distributedSourceRuntime{placements: placements},
+			}
+			families, err := b.listFamilies()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(families) != 1 {
+				t.Fatalf("families = %+v, want web", families)
+			}
+			for _, branch := range families[0].Branches {
+				if branch.ID != "y" {
+					continue
+				}
+				if branch.ExitStatus == nil || *branch.ExitStatus != status || branch.ExitedAt == nil || !branch.ExitedAt.Equal(exited) {
+					t.Fatalf("web@y exit = %v at %v, want %d at %v", branch.ExitStatus, branch.ExitedAt, status, exited)
+				}
+				return
+			}
+			t.Fatalf("web@y is not listed: %+v", families[0].Branches)
+		})
+	}
+}
+
 // A family listed from its placements alone is named after one that names
 // it, not after one a runtime of it, apart from it, named, whichever comes
 // first.
