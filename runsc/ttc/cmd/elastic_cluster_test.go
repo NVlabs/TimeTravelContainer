@@ -4402,10 +4402,11 @@ func (p movedPlacements) ListFamily(family string) ([]cluster.PlacementRecord, e
 	return records, err
 }
 
-// A stop of a family, or of several of its branches, sends the node that
-// runs them one stop of them all; one whose branches came to span nodes
-// after it was planned stops each alone, routed as it is placed then.
-func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
+// newCoordinatedFamilyFixture makes, in a new data root, the record of family
+// web, which node-a holds, the placements given of its branches, and an empty
+// transaction store.
+func newCoordinatedFamilyFixture(t *testing.T, placements []cluster.PlacementRecord) (string, *cluster.PlacementStore, *cluster.Store) {
+	t.Helper()
 	root := t.TempDir()
 	containerDir := filepath.Join(root, "containers", "web")
 	bundleDir := filepath.Join(containerDir, "bundle")
@@ -4422,11 +4423,8 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, branch := range []string{"main", "b1", "b2"} {
-		if _, err := store.Create(cluster.PlacementRecord{
-			FamilyID: "web", FamilyName: "web", BranchID: branch, PhysicalContainer: "web", PhysicalBranch: branch,
-			OwnerNode: "node-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning,
-		}, time.Now()); err != nil {
+	for _, placement := range placements {
+		if _, err := store.Create(placement, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -4434,16 +4432,40 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The node's daemon answers each stop it is sent: a stop that names
-	// web@main alone fails.
-	socket := shortDaemonTestSocket(t)
-	listener, err := net.Listen("unix", socket)
+	return root, store, transactions
+}
+
+// runningWebBranch is the placement of web@branch, running on node-a.
+func runningWebBranch(branch string) cluster.PlacementRecord {
+	return cluster.PlacementRecord{
+		FamilyID: "web", FamilyName: "web", BranchID: branch, PhysicalContainer: "web", PhysicalBranch: branch,
+		OwnerNode: "node-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning,
+	}
+}
+
+// recordingNodeDaemon is a node's daemon, served on socket, that records
+// each command it is sent, its arguments joined by spaces, and answers it
+// with status 0, or as failures has it fail.
+type recordingNodeDaemon struct {
+	socket string
+	mu     sync.Mutex
+	sent   []string
+}
+
+// nodeDaemonFailure is how a recordingNodeDaemon fails a command.
+type nodeDaemonFailure struct {
+	status int
+	stderr string
+}
+
+func startRecordingNodeDaemon(t *testing.T, failures map[string]nodeDaemonFailure) *recordingNodeDaemon {
+	t.Helper()
+	d := &recordingNodeDaemon{socket: shortDaemonTestSocket(t)}
+	listener, err := net.Listen("unix", d.socket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	var mu sync.Mutex
-	var sent []string
+	t.Cleanup(func() { listener.Close() })
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -4461,19 +4483,42 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 					return
 				}
 				command := strings.Join(request.Args, " ")
-				mu.Lock()
-				sent = append(sent, command)
-				mu.Unlock()
+				d.mu.Lock()
+				d.sent = append(d.sent, command)
+				d.mu.Unlock()
 				var writeMu sync.Mutex
-				if command == "stop web@main" {
-					_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte("main failed\n"))
-					_ = writeDaemonStatus(conn, &writeMu, 2)
+				if failure, ok := failures[command]; ok {
+					_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte(failure.stderr))
+					_ = writeDaemonStatus(conn, &writeMu, failure.status)
 					return
 				}
 				_ = writeDaemonStatus(conn, &writeMu, 0)
 			}()
 		}
 	}()
+	return d
+}
+
+// take returns the commands d was sent since take last returned, which it
+// forgets.
+func (d *recordingNodeDaemon) take() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	sent := d.sent
+	d.sent = nil
+	return sent
+}
+
+// A stop of a family, or of several of its branches, sends the node that
+// runs them one stop of them all; one whose branches came to span nodes
+// after it was planned stops each alone, routed as it is placed then.
+func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
+	root, store, transactions := newCoordinatedFamilyFixture(t, []cluster.PlacementRecord{
+		runningWebBranch("main"), runningWebBranch("b1"), runningWebBranch("b2"),
+	})
+	// The node's daemon answers each stop it is sent: a stop that names
+	// web@main alone fails.
+	daemon := startRecordingNodeDaemon(t, map[string]nodeDaemonFailure{"stop web@main": {2, "main failed\n"}})
 	for _, test := range []struct {
 		name       string
 		placements cluster.PlacementCatalog
@@ -4491,23 +4536,55 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 			[]string{"stop web@main", "stop web@b2"}, 2, "", "main failed\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mu.Lock()
-			sent = nil
-			mu.Unlock()
+			daemon.take()
 			server := &daemonServer{
-				dataRoot: root, socket: socket, clusterPlacements: test.placements, clusterStore: transactions,
+				dataRoot: root, socket: daemon.socket, clusterPlacements: test.placements, clusterStore: transactions,
 				clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
 			}
 			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args}, nil)
 			if err != nil || !handled || status != test.status || string(stdout) != test.stdout || string(stderr) != test.stderr {
 				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d stdout %q stderr %q", handled, status, stdout, stderr, err, test.status, test.stdout, test.stderr)
 			}
-			mu.Lock()
-			defer mu.Unlock()
-			if !slices.Equal(sent, test.sent) {
+			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
 				t.Errorf("the node was sent %q, want %q", sent, test.sent)
 			}
 		})
+	}
+}
+
+// A corrupted branch, whose runtime is lost, is left by a stop and by a
+// dehydration, of it or of its family, which mutate its family's other
+// branches as ever; only rm removes it.
+func TestCoordinatedMutationsLeaveACorruptedBranchToRm(t *testing.T) {
+	root, store, transactions := newCoordinatedFamilyFixture(t, []cluster.PlacementRecord{
+		runningWebBranch("main"), runningWebBranch("b2"),
+		{FamilyID: "web", FamilyName: "web", BranchID: "b1", State: cluster.PlacementCorrupted},
+	})
+	daemon := startRecordingNodeDaemon(t, nil)
+	server := &daemonServer{
+		dataRoot: root, socket: daemon.socket, clusterPlacements: store, clusterStore: transactions,
+		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+	}
+	for _, test := range []struct {
+		args   []string
+		sent   []string
+		stdout string
+	}{
+		{[]string{"stop", "-t", "1", "web"}, []string{"stop -t 1 web@b2 web@main"}, "web\n"},
+		{[]string{"stop", "web@b1"}, nil, "web@b1\n"},
+		{[]string{"stop", "web@b1", "web@main"}, []string{"stop web@main"}, "web@b1\nweb@main\n"},
+		{[]string{"dehydrate", "web"}, []string{"dehydrate web@b2", "dehydrate web@main"}, "web\n"},
+		{[]string{"dehydrate", "web@b1"}, nil, "web@b1\n"},
+		{[]string{"rm", "web@b1"}, []string{"_remove-corrupted-branch web@b1"}, "web@b1\n"},
+	} {
+		daemon.take()
+		handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args}, nil)
+		if err != nil || !handled || status != 0 || string(stdout) != test.stdout || len(stderr) != 0 {
+			t.Errorf("%q: handled=%t status=%d stdout=%q stderr=%q err=%v, want status 0 stdout %q", test.args, handled, status, stdout, stderr, err, test.stdout)
+		}
+		if sent := daemon.take(); !slices.Equal(sent, test.sent) {
+			t.Errorf("%q: the node was sent %q, want %q", test.args, sent, test.sent)
+		}
 	}
 }
 

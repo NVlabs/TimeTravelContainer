@@ -3741,6 +3741,13 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 		queuedLocalCleanup[familyID] = struct{}{}
 		return nil
 	}
+	// Only rm removes a corrupted branch, whose runtime is lost or fenced to
+	// be: routing refuses it every other command (see
+	// daemonCommandPlacementWithCatalog). A stop or a dehydration has nothing
+	// to do to it, as a standalone daemon's has nothing to do to a dead
+	// branch (see stopBranchLifecycle and runDehydrateRehydrate), and leaves
+	// it listed, to be removed.
+	removesCorrupted := request.Args[0] == "rm"
 	mutated := make([]string, 0, len(present))
 	for _, operand := range present {
 		if strings.Contains(operand, "@") {
@@ -3779,7 +3786,9 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 				node = s.clusterCapabilities.NodeID
 			}
 			if placement.State == cluster.PlacementCorrupted {
-				children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + selected.branch}})
+				if removesCorrupted {
+					children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + selected.branch}})
+				}
 			} else if transactionID := canceledTargets[info.ID+"\x00"+selected.branch]; transactionID != "" {
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + selected.branch, transactionID}})
 			} else {
@@ -3853,7 +3862,9 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, j
 				node = s.clusterCapabilities.NodeID
 			}
 			if placement.State == cluster.PlacementCorrupted {
-				children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + placement.BranchID}})
+				if removesCorrupted {
+					children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + placement.BranchID}})
+				}
 			} else if transactionID := canceledTargets[info.ID+"\x00"+placement.BranchID]; transactionID != "" {
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + placement.BranchID, transactionID}})
 			} else {
