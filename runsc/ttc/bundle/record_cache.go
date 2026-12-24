@@ -52,6 +52,8 @@ type recordCacheEntry struct {
 	// info is the record's decoding, which no caller holds: decode returns
 	// copies of it.
 	info ContainerInfo
+	// scan is what the decoding found of the journal's lines.
+	scan journalScan
 }
 
 func (e *recordCacheEntry) size() int {
@@ -60,36 +62,42 @@ func (e *recordCacheEntry) size() int {
 
 // decode returns the decoding of r.
 func (c *recordCache) decode(r containerRecord) (ContainerInfo, error) {
+	info, _, err := c.decodeScan(r)
+	return info, err
+}
+
+// decodeScan returns the decoding of r, and what it found of the journal's
+// lines.
+func (c *recordCache) decodeScan(r containerRecord) (ContainerInfo, journalScan, error) {
 	journal := r.journal[:r.complete]
 	size := len(r.snapshot) + len(journal)
 	if size < minCachedRecordBytes || size > maxRecordCacheBytes {
-		return decodeRecord(r.snapshot, journal)
+		return decodeRecordScan(r.snapshot, journal)
 	}
 	c.mu.Lock()
 	entry := c.entries[r.dir]
 	c.mu.Unlock()
 	var info ContainerInfo
+	var scan journalScan
 	var snapshot []byte
-	applied := 0
-	if entry != nil && bytes.Equal(entry.snapshot, r.snapshot) && bytes.HasPrefix(journal, entry.journal) {
+	// The lines that follow those that the entry's decoding read whole apply
+	// to it alone.
+	if entry != nil && bytes.Equal(entry.snapshot, r.snapshot) && bytes.HasPrefix(journal, entry.journal) && (len(entry.journal) == len(journal) || entry.scan.whole) {
 		info = deepCopy(entry.info)
 		if len(entry.journal) == len(journal) {
-			return info, nil
+			return info, entry.scan, nil
 		}
 		// Kept already.
 		snapshot = entry.snapshot
-		applied = len(entry.journal)
-		if err := applyRecordChanges(&info, journal[applied:]); err != nil {
-			return ContainerInfo{}, err
-		}
+		scan = applyRecordChanges(&info, journal, len(entry.journal), entry.scan.end)
 	} else {
 		var err error
-		if info, err = decodeRecord(r.snapshot, journal); err != nil {
-			return ContainerInfo{}, err
+		if info, scan, err = decodeRecordScan(r.snapshot, journal); err != nil {
+			return ContainerInfo{}, journalScan{}, err
 		}
 		snapshot = bytes.Clone(r.snapshot)
 	}
-	updated := &recordCacheEntry{snapshot: snapshot, journal: bytes.Clone(journal), info: deepCopy(info)}
+	updated := &recordCacheEntry{snapshot: snapshot, journal: bytes.Clone(journal), info: deepCopy(info), scan: scan}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if previous := c.entries[r.dir]; previous != nil {
@@ -105,7 +113,7 @@ func (c *recordCache) decode(r containerRecord) (ContainerInfo, error) {
 	}
 	c.entries[r.dir] = updated
 	c.bytes += size
-	return info, nil
+	return info, scan, nil
 }
 
 // deepCopy returns a copy of v that shares nothing with it that a change

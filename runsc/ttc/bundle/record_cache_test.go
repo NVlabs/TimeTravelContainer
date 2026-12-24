@@ -284,3 +284,54 @@ func BenchmarkDecodeFamily5(b *testing.B)   { benchmarkDecode(b, 5) }
 func BenchmarkDecodeFamily300(b *testing.B) { benchmarkDecode(b, 300) }
 func BenchmarkCopyFamily5(b *testing.B)     { benchmarkCopy(b, 5) }
 func BenchmarkCopyFamily300(b *testing.B)   { benchmarkCopy(b, 300) }
+
+// TestRecordCacheReadsAnAppendItSawUnfinished checks that a read that finds
+// the lines of an append that an earlier read found unfinished, as a read
+// beside the append's write may, applies the whole append.
+func TestRecordCacheReadsAnAppendItSawUnfinished(t *testing.T) {
+	store, dir := newJournalFamily(t, 60)
+	if err := store.UpdateBranchState("demo", "b1", "paused"); err != nil {
+		t.Fatal(err)
+	}
+	journal := readRecordFile(t, dir, recordJournalName)
+	end := bytes.IndexByte(journal, '\n') + 1
+	if record, err := readContainerRecord(dir); err != nil || len(record.snapshot)+end < minCachedRecordBytes {
+		t.Fatalf("the record is too small for the cache to keep: %v", err)
+	}
+	info, err := store.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := func(left int, id string) []byte {
+		t.Helper()
+		for _, branch := range info.Branches {
+			if branch.ID == id {
+				branch.State = "paused"
+				data, err := json.Marshal(recordChange{Token: info.RecordToken, Branch: &branch, Append: &recordAppend{At: end, Left: left}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return append(data, '\n')
+			}
+		}
+		t.Fatalf("no branch %s", id)
+		return nil
+	}
+	first, last := line(1, "b2"), line(0, "b3")
+	write := func(lines ...[]byte) {
+		t.Helper()
+		data := slices.Concat(append([][]byte{journal[:end]}, lines...)...)
+		data = append(data, make([]byte, len(journal)-len(data))...)
+		if err := os.WriteFile(filepath.Join(dir, recordJournalName), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(first)
+	if got := branchStates(t, store); got[2] != "b2=running" {
+		t.Fatalf("an unfinished append applied: %v", got[:4])
+	}
+	write(first, last)
+	if got := branchStates(t, store); got[2] != "b2=paused" || got[3] != "b3=paused" {
+		t.Errorf("the finished append left %v, want b2 and b3 paused", got[:4])
+	}
+}

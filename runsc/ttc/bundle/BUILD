@@ -16,6 +16,8 @@ go_library(
         "gpu.go",
         "record_cache.go",
         "record_journal.go",
+        "record_sync_darwin.go",
+        "record_sync_linux.go",
         "spec.go",
         "store.go",
     ],

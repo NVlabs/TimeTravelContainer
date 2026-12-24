@@ -24,14 +24,26 @@ import (
 // grows with the family's branches, was most of what a command on one branch
 // of a family of 300 took (7.5 of a pause's 12.8 ms, the record 174 KB). Once
 // the journal would outgrow the snapshot, a change writes a new snapshot
-// instead, and removes the journal.
+// instead.
 //
 // Each snapshot that a change writes has a token of its own, which the
-// journal's changes to it name, and a load applies only those: a journal that
-// a crash kept past its removal, or that a build which knows of none, or a
-// test, kept beside the snapshot it rewrote, changes nothing. A record whose
-// snapshot has no token, an earlier build's, takes one with its first change,
-// which writes a snapshot.
+// journal's changes to it name, and a load applies only those: the journal of
+// the previous snapshot, which the next change writes over, or one that a
+// build which knows of none, or a test, kept beside the snapshot it rewrote,
+// changes nothing. A record whose snapshot has no token, an earlier build's,
+// takes one with its first change, which writes a snapshot.
+//
+// The journal of a standalone daemon's record keeps its space: zeros follow
+// its changes, and a change is written over them, and only its data synced,
+// which reaches the disk without a commit of the filesystem's journal, as a
+// change of the file's size needs. On an ext4 disk, an append and its sync
+// took 3.2 ms, most of the 7.8 of a pause, and a write over zeros 1.0. A
+// sector of an append that a crash kept from the disk holds the zeros that
+// were there, and a line with zeros does not decode: it ends what a load
+// applies, and so does an append missing a line, which applies only whole
+// (see recordAppend). The records of a cluster, on its shared root, which
+// every node reads, keep changing size with each change: another node's
+// client may not see a write that keeps a file's size.
 
 // recordJournalName is the name of a family's record journal.
 const recordJournalName = "container.journal"
@@ -42,6 +54,12 @@ const recordJournalName = "container.journal"
 // snapshot's alone, a small one's a little more: up to 64 KiB, a small
 // family's journal made listing and inspecting it 15-19% slower.
 var minRecordJournalCompaction = 4 << 10
+
+// recordJournalReserve is how far past its changes a journal that grows
+// keeps zeros, up to the size that it may reach before a change compacts it:
+// a journal grows by this much at a time, each time with a commit of the
+// filesystem's journal.
+const recordJournalReserve = 16 << 10
 
 // recordChange is a change to a family's record.
 type recordChange struct {
@@ -54,6 +72,21 @@ type recordChange struct {
 	Branch *BranchInfo `json:"branch,omitempty"`
 	// Removed, if set, is the ID of a branch that the change removes.
 	Removed string `json:"removed,omitempty"`
+	// Append places the change in the append that wrote it. Earlier builds
+	// wrote none, and their changes apply a line at a time.
+	Append *recordAppend `json:"append,omitempty"`
+}
+
+// recordAppend places a change in the append that wrote it, of the changes of
+// one change of the record, a line each. An append's changes apply together,
+// once its last line is read, and only where it was written: a line of an
+// append that a crash cut short, which the next append wrote over in part,
+// is not where its append says, and is not of the next.
+type recordAppend struct {
+	// At is the offset in the journal of the append's first line.
+	At int `json:"at"`
+	// Left is the number of the append's lines that follow the change's.
+	Left int `json:"left"`
 }
 
 // containerRecord is what readContainerRecord read of a family's record.
@@ -61,9 +94,10 @@ type containerRecord struct {
 	// dir is the family's directory.
 	dir      string
 	snapshot []byte
-	journal  []byte
-	// complete is the length of the journal's complete lines. What follows
-	// is an append that did not finish, and of no change that was made.
+	// journal is the journal's whole file: its changes, and the zeros
+	// past them, or what an append that did not finish wrote.
+	journal []byte
+	// complete is the length of the journal up to the end of its last line.
 	complete int
 }
 
@@ -91,62 +125,132 @@ func (r containerRecord) decode() (ContainerInfo, error) {
 	return recordDecodings.decode(r)
 }
 
-// decodeRecord decodes snapshot, and applies journal, complete changes, to it.
-func decodeRecord(snapshot, journal []byte) (ContainerInfo, error) {
-	var info ContainerInfo
-	if err := json.Unmarshal(snapshot, &info); err != nil {
-		return ContainerInfo{}, err
-	}
-	if err := applyRecordChanges(&info, journal); err != nil {
-		return ContainerInfo{}, err
-	}
-	return info, nil
+// decodeScan returns the record, as decode does, and what was found of the
+// journal's lines.
+func (r containerRecord) decodeScan() (ContainerInfo, journalScan, error) {
+	return recordDecodings.decodeScan(r)
 }
 
-// applyRecordChanges applies journal, complete changes, to info, a decoded
-// snapshot with those before them applied.
-func applyRecordChanges(info *ContainerInfo, journal []byte) error {
+// decodeRecord decodes snapshot, and applies journal, complete lines, to it.
+func decodeRecord(snapshot, journal []byte) (ContainerInfo, error) {
+	info, _, err := decodeRecordScan(snapshot, journal)
+	return info, err
+}
+
+// decodeRecordScan is decodeRecord, which also returns what it found of the
+// journal's lines.
+func decodeRecordScan(snapshot, journal []byte) (ContainerInfo, journalScan, error) {
+	var info ContainerInfo
+	if err := json.Unmarshal(snapshot, &info); err != nil {
+		return ContainerInfo{}, journalScan{}, err
+	}
+	return info, applyRecordChanges(&info, journal, 0, 0), nil
+}
+
+// journalScan is what applyRecordChanges found of a journal's lines.
+type journalScan struct {
+	// end is the offset just past the last change applied: where the next
+	// append goes. What follows is another snapshot's changes, or what an
+	// append that did not finish wrote.
+	end int
+	// whole is whether every line given was read: none ended the changes,
+	// and no append was missing a line. A read of the same lines and others
+	// after them may apply the others alone.
+	whole bool
+}
+
+// applyRecordChanges applies to info, a decoded snapshot with the changes of
+// journal's lines before offset from applied, which end at end, those of the
+// lines from from: journal is a journal's complete lines. Lines of another
+// snapshot are passed over. A line that does not decode, of an append that a
+// crash cut short, or one not where its append says, ends the changes, and
+// so does an append missing its last lines: none of the append's apply.
+func applyRecordChanges(info *ContainerInfo, journal []byte, from, end int) journalScan {
 	token := info.RecordToken
+	if token == "" {
+		// An earlier build's snapshot, which no change is of.
+		return journalScan{end: end, whole: true}
+	}
+	// A change's line begins with its token: the lines of another snapshot
+	// are passed over without decoding them, as each compaction leaves the
+	// journal's changes until the next append.
+	quoted, err := json.Marshal(token)
+	if err != nil {
+		return journalScan{end: end}
+	}
+	prefix := append([]byte(`{"token":`), quoted...)
 	var index map[string]int
-	for len(journal) != 0 {
-		end := bytes.IndexByte(journal, '\n')
-		line := journal[:end]
-		journal = journal[end+1:]
-		if len(line) == 0 {
+	var pending []recordChange
+	for offset := from; offset < len(journal); {
+		at := offset
+		n := bytes.IndexByte(journal[offset:], '\n')
+		if n < 0 {
+			return journalScan{end: end}
+		}
+		line := journal[offset : offset+n]
+		offset += n + 1
+		if !bytes.HasPrefix(line, prefix) {
+			// Another snapshot's change, or an empty line.
+			if len(pending) != 0 {
+				return journalScan{end: end}
+			}
 			continue
 		}
 		var change recordChange
-		if err := json.Unmarshal(line, &change); err != nil {
-			return fmt.Errorf("decoding record journal: %w", err)
+		if err := json.Unmarshal(line, &change); err != nil || change.Token != token {
+			return journalScan{end: end}
 		}
-		if token == "" || change.Token != token {
-			// A change to another snapshot.
-			continue
+		if place := change.Append; place != nil {
+			if len(pending) == 0 {
+				if place.At != at || place.Left < 0 {
+					return journalScan{end: end}
+				}
+			} else if place.At != pending[0].Append.At || place.Left != pending[len(pending)-1].Append.Left-1 {
+				return journalScan{end: end}
+			}
+			pending = append(pending, change)
+			if place.Left != 0 {
+				continue
+			}
+		} else if len(pending) != 0 {
+			return journalScan{end: end}
+		} else {
+			pending = append(pending, change)
 		}
-		switch {
-		case change.Family != nil:
-			branches := info.Branches
-			*info = *change.Family
-			info.Branches = branches
-			info.RecordToken = token
-		case change.Branch != nil:
-			if index == nil {
-				index = branchIndexes(info.Branches)
-			}
-			if i, ok := index[change.Branch.ID]; ok {
-				info.Branches[i] = *change.Branch
-			} else {
-				index[change.Branch.ID] = len(info.Branches)
-				info.Branches = append(info.Branches, *change.Branch)
-			}
-		case change.Removed != "":
-			if i := slices.IndexFunc(info.Branches, func(b BranchInfo) bool { return b.ID == change.Removed }); i >= 0 {
-				info.Branches = slices.Delete(info.Branches, i, i+1)
-				index = nil
-			}
+		for i := range pending {
+			applyRecordChange(info, &index, &pending[i])
+		}
+		pending = pending[:0]
+		end = offset
+	}
+	return journalScan{end: end, whole: len(pending) == 0}
+}
+
+// applyRecordChange applies change to info, whose branches' indexes by ID
+// index holds, unless it is nil.
+func applyRecordChange(info *ContainerInfo, index *map[string]int, change *recordChange) {
+	switch {
+	case change.Family != nil:
+		branches, token := info.Branches, info.RecordToken
+		*info = *change.Family
+		info.Branches = branches
+		info.RecordToken = token
+	case change.Branch != nil:
+		if *index == nil {
+			*index = branchIndexes(info.Branches)
+		}
+		if i, ok := (*index)[change.Branch.ID]; ok {
+			info.Branches[i] = *change.Branch
+		} else {
+			(*index)[change.Branch.ID] = len(info.Branches)
+			info.Branches = append(info.Branches, *change.Branch)
+		}
+	case change.Removed != "":
+		if i := slices.IndexFunc(info.Branches, func(b BranchInfo) bool { return b.ID == change.Removed }); i >= 0 {
+			info.Branches = slices.Delete(info.Branches, i, i+1)
+			*index = nil
 		}
 	}
-	return nil
 }
 
 // branchIndexes returns the indexes of branches, by ID.
@@ -193,20 +297,22 @@ func recordChanges(before, after *ContainerInfo) ([]recordChange, bool) {
 }
 
 // writeRecord makes the record of the family whose directory is dir, which
-// record read and before decoded, after, a change of before, durable: as
-// changes appended to the journal, or, if the journal would outgrow the
+// record read and before decoded, after, a change of before, durable: as an
+// append of changes to the journal, at end, where its changes end, written
+// over the zeros of its space if inPlace, or, if the journal would outgrow the
 // snapshot, or the snapshot has no token, as a snapshot.
 //
 // Preconditions: the caller holds the record's lock.
-func writeRecord(dir string, record containerRecord, before, after *ContainerInfo) error {
+func writeRecord(dir string, record containerRecord, end int, inPlace bool, before, after *ContainerInfo) error {
 	changes, ok := recordChanges(before, after)
 	if ok && len(changes) == 0 {
 		return nil
 	}
 	var lines []byte
 	if ok {
-		for _, change := range changes {
+		for i, change := range changes {
 			change.Token = before.RecordToken
+			change.Append = &recordAppend{At: end, Left: len(changes) - 1 - i}
 			line, err := json.Marshal(change)
 			if err != nil {
 				return err
@@ -214,14 +320,20 @@ func writeRecord(dir string, record containerRecord, before, after *ContainerInf
 			lines = append(append(lines, line...), '\n')
 		}
 	}
-	if !ok || before.RecordToken == "" || record.complete+len(lines) > max(len(record.snapshot), minRecordJournalCompaction) {
+	limit := max(len(record.snapshot), minRecordJournalCompaction)
+	if !ok || before.RecordToken == "" || end+len(lines) > limit {
 		return compactRecord(dir, after)
 	}
-	return appendRecordJournal(dir, record, lines)
+	if inPlace {
+		return writeRecordJournal(dir, record, end, lines, limit)
+	}
+	return appendRecordJournal(dir, end, lines)
 }
 
 // compactRecord writes info as the family's snapshot, with a token of its
-// own, and removes the journal, whose changes the snapshot holds.
+// own. The journal, whose changes the snapshot holds, is left as it is: they
+// are another snapshot's, which loads pass over, and the next append writes
+// over them.
 func compactRecord(dir string, info *ContainerInfo) error {
 	snapshot := *info
 	token, err := newRecordToken()
@@ -229,15 +341,7 @@ func compactRecord(dir string, info *ContainerInfo) error {
 		return err
 	}
 	snapshot.RecordToken = token
-	if err := writeJSON(filepath.Join(dir, "container.json"), &snapshot); err != nil {
-		return err
-	}
-	// A journal that outlives its removal holds changes to the previous
-	// snapshot, which loads ignore.
-	if err := os.Remove(filepath.Join(dir, recordJournalName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("removing record journal: %w", err)
-	}
-	return nil
+	return writeJSON(filepath.Join(dir, "container.json"), &snapshot)
 }
 
 // newRecordToken returns a new snapshot's token.
@@ -249,31 +353,91 @@ func newRecordToken() (string, error) {
 	return hex.EncodeToString(token[:]), nil
 }
 
-// appendRecordJournal appends lines, complete changes, to the journal of the
-// family whose directory is dir, which record read, durably.
-func appendRecordJournal(dir string, record containerRecord, lines []byte) error {
+// openRecordJournal opens the journal of the family whose directory is dir to
+// write it, and makes it, which created says, if there is none.
+func openRecordJournal(dir string) (journal *os.File, created bool, err error) {
 	path := filepath.Join(dir, recordJournalName)
-	created := false
-	journal, err := os.OpenFile(path, os.O_WRONLY, 0)
+	journal, err = os.OpenFile(path, os.O_WRONLY, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		journal, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		created = true
 	}
 	if err != nil {
-		return fmt.Errorf("opening record journal: %w", err)
+		return nil, false, fmt.Errorf("opening record journal: %w", err)
+	}
+	return journal, created, nil
+}
+
+// appendRecordJournal writes lines, an append of changes, to the journal of
+// the family whose directory is dir, at offset, the end of its changes, as
+// its end, durably: what followed them is another snapshot's changes, or of
+// an append that did not finish.
+func appendRecordJournal(dir string, offset int, lines []byte) error {
+	journal, created, err := openRecordJournal(dir)
+	if err != nil {
+		return err
 	}
 	defer journal.Close()
-	// What follows the journal's complete changes is of an append that did
-	// not finish, which the lines replace.
-	offset := int64(record.complete)
-	if created {
-		offset = 0
-	}
-	if _, err := journal.WriteAt(lines, offset); err != nil {
+	if _, err := journal.WriteAt(lines, int64(offset)); err != nil {
 		return fmt.Errorf("writing record journal: %w", err)
 	}
-	if err := journal.Truncate(offset + int64(len(lines))); err != nil {
+	if err := journal.Truncate(int64(offset + len(lines))); err != nil {
 		return fmt.Errorf("truncating record journal: %w", err)
+	}
+	if err := journal.Sync(); err != nil {
+		return fmt.Errorf("syncing record journal: %w", err)
+	}
+	if created {
+		// The journal's name must be as durable as what it holds.
+		return syncDirectory(dir)
+	}
+	return nil
+}
+
+// writeRecordJournal writes lines, an append of changes, to the journal of
+// the family whose directory is dir, which record read, at offset, the end of
+// its changes, over the zeros that follow them, and syncs their data. What
+// follows the changes is zeroed first, and synced, if it is not zeros: the
+// lines of another snapshot, or what an append that did not finish wrote. A
+// sector of the lines that a crash keeps from the disk then holds zeros. A
+// journal that the lines outgrow grows, with zeros past them up to
+// recordJournalReserve, and to limit at most, the size that it may reach
+// before a change compacts it, and is synced whole.
+func writeRecordJournal(dir string, record containerRecord, offset int, lines []byte, limit int) error {
+	journal, created, err := openRecordJournal(dir)
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	size := len(record.journal)
+	if created {
+		size = 0
+	}
+	if offset < size {
+		if dirty := len(bytes.TrimRight(record.journal[offset:size], "\x00")); dirty != 0 {
+			if _, err := journal.WriteAt(make([]byte, dirty), int64(offset)); err != nil {
+				return fmt.Errorf("zeroing record journal: %w", err)
+			}
+			if err := syncData(journal); err != nil {
+				return fmt.Errorf("syncing record journal: %w", err)
+			}
+		}
+	}
+	end := offset + len(lines)
+	if end <= size {
+		if _, err := journal.WriteAt(lines, int64(offset)); err != nil {
+			return fmt.Errorf("writing record journal: %w", err)
+		}
+		if err := syncData(journal); err != nil {
+			return fmt.Errorf("syncing record journal: %w", err)
+		}
+		return nil
+	}
+	grown := (min(max(limit, end), end+recordJournalReserve) + 4095) &^ 4095
+	space := make([]byte, grown-offset)
+	copy(space, lines)
+	if _, err := journal.WriteAt(space, int64(offset)); err != nil {
+		return fmt.Errorf("writing record journal: %w", err)
 	}
 	if err := journal.Sync(); err != nil {
 		return fmt.Errorf("syncing record journal: %w", err)
