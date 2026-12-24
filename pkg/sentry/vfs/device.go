@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package vfs
 
 import (
@@ -138,6 +141,11 @@ func (vfs *VirtualFilesystem) GetRegisteredDevice(kind DeviceKind, major, minor 
 // OpenDeviceSpecialFile returns a FileDescription representing the given
 // device.
 func (vfs *VirtualFilesystem) OpenDeviceSpecialFile(ctx context.Context, mnt *Mount, d *Dentry, kind DeviceKind, major, minor uint32, opts *OpenOptions) (*FileDescription, error) {
+	// As Linux's may_open_dev, a device on a nodev mount does not open, so
+	// that a device node made on one gives no access to its device.
+	if mnt.Options().Flags.NoDev {
+		return nil, linuxerr.EACCES
+	}
 	tup := devTuple{kind, major, minor}
 	vfs.devicesMu.RLock()
 	defer vfs.devicesMu.RUnlock()
