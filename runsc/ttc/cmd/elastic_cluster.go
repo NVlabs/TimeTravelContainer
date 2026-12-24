@@ -1152,7 +1152,9 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 			// A never-started branch has no sandbox to discover, but its local
 			// writable repository remains authoritative across daemon restarts.
 			// Re-fence that process-free owner to the new daemon incarnation.
-			if state == "created" && found && record.State == cluster.PlacementMaterializing && record.OwnerNode == b.nodeID {
+			// A stopped branch a start claims is the same: its record has it
+			// exited until the start records it run.
+			if (state == "created" || state == "exited") && found && record.State == cluster.PlacementMaterializing && record.OwnerNode == b.nodeID {
 				// But a sandbox of it the node runs as it joins, before it
 				// runs any command, is one an earlier daemon of the node
 				// left, killed in a run or a start before it recorded the

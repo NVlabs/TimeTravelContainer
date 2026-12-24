@@ -1804,11 +1804,16 @@ func TestPlacementReconciliationLeavesABusyFamily(t *testing.T) {
 // branch's sandbox and before it recorded the branch run, deletes that
 // sandbox as it joins again: the record, which has the branch created,
 // decides. Left, the sandbox kept every start of the branch out, "container
-// ... is already running". A sandbox the node's daemon may be making itself,
-// once it is admitted, is left alone, and so is another family's runtime.
+// ... is already running". So does one killed in a start of a stopped
+// container, whose record has the branch exited. A sandbox the node's daemon
+// may be making itself, once it is admitted, is left alone, and so is
+// another family's runtime.
 func TestJoiningNodeDeletesTheSandboxOfAnInterruptedStart(t *testing.T) {
 	for _, test := range []struct {
 		name string
+		// stopped has the branch recorded exited, as a start of a stopped
+		// container finds it.
+		stopped bool
 		// ready has the node admitted, as a reconciliation after its
 		// joining one is.
 		ready bool
@@ -1820,7 +1825,9 @@ func TestJoiningNodeDeletesTheSandboxOfAnInterruptedStart(t *testing.T) {
 		deleted bool
 	}{
 		{name: "interrupted", deleted: true},
+		{name: "stopped", stopped: true, deleted: true},
 		{name: "admitted", ready: true},
+		{name: "stopped and admitted", stopped: true, ready: true},
 		{name: "another family's runtime", physical: true},
 		{name: "never made", absent: true},
 	} {
@@ -1828,9 +1835,13 @@ func TestJoiningNodeDeletesTheSandboxOfAnInterruptedStart(t *testing.T) {
 			root, local := t.TempDir(), t.TempDir()
 			runtimeRoot := filepath.Join(t.TempDir(), "runtime")
 			id := "web"
+			state := "created"
+			if test.stopped {
+				state = "exited"
+			}
 			info := ttcbundle.ContainerInfo{
 				ID: id, Name: "web", NodeID: "node-a",
-				Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "created", CreatedAt: time.Unix(1, 0).UTC()}},
+				Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: state, CreatedAt: time.Unix(1, 0).UTC()}},
 			}
 			if test.physical {
 				id = "web-runtime"
