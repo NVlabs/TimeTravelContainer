@@ -427,6 +427,16 @@ type memoryTransactionCatalog struct {
 	records map[string]cluster.Transaction
 }
 
+func (c *memoryTransactionCatalog) List() ([]cluster.Transaction, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	transactions := make([]cluster.Transaction, 0, len(c.records))
+	for _, tx := range c.records {
+		transactions = append(transactions, tx)
+	}
+	return transactions, nil
+}
+
 func (c *memoryTransactionCatalog) Load(id string) (*cluster.Transaction, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

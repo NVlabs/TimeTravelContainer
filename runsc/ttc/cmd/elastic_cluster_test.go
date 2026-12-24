@@ -4557,6 +4557,293 @@ func TestDistributedFamilyMutationReportsMissingTargets(t *testing.T) {
 	}
 }
 
+// A remote fork into or out of a family is under way until it publishes its
+// branch or ends; a migration is not a fork.
+func TestForksUnderWay(t *testing.T) {
+	families := map[string]struct{}{"family": {}}
+	for _, test := range []struct {
+		source, target string
+		state          cluster.TransactionState
+		migration      bool
+		want           bool
+	}{
+		{source: "family", target: "family", state: cluster.TransactionTargetPaused, want: true},
+		{source: "family", target: "new", state: cluster.TransactionTargetReserved, want: true},
+		{source: "other", target: "family", state: cluster.TransactionSourceCaptured, want: true},
+		{source: "family", target: "family", state: cluster.TransactionTargetRestoring, want: true},
+		{source: "family", target: "family", state: cluster.TransactionPreparing, want: true},
+		{source: "family", target: "family", state: cluster.TransactionPublished},
+		{source: "family", target: "family", state: cluster.TransactionDraining},
+		{source: "family", target: "family", state: cluster.TransactionIndependent},
+		{source: "family", target: "family", state: cluster.TransactionCanceled},
+		{source: "family", target: "family", state: cluster.TransactionFailed},
+		{source: "family", target: "family", state: cluster.TransactionTargetPaused, migration: true},
+		{source: "other", target: "other", state: cluster.TransactionTargetPaused},
+	} {
+		tx := cluster.Transaction{
+			Identity: cluster.ForkIdentity{SourceContainer: test.source, TargetContainer: test.target, Migration: test.migration},
+			State:    test.state,
+		}
+		if got := forksUnderWay([]cluster.Transaction{tx}, families); got != test.want {
+			t.Errorf("a fork from %s into %s, %s (migration %t), under way: %t, want %t", test.source, test.target, test.state, test.migration, got, test.want)
+		}
+	}
+}
+
+// A removal of a whole family waits for the remote forks of the family under
+// way as it begins to publish their branches, and is planned with them.
+// Planned while a fork was under way, it took the family's other branches and
+// failed, "family ... still has placement for branch", and left the family
+// with the fork's branch alone. A removal of a branch, or of another family,
+// waits for no fork, and none waits longer than its bound.
+func TestFamilyRemovalWaitsForForksUnderWay(t *testing.T) {
+	original := familyForkSettleWait
+	t.Cleanup(func() { familyForkSettleWait = original })
+	familyForkSettleWait = 10 * time.Second
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "family")
+	info := ttcbundle.ContainerInfo{ID: "family", Name: "web", BundleDir: filepath.Join(containerDir, "bundle")}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		fork  = "fork-0123456789abcdef0123456789abcdef"
+		other = "fork-1123456789abcdef0123456789abcdef"
+	)
+	underWay := func(id, family string) cluster.Transaction {
+		return cluster.Transaction{
+			Identity: cluster.ForkIdentity{TransactionID: id, SourceNodeID: "node-a", TargetNodeID: "node-b", SourceContainer: family, SourceBranch: "main", TargetContainer: family, TargetBranch: id},
+			State:    cluster.TransactionTargetPaused, Revision: 5,
+		}
+	}
+	transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{fork: underWay(fork, "family"), other: underWay(other, "elsewhere")}}
+	server := &daemonServer{dataRoot: root, clusterStore: transactions}
+	store := ttcbundle.Store{Root: root}
+	stateOf := func(listed []cluster.Transaction, id string) cluster.TransactionState {
+		for _, tx := range listed {
+			if tx.Identity.TransactionID == id {
+				return tx.State
+			}
+		}
+		return ""
+	}
+	listed, _, err := server.familyMutationTransactions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_, _ = transactions.Advance(fork, 5, cluster.TransactionPublished, "", time.Now())
+	}()
+	start := time.Now()
+	got, _, err := server.awaitForksOfRemovedFamilies(store, []string{"/web/"}, listed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond || elapsed > 5*time.Second {
+		t.Errorf("the removal was planned %v in, want once the fork published, 100 ms in", elapsed)
+	}
+	if state := stateOf(got, fork); state != cluster.TransactionPublished {
+		t.Errorf("the removal was planned with the fork %s", state)
+	}
+
+	transactions.mu.Lock()
+	transactions.records[fork] = underWay(fork, "family")
+	transactions.mu.Unlock()
+	if listed, _, err = server.familyMutationTransactions(); err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if _, _, err := server.awaitForksOfRemovedFamilies(store, []string{"web@main", "nosuch"}, listed, nil); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("a removal of a branch, and one of another family, waited %v for a fork", elapsed)
+	}
+	familyForkSettleWait = 200 * time.Millisecond
+	start = time.Now()
+	got, _, err = server.awaitForksOfRemovedFamilies(store, []string{"web"}, listed, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 200*time.Millisecond || elapsed > 5*time.Second {
+		t.Errorf("a removal waited %v for a fork that does not publish, want 200 ms", elapsed)
+	}
+	if state := stateOf(got, fork); state != cluster.TransactionTargetPaused {
+		t.Errorf("the removal was planned with the fork %s, want it as it was", state)
+	}
+}
+
+// A removal of a whole family removes too the branches that remote forks of
+// the family published as it removed the others, which it had not planned
+// to, once the forks under way have published them, by a pass of its own:
+// it left the family with such a branch, and failed, "family ... still has
+// placement for branch". A removal of branches removes those alone.
+func TestFamilyRemovalSweepsBranchesForkedMeanwhile(t *testing.T) {
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	for _, test := range []struct {
+		name string
+		args []string
+		// forked is how the fork goes as the removal removes the
+		// branches it planned to: "published" has its branch published
+		// then, and "under way" 100 ms after.
+		forked string
+		sent   []string
+		status int
+		stdout string
+		stderr string
+	}{
+		{name: "published", args: []string{"rm", "-f", "web"}, forked: "published", sent: []string{
+			"rm -f web@main web@b1", "rm -f family@c",
+			"_reclaim-removed-family-local family family fork-c", "_remove-family-record family",
+			"_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "web\n"},
+		{name: "under way", args: []string{"rm", "-f", "-v", "web"}, forked: "under way", sent: []string{
+			"rm -f web@main web@b1", "rm -f family@c",
+			"_reclaim-removed-family-local family family fork-c", "_remove-family-record --volumes family",
+			"_reclaim-removed-family-local family family", "_remove-family-record --volumes family",
+		}, stdout: "web\n"},
+		// The family twice, by its name and its ID, is swept once.
+		{name: "failing", args: []string{"rm", "-f", "web", "family"}, forked: "published", sent: []string{
+			"rm -f web@main web@b1 family@main family@b1", "rm -f family@c",
+		}, status: 3, stderr: "c failed\n"},
+		{name: "branches", args: []string{"rm", "-f", "web@main", "web@b1"}, forked: "published", sent: []string{
+			"rm -f web@main web@b1",
+		}, stdout: "web@main\nweb@b1\n"},
+		{name: "none", args: []string{"rm", "-f", "web"}, sent: []string{
+			"rm -f web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "web\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeRecord := func(info ttcbundle.ContainerInfo) {
+				containerDir := filepath.Join(root, "containers", info.ID)
+				info.BundleDir = filepath.Join(containerDir, "bundle")
+				if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeRecord(ttcbundle.ContainerInfo{ID: "family", Name: "web", NodeID: "node-a"})
+			placements, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			place := func(branch, physical string) {
+				if _, err := placements.Create(cluster.PlacementRecord{
+					FamilyID: "family", FamilyName: "web", BranchID: branch, PhysicalContainer: physical, PhysicalBranch: branch,
+					OwnerNode: "node-a", OwnerIncarnation: "boot-node-a", State: cluster.PlacementRunning,
+				}, time.Now()); err != nil {
+					t.Error(err)
+				}
+			}
+			unplace := func(branch string) {
+				record, err := placements.Lookup("family", branch)
+				if err == nil {
+					err = placements.Remove("family", branch, record.Generation)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+			place("main", "family")
+			place("b1", "family")
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{}}
+			var failures map[string]nodeDaemonFailure
+			if test.status != 0 {
+				failures = map[string]nodeDaemonFailure{"rm -f family@c": {test.status, test.stderr}}
+			}
+			daemon := startRecordingNodeDaemon(t, failures)
+			// The fork's branch goes into a runtime of its own.
+			publish := func() {
+				writeRecord(ttcbundle.ContainerInfo{ID: "fork-c", Name: "fork-c", DistributedFamilyID: "family", NodeID: "node-a"})
+				place("c", "fork-c")
+			}
+			// forking has the fork that publishes after the removal removed
+			// the branches it planned to.
+			var forking sync.WaitGroup
+			var mu sync.Mutex
+			var requestIDs []string
+			daemon.onCommand(func(command, requestID string) {
+				mu.Lock()
+				requestIDs = append(requestIDs, requestID)
+				mu.Unlock()
+				switch {
+				case strings.HasPrefix(command, "rm -f web@main web@b1"):
+					unplace("b1")
+					unplace("main")
+					switch test.forked {
+					case "published":
+						publish()
+					case "under way":
+						// The family's runtime went whole, with its record,
+						// its last branch removed before the fork published.
+						if err := os.RemoveAll(filepath.Join(root, "containers", "family")); err != nil {
+							t.Error(err)
+						}
+						transactions.mu.Lock()
+						transactions.records[fork] = cluster.Transaction{
+							Identity: cluster.ForkIdentity{TransactionID: fork, SourceNodeID: "node-a", TargetNodeID: "node-a", SourceContainer: "family", SourceBranch: "main", TargetContainer: "family", TargetBranch: "c"},
+							State:    cluster.TransactionTargetPaused, Revision: 5,
+						}
+						transactions.mu.Unlock()
+						forking.Add(1)
+						go func() {
+							defer forking.Done()
+							time.Sleep(100 * time.Millisecond)
+							publish()
+							if _, err := transactions.Advance(fork, 5, cluster.TransactionPublished, "", time.Now()); err != nil {
+								t.Error(err)
+							}
+						}()
+					}
+				case command == "rm -f family@c" && test.status == 0:
+					unplace("c")
+				}
+			})
+			server := &daemonServer{
+				dataRoot: root, socket: daemon.socket, clusterPlacements: placements, clusterStore: transactions,
+				clusterDirectory: directory, clusterCapabilities: &node.Capabilities,
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args, RequestID: "request"}, nil)
+			forking.Wait()
+			if err != nil || !handled || status != test.status || string(stdout) != test.stdout || string(stderr) != test.stderr {
+				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d stdout %q stderr %q", handled, status, stdout, stderr, err, test.status, test.stdout, test.stderr)
+			}
+			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
+				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+			// Each command has a request ID of its own, the sweep's too.
+			if distinct := len(slices.Compact(slices.Sorted(slices.Values(requestIDs)))); distinct != len(requestIDs) {
+				t.Errorf("the node was sent %d commands under %d request IDs", len(requestIDs), distinct)
+			}
+		})
+	}
+}
+
 // A command a cluster node coordinates, running it as child commands, is
 // journaled under its own request ID, as a standalone daemon's is: the ID is
 // known to inspect; sent again under it, the command is answered with its
@@ -4867,11 +5154,20 @@ func runningWebBranch(branch string) cluster.PlacementRecord {
 
 // recordingNodeDaemon is a node's daemon, served on socket, that records
 // each command it is sent, its arguments joined by spaces, and answers it
-// with status 0, or as failures has it fail.
+// with status 0, or as failures has it fail, once its hook, if it has one,
+// has run with the command and its request ID.
 type recordingNodeDaemon struct {
 	socket string
 	mu     sync.Mutex
 	sent   []string
+	hook   func(command, requestID string)
+}
+
+// onCommand makes hook d's hook.
+func (d *recordingNodeDaemon) onCommand(hook func(command, requestID string)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.hook = hook
 }
 
 // nodeDaemonFailure is how a recordingNodeDaemon fails a command.
@@ -4907,7 +5203,11 @@ func startRecordingNodeDaemon(t *testing.T, failures map[string]nodeDaemonFailur
 				command := strings.Join(request.Args, " ")
 				d.mu.Lock()
 				d.sent = append(d.sent, command)
+				hook := d.hook
 				d.mu.Unlock()
+				if hook != nil {
+					hook(command, request.RequestID)
+				}
 				var writeMu sync.Mutex
 				if failure, ok := failures[command]; ok {
 					_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte(failure.stderr))
