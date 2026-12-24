@@ -2243,6 +2243,177 @@ func TestMaterializeRemoteBranchObjectsLeavesItsCatalogsOtherBranches(t *testing
 	}
 }
 
+// A Sentry's drain hands back the sources attached to its repository. There,
+// a node's import of a shared image of a dehydrated branch, which no source
+// was attached for, sits beside a fork taken from it, which reads through a
+// source of the fork's publication; the source does not reach the import's
+// diff base, and the repository made to stand alone through it is refused
+// the base. The drain leaves the import lazy, for a source of its own to
+// serve, and makes the fork stand alone. An import with a source of its own,
+// and a fork with none, which the runtime may run, stand alone after it.
+func TestMaterializeAttachedRemoteObjectsLeavesAnUnsourcedImport(t *testing.T) {
+	sourceManager := openTestManager(t)
+	source, err := sourceManager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(MainBranch, RootInode, "artifact", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(MainBranch, ino, []byte("base"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork(MainBranch, "dehydrated"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// The fork's publication, which reaches the dehydrated branch's tree and
+	// not its diff base.
+	if err := source.Fork("dehydrated", "published"); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot("dehydrated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.BaseRoot.IsZero() || descriptor.BaseRoot == descriptor.Root {
+		t.Fatalf("descriptor roots current=%s base=%s", descriptor.Root, descriptor.BaseRoot)
+	}
+	private := descriptor
+	descriptor.Shared = true
+	targetManager := openTestManager(t)
+	importDescriptor := func(name string, descriptor RemoteSnapshotDescriptor) *Repository {
+		t.Helper()
+		target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, name), name, descriptor, "imported", 100, 101)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { target.Close() })
+		return target
+	}
+	importShared := func(name string) *Repository {
+		t.Helper()
+		return importDescriptor(name, descriptor)
+	}
+	fork := func(target *Repository, from, to string, working, sealed ttcsnapshot.SnapshotID) {
+		t.Helper()
+		tx, err := target.BeginForkWithOrigins(from, to, working, sealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseDeferred := func(target *Repository, branch string) bool {
+		t.Helper()
+		base, ok := target.graph.Root(graphBaseRootName(branch))
+		if !ok {
+			t.Fatalf("branch %q has no diff base", branch)
+		}
+		object, ok := target.graph.Object(base)
+		return ok && object.Deferred
+	}
+
+	whole := importShared("whole")
+	fork(whole, "imported", "fork", 102, 103)
+	attachTestRemote(t, source, whole, "published", "fork", nil)
+	if err := whole.MaterializeRemoteObjects(); err == nil {
+		t.Fatal("the repository stood alone through a source that does not reach the import's diff base")
+	}
+
+	target := importShared("drained")
+	fork(target, "imported", "fork", 102, 103)
+	serverErr := attachTestRemote(t, source, target, "published", "fork", nil)
+	if err := target.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the fork's source: %v", err)
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the fork's source remained attached after the drain")
+	}
+	if got := readAll(t, target, "fork", ino); got != "changed" {
+		t.Fatalf("the fork reads %q once its source is gone, want %q", got, "changed")
+	}
+	if !baseDeferred(target, "imported") {
+		t.Fatal("the drain expanded the import's diff base, which no source of its own served")
+	}
+
+	// Attached last, the import's own source serves the catalog.
+	sourced := importShared("sourced")
+	fork(sourced, "imported", "fork", 102, 103)
+	attachTestRemote(t, source, sourced, "published", "fork", nil)
+	attachTestRemote(t, source, sourced, "dehydrated", "imported", nil)
+	if err := sourced.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the import's own source: %v", err)
+	}
+	if baseDeferred(sourced, "imported") {
+		t.Fatal("the drain left lazy the diff base of an import with a source of its own")
+	}
+
+	// A fork with no source of its own that emptied the artifact reaches its
+	// bytes through its diff base, the import's tree, and the fork taken from
+	// it since, whose source the drain hands back, does not. It empties the
+	// artifact through a source attached for it and detached again.
+	inherited := importShared("inherited")
+	fork(inherited, "imported", "emptied", 102, 103)
+	server, client := net.Pipe()
+	var token RemoteToken
+	copy(token[:], []byte("graph-only-token"))
+	key := RemoteSourceKey(sha256.Sum256([]byte("rootfs-upper")))
+	go func() {
+		_ = ServeRemoteObjects(server, token, []RemoteObjectSource{{Key: key, Repository: source, Branch: "dehydrated"}})
+	}()
+	detach, err := inherited.AttachRemoteObjectSourceUndoable(client, token, key, "emptied")
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := inherited.Inode("emptied", ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := ttcsnapshot.ParseObjectID(artifact.Object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inherited.Truncate("emptied", ino, 0); err != nil {
+		t.Fatal(err)
+	}
+	detach()
+	fork(inherited, "emptied", "fork", 104, 105)
+	attachTestRemote(t, source, inherited, "dehydrated", "fork", nil)
+	if err := inherited.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the fork's source: %v", err)
+	}
+	if local, err := inherited.deferredObjectLocal(object, artifact.Size); err != nil || !local {
+		t.Fatalf("the drain left lazy the bytes a fork with no source of its own reaches: local %t, %v", local, err)
+	}
+	if !baseDeferred(inherited, "imported") {
+		t.Fatal("the drain expanded the import's diff base, which no source of its own served")
+	}
+
+	// A private import, a remote fork's, reads through the source of the
+	// transaction that the drain ends, which no other will serve: it stands
+	// alone after the drain, with no source of its own too.
+	transaction := importDescriptor("private", private)
+	fork(transaction, "imported", "fork", 102, 103)
+	attachTestRemote(t, source, transaction, "dehydrated", "fork", nil)
+	if err := transaction.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the transaction's source: %v", err)
+	}
+	if baseDeferred(transaction, "imported") {
+		t.Fatal("the drain left lazy the diff base of a private import")
+	}
+}
+
 // RemoteCatalogs names, by branch, the catalog each branch of a repository
 // still expands, a local fork inheriting its source's, from the branch
 // records alone.

@@ -1280,7 +1280,9 @@ func (cm *containerManager) materializeDistributedFilesystems() error {
 	// once the drain has replaced the sources it stayed for.
 	defer cm.l.family.TransactionSourcesChanged()
 	for source, volume := range cm.l.ttcVolumeRepositories {
-		if err := volume.repository.MaterializeRemoteObjects(); err != nil {
+		// Neither the transaction's source nor another branch's need serve
+		// an import that no source was attached for: one of its own will.
+		if err := volume.repository.MaterializeAttachedRemoteObjects(); err != nil {
 			return fmt.Errorf("materializing distributed filesystem %q: %w", source, err)
 		}
 	}
