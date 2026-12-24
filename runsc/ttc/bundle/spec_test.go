@@ -726,6 +726,52 @@ func TestDistributedForkTargetReadsOnlyItsFamily(t *testing.T) {
 	}
 }
 
+// An import into the family's runtime on its node, which is gone by the time
+// the import is reserved into it, as a removal of its last branch takes it,
+// goes into a container of the transaction's own, made under TargetID: the
+// transaction finds it, a reservation tried again finds it too, and the
+// transaction's cancel removes it.
+func TestDistributedForkImportIntoARuntimeGoneHasOneOfItsOwn(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	imported, err := ttcimages.Load(ctx, ttcimages.LoadOptions{Root: root, Archive: strings.NewReader(string(savedImage(t, "local:1")))})
+	if err != nil {
+		t.Fatalf("loading the image: %v", err)
+	}
+	if err := ttcimages.PublishLoaded(ctx, root, imported); err != nil {
+		t.Fatalf("publishing the image: %v", err)
+	}
+	// A cluster node's store, as the target's.
+	store := Store{Root: root, ActiveRoot: t.TempDir()}
+	source := ContainerInfo{
+		ID: "source-id", Name: "source", DistributedFamilyID: "global-family", Digest: imported[0].Info.Digest,
+		LiveForkEligible: true, State: "running", Branches: []BranchInfo{{ID: "main", State: "running"}},
+	}
+	opts := DistributedForkOptions{
+		SourceContainer: "global-family", TargetName: "gone-runtime", TargetID: "fork-1", TargetBranch: "fork-1",
+		VisibleBranch: "child", ParentBranch: "main", TransactionID: "fork-1", NodeID: "node-b", SourceNode: "node-a",
+		Source: &source, Spec: &specs.Spec{},
+	}
+	for attempt := range 2 {
+		prepared, err := store.PrepareDistributedFork(ctx, opts)
+		if err != nil {
+			t.Fatalf("reservation %d: %v", attempt, err)
+		}
+		if prepared.Container.ID != "fork-1" {
+			t.Fatalf("reservation %d made %q, want the transaction's fork-1", attempt, prepared.Container.ID)
+		}
+	}
+	if _, branch, _, err := store.DistributedForkTargetBranch("global-family", "fork-1"); err != nil || branch.ID != "child" {
+		t.Fatalf("the transaction's target: branch %+v, %v", branch, err)
+	}
+	if err := store.RemoveDistributedForkTarget("global-family", "fork-1"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(root, "containers")); err != nil || len(entries) != 0 {
+		t.Errorf("containers left after the cancel: %v, %v", entries, err)
+	}
+}
+
 func TestDistributedForkImportUsesExistingFamily(t *testing.T) {
 	root := t.TempDir()
 	store := Store{Root: root}

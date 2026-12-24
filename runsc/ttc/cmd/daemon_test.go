@@ -221,6 +221,27 @@ func TestReusablePhysicalTarget(t *testing.T) {
 	}
 }
 
+// An import into the family's runtime on the node names the container made
+// for it, should the runtime be gone by then, by the transaction's ID, which
+// the transaction finds it by; as it names the container of an import into
+// no runtime.
+func TestDistributedImportTargetNamesTheTransactionsOwn(t *testing.T) {
+	records := []cluster.PlacementRecord{
+		{FamilyID: "family", BranchID: "sibling", OwnerNode: "target-node", PhysicalContainer: "target-runtime", State: cluster.PlacementRunning},
+	}
+	for _, test := range []struct {
+		node, name string
+	}{
+		{node: "target-node", name: "target-runtime"},
+		{node: "other-node", name: "fork-1"},
+	} {
+		name, id, err := distributedImportTarget(records, "family", test.node, "fork-1")
+		if err != nil || name != test.name || id != "fork-1" {
+			t.Errorf("distributedImportTarget on %s=%q, %q, %v, want %q, fork-1", test.node, name, id, err, test.name)
+		}
+	}
+}
+
 func TestRemoteForkTargetUsesImmutableFamilyID(t *testing.T) {
 	// A new branch is named as FAMILY@BRANCH by the client, so its transaction
 	// may carry the user-facing family name even though placement authority is

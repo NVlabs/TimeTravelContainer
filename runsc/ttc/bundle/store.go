@@ -2464,7 +2464,10 @@ func (s Store) PrepareDistributedFork(ctx context.Context, opts DistributedForkO
 		globalFamilyID = source.ID
 	}
 	if existing, err := s.LoadDistributedForkTarget(globalFamilyID, opts.TransactionID); err == nil {
-		if existing.Name != opts.TargetName || existing.DistributedForkNodeID != opts.NodeID {
+		// A target made for the transaction, as one is when no container goes
+		// by the name, goes by TargetID.
+		named := existing.Name == opts.TargetName || opts.TargetID != "" && existing.ID == opts.TargetID
+		if !named || existing.DistributedForkNodeID != opts.NodeID {
 			return Prepared{}, fmt.Errorf("distributed fork transaction %q is bound to another target", opts.TransactionID)
 		}
 		return Prepared{BundleDir: existing.BundleDir, RootFS: existing.RootFS, Container: existing}, nil

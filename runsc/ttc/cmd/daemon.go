@@ -1168,17 +1168,13 @@ func (r *daemonTargetRuntime) Reserve(ctx context.Context, tx *cluster.Transacti
 		// and avoids splitting the runtime's branch bookkeeping.
 		// A stale migration source is not reusable because it has no active local
 		// placement after cutover.
-		targetName = tx.Identity.TransactionID
-		targetID = tx.Identity.TransactionID
 		records, listErr := r.authority.Placements().List()
 		if listErr != nil {
 			return fmt.Errorf("selecting distributed target runtime: %w", listErr)
 		}
-		if physical, found, selectErr := reusablePhysicalTarget(records, physicalFamily, r.nodeID); selectErr != nil {
+		var selectErr error
+		if targetName, targetID, selectErr = distributedImportTarget(records, physicalFamily, r.nodeID, tx.Identity.TransactionID); selectErr != nil {
 			return selectErr
-		} else if found {
-			targetName = physical
-			targetID = ""
 		}
 		if tx.Identity.Migration {
 			placement, placementErr := r.authority.LookupPlacement(tx.Identity.SourceContainer, tx.Identity.SourceBranch)
@@ -1226,6 +1222,28 @@ func (r *daemonTargetRuntime) Reserve(ctx context.Context, tx *cluster.Transacti
 		}
 	}(prepared.Container.ID)
 	return nil
+}
+
+// distributedImportTarget returns the container an import of the transaction
+// with this ID, into family on node, goes into, by name, and the ID of the one
+// made for it if none goes by that name: a physical runtime of the family's on
+// node (see reusablePhysicalTarget), or else one of the transaction's own,
+// which goes by the transaction's ID. The runtime may go before the import is
+// reserved into it, as a removal of its last branch takes it, and the
+// container made for the import then goes by the transaction's ID too, by
+// which the transaction finds it. Made with a random ID, as it was then, the
+// container was found by nothing: the import's restore failed, "target: file
+// does not exist", and the cancel that followed left the container for good,
+// in a probe of removals racing remote forks.
+func distributedImportTarget(records []cluster.PlacementRecord, family, node, transactionID string) (name, id string, err error) {
+	physical, found, err := reusablePhysicalTarget(records, family, node)
+	if err != nil {
+		return "", "", err
+	}
+	if found {
+		return physical, transactionID, nil
+	}
+	return transactionID, transactionID, nil
 }
 
 // reusablePhysicalTarget returns one active physical Sentry for family on
