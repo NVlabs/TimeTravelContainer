@@ -2481,6 +2481,59 @@ func TestBuildSpecGivesDockerDaemonEnvironment(t *testing.T) {
 	}
 }
 
+// TestALongNameIsCutToAHostname checks that a container that names no
+// hostname of its own takes its name for one cut to the longest hostname
+// Linux holds, at the end of a character: in its spec, its HOSTNAME, its
+// /etc/hostname and its /etc/hosts.
+func TestALongNameIsCutToAHostname(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		want string
+	}{
+		{name: "demo", want: "demo"},
+		{name: strings.Repeat("a", 64), want: strings.Repeat("a", 64)},
+		{name: strings.Repeat("a", 70), want: strings.Repeat("a", 64)},
+		// é takes two bytes, the 64th and the 65th.
+		{name: strings.Repeat("a", 63) + "éb", want: strings.Repeat("a", 63)},
+		{name: strings.Repeat("a", 62) + "éb", want: strings.Repeat("a", 62) + "é"},
+	} {
+		opts := SpecOptions{Name: test.name, RootFS: t.TempDir()}
+		spec, err := BuildSpec(ocispec.Image{Config: ocispec.ImageConfig{Cmd: []string{"sh"}}}, opts)
+		if err != nil {
+			t.Fatalf("BuildSpec(%q): %v", test.name, err)
+		}
+		if spec.Hostname != test.want {
+			t.Errorf("hostname of a container named %q = %q, want %q", test.name, spec.Hostname, test.want)
+		}
+		if !slices.Contains(spec.Process.Env, "HOSTNAME="+test.want) {
+			t.Errorf("environment of a container named %q = %q, want HOSTNAME=%s", test.name, spec.Process.Env, test.want)
+		}
+		mounts, err := materializeNetworkFiles(t.TempDir(), opts, "")
+		if err != nil {
+			t.Fatalf("materializeNetworkFiles(%q): %v", test.name, err)
+		}
+		for _, mount := range mounts {
+			data, err := os.ReadFile(mount.Source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch mount.Destination {
+			case "/etc/hostname":
+				if got, want := string(data), test.want+"\n"; got != want {
+					t.Errorf("/etc/hostname of a container named %q = %q, want %q", test.name, got, want)
+				}
+			case "/etc/hosts":
+				if got, want := string(data), "\t"+test.want+"\n"; !strings.HasSuffix(got, want) {
+					t.Errorf("/etc/hosts of a container named %q = %q, want it to end %q", test.name, got, want)
+				}
+			}
+		}
+	}
+	if got, want := DefaultHostname(strings.Repeat("é", 40)), strings.Repeat("é", 32); got != want {
+		t.Errorf("DefaultHostname of 40 é = %q, want %q", got, want)
+	}
+}
+
 func TestBuildRlimitsDefaultNofile(t *testing.T) {
 	got, err := buildRlimits(nil)
 	if err != nil {

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	units "github.com/docker/go-units"
 	mobysignal "github.com/moby/sys/signal"
@@ -597,6 +598,34 @@ func openImageAccounts(rootfs, name string, lazy *ttcpack.LazyDirectory) (io.Rea
 	return file, nil
 }
 
+// MaxHostnameBytes is the longest hostname that Linux holds: sethostname(2)
+// refuses a longer one, and so does Docker's daemon, "hostname ... is too long
+// (maximum 64 bytes)".
+const MaxHostnameBytes = linux.UTSLen
+
+// DefaultHostname is the hostname of a container named name that names none
+// of its own: its name, cut at the end of a character to MaxHostnameBytes. A
+// longer name was taken whole, and the guest's uname(2) then gave its nodename
+// without the NUL that ends it.
+func DefaultHostname(name string) string {
+	if len(name) <= MaxHostnameBytes {
+		return name
+	}
+	end := MaxHostnameBytes
+	for end > 0 && !utf8.RuneStart(name[end]) {
+		end--
+	}
+	return name[:end]
+}
+
+// specHostname is the hostname of the container that opts make.
+func specHostname(opts SpecOptions) string {
+	if opts.Hostname != "" {
+		return opts.Hostname
+	}
+	return DefaultHostname(opts.Name)
+}
+
 // BuildSpec combines an OCI image configuration with ttc run overrides.
 func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if err := validateResourceLimits(opts); err != nil {
@@ -627,10 +656,7 @@ func BuildSpec(image ocispec.Image, opts SpecOptions) (*specs.Spec, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("no command specified")
 	}
-	hostname := opts.Hostname
-	if hostname == "" {
-		hostname = opts.Name
-	}
+	hostname := specHostname(opts)
 	env, daemonEnv, err := processEnv(image.Config.Env, opts.Env, hostname, opts.Terminal, opts.TerminalType)
 	if err != nil {
 		return nil, err

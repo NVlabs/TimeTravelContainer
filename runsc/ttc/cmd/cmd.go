@@ -1631,6 +1631,16 @@ func validateLiveForkCreationPolicy(networkMode string, waived bool) error {
 	return nil
 }
 
+// validateHostname refuses a hostname that Linux cannot hold, as Docker's
+// daemon does. One was taken, and the guest's uname(2) then gave its nodename
+// without the NUL that ends it.
+func validateHostname(hostname string) error {
+	if len(hostname) > ttcbundle.MaxHostnameBytes {
+		return fmt.Errorf("hostname %q is too long (maximum %d bytes)", hostname, ttcbundle.MaxHostnameBytes)
+	}
+	return nil
+}
+
 func validateVirtualNICOptions(networkMode, ipValue, macValue, interfaceName string) error {
 	if (ipValue != "" || macValue != "" || interfaceName != "") && networkMode != "ttc" {
 		return errors.New("--ip, --mac-address, and --interface-name require --network=ttc")
@@ -2186,6 +2196,9 @@ func runContainerCommand(args []string, stdout, stderr io.Writer, backend backen
 	if err := validateVirtualNICOptions(networkMode, *networkIP, *networkMAC, *networkInterface); err != nil {
 		return err
 	}
+	if err := validateHostname(*hostname); err != nil {
+		return err
+	}
 	publishedPorts, err := parsePublishedPorts(publishedPortValues)
 	if err != nil {
 		return err
@@ -2498,6 +2511,11 @@ func runCreateCommand(args []string, stdout, stderr io.Writer, backend backend) 
 	}
 	if err := validateVirtualNICOptions(networkMode, *networkIP, *networkMAC, *networkInterface); err != nil {
 		return err
+	}
+	if err := validateHostname(*hostname); err != nil {
+		// Docker's daemon refuses the hostname, and its create then fails
+		// with 1, where its run fails with 125.
+		return createFailure{err: err}
 	}
 	publishedPorts, err := parsePublishedPorts(publishedPortValues)
 	if err != nil {
@@ -12979,7 +12997,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 			externalViews = append(externalViews, InspectExternalView{Source: mount.Source, Destination: mount.Destination, Readonly: !mount.RW, ImmutableSourceAsserted: immutableSource, ManagedCoW: managedCoW, Semantics: semantics})
 		}
 	}
-	hostname := container.Name
+	hostname := ttcbundle.DefaultHostname(container.Name)
 	if spec != nil && spec.Hostname != "" {
 		hostname = spec.Hostname
 	}

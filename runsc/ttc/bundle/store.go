@@ -1298,10 +1298,7 @@ func materializeNetworkFiles(containerDir string, opts SpecOptions, guestIP stri
 	if err := os.Mkdir(networkDir, 0700); err != nil {
 		return nil, fmt.Errorf("creating container network configuration: %w", err)
 	}
-	hostname := opts.Hostname
-	if hostname == "" {
-		hostname = opts.Name
-	}
+	hostname := specHostname(opts)
 	hostResolv, err := readFileWithStaleRetry("/etc/resolv.conf")
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading host resolver configuration: %w", err)

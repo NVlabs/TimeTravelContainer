@@ -3548,6 +3548,40 @@ func TestRunAndCreateValidateLogDrivers(t *testing.T) {
 	}
 }
 
+// TestRunAndCreateRefuseAHostnameLinuxCannotHold checks that run and create
+// refuse a hostname longer than 64 bytes, as Docker's do, and take one of 64.
+// Docker's daemon refuses it, so its run fails with 125 and its create with 1.
+func TestRunAndCreateRefuseAHostnameLinuxCannotHold(t *testing.T) {
+	for _, command := range []struct {
+		name   string
+		status int
+	}{{"run", 125}, {"create", 1}} {
+		for _, flag := range []string{"--hostname", "-h"} {
+			long := strings.Repeat("a", 65)
+			b := &fakeBackend{}
+			var stdout, stderr bytes.Buffer
+			if status := runCommand([]string{command.name, flag, long, "busybox"}, &stdout, &stderr, b); status != command.status {
+				t.Errorf("%s %s of 65 bytes: status=%d, want %d", command.name, flag, status, command.status)
+			}
+			if want := "hostname \"" + long + "\" is too long (maximum 64 bytes)"; !strings.Contains(stderr.String(), want) {
+				t.Errorf("%s %s of 65 bytes: stderr=%q, want %q", command.name, flag, stderr.String(), want)
+			}
+			if b.runRequest.reference != "" {
+				t.Errorf("%s %s of 65 bytes invoked the backend with %+v", command.name, flag, b.runRequest)
+			}
+			b = &fakeBackend{containerID: strings.Repeat("b", 64)}
+			stdout.Reset()
+			stderr.Reset()
+			if status := runCommand([]string{command.name, flag, long[:64], "busybox"}, &stdout, &stderr, b); status != 0 {
+				t.Errorf("%s %s of 64 bytes: status=%d, stderr=%q", command.name, flag, status, stderr.String())
+			}
+			if b.runRequest.hostname != long[:64] {
+				t.Errorf("%s %s of 64 bytes: hostname=%q", command.name, flag, b.runRequest.hostname)
+			}
+		}
+	}
+}
+
 func TestParseImmutableHostMountAssertion(t *testing.T) {
 	mounts, err := parseHostMounts([]string{"/host/a:/data:ro,immutable-source"}, []string{"type=bind,source=/host/b,target=/config,readonly,immutable-source=true"})
 	if err != nil {
