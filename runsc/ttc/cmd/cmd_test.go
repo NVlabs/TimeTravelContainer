@@ -11143,6 +11143,39 @@ func TestOfflineFilesystemIsTheHoldingNodesUntilUnplaced(t *testing.T) {
 	}
 }
 
+// A commit of a cluster branch that ran on another node, and that its stop
+// had published, read the repository its runtime's spec names under this
+// node's root, which holds nothing of it: "opening rootfs upper: open
+// .../local-a/containers/fork-.../rootfs-upper: no such file or directory",
+// from any node but the one it ran on. It reads the branch from its
+// manifest, as a cp does, which here is missing.
+func TestCommitReadsAPublishedBranchFromItsManifest(t *testing.T) {
+	dataRoot := t.TempDir()
+	containerDir := filepath.Join(dataRoot, "containers", "demo")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dataRoot, "shared", "cold", "manifests", "x.json")
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: "demo", Name: "demo", BundleDir: bundleDir, State: "running",
+		Branches: []ttcbundle.BranchInfo{
+			{ID: defaultBranchID, NodeID: "node-b", State: "running", StorageState: "local"},
+			{ID: "x", ParentID: defaultBranchID, State: "exited", StorageState: "shared", Unplaced: true, PublicationID: "publication-x", StorageManifest: manifest},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{nodeID: "node-a", dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard}
+	const want = `durable branch "x"`
+	if _, err := b.commit(selector{container: "demo", branch: "x"}, "demo-x:latest", imageCommitOptions{}); err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("commit of a published branch: %v, want its manifest read", err)
+	}
+}
+
 // A canceled publication's cleanup canceled every handoff it began. One that
 // had reached the shared coordinator, which then held its baseline and its
 // mutations as numbered, began again from one, which the coordinator refused

@@ -9424,6 +9424,13 @@ func (b *runtimeBackend) commit(target selector, reference string, options image
 	if err != nil {
 		return ttcimages.Info{}, err
 	}
+	// A branch that its stop or dehydration has published since it ran is
+	// committed from its cold manifest, as on any node: its runtime's paths
+	// hold nothing of it on another node, nor on its own once that node has
+	// collected the files of a family no longer running there.
+	if info, branch, err = b.readyOfflineFilesystem(info, branch); err != nil {
+		return ttcimages.Info{}, err
+	}
 	if options.Pause && normalizeLifecycleState(branch.State) == "running" {
 		// The pause is the commit's, in the Sentry alone: the record keeps
 		// the branch running, as it is once the commit ends. Recorded as
