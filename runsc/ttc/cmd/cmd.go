@@ -22223,11 +22223,15 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 	if remaining == 1 && !importing && (!logicalPeers || info.ID != logicalFamily) {
 		// Removing the family's final branch also removes the now-empty family.
 		// Named volumes remain independently managed, matching a normal rm
-		// without --volumes.
-		if err := b.removeFamily(target.container, true, false, &info); err != nil {
+		// without --volumes. An import that came into the container since its
+		// record was read keeps it, and the removal goes as one beside it
+		// does, once the import has made its branch.
+		importing, err := b.removeRuntimeWhole(target, &info, logicalFamily, requested)
+		if err != nil || !importing {
 			return err
 		}
-		return b.removeLogicalBranchPlacement(logicalFamily, requested.branch)
+		b.operations.waitMadeIn(target.container, b.making.of(target.container)...)
+		return b.destroy(requested, force)
 	}
 	releaseClients, err := b.quiesceConsoleClients(target)
 	if err != nil {
@@ -22511,10 +22515,36 @@ func (b *runtimeBackend) removeEmptiedPhysicalRuntime(target selector, logicalFa
 	if len(latest.Branches) != 1 || latest.Branches[0].ID != target.branch {
 		return false, nil
 	}
-	if err := b.removeFamily(target.container, true, false, &latest); err != nil {
-		return true, err
+	importing, err := b.removeRuntimeWhole(target, &latest, logicalFamily, requested)
+	return !importing, err
+}
+
+// removeRuntimeWhole removes the container of target, whose record info has
+// target's branch alone, with its runtime, and the placement of requested,
+// the branch as the removal names it, unless an import is going into the
+// container, which it reports. An import reserved into the container after
+// info was read makes its branch in the runtime without the lifecycle lock,
+// once no release of the runtime is under way (see
+// familyOperations.releasing): the removal marks the runtime released, and
+// reads the record again. Removed whole without the mark, the runtime and its
+// record went from under an import reserved since the removal read the
+// record, which could make its branch in the runtime meanwhile: its
+// publication, finding the record gone, was tried until its fork gave up. An
+// import reserved after the record is read again finds the record gone when
+// it makes its branch, and its fork fails.
+func (b *runtimeBackend) removeRuntimeWhole(target selector, info *ttcbundle.ContainerInfo, logicalFamily string, requested selector) (bool, error) {
+	done, ok := b.operations.beginRelease(target.container, b.making.of(target.container)...)
+	if !ok {
+		return true, nil
 	}
-	return true, b.removeLogicalBranchPlacement(logicalFamily, requested.branch)
+	defer done()
+	if latest, err := b.containerStore().LoadRuntimeContainer(target.container); err == nil && len(latest.DistributedForkImports) != 0 {
+		return true, nil
+	}
+	if err := b.removeFamily(target.container, true, false, info); err != nil {
+		return false, err
+	}
+	return false, b.removeLogicalBranchPlacement(logicalFamily, requested.branch)
 }
 
 func branchRemovalRequiresForce(state string, corrupted bool) bool {

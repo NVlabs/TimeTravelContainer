@@ -9211,8 +9211,9 @@ exit 2
 // transaction tx1, and d, in tx2, into it. Its runtime runs b until
 // `timetravel fork-x destroy-reclaim b`, and c while runsc+".made-c" exists,
 // which the fixture creates: c's import is made, d's is not. `delete --force
-// fork-x` creates runsc+".deleted", after which the runtime is gone. The fake
-// runsc logs the commands it runs to runsc+".log", which runscLog returns.
+// fork-x` creates runsc+".deleting", waits while runsc+".hold" exists, and
+// creates runsc+".deleted", after which the runtime is gone. The fake runsc
+// logs the commands it runs to runsc+".log", which runscLog returns.
 func importingRuntimeFixture(t *testing.T) (b *runtimeBackend, runsc string, store ttcbundle.Store, placements *cluster.PlacementStore, runscLog func() string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -9251,6 +9252,12 @@ list*)
 	: > "$0.reclaimed"
 	;;
 "delete --force fork-x")
+	: > "$0.deleting"
+	i=0
+	while [ -e "$0.hold" ] && [ $i -lt 2000 ]; do
+		sleep 0.01
+		i=$((i + 1))
+	done
 	: > "$0.deleted"
 	;;
 *)
@@ -9522,6 +9529,202 @@ func TestRemovalBesideAnImportThatGoesOnIsRefused(t *testing.T) {
 				t.Errorf("the runtime's record has branches %+v and imports %v, want b's and two", info.Branches, info.DistributedForkImports)
 			}
 		})
+	}
+}
+
+// setImports rewrites the record of importingRuntimeFixture's runtime with
+// imports going into it.
+func setImports(t *testing.T, store ttcbundle.Store, imports map[string]ttcbundle.DistributedForkImport) {
+	t.Helper()
+	info, err := store.LoadRuntimeContainer("fork-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.DistributedForkImports = imports
+	if err := writeCurrentBundleFixture(filepath.Join(store.Root, "containers", "fork-x", "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A removal of the last branch of a remote fork's runtime, which found no
+// import going into it, waits for an import making its branch in the runtime
+// meanwhile, and then removes the branch from beside the import's. Removed
+// whole, the runtime took the import's branch with it, and the import's
+// publication, which found the runtime's record gone, was tried for two
+// minutes.
+func TestRemovalOfARuntimesLastBranchWaitsForAnImportBeingMade(t *testing.T) {
+	b, runsc, store, placements, runscLog := importingRuntimeFixture(t)
+	setImports(t, store, nil)
+	if err := os.Remove(runsc + ".made-c"); err != nil {
+		t.Fatal(err)
+	}
+	b.operations = &familyOperations{}
+	// An import reserved after the removal read the record makes c.
+	made := b.operations.beginMaking("fork-x", "c")
+	removed := make(chan error, 1)
+	go func() {
+		removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+	}()
+	select {
+	case err := <-removed:
+		made()
+		t.Fatalf("the removal returned while an import made its branch: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if destroyedAny(runscLog()) {
+		made()
+		t.Fatalf("the removal destroyed while an import made its branch:\n%s", runscLog())
+	}
+	setImports(t, store, map[string]ttcbundle.DistributedForkImport{
+		"tx1": {
+			BranchID: "c", ParentID: defaultBranchID, FilesystemBranch: ttcvolume.ScopedBranchID("family", "c"),
+			State: "running", SourceNode: "node-b", TargetNode: "node-a",
+		},
+	})
+	if err := os.WriteFile(runsc+".made-c", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	made()
+	select {
+	case err := <-removed:
+		t.Fatalf("the removal returned before the import was published: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, err := store.PublishDistributedForkTarget("fork-x", "tx1"); err != nil {
+		t.Fatalf("publishing c: %v", err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing b: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the removal of b did not return")
+	}
+	info, err := store.LoadRuntimeContainer("fork-x")
+	if err != nil {
+		t.Fatalf("the runtime's record went with b: %v", err)
+	}
+	if len(info.Branches) != 1 || info.Branches[0].ID != "c" {
+		t.Errorf("the runtime's record has branches %+v, want c", info.Branches)
+	}
+	if got := runscLog(); !strings.Contains(got, "timetravel fork-x destroy-reclaim b\n") || strings.Contains(got, "delete") {
+		t.Errorf("the removal did not destroy b alone:\n%s", got)
+	}
+	if record, err := placements.Lookup("family", "b"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the placement of b remains: %+v (%v)", record, err)
+	}
+}
+
+// removeRuntimeWhole keeps a runtime that an import, reserved since its
+// record was read, is going into, and reports it.
+func TestRuntimeRemovedWholeKeepsOneAnImportGoesInto(t *testing.T) {
+	b, _, store, placements, runscLog := importingRuntimeFixture(t)
+	info, err := store.LoadRuntimeContainer("fork-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As the removal read it, before the imports were reserved.
+	info.DistributedForkImports = nil
+	importing, err := b.removeRuntimeWhole(selector{container: "fork-x", branch: "b"}, &info, "family", selector{container: "web", branch: "b"})
+	if err != nil || !importing {
+		t.Fatalf("removing the runtime whole: importing %v, %v; want importing", importing, err)
+	}
+	if destroyedAny(runscLog()) {
+		t.Errorf("the removal destroyed:\n%s", runscLog())
+	}
+	if _, err := store.LoadRuntimeContainer("fork-x"); err != nil {
+		t.Errorf("the runtime's record went: %v", err)
+	}
+	if _, err := placements.Lookup("family", "b"); err != nil {
+		t.Errorf("the placement of b went: %v", err)
+	}
+}
+
+// removeEmptiedPhysicalRuntime leaves a runtime that an import is making a
+// branch in, and reports that it did not remove it.
+func TestEmptiedRuntimeThatAnImportIsMakingABranchInStays(t *testing.T) {
+	b, _, store, placements, runscLog := importingRuntimeFixture(t)
+	setImports(t, store, nil)
+	b.operations = &familyOperations{}
+	made := b.operations.beginMaking("fork-x", "c")
+	defer made()
+	removed, err := b.removeEmptiedPhysicalRuntime(selector{container: "fork-x", branch: "b"}, "family", selector{container: "web", branch: "b"})
+	if removed || err != nil {
+		t.Fatalf("removing the emptied runtime: removed %v, %v; want neither", removed, err)
+	}
+	if destroyedAny(runscLog()) {
+		t.Errorf("the removal destroyed:\n%s", runscLog())
+	}
+	if _, err := store.LoadRuntimeContainer("fork-x"); err != nil {
+		t.Errorf("the runtime's record went: %v", err)
+	}
+	if _, err := placements.Lookup("family", "b"); err != nil {
+		t.Errorf("the placement of b went: %v", err)
+	}
+}
+
+// An import making its branch in a runtime that a removal is taking whole
+// waits for the removal to end, and finds the runtime gone, rather than make
+// its branch in a runtime about to go.
+func TestAnImportWaitsOutTheWholeRemovalOfItsRuntime(t *testing.T) {
+	b, runsc, store, _, _ := importingRuntimeFixture(t)
+	setImports(t, store, nil)
+	if err := os.Remove(runsc + ".made-c"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(runsc+".hold", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.operations = &familyOperations{}
+	removed := make(chan error, 1)
+	go func() {
+		removed <- b.destroy(selector{container: "web", branch: "b"}, true)
+	}()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(runsc + ".deleting"); err == nil {
+			break
+		}
+		select {
+		case err := <-removed:
+			t.Fatalf("the removal of b returned before it deleted its runtime: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the removal of b did not delete its runtime")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	making := make(chan func(), 1)
+	go func() {
+		making <- b.operations.beginMaking("fork-x", "c")
+	}()
+	select {
+	case made := <-making:
+		made()
+		t.Fatal("an import made its branch in a runtime being removed whole")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := os.Remove(runsc + ".hold"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing b: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the removal of b did not return")
+	}
+	select {
+	case made := <-making:
+		made()
+	case <-time.After(30 * time.Second):
+		t.Fatal("the import did not go on once the removal ended")
+	}
+	if info, err := store.LoadRuntimeContainer("fork-x"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the runtime's record remains, with branches %+v (%v)", info.Branches, err)
 	}
 }
 
