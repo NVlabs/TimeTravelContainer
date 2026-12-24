@@ -145,6 +145,96 @@ func (b *runtimeBackend) reconcileInterruptedStandaloneLifecycles() (bool, error
 	return complete, nil
 }
 
+// reconcileInterruptedClusterDehydrations rolls back the dehydrations of this
+// cluster node's branches that an abrupt ttcd exit interrupted before they
+// queued their publication, which the node's publication queue finishes or
+// cancels: the records of those branches say they are dehydrating, and name
+// no publication. Every command refused such a branch until its family was
+// removed: an exec as dehydrating, a rehydration as running, as its placement
+// still said, and a stop or a dehydration as dehydrated, as its Sentry said.
+// A capture the Sentry holds, the Sentry rehydrates in place, as a standalone
+// daemon's that it did not record (see
+// reconcileInterruptedStandaloneLifecycles), and the branch is recorded as
+// the Sentry then runs it, as it is if the Sentry runs it still; the images
+// the dehydration left, which no publication names, go. A family a long
+// operation works on, or whose Sentry is in a transition or cannot say, is
+// left to a later reconciliation, and it reports false; a family whose
+// runtime is gone, to the placement reconciliation.
+func (b *runtimeBackend) reconcileInterruptedClusterDehydrations() (bool, error) {
+	if b == nil || b.dataRoot == "" || b.distributedSource == nil || b.nodeID == "" {
+		return true, nil
+	}
+	store := b.containerStore()
+	containers, err := store.ListContainers()
+	if err != nil {
+		return false, err
+	}
+	var sandboxes map[string]struct{}
+	complete := true
+	for _, container := range containers {
+		var interrupted []ttcbundle.BranchInfo
+		for _, branch := range container.Branches {
+			if normalizeLifecycleState(branch.State) == "dehydrating" && branch.PublicationID == "" && container.BranchNodeID(branch.ID) == b.nodeID {
+				interrupted = append(interrupted, branch)
+			}
+		}
+		if len(interrupted) == 0 {
+			continue
+		}
+		if _, busy := b.operations.lookup(container.ID); busy {
+			complete = false
+			continue
+		}
+		if sandboxes == nil {
+			if sandboxes, err = b.runtimeSandboxIDs(); err != nil {
+				return false, err
+			}
+		}
+		if _, ok := sandboxes[container.ID]; !ok {
+			continue
+		}
+		runtimeBranches, err := b.runtimeBranches(container.ID)
+		if err != nil {
+			complete = false
+			continue
+		}
+		for _, branch := range interrupted {
+			target := selector{container: container.ID, branch: branch.ID}
+			state := ""
+			for _, current := range runtimeBranches {
+				if current.ID == branch.ID {
+					state = normalizeLifecycleState(current.State)
+				}
+			}
+			switch state {
+			case "dehydrated":
+				if _, err := b.command("timetravel", container.ID, "rehydrate", branch.ID); err != nil {
+					return false, fmt.Errorf("rolling back the interrupted dehydration of %s: %w", target, err)
+				}
+				if state, err = b.runtimeBranchState(target); err != nil {
+					return false, fmt.Errorf("reading the rolled-back dehydration of %s: %w", target, err)
+				}
+				if state != "running" && state != "paused" {
+					return false, fmt.Errorf("the rolled-back dehydration of %s reached state %q", target, state)
+				}
+			case "running", "paused":
+			case "dehydrating", "rehydrating", "creating", "restarting":
+				complete = false
+				continue
+			default:
+				continue
+			}
+			if err := b.removeInterruptedDehydrationImages(container.ID, branch); err != nil {
+				return false, fmt.Errorf("removing the interrupted dehydration image of %s: %w", target, err)
+			}
+			if err := store.UpdateBranchState(container.ID, branch.ID, state); err != nil {
+				return false, fmt.Errorf("recording the rolled-back dehydration of %s: %w", target, err)
+			}
+		}
+	}
+	return complete, nil
+}
+
 // reconcileRuntimeBranchesWithRecords repairs the branches of a live
 // standalone Sentry that an abrupt ttcd exit left unlike their records. A fork
 // makes its branches in the Sentry before ttcd records them, as a checkpoint

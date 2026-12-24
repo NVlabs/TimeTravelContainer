@@ -9550,6 +9550,12 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	if lifecycleErr != nil && backend.stderr != nil {
 		fmt.Fprintf(backend.stderr, "ttcd: warning: reconciling interrupted standalone lifecycle: %v\n", lifecycleErr)
 	}
+	dehydrationsReconciled, dehydrationsErr := backend.reconcileInterruptedClusterDehydrations()
+	if dehydrationsErr != nil && backend.stderr != nil {
+		fmt.Fprintf(backend.stderr, "ttcd: warning: rolling back interrupted dehydrations: %v\n", dehydrationsErr)
+	}
+	lifecycleReconciled = lifecycleReconciled && dehydrationsReconciled
+	lifecycleErr = errors.Join(lifecycleErr, dehydrationsErr)
 	// listFamilies reconciles stale persisted running/paused state against runsc.
 	families, err := backend.listFamilies()
 	if err != nil {

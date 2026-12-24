@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1965,6 +1966,155 @@ exit 2
 				t.Errorf("placement=%+v, want materializing on incarnation %s", record, node.Incarnation)
 			}
 		})
+	}
+}
+
+// A cluster node's daemon killed in a dehydration, before the dehydration
+// queued its publication, left its branch dehydrating in its record, as no
+// command could take it: the node's reconciliation rolls it back as the
+// Sentry has it, rehydrating a capture the Sentry holds. A dehydration whose
+// publication is queued is the publication queue's to finish, one on another
+// node that node's, and one whose Sentry is still capturing, or whose
+// family a long operation works on, a later reconciliation's.
+func TestClusterReconciliationRollsBackInterruptedDehydrations(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	// The Sentry of "web" has d1 dehydrated until rehydrated, d2 paused,
+	// d3 dehydrated, d4 dehydrated, the shell its migration to node b left,
+	// and d5 dehydrating until "$0.captured", then dehydrated until
+	// rehydrated. "gone" has no runtime.
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+shift 2
+echo "$*" >>"$0.calls"
+case "$1" in
+list)
+	echo '[{"id":"web","pid":1,"status":"running"}]'
+	exit 0 ;;
+timetravel)
+	[ "$2" = web ] || exit 2
+	case "$3" in
+	branches)
+		d1=dehydrated
+		[ -e "$0.d1" ] && d1=running
+		d5=dehydrating
+		[ -e "$0.captured" ] && d5=dehydrated
+		[ -e "$0.d5" ] && d5=running
+		printf '[{"ID":"main","State":"running"},{"ID":"d1","State":"%s"},{"ID":"d2","State":"paused"},{"ID":"d3","State":"dehydrated"},{"ID":"d4","State":"dehydrated"},{"ID":"d5","State":"%s"}]\n' "$d1" "$d5"
+		exit 0 ;;
+	rehydrate)
+		: >"$0.$4"
+		exit 0 ;;
+	esac ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	branch := func(id, node, publication string) ttcbundle.BranchInfo {
+		return ttcbundle.BranchInfo{ID: id, NodeID: node, FilesystemBranch: "b-" + id, State: "dehydrating", PublicationID: publication, CreatedAt: time.Unix(1, 0).UTC()}
+	}
+	families := map[string][]ttcbundle.BranchInfo{
+		"web": {
+			{ID: "main", NodeID: "node-a", FilesystemBranch: "main", State: "running", CreatedAt: time.Unix(1, 0).UTC()},
+			branch("d1", "node-a", ""), branch("d2", "node-a", ""), branch("d3", "node-a", "publication-3"),
+			branch("d4", "node-b", ""), branch("d5", "node-a", ""),
+		},
+		"gone": {branch("main", "node-a", "")},
+	}
+	var images []string
+	for id, branches := range families {
+		containerDir := filepath.Join(root, "containers", id)
+		bundleDir := filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(bundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+			ID: id, Name: id, NodeID: "node-a", BundleDir: bundleDir, State: "running", Branches: branches,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What d1's dehydration left of its image.
+	key := ttcbundle.MemoryBranchKey(families["web"][1])
+	for _, name := range []string{key, "." + key + "-interrupted"} {
+		path := filepath.Join(local, "containers", "web", "memory", "dehydrated", name)
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		images = append(images, path)
+	}
+	var operations familyOperations
+	backend := &runtimeBackend{
+		root: filepath.Join(t.TempDir(), "runtime"), runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		operations: &operations, distributedSource: &distributedSourceRuntime{},
+	}
+	states := func() map[string]string {
+		got := make(map[string]string)
+		for id := range families {
+			info, err := backend.containerStore().LoadContainer(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, branch := range info.Branches {
+				got[id+"@"+branch.ID] = branch.State
+			}
+		}
+		return got
+	}
+	// A family a long operation works on is left to it.
+	operation := &familyOperation{id: "web", name: "web", longOperation: longOperation{branch: "d1", state: "dehydrating", shown: true}}
+	if err := operations.begin(operation); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := backend.reconcileInterruptedClusterDehydrations(); err != nil || complete {
+		t.Fatalf("with a long operation: complete=%t err=%v, want incomplete", complete, err)
+	}
+	if got := states()["web@d1"]; got != "dehydrating" {
+		t.Errorf("with a long operation, d1 is %q, want dehydrating", got)
+	}
+	operations.end(operation)
+	if complete, err := backend.reconcileInterruptedClusterDehydrations(); err != nil || complete {
+		t.Fatalf("with d5 capturing: complete=%t err=%v, want incomplete", complete, err)
+	}
+	want := map[string]string{
+		"web@main": "running", "web@d1": "running", "web@d2": "paused", "web@d3": "dehydrating",
+		"web@d4": "dehydrating", "web@d5": "dehydrating", "gone@main": "dehydrating",
+	}
+	if got := states(); !maps.Equal(got, want) {
+		t.Errorf("states=%v, want %v", got, want)
+	}
+	for _, path := range images {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("d1's interrupted image %s remains: %v", path, err)
+		}
+	}
+	// The Sentry finishes d5's capture.
+	if err := os.WriteFile(runsc+".captured", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := backend.reconcileInterruptedClusterDehydrations(); err != nil || !complete {
+		t.Fatalf("complete=%t err=%v, want complete", complete, err)
+	}
+	want["web@d5"] = "running"
+	if got := states(); !maps.Equal(got, want) {
+		t.Errorf("states=%v, want %v", got, want)
+	}
+	calls, err := os.ReadFile(runsc + ".calls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rehydrated []string
+	for _, call := range strings.Split(strings.TrimSpace(string(calls)), "\n") {
+		if strings.Contains(call, "rehydrate") {
+			rehydrated = append(rehydrated, call)
+		}
+	}
+	if want := []string{"timetravel web rehydrate d1", "timetravel web rehydrate d5"}; !slices.Equal(rehydrated, want) {
+		t.Errorf("rehydrated %q, want %q", rehydrated, want)
 	}
 }
 
