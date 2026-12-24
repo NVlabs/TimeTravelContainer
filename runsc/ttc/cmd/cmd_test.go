@@ -5451,6 +5451,24 @@ func TestInspectConfigKeepsADeclaredStopTimeout(t *testing.T) {
 	}
 }
 
+// Inspect shows capabilities as Docker's HostConfig does: with CAP_, and ALL
+// as it is.
+func TestDockerCapabilities(t *testing.T) {
+	for _, test := range []struct {
+		kept, want []string
+	}{
+		{nil, nil},
+		{[]string{}, []string{}},
+		{[]string{"ALL"}, []string{"ALL"}},
+		{[]string{"NET_ADMIN", "ALL", "CHOWN"}, []string{"CAP_NET_ADMIN", "ALL", "CAP_CHOWN"}},
+		{[]string{"CAP_SYS_PTRACE"}, []string{"CAP_SYS_PTRACE"}},
+	} {
+		if got := dockerCapabilities(test.kept); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("dockerCapabilities(%#v)=%#v, want %#v", test.kept, got, test.want)
+		}
+	}
+}
+
 func TestBuildInspectInfo(t *testing.T) {
 	containerID := strings.Repeat("c", 64)
 	created := time.Date(2026, 7, 17, 1, 2, 3, 4, time.UTC)
@@ -5553,7 +5571,8 @@ func TestBuildInspectInfo(t *testing.T) {
 	if info.HostConfig.Memory != memoryLimit || info.HostConfig.NanoCPUs != nanoCPUs || info.HostConfig.CPUShares != cpuShares || info.HostConfig.CPUPeriod != cpuPeriod || info.HostConfig.CPUQuota != cpuQuota {
 		t.Errorf("inspect resources=%+v", info.HostConfig)
 	}
-	if !reflect.DeepEqual(info.HostConfig.GroupAdd, groupAdd) || !reflect.DeepEqual(info.HostConfig.CapAdd, capAdd) || !reflect.DeepEqual(info.HostConfig.CapDrop, capDrop) {
+	// Docker's shows capabilities as CAP_ names.
+	if !reflect.DeepEqual(info.HostConfig.GroupAdd, groupAdd) || !reflect.DeepEqual(info.HostConfig.CapAdd, []string{"CAP_SYS_ADMIN"}) || !reflect.DeepEqual(info.HostConfig.CapDrop, []string{"CAP_NET_RAW"}) {
 		t.Errorf("inspect groups/capabilities=(%q, %q, %q)", info.HostConfig.GroupAdd, info.HostConfig.CapAdd, info.HostConfig.CapDrop)
 	}
 	if info.HostConfig.ShmSize != shmSize {

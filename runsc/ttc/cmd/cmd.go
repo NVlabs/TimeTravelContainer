@@ -9420,6 +9420,22 @@ func (b *runtimeBackend) inspectImage(identifier string) (ImageInspectInfo, erro
 	return result, nil
 }
 
+// dockerCapabilities returns capabilities as Docker's HostConfig shows them,
+// CAP_NET_ADMIN or ALL, from the names that TTC keeps, NET_ADMIN or ALL.
+func dockerCapabilities(capabilities []string) []string {
+	if capabilities == nil {
+		return nil
+	}
+	shown := make([]string, len(capabilities))
+	for i, capability := range capabilities {
+		shown[i] = capability
+		if capability != "ALL" && !strings.HasPrefix(capability, "CAP_") {
+			shown[i] = "CAP_" + capability
+		}
+	}
+	return shown
+}
+
 // declaredStopTimeout is the stop timeout that the run of the container whose
 // spec is spec gave with --stop-timeout, and nil for none.
 func declaredStopTimeout(spec *specs.Spec) *int {
@@ -13158,7 +13174,7 @@ func buildInspectInfo(container ttcbundle.ContainerInfo, spec *specs.Spec, famil
 		},
 		HostConfig: InspectHostConfig{
 			Binds: binds, AutoRemove: container.AutoRemove, NetworkMode: container.NetworkMode, PortBindings: portBindings,
-			RestartPolicy: InspectRestartPolicy{Name: "no"}, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: container.CapAdd, CapDrop: container.CapDrop, Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),
+			RestartPolicy: InspectRestartPolicy{Name: "no"}, LogConfig: logConfig, ExtraHosts: container.ExtraHosts, DNS: container.DNS, DNSSearch: container.DNSSearch, DNSOptions: container.DNSOptions, ReadonlyRootfs: readonlyRootfs, StopTimeout: stopTimeout, Runtime: "runsc", PidsLimit: container.PidsLimit, Memory: memory, MemorySwap: memorySwap, NanoCPUs: nanoCPUs, CPUShares: cpuShares, CPUPeriod: cpuPeriod, CPUQuota: cpuQuota, ShmSize: shmSize, GroupAdd: container.GroupAdd, CapAdd: dockerCapabilities(container.CapAdd), CapDrop: dockerCapabilities(container.CapDrop), Ulimits: container.Ulimits, Tmpfs: tmpfs, CgroupnsMode: inspectCgroupnsMode(container),
 		},
 		Mounts: mounts,
 		TTC: TTCInspectInfo{
