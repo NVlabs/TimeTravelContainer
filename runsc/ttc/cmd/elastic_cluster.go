@@ -3248,6 +3248,44 @@ func distributedStatsPartitions(placements []cluster.PlacementRecord) []distribu
 	return partitions
 }
 
+// coordinate runs request, a command of a client of this node, if this node
+// coordinates it, as child commands on the nodes of its branches, and
+// reports whether it did, and the command's answer. A command with a request
+// ID it journals under the ID, as a standalone daemon does: see
+// coordinatedMutation.
+func (s *daemonServer) coordinate(request daemonRequest) (bool, int, []byte, []byte) {
+	journal, replayed, err := s.coordinatedMutation(request)
+	if err != nil {
+		return true, 1, nil, []byte("ttcd: " + err.Error() + "\n")
+	}
+	if replayed != nil {
+		return true, replayed.Status, replayed.Stdout, replayed.Stderr
+	}
+	defer journal.release()
+	handled, status, stdout, stderr, err := s.executeDistributedEachTarget(request, journal)
+	if !handled && err == nil {
+		handled, status, stdout, stderr, err = s.executeDistributedStats(request)
+	}
+	if !handled && err == nil {
+		handled, status, stdout, stderr, err = s.executeDistributedFamilyMutation(request, journal)
+	}
+	if !handled && err == nil {
+		return false, 0, nil, nil
+	}
+	status, stdout, stderr = journal.complete(status, stdout, stderr, err)
+	return true, status, stdout, stderr
+}
+
+// coordinatedCommand reports whether a node may coordinate the command in
+// args, running it as child commands: see coordinate.
+func coordinatedCommand(args []string) bool {
+	if _, ok := parseDistributedFamilyMutation(args); ok {
+		return true
+	}
+	_, operands, ok := eachTargetCommand(args)
+	return ok && len(operands) != 0
+}
+
 // executeDistributedStats obtains one accounting snapshot per physical
 // runtime and reduces them at the entry daemon. A node-local ttcvolume
 // repository can only describe branches resident in that runtime; trying to
@@ -3435,7 +3473,7 @@ func (s *daemonServer) familyMutationTransactions() ([]cluster.Transaction, map[
 // branch-scoped lifecycle changes before any daemon takes its process-local
 // lifecycle lock. This is necessary once one logical family can have physical
 // runtimes and immutable backing providers on multiple nodes.
-func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest) (bool, int, []byte, []byte, error) {
+func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest, journal *coordinatedMutation) (bool, int, []byte, []byte, error) {
 	mutation, ok := parseDistributedFamilyMutation(request.Args)
 	if !ok {
 		return false, 0, nil, nil, nil
@@ -3876,6 +3914,9 @@ func (s *daemonServer) executeDistributedFamilyMutation(request daemonRequest) (
 		status, stderr, err := s.executeDistributedChild(request, i, child.node, child.args)
 		return childOutcome{status: status, stderr: stderr, err: err}
 	}
+	if done, status, stdout, stderr, err := journal.begin(); done {
+		return true, status, stdout, stderr, err
+	}
 	var diagnostic bytes.Buffer
 	for i := 0; i < len(children); {
 		next := i + 1
@@ -3995,7 +4036,7 @@ func (s *daemonServer) executeDistributedChild(request daemonRequest, ordinal in
 // cluster node ...". As on a standalone daemon, a target that fails is
 // reported, and the others are still run. It reports false for a command
 // that one node runs whole, which is routed as any is.
-func (s *daemonServer) executeDistributedEachTarget(request daemonRequest) (bool, int, []byte, []byte, error) {
+func (s *daemonServer) executeDistributedEachTarget(request daemonRequest, journal *coordinatedMutation) (bool, int, []byte, []byte, error) {
 	prefix, operands, ok := eachTargetCommand(request.Args)
 	// A single branch is routed as any command is, without looking its
 	// placement up twice.
@@ -4046,6 +4087,9 @@ func (s *daemonServer) executeDistributedEachTarget(request daemonRequest) (bool
 	}
 	if !expanded && len(owners) < 2 {
 		return false, 0, nil, nil, nil
+	}
+	if done, status, stdout, stderr, err := journal.begin(); done {
+		return true, status, stdout, stderr, err
 	}
 	var stdout, stderr bytes.Buffer
 	status, ordinal := 0, 0

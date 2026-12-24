@@ -3476,7 +3476,7 @@ func TestDistributedFamilyMutationReportsMissingTargets(t *testing.T) {
 		dataRoot: root, clusterPlacements: placements, clusterStore: transactions,
 		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
 	}
-	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "gone", "lost@main"}})
+	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "gone", "lost@main"}}, nil)
 	if err != nil || !handled || status != 1 {
 		t.Fatalf("handled=%t status=%d err=%v, want a handled failure", handled, status, err)
 	}
@@ -3489,9 +3489,100 @@ func TestDistributedFamilyMutationReportsMissingTargets(t *testing.T) {
 		}
 	}
 	// As docker rm --force does, rm --force ignores them without a word.
-	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "gone", "/lost/@main"}})
+	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "gone", "/lost/@main"}}, nil)
 	if err != nil || !handled || status != 0 || len(stdout) != 0 || len(stderr) != 0 {
 		t.Errorf("rm -f: handled=%t status=%d stdout=%q stderr=%q err=%v, want a handled success without a word", handled, status, stdout, stderr, err)
+	}
+}
+
+// A command a cluster node coordinates, running it as child commands, is
+// journaled under its own request ID, as a standalone daemon's is: the ID is
+// known to inspect; sent again under it, the command is answered with its
+// first result, which planning it again would not give, or refused by the ID
+// if a daemon interrupted in it left it pending; and sent again while it
+// runs, it waits for it and is answered with its result.
+func TestCoordinatedCommandAnswersItsRequestIDAgain(t *testing.T) {
+	root, local := t.TempDir(), t.TempDir()
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transactions, err := cluster.OpenStore(filepath.Join(root, "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &daemonServer{
+		dataRoot: root, localRoot: local, clusterPlacements: placements, clusterStore: transactions,
+		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+	}
+	request := func(args ...string) daemonRequest {
+		id, err := newDaemonRequestID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return daemonRequest{Version: daemonAPIVersion, Action: "command", RequestID: id, Args: args}
+	}
+	// completed journals the result of request as its first run would.
+	completed := func(request daemonRequest, stdout string) {
+		record, _, err := beginDaemonMutation(local, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := completeDaemonMutation(local, record, 0, []byte(stdout), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A removal, and a pause of a family, are journaled as they are
+	// answered.
+	for _, request := range []daemonRequest{request("rm", "-f", "gone"), request("pause", "gone")} {
+		handled, status, stdout, stderr := server.coordinate(request)
+		if !handled {
+			t.Fatalf("%v was not coordinated", request.Args)
+		}
+		record, err := inspectDaemonMutation(local, request.RequestID)
+		if err != nil {
+			t.Fatalf("%v: %v", request.Args, err)
+		}
+		if record.State != "completed" || record.Status != status || !bytes.Equal(record.Stdout, stdout) || !bytes.Equal(record.Stderr, stderr) {
+			t.Errorf("%v: journaled %s status %d %q %q, answered status %d %q %q", request.Args, record.State, record.Status, record.Stdout, record.Stderr, status, stdout, stderr)
+		}
+	}
+	// A kill of two branches of a family on two nodes killed them, and the
+	// family has gone since: planned again, the kill would have been routed
+	// as a kill of a family that does not exist.
+	kill := request("kill", "web@main", "web@b")
+	completed(kill, "web@main\nweb@b\n")
+	if handled, status, stdout, stderr := server.coordinate(kill); !handled || status != 0 || string(stdout) != "web@main\nweb@b\n" || len(stderr) != 0 {
+		t.Errorf("kill again: handled=%t status=%d stdout=%q stderr=%q, want its first result", handled, status, stdout, stderr)
+	}
+	// A daemon interrupted in a stop, or in a pause of a family, left it
+	// pending.
+	for _, request := range []daemonRequest{request("stop", "gone"), request("pause", "gone")} {
+		if _, _, err := beginDaemonMutation(local, request); err != nil {
+			t.Fatal(err)
+		}
+		want := "ttcd: daemon request " + request.RequestID + " has an indeterminate outcome"
+		if handled, status, _, stderr := server.coordinate(request); !handled || status != 1 || !strings.HasPrefix(string(stderr), want) {
+			t.Errorf("%v again: handled=%t status=%d stderr=%q, want %q", request.Args, handled, status, stderr, want)
+		}
+	}
+	// A removal sent again while it runs, here held, waits for it.
+	removal := request("rm", "-f", "app")
+	release := server.coordinating.lock(removal.RequestID)
+	answered := make(chan string, 1)
+	go func() {
+		_, status, stdout, stderr := server.coordinate(removal)
+		answered <- fmt.Sprintf("%d %q %q", status, stdout, stderr)
+	}()
+	select {
+	case answer := <-answered:
+		t.Fatalf("a removal sent again while it ran was answered at once: %s", answer)
+	case <-time.After(100 * time.Millisecond):
+	}
+	completed(removal, "app\n")
+	release()
+	if answer, want := <-answered, fmt.Sprintf("0 %q %q", "app\n", ""); answer != want {
+		t.Errorf("removal sent again: %s, want its result %s", answer, want)
 	}
 }
 
@@ -3556,7 +3647,7 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 		dataRoot: root, clusterPlacements: placements, clusterStore: transactions,
 		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
 	}
-	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "web@gone"}})
+	handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "web@gone"}}, nil)
 	if err != nil || !handled || status != 1 {
 		t.Fatalf("handled=%t status=%d err=%v, want a handled failure", handled, status, err)
 	}
@@ -3572,7 +3663,7 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 	// As docker rm -f does, a forced removal of a missing branch succeeds
 	// silently, and it too reads the family once.
 	placements.lookups, placements.listings = 0, 0
-	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "web@gone"}})
+	handled, status, stdout, stderr, err = server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "web@gone"}}, nil)
 	if err != nil || !handled || status != 0 || len(stdout) != 0 || len(stderr) != 0 {
 		t.Fatalf("forced: handled=%t status=%d stdout=%q stderr=%q err=%v, want a silent success", handled, status, stdout, stderr, err)
 	}

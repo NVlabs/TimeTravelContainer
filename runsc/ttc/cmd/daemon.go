@@ -375,6 +375,9 @@ type daemonServer struct {
 	// beside other commands: see familyMaking.
 	namesTaken    map[string]struct{}
 	mutationCount atomic.Uint64
+	// coordinating holds the request IDs of the commands this node
+	// coordinates: see coordinatedMutation.
+	coordinating requestLocks
 
 	eventMu    sync.Mutex
 	eventSeq   uint64
@@ -8170,34 +8173,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 	}
 	if s.distributedSource != nil && s.clusterCapabilities != nil && !request.DistributedLeaf {
 		request.Args = mainBranchOperands(request.Args)
-		handled, status, stdout, stderr, err := s.executeDistributedEachTarget(request)
-		if err != nil {
-			writeError(err)
-			return
-		}
-		if handled {
-			writeDaemonBufferedResult(conn, &writeMu, stdout, stderr, status)
-			return
-		}
-	}
-	if s.distributedSource != nil && s.clusterCapabilities != nil && !request.DistributedLeaf {
-		handled, status, stdout, stderr, err := s.executeDistributedStats(request)
-		if err != nil {
-			writeError(err)
-			return
-		}
-		if handled {
-			writeDaemonBufferedResult(conn, &writeMu, stdout, stderr, status)
-			return
-		}
-	}
-	if s.distributedSource != nil && s.clusterCapabilities != nil && !request.DistributedLeaf {
-		handled, status, stdout, stderr, err := s.executeDistributedFamilyMutation(request)
-		if err != nil {
-			writeError(err)
-			return
-		}
-		if handled {
+		if handled, status, stdout, stderr := s.coordinate(request); handled {
 			writeDaemonBufferedResult(conn, &writeMu, stdout, stderr, status)
 			return
 		}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -230,6 +231,133 @@ func completeDaemonMutation(dataRoot string, record daemonMutationRecord, status
 		return daemonMutationRecord{}, fmt.Errorf("persisting daemon mutation result: %w", err)
 	}
 	return record, nil
+}
+
+// coordinatedMutation is the journal entry of a command that a cluster node
+// coordinates, running it as child commands on the nodes of the branches it
+// names: rm, stop or dehydrate, pause or resume of a family, or a command of
+// targets on several nodes. Each child is journaled where it runs, under an
+// ID derived from the command's; the command is journaled under its own ID
+// on the node that coordinates it, as a standalone daemon journals a
+// command. Journaled only as its children were, a command was unknown by its
+// ID: `ttc daemon request inspect` said it did not exist, a daemon killed in
+// it refused its retry by its child's ID, and a retry of it, planned again,
+// was not answered with its first result: an `rm -f` of a family it had
+// removed answered nothing.
+type coordinatedMutation struct {
+	server  *daemonServer
+	root    string
+	request daemonRequest
+	record  daemonMutationRecord
+	begun   bool
+	unlock  func()
+}
+
+// coordinatedMutation returns the journal entry of request, a command this
+// node may coordinate, with the request's ID held, or nil for a command it
+// does not journal: one without an ID, or another command. If the ID's
+// command completed, it returns the command's result instead, which answers
+// the request again.
+func (s *daemonServer) coordinatedMutation(request daemonRequest) (*coordinatedMutation, *daemonMutationRecord, error) {
+	if request.RequestID == "" || !daemonCommandNeedsMutationJournal(request.Args) || !coordinatedCommand(request.Args) {
+		return nil, nil, nil
+	}
+	root := s.mutationRoot()
+	unlock := s.coordinating.lock(request.RequestID)
+	// The command's result answers a retry before the command is planned
+	// again: it may have removed what it names.
+	record, replay, err := replayCompletedDaemonMutation(root, request)
+	if err != nil || replay {
+		unlock()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, &record, nil
+	}
+	return &coordinatedMutation{server: s, root: root, request: request, unlock: unlock}, nil, nil
+}
+
+// begin journals the command as pending before its first child runs, and
+// reports false; or it reports true, and the command's answer: its first
+// result, or its refusal if a daemon interrupted in it left it pending.
+func (m *coordinatedMutation) begin() (bool, int, []byte, []byte, error) {
+	if m == nil {
+		return false, 0, nil, nil, nil
+	}
+	record, replay, err := beginDaemonMutation(m.root, m.request)
+	if err != nil {
+		return true, 1, nil, nil, err
+	}
+	if replay {
+		return true, record.Status, record.Stdout, record.Stderr, nil
+	}
+	m.record, m.begun = record, true
+	return false, 0, nil, nil, nil
+}
+
+// complete journals the command's result, if it began, and returns the
+// answer to the command, which an error of the command's is.
+func (m *coordinatedMutation) complete(status int, stdout, stderr []byte, err error) (int, []byte, []byte) {
+	if err != nil {
+		status, stdout, stderr = 1, nil, []byte("ttcd: "+err.Error()+"\n")
+	}
+	if m == nil || !m.begun {
+		return status, stdout, stderr
+	}
+	completed, err := completeDaemonMutation(m.root, m.record, status, stdout, stderr)
+	if err != nil {
+		return 1, stdout, append(append([]byte(nil), stderr...), fmt.Sprintf("ttcd: %v; command outcome is indeterminate\n", err)...)
+	}
+	m.server.maybeCompactDaemonMutations(m.root)
+	return completed.Status, completed.Stdout, completed.Stderr
+}
+
+// release lets another request of the command's ID go on.
+func (m *coordinatedMutation) release() {
+	if m != nil {
+		m.unlock()
+	}
+}
+
+// requestLocks holds the IDs of the commands a node coordinates: a command
+// sent again under its ID while it runs, as by a client whose connection to
+// it was lost, waits for it, and is answered with its result, as a
+// standalone daemon's waits behind its family's lock. Not waiting, it was
+// refused, its command's record pending as a daemon interrupted in it leaves
+// one.
+type requestLocks struct {
+	mu   sync.Mutex
+	held map[string]*requestLock
+}
+
+type requestLock struct {
+	sync.Mutex
+	users int
+}
+
+// lock holds id, once no other request holds it, until the function it
+// returns is called.
+func (l *requestLocks) lock(id string) func() {
+	l.mu.Lock()
+	if l.held == nil {
+		l.held = make(map[string]*requestLock)
+	}
+	held := l.held[id]
+	if held == nil {
+		held = &requestLock{}
+		l.held[id] = held
+	}
+	held.users++
+	l.mu.Unlock()
+	held.Lock()
+	return func() {
+		held.Unlock()
+		l.mu.Lock()
+		if held.users--; held.users == 0 {
+			delete(l.held, id)
+		}
+		l.mu.Unlock()
+	}
 }
 
 func listDaemonMutations(dataRoot, state string) ([]daemonMutationRecord, error) {
