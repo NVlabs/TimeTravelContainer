@@ -489,6 +489,15 @@ type PublishedTargetIdentity interface {
 	PublishedTarget(*Transaction) (family, branch, physicalContainer, physicalBranch, incarnation string, err error)
 }
 
+// TargetCancelGuard is a TargetRuntime that may refuse the cancel of a
+// transaction before the cancel is fenced: canceling it would take, with its
+// target, what is not the transaction's. The transaction stays as it was then,
+// for its source to settle otherwise. A cancel let through holds the guard
+// until done is called, once the cancel is over.
+type TargetCancelGuard interface {
+	GuardCancel(*Transaction) (done func(), err error)
+}
+
 type controlError struct {
 	Error            string `json:"error"`
 	NotHolder        bool   `json:"not_holder,omitempty"`
@@ -1875,6 +1884,14 @@ func (c *ControlPlane) cancel(w http.ResponseWriter, r *http.Request, id, peer s
 	// likewise retried through cleanup: the daemon may have crashed after the
 	// durable fence and before TargetRuntime.Cancel completed.
 	if tx.State != TransactionCanceled && tx.State != TransactionFailed {
+		if guard, ok := c.TargetRuntime.(TargetCancelGuard); ok {
+			done, guardErr := guard.GuardCancel(tx)
+			if guardErr != nil {
+				writeControlError(w, http.StatusConflict, guardErr.Error())
+				return
+			}
+			defer done()
+		}
 		tx, err = c.Store.Advance(id, request.Revision, TransactionCanceled, "", c.Now())
 		if err != nil {
 			writeControlError(w, http.StatusConflict, err.Error())

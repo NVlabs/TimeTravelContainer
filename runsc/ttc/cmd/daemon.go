@@ -1061,6 +1061,9 @@ type daemonTargetRuntime struct {
 	// handoffReinstalls has, by transaction, when its graph handoff, which
 	// awaits an inherited load, was last reinstalled.
 	handoffReinstalls sync.Map
+	// canceling has, by ID, the runtimes that a cancel of the fork they were
+	// made for removes whole; see GuardCancel.
+	canceling sync.Map
 }
 
 const dependencyMonitorConcurrency = 2
@@ -1194,6 +1197,7 @@ func (r *daemonTargetRuntime) Reserve(ctx context.Context, tx *cluster.Transacti
 		}
 	}
 	defer r.lockTarget(physicalFamily)()
+	targetName = r.importTargetName(targetName, targetID)
 	// Migration restores use the transaction ID as their physical Sentry branch
 	// name. An older incarnation with the same logical name may therefore remain
 	// paused in this Sentry while it serves sparse pages to another node; neither
@@ -1244,6 +1248,17 @@ func distributedImportTarget(records []cluster.PlacementRecord, family, node, tr
 		return physical, transactionID, nil
 	}
 	return transactionID, transactionID, nil
+}
+
+// importTargetName returns the name of the container an import goes into,
+// reserved into the runtime that goes by name: that runtime, or, while a
+// cancel removes it whole (see GuardCancel), the container made for the
+// import, which goes by id. The caller holds the family's target lock.
+func (r *daemonTargetRuntime) importTargetName(name, id string) string {
+	if _, canceling := r.canceling.Load(name); canceling && id != "" {
+		return id
+	}
+	return name
 }
 
 // reusablePhysicalTarget returns one active physical Sentry for family on
@@ -2147,6 +2162,40 @@ func distributedGraphHandoffHasLiveRuntime(branch ttcbundle.BranchInfo) bool {
 	default:
 		return false
 	}
+}
+
+// remoteForkCancelShared is how a target refuses the cancel of a remote fork
+// whose runtime holds another fork's import; see GuardCancel.
+const remoteForkCancelShared = "its runtime holds another fork's import"
+
+// GuardCancel refuses the cancel of a remote fork that would take, with the
+// runtime made for the fork, another fork's import into it. Such a cancel
+// removes the runtime whole, as it holds the fork's branch alone, but another
+// fork may be reserved into it meanwhile, as into any runtime of the family's
+// on the node, and the import, not yet a branch, went with the runtime: its
+// publication found its target gone and was tried until its fork gave up, two
+// minutes on, in a probe of removals racing remote forks. Refused, the cancel
+// leaves the fork as it was, and its source settles it as when draining wins
+// over its removal, which then takes its branch alone. A cancel let through
+// marks the runtime until it is over, and an import reserved meanwhile goes
+// into a container of its own (see importTargetName).
+func (r *daemonTargetRuntime) GuardCancel(tx *cluster.Transaction) (func(), error) {
+	if r == nil || r.backend == nil || tx == nil {
+		return func() {}, nil
+	}
+	defer r.lockTarget(tx.Identity.TargetContainer)()
+	info, _, peer, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
+	if err != nil || peer {
+		// The cancel finds no target, or takes the fork's branch alone.
+		return func() {}, nil
+	}
+	for transactionID := range info.DistributedForkImports {
+		if transactionID != tx.Identity.TransactionID {
+			return nil, fmt.Errorf("canceling remote fork %q: %s", tx.Identity.TransactionID, remoteForkCancelShared)
+		}
+	}
+	r.canceling.Store(info.ID, struct{}{})
+	return func() { r.canceling.Delete(info.ID) }, nil
 }
 
 func (r *daemonTargetRuntime) Cancel(_ context.Context, tx *cluster.Transaction) error {
@@ -3663,6 +3712,24 @@ func (b *runtimeBackend) cancelDistributedForkTargets(transactionIDs []string) e
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		canceled, cancelErr := cancelRemoteForkTarget(ctx, peer, transactionID, tx.Revision)
 		cancel()
+		if cancelErr != nil && strings.Contains(cancelErr.Error(), remoteForkCancelShared) {
+			// The target refused the cancel, which would take another
+			// fork's import with the fork's runtime (see GuardCancel). The
+			// fork goes on to independence, as when draining wins, and its
+			// removal takes its branch alone, by the ordinary path, which
+			// waits for the import beside it.
+			current, loadErr := store.Load(transactionID)
+			if errors.Is(loadErr, os.ErrNotExist) {
+				continue
+			}
+			if loadErr != nil {
+				return fmt.Errorf("loading removable distributed transaction %q: %w", transactionID, loadErr)
+			}
+			if err := b.finishRemovedForkTarget(store, *current); err != nil {
+				return fmt.Errorf("finishing distributed target %q, its cancel refused: %w", transactionID, err)
+			}
+			continue
+		}
 		if cancelErr != nil {
 			return fmt.Errorf("canceling removable distributed target %q: %w", transactionID, cancelErr)
 		}

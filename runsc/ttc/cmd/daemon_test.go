@@ -595,6 +595,170 @@ func TestCancelOfATargetWithoutRuntime(t *testing.T) {
 	}
 }
 
+// A cancel of a remote fork removes the runtime made for the fork whole when
+// the runtime holds the fork's branch alone, and with it another fork's
+// import into the runtime: that fork's publication found its target gone. The
+// target refuses such a cancel, and lets through one that takes the fork's
+// branch alone, from a runtime that other forks are imported into. A cancel
+// let through marks the runtime it removes until the cancel is over, and an
+// import reserved meanwhile goes into a container of its own.
+func TestCancelTakingAnotherForksImportIsRefused(t *testing.T) {
+	const (
+		own   = "fork-0123456789abcdef0123456789abcdef"
+		other = "fork-1123456789abcdef0123456789abcdef"
+		third = "fork-2123456789abcdef0123456789abcdef"
+		next  = "fork-3123456789abcdef0123456789abcdef"
+	)
+	newRuntime := func(info ttcbundle.ContainerInfo) *daemonTargetRuntime {
+		root := t.TempDir()
+		containerDir := filepath.Join(root, "containers", info.ID)
+		info.BundleDir = filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		return &daemonTargetRuntime{backend: &runtimeBackend{dataRoot: root, root: t.TempDir()}}
+	}
+	cancelOf := func(id string) *cluster.Transaction {
+		return &cluster.Transaction{Identity: cluster.ForkIdentity{TransactionID: id, TargetContainer: "family"}}
+	}
+	ownRuntime := ttcbundle.ContainerInfo{
+		ID: own, Name: own, DistributedFamilyID: "family", DistributedForkTransactionID: own,
+		Branches: []ttcbundle.BranchInfo{{ID: "a", State: "running", DistributedForkTransactionID: own}},
+	}
+
+	shared := ownRuntime
+	shared.DistributedForkImports = map[string]ttcbundle.DistributedForkImport{other: {BranchID: "c", State: "created"}}
+	r := newRuntime(shared)
+	if done, err := r.GuardCancel(cancelOf(own)); err == nil || !strings.Contains(err.Error(), remoteForkCancelShared) {
+		if done != nil {
+			done()
+		}
+		t.Errorf("a cancel taking another fork's import with its runtime: %v", err)
+	}
+	if got := r.importTargetName(own, next); got != own {
+		t.Errorf("an import beside a refused cancel goes into %q, want %q", got, own)
+	}
+
+	r = newRuntime(ttcbundle.ContainerInfo{
+		ID: "family", Name: "web", DistributedFamilyID: "family",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "running"}},
+		DistributedForkImports: map[string]ttcbundle.DistributedForkImport{
+			other: {BranchID: "c", State: "created"}, third: {BranchID: "d", State: "created"},
+		},
+	})
+	done, err := r.GuardCancel(cancelOf(other))
+	if err != nil {
+		t.Fatalf("a cancel taking its import alone: %v", err)
+	}
+	if got := r.importTargetName("family", next); got != "family" {
+		t.Errorf("an import beside a cancel taking another import alone goes into %q", got)
+	}
+	done()
+
+	r = newRuntime(ownRuntime)
+	done, err = r.GuardCancel(cancelOf(own))
+	if err != nil {
+		t.Fatalf("a cancel taking the fork's own runtime: %v", err)
+	}
+	if got := r.importTargetName(own, next); got != next {
+		t.Errorf("an import reserved while a cancel removes its runtime goes into %q, want %q", got, next)
+	}
+	if got := r.importTargetName(own, ""); got != own {
+		t.Errorf("an import that names no container of its own goes into %q, want %q", got, own)
+	}
+	done()
+	if got := r.importTargetName(own, next); got != own {
+		t.Errorf("an import reserved after the cancel goes into %q, want %q", got, own)
+	}
+}
+
+// A removal settles a remote fork whose target refused its cancel, as its
+// runtime holds another fork's import, as it does one that began draining
+// before its removal canceled it: the fork goes on to independence, and its
+// removal then takes its branch alone, by the ordinary path.
+func TestRemovalSettlesAForkWhoseCancelItsTargetRefused(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{id: {
+		Identity: cluster.ForkIdentity{TransactionID: id, SourceNodeID: "node-a", TargetNodeID: "node-b", SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: id},
+		State:    cluster.TransactionPublished, Revision: 6, SourceNeeded: true,
+	}}}
+	var (
+		mu       sync.Mutex
+		requests []string
+	)
+	advance := func(w http.ResponseWriter, next cluster.TransactionState) {
+		current, err := transactions.Load(id)
+		if err == nil {
+			current, err = transactions.Advance(id, current.Revision, next, "", time.Now())
+		}
+		if err != nil {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(current)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+strings.TrimPrefix(r.URL.Path, "/v1/forks/"+id))
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+id+"/cancel":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": `canceling remote fork "` + id + `": ` + remoteForkCancelShared})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+id+"/drain":
+			advance(w, cluster.TransactionDraining)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+id+"/independent":
+			advance(w, cluster.TransactionIndependent)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/forks/"+id:
+			tx, err := transactions.Load(id)
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(tx)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{
+		root: t.TempDir(), runsc: runsc, nodeID: "node-a", stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{
+			peers:        map[string]*cluster.Client{"node-b": {BaseURL: server.URL, HTTP: server.Client()}},
+			placements:   placements,
+			transactions: transactions,
+		},
+	}
+	if err := backend.cancelDistributedForkTargets([]string{id}); err != nil {
+		t.Fatalf("a removal of a fork whose cancel its target refused: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"POST /cancel", "GET ", "POST /drain", "POST /independent"}
+	if !slices.Equal(requests, want) {
+		t.Errorf("the target was asked %q, want %q", requests, want)
+	}
+	if tx, err := transactions.Load(id); err == nil && tx.State != cluster.TransactionIndependent {
+		t.Errorf("the fork whose cancel its target refused is %s", tx.State)
+	}
+}
+
 // A publication of a remote fork whose target is gone, as a removal can take
 // it, fails as gone, which fails the fork's transaction (see
 // cluster.ErrTargetGone): its source tried the publication again until the

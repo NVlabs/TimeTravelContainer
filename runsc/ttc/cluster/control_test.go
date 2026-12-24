@@ -952,6 +952,85 @@ func TestCancelFailedPreparationReclaimsTargetWithoutRewritingFailure(t *testing
 	}
 }
 
+// guardedTestTargetRuntime is a testTargetRuntime that guards its cancels.
+type guardedTestTargetRuntime struct {
+	*testTargetRuntime
+	refuse  error
+	guarded int
+	// doneAfter has, for each guard ended, the cancels made by then.
+	doneAfter []int
+}
+
+func (r *guardedTestTargetRuntime) GuardCancel(*Transaction) (func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.guarded++
+	if r.refuse != nil {
+		return nil, r.refuse
+	}
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.doneAfter = append(r.doneAfter, r.canceled)
+	}, nil
+}
+
+// A target refuses the cancel of a remote fork whose runtime holds another
+// fork's import before the cancel is fenced, and the transaction stays as it
+// was, for its source to settle otherwise. A cancel let through holds the
+// guard until the target's cancel is over, and the cleanup of a transaction
+// canceled already asks no guard.
+func TestTargetRefusingACancelLeavesItsTransaction(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &guardedTestTargetRuntime{testTargetRuntime: &testTargetRuntime{}, refuse: errors.New("its runtime holds another fork's import")}
+	control := &ControlPlane{
+		AuthToken: testClusterToken, Capabilities: testCapabilities("target"), Store: store, MaxTransactions: 1,
+		Now: time.Now, TargetRuntime: runtime,
+	}
+	server := httptest.NewServer(control)
+	defer server.Close()
+	client, err := NewPlainClient(server.URL, "source", testClusterToken, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := client.Reserve(context.Background(), ReserveRequest{SourceCapabilities: testCapabilities("source"), Identity: testForkIdentity(), Family: testRemoteFamilyDescriptor()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := tx.Identity.TransactionID
+	if _, err := client.Cancel(context.Background(), id, tx.Revision); err == nil || !strings.Contains(err.Error(), "holds another fork's import") {
+		t.Fatalf("a refused cancel: %v", err)
+	}
+	if current, err := client.Status(context.Background(), id); err != nil || current.State != TransactionTargetReserved || current.Revision != tx.Revision {
+		t.Fatalf("the transaction of a refused cancel: %+v, %v", current, err)
+	}
+	runtime.mu.Lock()
+	runtime.refuse = nil
+	canceledBefore := runtime.canceled
+	runtime.mu.Unlock()
+	if canceledBefore != 0 {
+		t.Fatalf("a refused cancel reached the target's runtime %d times", canceledBefore)
+	}
+	canceled, err := client.Cancel(context.Background(), id, tx.Revision)
+	if err != nil || canceled.State != TransactionCanceled {
+		t.Fatalf("a cancel let through: %+v, %v", canceled, err)
+	}
+	if _, err := client.Cancel(context.Background(), id, canceled.Revision); err != nil {
+		t.Fatalf("the cleanup of a canceled transaction: %v", err)
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.guarded != 2 || runtime.canceled != 2 {
+		t.Errorf("guarded %d and canceled %d times, want 2 and 2", runtime.guarded, runtime.canceled)
+	}
+	if len(runtime.doneAfter) != 1 || runtime.doneAfter[0] != 1 {
+		t.Errorf("guards ended after cancels %v, want [1]", runtime.doneAfter)
+	}
+}
+
 // A publication whose target is gone fails its transaction, which its source
 // finds at once: it tried the publication again until its fork gave up, two
 // minutes on. Any other failure of a publication leaves it to be tried again.
