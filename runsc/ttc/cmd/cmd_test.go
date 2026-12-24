@@ -3843,6 +3843,93 @@ func TestAttachDetachIsSuccess(t *testing.T) {
 	}
 }
 
+// TestAttachFollowsAnInitFromNow checks that an attachment to a branch's init
+// prints what it writes from now on, as Docker's does, and one to an exec
+// session what its console log retains as well, which shows a harness that
+// reattaches to the session the prompt its program waits at.
+func TestAttachFollowsAnInitFromNow(t *testing.T) {
+	for _, tc := range []struct {
+		args    []string
+		fromNow bool
+	}{
+		{args: []string{"attach", "demo@main"}, fromNow: true},
+		{args: []string{"attach", "-i", "--no-stderr", "demo@main"}, fromNow: true},
+		{args: []string{"attach", "--exec", "exec-one", "demo@main"}},
+		{args: []string{"attach", "-i", "--exec", "exec-one", "demo@main"}},
+	} {
+		b := &fakeBackend{}
+		var stdout, stderr bytes.Buffer
+		if status := runCommand(tc.args, &stdout, &stderr, b); status != 0 {
+			t.Fatalf("runCommand(%q) status=%d, stderr=%q", tc.args, status, stderr.String())
+		}
+		if b.attached.fromNow != tc.fromNow {
+			t.Errorf("runCommand(%q) attaches from now on: %t, want %t", tc.args, b.attached.fromNow, tc.fromNow)
+		}
+	}
+}
+
+// TestOpenAttachedConsoleLog checks where an attachment starts to read its
+// console log: one from now on to a process that has not exited past what the
+// process wrote before it, and any other at the oldest output the log
+// retains, with the exit status of a process that has exited.
+func TestOpenAttachedConsoleLog(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fromNow bool
+		exited  bool
+		want    string
+	}{
+		{name: "from now on, running", fromNow: true, want: "after\n"},
+		{name: "from now on, exited", fromNow: true, exited: true, want: "before\nproblem\n"},
+		{name: "from the oldest output, running", want: "before\nproblem\nafter\n"},
+		{name: "from the oldest output, exited", exited: true, want: "before\nproblem\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			paths := ttcbundle.ConsolePaths{Log: filepath.Join(dir, "init.log"), WaitStatus: filepath.Join(dir, "init.status")}
+			log, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			if err := ttcconsole.WriteFrame(log, ttcconsole.StreamStdout, []byte("before\n")); err != nil {
+				t.Fatal(err)
+			}
+			if err := ttcconsole.WriteFrame(log, ttcconsole.StreamStderr, []byte("problem\n")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.exited {
+				if err := ttcconsole.WriteWaitStatus(paths.WaitStatus, 5<<8); err != nil {
+					t.Fatal(err)
+				}
+			}
+			follower, waitResult, err := openAttachedConsoleLog(paths, defaultConsoleLogFiles, tc.fromNow)
+			if err != nil {
+				t.Fatalf("openAttachedConsoleLog: %v", err)
+			}
+			defer follower.file.Close()
+			if got := waitResult != nil; got != tc.exited {
+				t.Fatalf("exit status found: %t, want %t", got, tc.exited)
+			}
+			if waitResult != nil && waitResult.status != 5<<8 {
+				t.Errorf("exit status %#x, want %#x", waitResult.status, 5<<8)
+			}
+			if !tc.exited {
+				if err := ttcconsole.WriteFrame(log, ttcconsole.StreamStdout, []byte("after\n")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var output bytes.Buffer
+			if _, err := follower.drain(&output, &output); err != nil {
+				t.Fatalf("drain: %v", err)
+			}
+			if got := output.String(); got != tc.want {
+				t.Errorf("attached output %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseDetachKeys(t *testing.T) {
 	for _, test := range []struct {
 		value string
@@ -6435,6 +6522,99 @@ func TestStartOfARunningBranchLeavesItRunning(t *testing.T) {
 	}
 	if pending := stopPublications(t, queue); len(pending) != 0 {
 		t.Errorf("the start queued publications %v, want none", pending)
+	}
+}
+
+// TestAttachedStartOfARunningBranchPrintsWhatComesAfterIt checks that start -a
+// of a running branch prints what the branch's init writes from then on, as
+// Docker's does, and not what it wrote before, until the init exits.
+func TestAttachedStartOfARunningBranchPrintsWhatComesAfterIt(t *testing.T) {
+	b, _ := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+		info.State, info.ExitStatus = "running", nil
+		info.Branches[0].State, info.Branches[0].ExitStatus = "running", nil
+	})
+	b.publicationQueue = nil
+	// The attachment, once it has its place in the log, waits with runsc for
+	// the init to exit: the wait leaves a mark and reports the exit.
+	waited := filepath.Join(t.TempDir(), "waited")
+	script := "#!/bin/sh\n" +
+		"case \" $* \" in *\" wait \"*) : > " + waited + "; echo '{\"wait_status\": 1280}'; exit 0 ;; esac\n" +
+		"[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"
+	if err := os.WriteFile(b.runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := b.containerStore().BranchConsolePaths("demo", defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{paths.Log, paths.Lock} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The branch's console drain runs.
+	lock, err := os.OpenFile(paths.Lock, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.OpenFile(paths.Log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	if err := ttcconsole.WriteFrame(log, ttcconsole.StreamStdout, []byte("before\n")); err != nil {
+		t.Fatal(err)
+	}
+	var stdout bytes.Buffer
+	b.stdout = &stdout
+	type result struct {
+		status int
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		status, err := b.start(selector{container: "demo", branch: defaultBranchID}, false, false)
+		done <- result{status, err}
+	}()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(waited); err == nil {
+			break
+		}
+		select {
+		case r := <-done:
+			t.Fatalf("the start returned %d, %v before it attached", r.status, r.err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the start never attached")
+		}
+	}
+	for _, frame := range []struct {
+		stream byte
+		data   string
+	}{
+		{ttcconsole.StreamStdout, "after\n"},
+		{ttcconsole.StreamStdout, ""},
+		{ttcconsole.StreamStderr, ""},
+	} {
+		if err := ttcconsole.WriteFrame(log, frame.stream, []byte(frame.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case r := <-done:
+		if r.status != 5 || r.err != nil {
+			t.Errorf("attached start of a running branch = %d, %v; want 5, nil", r.status, r.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the attached start never returned")
+	}
+	if got, want := stdout.String(), "after\n"; got != want {
+		t.Errorf("attached start printed %q, want %q", got, want)
 	}
 }
 

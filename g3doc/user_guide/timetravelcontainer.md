@@ -1041,6 +1041,13 @@ As with Docker, `ttc start` of a running branch leaves it running and prints
 its name, and `ttc start -a` of one attaches to its init console, as
 `ttc attach` does.
 
+As with Docker, an attachment to a running init prints what it writes from
+then on; `ttc logs` prints what it wrote before. An attachment to an init that
+has exited prints what it wrote and exits with its status, where Docker's is
+refused. `ttc attach --exec` first prints what the session's console log
+retains, so a client that reattaches sees the prompt that the session's program
+waits at.
+
 ## Copy files between the host and a branch
 
 `ttc cp` uses Docker-compatible endpoint syntax. Exactly one operand must be a

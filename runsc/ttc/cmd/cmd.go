@@ -1903,6 +1903,12 @@ type attachRequest struct {
 	stdout     bool
 	stderr     bool
 	detachKeys []byte
+	// fromNow prints what the attached process writes from the attachment
+	// on, as Docker's attach does, and not what it wrote before, which
+	// ttc logs prints. An attachment without it, as the attachment of a
+	// start that launches its process makes, prints what the console log
+	// retains from its oldest output on.
+	fromNow bool
 }
 
 type execRequest struct {
@@ -2831,11 +2837,16 @@ func runAttach(args []string, stderr io.Writer, backend backend) error {
 	if *takeover {
 		return errors.New("--takeover is unavailable for this attachment")
 	}
+	// An attachment to a branch's init prints what it writes from now on, as
+	// Docker's does. One to an exec session prints what its console retains
+	// as well: that is what shows a harness that reattaches to a session the
+	// prompt its program waits at.
 	request := attachRequest{
-		execID: *execID,
-		stdin:  *interactive,
-		stdout: !*noStdout,
-		stderr: !*noStderr,
+		execID:  *execID,
+		stdin:   *interactive,
+		stdout:  !*noStdout,
+		stderr:  !*noStderr,
+		fromNow: *execID == "",
 	}
 	if !request.stdin && !request.stdout && !request.stderr {
 		return errors.New("attach requires at least one of stdin, stdout, or stderr")
@@ -11017,9 +11028,9 @@ func (b *runtimeBackend) captureTransientBranch(runtimeID, branchID string, expo
 
 // startRunning answers a start of target, a running branch, as docker start
 // answers one of a running container: it leaves the branch running and,
-// attached, attaches to its init console, as attach does, until the branch
-// exits or the client detaches. A start of a running branch was refused,
-// "branch ... is running".
+// attached, attaches to its init console, as attach does, printing what the
+// branch writes from now on, until the branch exits or the client detaches.
+// A start of a running branch was refused, "branch ... is running".
 func (b *runtimeBackend) startRunning(target selector, detach, interactive bool) (int, error) {
 	if detach {
 		return 0, nil
@@ -11027,7 +11038,7 @@ func (b *runtimeBackend) startRunning(target selector, detach, interactive bool)
 	// The attachment lasts as long as the branch runs: it holds no lock, as
 	// an attached start's does not once its branch runs.
 	b.signalLifecycleReady()
-	waitStatus, err := b.attach(attachRequest{target: target, stdin: interactive, stdout: true, stderr: true, detachKeys: defaultDetachKeys})
+	waitStatus, err := b.attach(attachRequest{target: target, stdin: interactive, stdout: true, stderr: true, detachKeys: defaultDetachKeys, fromNow: true})
 	if errors.Is(err, errDetached) {
 		return 0, nil
 	}
@@ -11634,6 +11645,35 @@ func forwardsAttachedInput(info ttcbundle.ContainerInfo, execID string, requeste
 	return requested
 }
 
+// openAttachedConsoleLog opens, for an attachment, the console log of paths,
+// which retains maxFiles generations, and returns the exit status that the
+// attached process left there, if it has exited. An attachment fromNow to a
+// process that has not exited starts past what the process wrote before it,
+// which ttc logs prints. Any other starts at the oldest output the log
+// retains: one to a process that has exited prints what it wrote, and its exit
+// status, where Docker's is refused, "cannot attach to a stopped container".
+func openAttachedConsoleLog(paths ttcbundle.ConsolePaths, maxFiles int, fromNow bool) (*consoleLogFollower, *attachWaitResult, error) {
+	follower, err := openConsoleLogFollower(paths.Log, maxFiles)
+	if err != nil {
+		return nil, nil, err
+	}
+	status, found, err := readConsoleWaitStatus(paths.WaitStatus)
+	if err != nil {
+		follower.file.Close()
+		return nil, nil, err
+	}
+	if found {
+		return follower, &attachWaitResult{status: status}, nil
+	}
+	if fromNow {
+		if _, err := follower.drainFrames(nil); err != nil {
+			follower.file.Close()
+			return nil, nil, err
+		}
+	}
+	return follower, nil, nil
+}
+
 func (b *runtimeBackend) attach(request attachRequest) (status uint32, retErr error) {
 	// The branch's record, which resolving it read, has what attaching needs.
 	target, containerInfo, err := b.resolveSelector(request.target)
@@ -11701,17 +11741,11 @@ func (b *runtimeBackend) attach(request attachRequest) (status uint32, retErr er
 			}()
 		}
 	}
-	follower, err := openConsoleLogFollower(paths.Log, maxFiles)
+	follower, waitResult, err := openAttachedConsoleLog(paths, maxFiles, request.fromNow)
 	if err != nil {
 		return 0, err
 	}
 	defer follower.file.Close()
-	var waitResult *attachWaitResult
-	if status, found, err := readConsoleWaitStatus(paths.WaitStatus); err != nil {
-		return 0, err
-	} else if found {
-		waitResult = &attachWaitResult{status: status}
-	}
 	waitForExit := b.wait
 	if execID != "" {
 		waitForExit = func(target selector) (uint32, error) {
