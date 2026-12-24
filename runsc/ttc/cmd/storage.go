@@ -2695,6 +2695,52 @@ func (b *runtimeBackend) ensureLocalColdFilesystem(info ttcbundle.ContainerInfo,
 	return b.materializeColdFilesystem(info, branch)
 }
 
+// offlineFilesystemHeldHere reports whether node holds branch's current
+// filesystem: the branch ran here, and no publication has yet made it the
+// shared root's, for any node to read. A manifest the branch's record names
+// is then an older ancestor, as a rehydration leaves it; a publication under
+// way is of what this node holds, and names a newer manifest only once it
+// has unplaced the branch.
+func offlineFilesystemHeldHere(node string, branch ttcbundle.BranchInfo) bool {
+	return !branch.Unplaced && branch.NodeID == node && (branch.StorageState == "local" || branch.StorageState == "publishing")
+}
+
+// readyOfflineFilesystem readies, on this node, the filesystem of branch,
+// which no runtime has, for a command that reads it offline. A durable
+// branch's filesystem is the one its cold manifest names, which this node
+// materializes, with the image the branch starts from, as any node may,
+// unless this node holds the branch's current filesystem, which it reads as
+// it is. The manifest of a branch a stop's publication had not yet unplaced
+// was such an ancestor: a cp out of the branch right after its stop failed,
+// "cold manifest publication is ..., branch publication is ...". It returns
+// the family's record and the branch's, refreshed if they were.
+func (b *runtimeBackend) readyOfflineFilesystem(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo) (ttcbundle.ContainerInfo, ttcbundle.BranchInfo, error) {
+	if b.nodeID == "" || branch.StorageManifest == "" || offlineFilesystemHeldHere(b.nodeID, branch) {
+		return info, branch, nil
+	}
+	// The canonical OCI spec records image identity, but its rootfs path was
+	// created on the branch's previous owner. An offline command has no live
+	// target runtime that would normally populate this node's image cache, so
+	// do it explicitly before opening the rewritten local path.
+	refreshed, err := b.containerStore().RefreshContainerImageRoot(context.Background(), info.ID)
+	if err != nil {
+		return info, branch, fmt.Errorf("materializing the image of durable branch %q: %w", branch.ID, err)
+	}
+	branch, err = persistentBranchInfo(refreshed, branch.ID)
+	if err != nil {
+		return info, branch, err
+	}
+	// StorageState describes an in-progress local cache/placement action,
+	// not whether the durable immutable backing ceased to exist. A cold fork
+	// can leave its dehydrated source marked materializing while the child
+	// starts from the same lazy repository. Offline helpers have no donated
+	// relay FDs, so always make a manifested cold branch self-contained.
+	if err := b.materializeColdFilesystem(refreshed, branch); err != nil {
+		return info, branch, fmt.Errorf("materializing filesystem for durable branch %q: %w", branch.ID, err)
+	}
+	return refreshed, branch, nil
+}
+
 // discardSupersededBranchFilesystems removes branch's filesystems from this
 // node's repositories if they are not the ones roots, the branch's committed
 // filesystems, name. An earlier incarnation of the branch here leaves them,

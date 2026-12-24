@@ -11101,6 +11101,48 @@ func TestCheckpointRefusalNamesTheBranchAsRequested(t *testing.T) {
 	}
 }
 
+// A cp out of a cluster branch right after its stop failed, "cold manifest
+// publication is ..., branch publication is ...": the branch had been
+// rehydrated, which leaves its record naming its dehydration's manifest, an
+// ancestor, and the stop's publication, still under way, named itself. Until
+// a publication unplaces the branch, the node that ran it holds its current
+// filesystem, which an offline command reads as it is; any other node, and
+// that one once the branch is unplaced, materializes the branch's manifest.
+func TestOfflineFilesystemIsTheHoldingNodesUntilUnplaced(t *testing.T) {
+	const here = "node-a"
+	const ancestor = "/shared/cold/manifests/ancestor.json"
+	for _, test := range []struct {
+		name       string
+		branch     ttcbundle.BranchInfo
+		held, cold bool
+	}{
+		{"running here", ttcbundle.BranchInfo{NodeID: here, StorageState: "local", StorageManifest: ancestor}, true, false},
+		{"publishing here", ttcbundle.BranchInfo{NodeID: here, StorageState: "publishing", PublicationID: "publication-new", StorageManifest: ancestor}, true, false},
+		{"published", ttcbundle.BranchInfo{StorageState: "shared", Unplaced: true, PublicationID: "publication-new", StorageManifest: "/shared/cold/manifests/new.json"}, false, true},
+		{"publishing on another node", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "publishing", PublicationID: "publication-new", StorageManifest: ancestor}, false, true},
+		{"materializing here", ttcbundle.BranchInfo{NodeID: here, StorageState: "materializing", StorageManifest: ancestor}, false, true},
+		{"unplaced", ttcbundle.BranchInfo{NodeID: here, StorageState: "local", Unplaced: true, StorageManifest: ancestor}, false, true},
+		{"never published, on another node", ttcbundle.BranchInfo{NodeID: "node-b", StorageState: "local"}, false, false},
+	} {
+		test.branch.ID, test.branch.State = "x", "exited"
+		if held := offlineFilesystemHeldHere(here, test.branch); held != test.held {
+			t.Errorf("%s: held here %t, want %t", test.name, held, test.held)
+		}
+		// A held filesystem is read as it is, as is one never published;
+		// any other is materialized from its manifest, which there is none
+		// of here.
+		info := ttcbundle.ContainerInfo{ID: "family", Name: "family", Branches: []ttcbundle.BranchInfo{test.branch}}
+		b := &runtimeBackend{nodeID: here, dataRoot: t.TempDir()}
+		if _, _, err := b.readyOfflineFilesystem(info, test.branch); (err != nil) != test.cold {
+			t.Errorf("%s: readying the filesystem: %v, want it materialized %t", test.name, err, test.cold)
+		}
+		standalone := &runtimeBackend{dataRoot: t.TempDir()}
+		if _, _, err := standalone.readyOfflineFilesystem(info, test.branch); err != nil {
+			t.Errorf("%s: a standalone daemon readied the filesystem: %v", test.name, err)
+		}
+	}
+}
+
 // A canceled publication's cleanup canceled every handoff it began. One that
 // had reached the shared coordinator, which then held its baseline and its
 // mutations as numbered, began again from one, which the coordinator refused
