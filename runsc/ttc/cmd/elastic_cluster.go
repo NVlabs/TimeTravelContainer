@@ -5288,11 +5288,31 @@ func (b *runtimeBackend) cleanupNonOwnedRuntimeBranches() error {
 			// and cleanup attempts to destroy runsc's last branch.
 			continue
 		}
+		var renamed map[string]string
 		for _, runtimeBranch := range runtimeFamily.Branches {
 			if info.BranchNodeID(runtimeBranch.ID) == b.nodeID {
 				continue
 			}
 			if protectedBranches[runtimeBranch.ID] {
+				continue
+			}
+			// A rename renames the Sentry's branch before the record's, so a
+			// ttcd killed in between leaves the branch under a name no record
+			// gives it. It takes back its recorded name, as on a standalone
+			// daemon (see reconcileRuntimeBranchesWithRecords): destroying it
+			// would lose a branch that ps lists as running.
+			if renamed == nil {
+				branches, err := b.runtimeBranches(info.ID)
+				if err != nil {
+					result = errors.Join(result, fmt.Errorf("listing the branches of %s: %w", info.Name, err))
+					break
+				}
+				renamed = clusterRenamedRuntimeBranches(info, branches, b.nodeID)
+			}
+			if name, ok := renamed[runtimeBranch.ID]; ok {
+				if _, err := b.command("timetravel", info.ID, "rename", runtimeBranch.ID, name); err != nil {
+					result = errors.Join(result, fmt.Errorf("restoring the recorded name of %s@%s: %w", info.Name, name, err))
+				}
 				continue
 			}
 			if _, err := b.command("timetravel", info.ID, "destroy", runtimeBranch.ID); err != nil {
@@ -5301,6 +5321,33 @@ func (b *runtimeBackend) cleanupNonOwnedRuntimeBranches() error {
 		}
 	}
 	return result
+}
+
+// clusterRenamedRuntimeBranches maps each branch of info's Sentry, as runtime
+// lists them, that a killed rename left under a name no record gives it, to
+// its recorded name: that of this node's recorded branch with the same
+// filesystem branch, when the Sentry has no branch of that name (see
+// renamedRuntimeBranch). The map is never nil.
+func clusterRenamedRuntimeBranches(info ttcbundle.ContainerInfo, runtime []runscBranchInfo, nodeID string) map[string]string {
+	present := make(map[string]bool, len(runtime))
+	for _, branch := range runtime {
+		present[branch.ID] = true
+	}
+	recorded := make(map[string]bool, len(info.Branches))
+	for _, branch := range info.Branches {
+		recorded[branch.ID] = true
+	}
+	renamed := make(map[string]string)
+	for _, branch := range runtime {
+		if recorded[branch.ID] {
+			continue
+		}
+		if name := renamedRuntimeBranch(info, branch, present); name != "" && info.BranchNodeID(name) == nodeID {
+			renamed[branch.ID] = name
+			present[name] = true
+		}
+	}
+	return renamed
 }
 
 // pendingDistributedTarget reports whether branchID is a transaction-fenced

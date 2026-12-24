@@ -2605,6 +2605,82 @@ func TestNonOwnedBranchCleanupLeavesABranchBeingMade(t *testing.T) {
 	}
 }
 
+// A rename renames the Sentry's branch before the record's. A cluster node's
+// daemon killed in between left the Sentry's branch under its new name, which
+// no record named, and the cleanup of runtime branches the node does not own
+// destroyed it, though ps listed it running under its recorded name. The
+// cleanup gives such a branch its recorded name back: this node's recorded
+// branch of the same filesystem branch, which the Sentry holds under no name
+// of its own. It destroys the others as before: an unrecorded branch of a
+// filesystem branch no record names, or one the Sentry holds already, or
+// gives back to another, or another node's, or none.
+func TestNonOwnedBranchCleanupRestoresARenamedBranch(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "web")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	branch := func(id, node, filesystem string) ttcbundle.BranchInfo {
+		return ttcbundle.BranchInfo{ID: id, NodeID: node, FilesystemBranch: filesystem, State: "running", CreatedAt: time.Unix(1, 0).UTC()}
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", NodeID: "node-a", BundleDir: bundleDir,
+		Branches: []ttcbundle.BranchInfo{
+			branch("main", "node-a", "main"), branch("n1", "node-a", "b-n1"), branch("r1", "node-a", "b-r1"),
+			branch("o1", "node-b", "b-o1"), branch("q1", "node-b", "b-q1"),
+		},
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	// The Sentry runs main, n1 renamed m1, an unrecorded m1b of n1's
+	// filesystem branch too, r1 and an unrecorded r2 of r1's filesystem
+	// branch, an unrecorded x, an unrecorded e1 without a filesystem
+	// branch, o1, and q1 renamed q2; it logs what it is asked.
+	calls := filepath.Join(t.TempDir(), "calls")
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	var listed []string
+	for _, b := range [][2]string{{"main", "main"}, {"m1", "b-n1"}, {"m1b", "b-n1"}, {"r1", "b-r1"}, {"r2", "b-r1"}, {"x", "b-x"}, {"e1", ""}, {"o1", "b-o1"}, {"q2", "b-q1"}} {
+		listed = append(listed, fmt.Sprintf(`{"ID":"%s","State":"running","FilesystemBranch":"%s"}`, b[0], b[1]))
+	}
+	script := "#!/bin/sh\necho \"$@\" >> " + calls + "\n" +
+		"[ \"$3\" = list ] && { echo '[{\"id\":\"web\",\"status\":\"running\"}]'; exit 0; }\n" +
+		"[ \"$5\" = branches ] && { echo '[" + strings.Join(listed, ",") + "]'; exit 0; }\n" +
+		"[ \"$5\" = destroy ] && exit 0\n[ \"$5\" = rename ] && exit 0\nexit 2\n"
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{
+		root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
+		operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+	}
+	if err := backend.cleanupNonOwnedRuntimeBranches(); err != nil {
+		t.Fatalf("cleanupNonOwnedRuntimeBranches: %v", err)
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changed []string
+	for _, call := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if i := strings.Index(call, "timetravel web "); i >= 0 && !strings.HasSuffix(call, " branches") {
+			changed = append(changed, call[i:])
+		}
+	}
+	slices.Sort(changed)
+	want := []string{
+		"timetravel web destroy e1", "timetravel web destroy m1b", "timetravel web destroy o1", "timetravel web destroy q2",
+		"timetravel web destroy r2", "timetravel web destroy x", "timetravel web rename m1 n1",
+	}
+	if !slices.Equal(changed, want) {
+		t.Errorf("the cleanup did %q, want %q", changed, want)
+	}
+}
+
 // A placement of a branch in a physical runtime apart from its family, as a
 // remote fork's container is, shows the family's name and image, never the
 // runtime's: a listing names a family after its first placement.
