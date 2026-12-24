@@ -11357,6 +11357,37 @@ func TestOfflineFilesystemIsTheHoldingNodesUntilUnplaced(t *testing.T) {
 	}
 }
 
+// A restart of a branch of a cluster put back the files of the manifest its
+// record named: that of the publication the branch had been started or
+// rehydrated from, or its source's, which a fork's record names. A branch
+// published or dehydrated on a node, and started or rehydrated there again,
+// lost all it had written since, and a fork of a branch started or
+// rehydrated from a publication could not be restarted. A fresh start keeps
+// the filesystem its node holds, as an offline command reads it, until a
+// publication unplaces the branch.
+func TestFreshStartKeepsTheFilesystemHeldHere(t *testing.T) {
+	const here = "node-a"
+	const ancestor = "/shared/cold/manifests/ancestor.json"
+	for _, test := range []struct {
+		name   string
+		node   string
+		branch ttcbundle.BranchInfo
+		keep   bool
+	}{
+		{"restarted here", here, ttcbundle.BranchInfo{ID: "x", State: "exited", NodeID: here, StorageState: "local", StorageManifest: ancestor}, true},
+		{"a fork restarted here", here, ttcbundle.BranchInfo{ID: "f", ParentID: "x", State: "exited", NodeID: here, StorageState: "local", StorageManifest: ancestor}, true},
+		{"failed here", here, ttcbundle.BranchInfo{ID: "x", State: "failed", NodeID: here, StorageState: "local", StorageManifest: ancestor}, true},
+		{"published", here, ttcbundle.BranchInfo{ID: "x", State: "exited", StorageState: "shared", Unplaced: true, PublicationID: "publication-new", StorageManifest: "/shared/cold/manifests/new.json"}, false},
+		{"claimed here", here, ttcbundle.BranchInfo{ID: "x", State: "exited", NodeID: here, StorageState: "materializing", StorageManifest: ancestor}, false},
+		{"run on another node", here, ttcbundle.BranchInfo{ID: "x", State: "exited", NodeID: "node-b", StorageState: "local", StorageManifest: ancestor}, false},
+		{"standalone", "", ttcbundle.BranchInfo{ID: "x", State: "exited", StorageState: "local"}, false},
+	} {
+		if keep := freshStartKeepsFilesystem(test.node, test.branch); keep != test.keep {
+			t.Errorf("%s: the start keeps the filesystem %t, want %t", test.name, keep, test.keep)
+		}
+	}
+}
+
 // A logs of a cluster branch right after its stop, on a node that did not
 // hold it, failed "opening console log: file does not exist", and a cp
 // "cold manifest publication is ..., branch publication is ...": the branch

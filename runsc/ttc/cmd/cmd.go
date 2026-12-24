@@ -10439,6 +10439,11 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int
 			return 1, err
 		}
 	}
+	// So is the filesystem of a branch that ran here since it was last
+	// published: see freshStartKeepsFilesystem.
+	if !keepLocalFilesystem {
+		keepLocalFilesystem = freshStartKeepsFilesystem(b.nodeID, branch)
+	}
 	preservedPeers, err := freshStartPeers(info, target, b.nodeID)
 	if err != nil {
 		return 1, err
@@ -10575,6 +10580,22 @@ func (b *runtimeBackend) materializingHere(info ttcbundle.ContainerInfo, branch 
 		}
 	}
 	return false
+}
+
+// freshStartKeepsFilesystem reports whether a fresh start on node nodeID of
+// branch, whose publication under way a fence has settled, keeps the
+// filesystem the node holds of it rather than put back the files of the
+// manifest its record names: the branch ran here since it was last published
+// (see offlineFilesystemHeldHere), and the manifest is that of the
+// publication it was started or rehydrated from, or its source's, which a
+// fork's record names. A restart's stop publishes nothing. A branch published
+// or dehydrated on a node, and started or rehydrated there again, lost all it
+// had written since at its next restart; and a restart of a fork of a branch
+// started or rehydrated from a publication failed, "materializing durable
+// filesystem for ...@f: cold manifest belongs to ...@main, branch is ...@f",
+// and left the fork exited. A standalone daemon's branches are no node's.
+func freshStartKeepsFilesystem(nodeID string, branch ttcbundle.BranchInfo) bool {
+	return nodeID != "" && offlineFilesystemHeldHere(nodeID, branch)
 }
 
 // prepareFreshStartStorage makes the target branch's immutable image and
