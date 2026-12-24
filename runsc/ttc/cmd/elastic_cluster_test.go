@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
+	"gvisor.dev/gvisor/runsc/ttc/protocol"
 	ttcstorage "gvisor.dev/gvisor/runsc/ttc/storage"
 )
 
@@ -4797,7 +4798,7 @@ func TestRemovalSettlesFamiliesForkedMeanwhile(t *testing.T) {
 			transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{}}
 			var failures map[string]nodeDaemonFailure
 			if test.status != 0 {
-				failures = map[string]nodeDaemonFailure{"rm -f family@c": {test.status, test.stderr}}
+				failures = map[string]nodeDaemonFailure{"rm -f family@c": {status: test.status, stderr: test.stderr}}
 			}
 			daemon := startRecordingNodeDaemon(t, failures)
 			// The fork's branch goes into a runtime of its own.
@@ -5178,13 +5179,23 @@ func runningWebBranch(branch string) cluster.PlacementRecord {
 
 // recordingNodeDaemon is a node's daemon, served on socket, that records
 // each command it is sent, its arguments joined by spaces, and answers it
-// with status 0, or as failures has it fail, once its hook, if it has one,
-// has run with the command and its request ID.
+// with status 0, or as failures has it fail, or its answer if it has one,
+// once its hook, if it has one, has run with the command and its request ID.
 type recordingNodeDaemon struct {
 	socket string
 	mu     sync.Mutex
 	sent   []string
 	hook   func(command, requestID string)
+	// answer, in place of failures, reports whether to fail request, and
+	// how.
+	answer func(request daemonRequest) (nodeDaemonFailure, bool)
+}
+
+// answerWith makes answer d's answer.
+func (d *recordingNodeDaemon) answerWith(answer func(request daemonRequest) (nodeDaemonFailure, bool)) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.answer = answer
 }
 
 // onCommand makes hook d's hook.
@@ -5194,10 +5205,22 @@ func (d *recordingNodeDaemon) onCommand(hook func(command, requestID string)) {
 	d.hook = hook
 }
 
-// nodeDaemonFailure is how a recordingNodeDaemon fails a command.
+// nodeDaemonFailure is how a recordingNodeDaemon fails a command: with
+// status, having written stdout, if any, and then stderr.
 type nodeDaemonFailure struct {
 	status int
+	stdout string
 	stderr string
+}
+
+// send writes f to w, as a node's daemon answers a command that fails.
+func (f nodeDaemonFailure) send(w io.Writer) {
+	var mu sync.Mutex
+	if f.stdout != "" {
+		_ = writeDaemonFrame(w, &mu, daemonFrameStdout, []byte(f.stdout))
+	}
+	_ = writeDaemonFrame(w, &mu, daemonFrameStderr, []byte(f.stderr))
+	_ = writeDaemonStatus(w, &mu, f.status)
 }
 
 func startRecordingNodeDaemon(t *testing.T, failures map[string]nodeDaemonFailure) *recordingNodeDaemon {
@@ -5227,17 +5250,20 @@ func startRecordingNodeDaemon(t *testing.T, failures map[string]nodeDaemonFailur
 				command := strings.Join(request.Args, " ")
 				d.mu.Lock()
 				d.sent = append(d.sent, command)
-				hook := d.hook
+				hook, answer := d.hook, d.answer
 				d.mu.Unlock()
 				if hook != nil {
 					hook(command, request.RequestID)
 				}
-				var writeMu sync.Mutex
-				if failure, ok := failures[command]; ok {
-					_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte(failure.stderr))
-					_ = writeDaemonStatus(conn, &writeMu, failure.status)
+				failure, ok := failures[command]
+				if answer != nil {
+					failure, ok = answer(request)
+				}
+				if ok {
+					failure.send(conn)
 					return
 				}
+				var writeMu sync.Mutex
 				_ = writeDaemonStatus(conn, &writeMu, 0)
 			}()
 		}
@@ -5264,7 +5290,7 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 	})
 	// The node's daemon answers each stop it is sent: a stop that names
 	// web@main alone fails.
-	daemon := startRecordingNodeDaemon(t, map[string]nodeDaemonFailure{"stop web@main": {2, "main failed\n"}})
+	daemon := startRecordingNodeDaemon(t, map[string]nodeDaemonFailure{"stop web@main": {status: 2, stderr: "main failed\n"}})
 	for _, test := range []struct {
 		name       string
 		placements cluster.PlacementCatalog
@@ -5295,6 +5321,161 @@ func TestCoordinatedStopSendsANodeOneStopOfItsBranches(t *testing.T) {
 				t.Errorf("the node was sent %q, want %q", sent, test.sent)
 			}
 		})
+	}
+}
+
+// generationPlacements is a catalog whose placements have the generation it
+// holds, which a change of a branch by another command advances.
+type generationPlacements struct {
+	cluster.PlacementCatalog
+	mu         sync.Mutex
+	generation uint64
+}
+
+func (p *generationPlacements) advance(generation uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.generation = generation
+}
+
+func (p *generationPlacements) Lookup(family, branch string) (*cluster.PlacementRecord, error) {
+	record, err := p.PlacementCatalog.Lookup(family, branch)
+	if err != nil {
+		return nil, err
+	}
+	copied := *record
+	p.mu.Lock()
+	copied.Generation = p.generation
+	p.mu.Unlock()
+	return &copied, nil
+}
+
+// A child of a coordinated command that its node refuses as routed stale,
+// having done nothing, goes again under its ID, routed as its branch is
+// placed now, on this node or on another. The refusal was the command's
+// answer, which the command's journal gave every retry of the command under
+// its ID: its client, which sends a command refused so again, was refused for
+// a minute, and failed.
+func TestCoordinatedChildRefusedAsRoutedStaleGoesAgain(t *testing.T) {
+	const (
+		stale = protocol.StaleRouteRefusal + " branch web@main placement changed from node-a/boot-a generation 1 to node-a/boot-a generation 3\n"
+		moved = "ttcd: branch web@main belongs to cluster node node-b\n"
+	)
+	for _, test := range []struct {
+		name string
+		// answers are the node's answers to the children it is sent first.
+		answers []nodeDaemonFailure
+		// generations has the generation that each child sent claimed, and
+		// sameID whether each after the first went under the ID of the one
+		// before it.
+		generations []uint64
+		sameID      []bool
+		// failed is whether the command fails, with the refusal.
+		failed bool
+	}{
+		{"once", []nodeDaemonFailure{{status: 1, stderr: stale}}, []uint64{1, 3}, []bool{true}, false},
+		// Its branch then gone to another node, as the node says, the child
+		// goes again twice, under IDs of its own, as one not refused so does.
+		{"then moved", []nodeDaemonFailure{{status: 1, stderr: stale}, {status: 1, stderr: moved}, {status: 1, stderr: moved}}, []uint64{1, 3, 3, 3}, []bool{true, false, false}, false},
+		// A child that wrote output first had done something, which a
+		// node's refusal is all the answer of: its answer stands.
+		{"after output", []nodeDaemonFailure{{status: 1, stdout: "web@main\n", stderr: stale}}, []uint64{1}, nil, true},
+	} {
+		for _, remote := range []bool{false, true} {
+			name := test.name + " here"
+			if remote {
+				name = test.name + " on another node"
+			}
+			t.Run(name, func(t *testing.T) {
+				branch := runningWebBranch("main")
+				if remote {
+					branch.OwnerNode, branch.OwnerIncarnation = "node-b", "boot-b"
+				}
+				root, store, transactions := newCoordinatedFamilyFixture(t, []cluster.PlacementRecord{branch})
+				placements := &generationPlacements{PlacementCatalog: store, generation: 1}
+				var (
+					mu       sync.Mutex
+					children []daemonRequest
+				)
+				answer := func(request daemonRequest) (nodeDaemonFailure, bool) {
+					mu.Lock()
+					defer mu.Unlock()
+					children = append(children, request)
+					if len(children) > len(test.answers) {
+						return nodeDaemonFailure{}, false
+					}
+					// Another command changed the branch after the child was
+					// routed.
+					placements.advance(3)
+					return test.answers[len(children)-1], true
+				}
+				daemon := startRecordingNodeDaemon(t, nil)
+				server := &daemonServer{
+					dataRoot: root, socket: daemon.socket, clusterPlacements: placements, clusterStore: transactions,
+					clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+				}
+				if !remote {
+					daemon.answerWith(answer)
+				} else {
+					peer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						line, err := bufio.NewReader(r.Body).ReadBytes('\n')
+						var request daemonRequest
+						if err != nil || r.URL.Path != "/v1/daemon" || json.Unmarshal(line, &request) != nil {
+							http.Error(w, "not a daemon request", http.StatusBadRequest)
+							return
+						}
+						var frames bytes.Buffer
+						if failure, ok := answer(request); ok {
+							failure.send(&frames)
+						} else {
+							var writeMu sync.Mutex
+							_ = writeDaemonStatus(&frames, &writeMu, 0)
+						}
+						_, _ = w.Write(frames.Bytes())
+					}))
+					defer peer.Close()
+					client, err := cluster.NewClient(peer.URL, peer.Client().Transport.(*http.Transport).TLSClientConfig, 10*time.Second)
+					if err != nil {
+						t.Fatal(err)
+					}
+					server.distributedSource = &distributedSourceRuntime{peers: map[string]*cluster.Client{"node-b": client}}
+				}
+				requestID, err := newDaemonRequestID()
+				if err != nil {
+					t.Fatal(err)
+				}
+				request := daemonRequest{Args: []string{"dehydrate", "web@main"}, RequestID: requestID}
+				// The command, then a retry of it under its ID, which its
+				// result answers.
+				for _, attempt := range []string{"the command", "its retry"} {
+					handled, status, stdout, stderr := server.coordinate(request)
+					switch {
+					case test.failed && (!handled || status != 1 || len(stdout) != 0 || string(stderr) != stale):
+						t.Errorf("%s: handled=%t status=%d stdout=%q stderr=%q, want status 1 and the refusal", attempt, handled, status, stdout, stderr)
+					case !test.failed && (!handled || status != 0 || string(stdout) != "web@main\n" || len(stderr) != 0):
+						t.Errorf("%s: handled=%t status=%d stdout=%q stderr=%q, want status 0 and web@main", attempt, handled, status, stdout, stderr)
+					}
+				}
+				if sent := daemon.take(); remote && len(sent) != 0 {
+					t.Errorf("this node was sent %q, want none of the children of a branch on another node", sent)
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				if len(children) != len(test.generations) {
+					t.Fatalf("the node was sent %d children, want %d", len(children), len(test.generations))
+				}
+				for i, generation := range test.generations {
+					if claims := children[i].PlacementClaims; len(claims) != 1 || claims[0].Generation != generation {
+						t.Errorf("child %d claimed %+v, want generation %d", i, claims, generation)
+					}
+				}
+				for i, same := range test.sameID {
+					if (children[i+1].RequestID == children[i].RequestID) != same {
+						t.Errorf("child %d went under ID %q after %q; want the same ID: %t", i+1, children[i+1].RequestID, children[i].RequestID, same)
+					}
+				}
+			})
+		}
 	}
 }
 

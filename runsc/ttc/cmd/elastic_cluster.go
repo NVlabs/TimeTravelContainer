@@ -4510,6 +4510,7 @@ func (s *daemonServer) executeDistributedChild(request daemonRequest, ordinal in
 	// had just claimed was refused, "only lifecycle recovery may retry
 	// it".
 	requestID := distributedChildRequestID(request.RequestID, ordinal, args)
+	var stale ownerLoss
 	for attempt := 0; ; attempt++ {
 		owner, claims, err := placementAfterClaims(s.dataRoot, placements, args)
 		if err != nil {
@@ -4524,18 +4525,30 @@ func (s *daemonServer) executeDistributedChild(request daemonRequest, ordinal in
 			DistributedLeaf: true, PlacementClaims: claims,
 		}
 		var status int
-		var stderr string
+		var stdout, stderr string
 		if node == s.clusterCapabilities.NodeID {
-			status, _, stderr, err = s.executeLocalDistributedCommand(childRequest)
+			status, stdout, stderr, err = s.executeLocalDistributedCommand(childRequest)
 		} else {
 			peer, peerErr := s.routedPeer(node, routing)
 			if peerErr != nil {
 				return 1, "", peerErr
 			}
-			status, _, stderr, err = executeRemoteDaemonRequest(context.Background(), peer, childRequest)
+			status, stdout, stderr, err = executeRemoteDaemonRequest(context.Background(), peer, childRequest)
 		}
 		if err != nil {
 			return 1, stderr, fmt.Errorf("executing family operation on node %q: %w", node, err)
+		}
+		// The child's node refused it as routed by a placement that another
+		// command has changed since, before it did anything or journaled it:
+		// it goes again under its ID, routed as the branch is placed now, as
+		// the router of a command routed alone sends one again (see
+		// staleRouteRetry). The refusal was the command's answer, which the
+		// command's journal then gave every retry of the command under its
+		// ID: its client, which sends a command refused so again, was refused
+		// for a minute, and failed.
+		if status != 0 && stdout == "" && protocol.StaleRouteAnswer(stderr) && staleRouteRetry(&stale) {
+			attempt--
+			continue
 		}
 		// The child's branch went to another node after the child was
 		// routed, as a start there takes a cold branch, and the child failed
