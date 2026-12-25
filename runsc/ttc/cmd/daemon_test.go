@@ -4712,6 +4712,89 @@ func TestClaimedBranchAuthorityIsTakenOnce(t *testing.T) {
 	}
 }
 
+// listedNodes is a node directory whose members are what list returns.
+type listedNodes struct {
+	cluster.NodeCatalog
+	list func() []cluster.NodeRecord
+}
+
+func (n listedNodes) List() ([]cluster.NodeRecord, error) { return n.list(), nil }
+
+// A node that starts again while a peer that died with it still holds its
+// lease waits for that lease to run out, past the validation's own window,
+// and is not refused because the peer does not answer. A peer that renews its
+// lease and does not answer still refuses the start, once the lease it held
+// at its first unanswered probe has run out, and so does one whose lease
+// reads far ahead, a lease after that probe.
+func TestTopologyWaitsOutTheLeaseOfAPeerThatDoesNotAnswer(t *testing.T) {
+	window, probe := topologyValidationWindow, topologyProbeTimeout
+	topologyValidationWindow, topologyProbeTimeout = 300*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { topologyValidationWindow, topologyProbeTimeout = window, probe })
+	// A port nothing listens on, whose probes are refused at once.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadURL := "http://" + listener.Addr().String()
+	listener.Close()
+	self := cluster.NodeRecord{NodeID: "n2", Incarnation: "i2", State: cluster.NodeJoining, LeaseExpiresAt: time.Now().Add(time.Minute)}
+	validate := func(list func() []cluster.NodeRecord, stderr io.Writer) (time.Duration, error) {
+		runtime := &daemonClusterRuntime{
+			directory: listedNodes{list: list},
+			source: &distributedSourceRuntime{
+				capabilities: cluster.Capabilities{NodeID: "n2"},
+				dynamicPeers: make(map[string]dynamicClusterPeer), authToken: "test-cluster-token",
+			},
+			lease: time.Second,
+		}
+		started := time.Now()
+		result := make(chan error, 1)
+		go func() { result <- validateClusterTopology(runtime, self, stderr) }()
+		select {
+		case err := <-result:
+			return time.Since(started), err
+		case <-time.After(10 * time.Second):
+			t.Fatal("the validation did not end in 10 s")
+			return 0, nil
+		}
+	}
+	crashed := cluster.NodeRecord{NodeID: "n3", Incarnation: "i3", State: cluster.NodeReady, ControlURL: deadURL, LeaseExpiresAt: time.Now().Add(time.Second)}
+	control := cluster.NodeRecord{
+		NodeID: "gw", Incarnation: "ig", State: cluster.NodeReady, ControlURL: deadURL, LeaseExpiresAt: time.Now().Add(time.Minute),
+		Labels: map[string]string{cluster.NodeRoleLabel: cluster.RoleControl},
+	}
+	var told bytes.Buffer
+	took, err := validate(func() []cluster.NodeRecord { return []cluster.NodeRecord{self, crashed, control} }, &told)
+	if err != nil {
+		t.Fatalf("a start while a dead peer's lease ran: %v", err)
+	}
+	if took < 600*time.Millisecond {
+		t.Errorf("the start took %v, before the dead peer's lease ran out", took)
+	}
+	if n := strings.Count(told.String(), `ttcd: node "n3" does not answer: `); n != 1 || strings.Contains(told.String(), `"gw"`) {
+		t.Errorf("the start told %q, want n3's silence told once", told.String())
+	}
+	refused := `node "n3" is not bidirectionally reachable`
+	took, err = validate(func() []cluster.NodeRecord {
+		renewing := crashed
+		renewing.LeaseExpiresAt = time.Now().Add(500 * time.Millisecond)
+		return []cluster.NodeRecord{self, renewing}
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("a start beside a peer that renews and does not answer = %v, want it refused", err)
+	} else if took > 3*time.Second {
+		t.Errorf("the refusal took %v, want the lease of the first unanswered probe", took)
+	}
+	ahead := crashed
+	ahead.LeaseExpiresAt = time.Now().Add(time.Hour)
+	took, err = validate(func() []cluster.NodeRecord { return []cluster.NodeRecord{self, ahead} }, nil)
+	if err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("a start beside a peer whose lease reads an hour ahead = %v, want it refused", err)
+	} else if took > 4*time.Second {
+		t.Errorf("the refusal took %v, want a lease after the first unanswered probe", took)
+	}
+}
+
 // A command routed by a placement read with its owner's node record is sent
 // to the peer made from that record, which is checked as a lookup of it alone
 // is; with no record read, the owner is looked up.

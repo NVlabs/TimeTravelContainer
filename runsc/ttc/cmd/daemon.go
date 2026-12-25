@@ -7623,7 +7623,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 				clusterListener.Close()
 				return fmt.Errorf("refreshing distributed memory relays: %w", err)
 			}
-			if err := validateClusterTopology(clusterRuntime, *registered); err != nil {
+			if err := validateClusterTopology(clusterRuntime, *registered, stderr); err != nil {
 				clusterListener.Close()
 				return fmt.Errorf("validating full-mesh cluster topology: %w", err)
 			}
@@ -7761,20 +7761,37 @@ func topologyMemberSet(records []cluster.NodeRecord, now time.Time) map[string]s
 	return members
 }
 
+// topologyValidationWindow is how long a joining daemon tries to reach every
+// live member, and topologyProbeTimeout how long it waits for one to answer.
+var (
+	topologyValidationWindow = 20 * time.Second
+	topologyProbeTimeout     = 6 * time.Second
+)
+
 // validateClusterTopology proves that every currently live member can reach
 // the joining daemon and that the joining daemon can reach each member. It
 // repeats when membership changes during the probe, so readiness is never
 // committed from a stale partial view. Nothing dials a control daemon's node,
 // which listens on its host's loopback alone: it proves nothing, and nothing
 // is proved of it.
-func validateClusterTopology(runtime *daemonClusterRuntime, self cluster.NodeRecord) error {
+//
+// A member that does not answer may have ended: its daemon died with this
+// one's, as a host's daemons do together, and this one started again at once.
+// It stays a member until its lease runs out, up to a lease after its last
+// renewal, which the window alone may not reach: the start waits for the
+// lease that the member held when it first failed to answer, and no longer
+// than a lease from then. A member that renews its lease meanwhile and still
+// does not answer refuses the start as before. Each member that does not
+// answer is told to stderr once.
+func validateClusterTopology(runtime *daemonClusterRuntime, self cluster.NodeRecord, stderr io.Writer) error {
 	if runtime == nil || runtime.directory == nil || runtime.source == nil {
 		return errors.New("cluster topology services are unavailable")
 	}
 	if self.Labels[cluster.NodeRoleLabel] == cluster.RoleControl {
 		return nil
 	}
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(topologyValidationWindow)
+	unanswered := make(map[string]bool)
 	var lastErr error
 	for time.Now().Before(deadline) {
 		records, err := runtime.directory.List()
@@ -7795,7 +7812,7 @@ func validateClusterTopology(runtime *daemonClusterRuntime, self cluster.NodeRec
 				if nonceErr != nil {
 					return nonceErr
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), topologyProbeTimeout)
 				err = peer.ProbeTopology(ctx, cluster.TopologyProbeRequest{
 					NodeID: self.NodeID, Incarnation: self.Incarnation,
 					ControlURL: self.ControlURL, Nonce: nonce,
@@ -7804,6 +7821,22 @@ func validateClusterTopology(runtime *daemonClusterRuntime, self cluster.NodeRec
 			}
 			if err != nil {
 				lastErr = fmt.Errorf("node %q is not bidirectionally reachable: %w", record.NodeID, err)
+				if !unanswered[record.NodeID] {
+					unanswered[record.NodeID] = true
+					lapse := record.LeaseExpiresAt
+					if limit := time.Now().Add(runtime.lease); lapse.After(limit) {
+						lapse = limit
+					}
+					if stderr != nil {
+						fmt.Fprintf(stderr, "ttcd: node %q does not answer: %v; joining once it does or its lease runs out (%s)\n",
+							record.NodeID, err, lapse.Local().Format("15:04:05"))
+					}
+					// A probe begun just before the lapse may take its whole
+					// timeout; the attempt after it finds the member gone.
+					if wait := lapse.Add(topologyProbeTimeout + time.Second); wait.After(deadline) {
+						deadline = wait
+					}
+				}
 				failed = true
 				break
 			}
