@@ -2528,6 +2528,219 @@ func TestRetirementPublishesAnImportsLazyDiffBase(t *testing.T) {
 	}
 }
 
+// A node that started a dehydrated branch mirrors the branch's shared image,
+// and its capture of the branch, published by reference, names what it
+// reaches of the mirror by the image's own identities, while the node's graph
+// reaches the mirror. The node's retirement publishes the mirror, and the
+// shared ledger, which counted the capture's edges into it by nothing,
+// collected what the capture alone reached, the file the branch had changed
+// from its diff base. The branch, resumed on the node when it came back,
+// never published again: "object ... references unavailable owned child
+// ...". The retirement names such an edge as the node's own, as it does a
+// pin, and the node keeps a claim on what the edge reaches.
+func TestRetirementKeepsTheMirrorThatAPublishedCaptureReaches(t *testing.T) {
+	sourceManager := openTestManager(t)
+	source, err := sourceManager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(MainBranch, RootInode, "lineage", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(MainBranch, ino, []byte("base"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork(MainBranch, "dehydrated"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork("dehydrated", "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot("dehydrated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor.Shared = true
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range source.graph.Inspect().Snapshots {
+		if snapshot.State != ttcsnapshot.SnapshotWorking {
+			if err := shared.Publish(context.Background(), source.graph, snapshot.ID, source.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The shared ledger imports each origin as the coordinator does, and
+	// collects what nothing counts.
+	ledger := ttcsnapshot.NewReferenceLedger()
+	defer ledger.Close()
+	imported := make(map[ttcsnapshot.SnapshotID]bool)
+	importOrigins := func() error {
+		manifests, err := shared.Manifests()
+		if err != nil {
+			return err
+		}
+		slices.SortFunc(manifests, func(a, b *ttcsnapshot.SnapshotManifest) int { return int(a.Snapshot) - int(b.Snapshot) })
+		for _, manifest := range manifests {
+			if imported[manifest.Snapshot] {
+				continue
+			}
+			objects := make([]ttcsnapshot.Object, len(manifest.Objects))
+			for index, packed := range manifest.Objects {
+				objects[index] = packed.Object
+			}
+			if err := ledger.ImportOrigin(manifest.Snapshot, objects, manifest.References); err != nil {
+				return fmt.Errorf("importing origin %d: %w", manifest.Snapshot, err)
+			}
+			imported[manifest.Snapshot] = true
+			if _, err := ledger.Collect(1 << 20); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := importOrigins(); err != nil {
+		t.Fatal(err)
+	}
+
+	targetManager := openTestManager(t)
+	target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, "target"), "target", descriptor, "branch", 100, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	serverErr := attachTestRemote(t, source, target, "dehydrated", "branch", testSharedCatalog{store: shared})
+	if got := readAll(t, target, "branch", ino); got != "changed" {
+		t.Fatalf("the branch reads %q, want %q", got, "changed")
+	}
+	// The capture changes the branch's root directory alone.
+	if _, err := target.CreateRegular("branch", RootInode, "captured", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	branch, err := target.Branch("branch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.withLock(func() error {
+		return target.graph.Seal(ttcsnapshot.SnapshotID(branch.WorkingSnapshot), ttcsnapshot.SnapshotSealedVolatile)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	captured, err := target.PrepareBranchPublication("branch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrored := make(map[ttcsnapshot.ObjectID]bool)
+	for _, origin := range captured {
+		if err := target.PublishOriginHandoffByReference(context.Background(), shared, origin); err != nil {
+			t.Fatal(err)
+		}
+		if err := target.CompleteOriginHandoff(origin); err != nil {
+			t.Fatal(err)
+		}
+		objects, err := target.graph.SnapshotObjects(origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, object := range objects {
+			for _, edge := range object.Children {
+				if edge.Child.Snapshot == 101 {
+					mirrored[edge.Child] = true
+				}
+			}
+		}
+	}
+	if len(mirrored) == 0 {
+		t.Fatal("the capture reaches nothing of the mirror")
+	}
+	if err := importOrigins(); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the branch's source: %v", err)
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the branch's source remained attached after the drain")
+	}
+
+	retired, err := target.PrepareRetirementPublication()
+	if err != nil {
+		t.Fatalf("preparing the retirement: %v", err)
+	}
+	if !slices.Contains(retired, 101) {
+		t.Fatalf("retirement origins %v omit the mirror's, 101", retired)
+	}
+	for _, origin := range retired {
+		if empty, err := target.OriginEmpty(origin); err != nil || empty {
+			continue
+		}
+		if err := target.PublishOriginHandoff(context.Background(), shared, origin); err != nil {
+			t.Fatalf("publishing retired origin %d: %v", origin, err)
+		}
+		if err := target.CompleteOriginHandoff(origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := importOrigins(); err != nil {
+		t.Fatal(err)
+	}
+	references, _ := target.OriginReferences(101)
+	live := ledger.Inspect().Objects
+	for id := range mirrored {
+		if _, ok := live[id]; !ok {
+			t.Errorf("the shared ledger collected %s, which the published capture reaches in the node's graph", id)
+		}
+		claimed := false
+		for name, object := range references {
+			claimed = claimed || object == id && strings.HasPrefix(name, "pin/")
+		}
+		if !claimed {
+			t.Errorf("the node claims nothing of %s, which its graph reaches: %v", id, references)
+		}
+	}
+
+	// The branch, resumed, publishes its next capture, which names the mirror
+	// by its own identities now.
+	if _, err := target.InstallBranchWorkingOrigin("branch", 104); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.CreateRegular("branch", RootInode, "resumed", 0644, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := target.withLock(func() error {
+		return target.graph.Seal(104, ttcsnapshot.SnapshotSealedVolatile)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next, err := target.PrepareBranchPublication("branch")
+	if err != nil {
+		t.Fatalf("preparing the resumed branch's publication: %v", err)
+	}
+	for _, origin := range next {
+		if err := target.PublishOriginHandoffByReference(context.Background(), shared, origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := importOrigins(); err != nil {
+		t.Fatalf("the resumed branch's publication: %v", err)
+	}
+	if got := readAll(t, target, "branch", ino); got != "changed" {
+		t.Fatalf("the resumed branch reads %q, want %q", got, "changed")
+	}
+}
+
 // RemoteCatalogs names, by branch, the catalog each branch of a repository
 // still expands, a local fork inheriting its source's, from the branch
 // records alone.

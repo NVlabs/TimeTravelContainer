@@ -2598,10 +2598,16 @@ func validateSnapshotLedgerHandoff(handoff SnapshotLedgerHandoff) error {
 // snapshotReferences returns the references of snapshot that a handoff of it
 // names to the shared ledger: roots, pins, and edges from other origins'
 // objects, but for those of shared origins, which the ledger counts from the
-// objects' own published edges. Such an edge is the graph's alone: the
-// published object names the source of what the graph mirrors, as
+// objects' own published edges. An edge of such an object into a mirror is
+// the graph's alone: the published object names the mirror's source, as
 // PublishHandoffAliasing publishes it, and shared objects otherwise refer to
-// shared ones only.
+// shared ones only. The handoff names it as the graph's own, as it does a
+// pin, see aliasedEdgeReferenceName: a mirror's origin is handed off by a
+// retiring node, which publishes all it provides, and the ledger, which
+// counted such an edge by nothing, collected the mirror under a branch that
+// the node resumed when it came back. The branch's next publication, whose
+// objects had edges into the mirror, failed to import, for good: "object
+// ... references unavailable owned child ...".
 func snapshotReferences(state graphState, snapshot SnapshotID) map[string]ObjectID {
 	references, _ := snapshotReferencesAndLocalEdges(&state, snapshot)
 	return references
@@ -2609,7 +2615,7 @@ func snapshotReferences(state graphState, snapshot SnapshotID) map[string]Object
 
 // snapshotReferencesAndLocalEdges returns what snapshotReferences does, and
 // counts, by child, the edges into snapshot from objects of shared origins,
-// which it leaves to the shared ledger.
+// which it leaves to the shared ledger, but for those into mirrors.
 func snapshotReferencesAndLocalEdges(state *graphState, snapshot SnapshotID) (map[string]ObjectID, map[ObjectID]uint64) {
 	references := make(map[string]ObjectID)
 	for name, object := range state.Roots {
@@ -2624,13 +2630,15 @@ func snapshotReferencesAndLocalEdges(state *graphState, snapshot SnapshotID) (ma
 	}
 	var local map[ObjectID]uint64
 	shared := make(sharedOrigins)
+	mirror := func(id ObjectID) bool { return mirrorObject(state.Objects, id) }
 	for _, parent := range state.Objects {
 		if !shared.contains(state, parent.ID.Snapshot) {
 			addEdgeReferences(references, parent, snapshot)
 			continue
 		}
+		addAliasedEdgeReferences(references, parent, snapshot, mirror)
 		for _, edge := range parent.Children {
-			if edge.Child.Snapshot == snapshot && parent.ID.Snapshot != snapshot {
+			if edge.Child.Snapshot == snapshot && parent.ID.Snapshot != snapshot && !mirror(edge.Child) {
 				if local == nil {
 					local = make(map[ObjectID]uint64)
 				}
@@ -2639,6 +2647,39 @@ func snapshotReferencesAndLocalEdges(state *graphState, snapshot SnapshotID) (ma
 		}
 	}
 	return references, local
+}
+
+// aliasedEdgeReferencePrefix begins the name of an aliased edge's reference:
+// see aliasedEdgeReferenceName.
+const aliasedEdgeReferencePrefix = "pin/aliased/"
+
+// aliasedEdgeReferenceName names, among the references of a handed-off
+// origin, the edge at slot of parent, an object of a shared origin, into a
+// mirror: see snapshotReferences. It is a pin's name, whose reference a
+// handoff gives the provider, which keeps it as it keeps the origin's roots.
+func aliasedEdgeReferenceName(parent ObjectID, slot uint16) string {
+	return aliasedEdgeReferencePrefix + edgeReferenceName(parent, slot)
+}
+
+// addAliasedEdgeReferences adds to references parent's edges into snapshot
+// whose children mirror reports, if parent is of another snapshot, named as
+// by snapshotReferences.
+func addAliasedEdgeReferences(references map[string]ObjectID, parent Object, snapshot SnapshotID, mirror func(ObjectID) bool) {
+	if parent.ID.Snapshot == snapshot {
+		return
+	}
+	for _, edge := range parent.Children {
+		if edge.Child.Snapshot == snapshot && mirror(edge.Child) {
+			references[aliasedEdgeReferenceName(parent.ID, edge.Slot)] = edge.Child
+		}
+	}
+}
+
+// mirrorObject reports whether objects holds id as a mirror: an object
+// materialized from, or deferred to, its source in another graph.
+func mirrorObject(objects map[ObjectID]Object, id ObjectID) bool {
+	object, ok := objects[id]
+	return ok && !object.SourceObject.IsZero()
 }
 
 // sharedOrigins memoizes which origins a graph state records as shared.
@@ -2690,12 +2731,28 @@ func (undo *graphUndo) snapshotReferenceChanges(state *graphState, snapshot Snap
 		}
 	}
 	shared := make(sharedOrigins)
-	for key, prior := range undo.objects {
-		if prior != nil && !shared.contains(state, prior.ID.Snapshot) {
-			addEdgeReferences(before, *prior, snapshot)
+	// A child the transaction deleted, its prior value tells of.
+	mirrorBefore := func(id ObjectID) bool {
+		if prior, ok := undo.objects[id]; ok {
+			return prior != nil && !prior.SourceObject.IsZero()
 		}
-		if current, ok := state.Objects[key]; ok && !shared.contains(state, current.ID.Snapshot) {
-			addEdgeReferences(after, current, snapshot)
+		return mirrorObject(state.Objects, id)
+	}
+	mirrorAfter := func(id ObjectID) bool { return mirrorObject(state.Objects, id) }
+	for key, prior := range undo.objects {
+		if prior != nil {
+			if !shared.contains(state, prior.ID.Snapshot) {
+				addEdgeReferences(before, *prior, snapshot)
+			} else {
+				addAliasedEdgeReferences(before, *prior, snapshot, mirrorBefore)
+			}
+		}
+		if current, ok := state.Objects[key]; ok {
+			if !shared.contains(state, current.ID.Snapshot) {
+				addEdgeReferences(after, current, snapshot)
+			} else {
+				addAliasedEdgeReferences(after, current, snapshot, mirrorAfter)
+			}
 		}
 	}
 	return before, after
@@ -3110,7 +3167,7 @@ func snapshotHandoffMutationOps(state *graphState, handoffs []SnapshotLedgerHand
 			if hadOld && hasUpdated && old == updated {
 				continue
 			}
-			if hadOld {
+			if hadOld && handoffHolds(handoff, name) {
 				appendMutation(name, old, false)
 			}
 			if hasUpdated {
@@ -3119,6 +3176,25 @@ func snapshotHandoffMutationOps(state *graphState, handoffs []SnapshotLedgerHand
 		}
 	}
 	return ops
+}
+
+// handoffHolds reports whether the receiver of handoff holds name, a
+// reference of the handoff's snapshot that a transaction releases. It holds
+// every one but an aliased edge's, see aliasedEdgeReferenceName, that the
+// baseline lacks, as one taken by a build that did not name such edges does,
+// unless a mutation since retained it: the receiver would refuse the release,
+// "reference ... does not exist", and with it the handoff, for good.
+func handoffHolds(handoff SnapshotLedgerHandoff, name string) bool {
+	if !strings.HasPrefix(name, aliasedEdgeReferencePrefix) {
+		return true
+	}
+	for index := len(handoff.Mutations) - 1; index >= 0; index-- {
+		if mutation := handoff.Mutations[index]; mutation.Name == name {
+			return mutation.Retain
+		}
+	}
+	_, held := handoff.Baseline[name]
+	return held
 }
 
 func writeFull(writer io.Writer, data []byte) error {
@@ -3718,10 +3794,15 @@ func snapshotLedger(state graphState, snapshot SnapshotID) ([]Object, map[string
 
 // OriginReferences returns what this graph still references of snapshot, an
 // origin it has handed off, that the shared ledger does not count: its roots
-// and pins in snapshot, named as SnapshotLedger names them, and whether a live
+// and pins in snapshot, and the edges into mirrors in snapshot of live objects
+// of shared origins, named as SnapshotLedger names them, and whether a live
 // object of an origin that is not shared has an edge into snapshot or reads
 // its content from there as a deferred object. The shared ledger counts an
-// edge from a shared origin's object itself.
+// edge from a shared origin's object itself, but for one into a mirror: see
+// snapshotReferences. While snapshot is being handed off, it leaves out such
+// an edge that the handoff's receiver does not hold, see handoffHolds: a
+// claim could not retain the mirror, which the receiver then counts by
+// nothing, and the handoff would wait for the claim for good.
 func (s *Store) OriginReferences(snapshot SnapshotID) (map[string]ObjectID, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -3736,34 +3817,51 @@ func (s *Store) OriginReferences(snapshot SnapshotID) (map[string]ObjectID, bool
 			references["pin/"+name] = object
 		}
 	}
-	shared := make(map[SnapshotID]bool)
+	type originRecord struct{ recorded, shared bool }
+	origins := make(map[SnapshotID]originRecord)
+	mirror := func(id ObjectID) bool { return mirrorObject(s.state.Objects, id) }
+	edges := false
 	for _, parent := range s.state.Objects {
 		if parent.ID.Snapshot == snapshot || parent.State != ObjectLive {
 			continue
 		}
-		parentShared, known := shared[parent.ID.Snapshot]
+		origin, known := origins[parent.ID.Snapshot]
 		if !known {
 			// An object of an origin this graph has no record of is not the
 			// graph's to count either.
 			record, ok := s.state.Snapshots[parent.ID.Snapshot]
-			parentShared = !ok || record.State == SnapshotShared
-			shared[parent.ID.Snapshot] = parentShared
+			origin = originRecord{recorded: ok, shared: !ok || record.State == SnapshotShared}
+			origins[parent.ID.Snapshot] = origin
 		}
-		if parentShared {
+		if origin.shared {
+			if origin.recorded {
+				addAliasedEdgeReferences(references, parent, snapshot, mirror)
+			}
+			continue
+		}
+		if edges {
 			continue
 		}
 		for _, edge := range parent.Children {
 			if edge.Child.Snapshot == snapshot {
-				return references, true
+				edges = true
+				break
 			}
 		}
 		// A deferred object reads its content from its source until it is
 		// materialized.
 		if parent.Deferred && parent.SourceObject.Snapshot == snapshot {
-			return references, true
+			edges = true
 		}
 	}
-	return references, false
+	if handoff, ok := s.state.Handoffs[snapshot]; ok {
+		for name := range references {
+			if !handoffHolds(handoff, name) {
+				delete(references, name)
+			}
+		}
+	}
+	return references, edges
 }
 
 // BeginSnapshotLedgerHandoff durably captures the bulk-transfer baseline for

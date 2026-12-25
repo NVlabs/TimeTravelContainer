@@ -411,6 +411,121 @@ func TestOriginReferencesSeeDeferredSources(t *testing.T) {
 	}
 }
 
+// A capture published by reference names, for its edge into a mirror, the
+// mirror's source, see PublishHandoffAliasing, so the shared ledger counts the
+// edge by nothing. A handoff of the mirror's origin names it as a pin, which
+// keeps the mirror, and releases the pin as the capture's object goes, but
+// neither claims nor releases it for a receiver that does not hold it: one
+// whose baseline, which an older build took, lacks it, unless a mutation
+// since retained it.
+func TestSnapshotLedgerHandoffPinsEdgesIntoMirrors(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		baseline bool
+		retained bool
+	}{
+		{name: "baseline", baseline: true},
+		{name: "older baseline"},
+		{name: "older baseline retained since", retained: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			graph, err := Open(filepath.Join(t.TempDir(), "graph"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer graph.Close()
+			imported, _ := graph.AllocateWorking()
+			source := ObjectID{Snapshot: 900, Ordinal: 1, Kind: ObjectKindMetadata}
+			mirror, err := graph.ImportDeferredFilesystemRoot(imported, "filesystem/imported", "repository:root:2", source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			capture, _ := graph.AllocateWorking()
+			parent, err := graph.CreateObject(capture, "capture-pin", ObjectKindInode, nil, []Edge{{Slot: 1, Child: mirror}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := graph.DeleteRoot("filesystem/imported"); err != nil {
+				t.Fatal(err)
+			}
+			for _, origin := range []SnapshotID{imported, capture} {
+				if err := graph.Seal(origin, SnapshotSealedVolatile); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := graph.MarkShared(capture); err != nil {
+				t.Fatal(err)
+			}
+			name := aliasedEdgeReferenceName(parent, 1)
+			cursor := uint64(0)
+			if test.baseline {
+				objects, references, _, err := graph.BeginSnapshotLedgerHandoff(imported)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(references) != 1 || references[name] != mirror {
+					t.Fatalf("handoff references = %v, want %q selecting %s", references, name, mirror)
+				}
+				ledger := NewReferenceLedger()
+				if err := ledger.ImportOrigin(imported, objects, references); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ledger.Collect(1 << 20); err != nil {
+					t.Fatal(err)
+				}
+				if got := ledger.Inspect().Objects[mirror]; got != 1 {
+					t.Fatalf("the shared ledger counts the mirror %d times, want 1", got)
+				}
+			} else {
+				ops := []journalOp{{BeginHandoff: &SnapshotLedgerHandoff{
+					Snapshot: imported, NextSequence: 1, Baseline: map[string]ObjectID{},
+				}}}
+				if test.retained {
+					cursor = 1
+					ops = append(ops, journalOp{AppendHandoff: &SnapshotReferenceMutation{
+						Sequence: 1, Operation: fmt.Sprintf("handoff-%016x-%016x", uint64(imported), 1),
+						Name: name, Object: mirror, Retain: true,
+					}})
+				}
+				graph.mu.Lock()
+				err := graph.commitLocked(ops)
+				graph.mu.Unlock()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			held := test.baseline || test.retained
+			// A claim on what the receiver does not hold could not retain it.
+			if references, _ := graph.OriginReferences(imported); held && (len(references) != 1 || references[name] != mirror) ||
+				!held && len(references) != 0 {
+				t.Fatalf("OriginReferences = %v, want %q selecting %s: %t", references, name, mirror, held)
+			}
+			// The capture's object, no longer referenced, still has its edge.
+			if err := graph.DeletePin("capture-pin"); err != nil {
+				t.Fatal(err)
+			}
+			if changes, _, _, err := graph.SnapshotLedgerHandoffChanges(imported, cursor); err != nil || len(changes) != 0 {
+				t.Fatalf("handoff changes = %+v, %v; want none", changes, err)
+			}
+			// The capture's object goes.
+			if _, err := graph.Collect(1 << 20); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := graph.Object(parent); ok {
+				t.Fatalf("the capture's object %s was not collected", parent)
+			}
+			changes, _, _, err := graph.SnapshotLedgerHandoffChanges(imported, cursor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			released := len(changes) == 1 && changes[0].Name == name && changes[0].Object == mirror && !changes[0].Retain
+			if held && !released || !held && len(changes) != 0 {
+				t.Fatalf("handoff changes = %+v, want a release of %q: %t", changes, name, held)
+			}
+		})
+	}
+}
+
 func TestSnapshotLedgerFinalBarrierIsDurableAndOriginScoped(t *testing.T) {
 	directory := filepath.Join(t.TempDir(), "graph")
 	graph, err := Open(directory)
