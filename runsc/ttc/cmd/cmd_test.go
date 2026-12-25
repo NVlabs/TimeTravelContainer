@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"text/template"
@@ -8624,6 +8625,104 @@ func TestExecRacingItsBranchRemoval(t *testing.T) {
 	}
 }
 
+// An exec that met its branch half removed, taken from its runtime by a
+// removal that had yet to take it from the runtime's record, failed with
+// runsc's words and 128, as the removal takes no lock an exec takes. It waits
+// the removal out and is refused as an exec of a branch that does not exist,
+// and reports its failure as before if the removal ended without taking the
+// branch, or its client left first. It waits for no removal of its own.
+func TestExecWaitsOutTheRemovalOfItsBranch(t *testing.T) {
+	for _, tc := range []string{"removed", "kept", "own", "client-gone"} {
+		t.Run(tc, func(t *testing.T) {
+			dataRoot := t.TempDir()
+			const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+			containerDir := filepath.Join(dataRoot, "containers", id)
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := ttcbundle.ContainerInfo{
+				ID: id, Name: "demo", BundleDir: bundleDir, State: "running",
+				Branches: []ttcbundle.BranchInfo{
+					{ID: defaultBranchID, State: "running", StorageState: "local"},
+					{ID: "x", ParentID: defaultBranchID, State: "running", StorageState: "local"},
+				},
+			}
+			record := filepath.Join(containerDir, "container.json")
+			if err := writeCurrentBundleFixture(record, info); err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			operations := &familyOperations{}
+			gone := make(chan struct{})
+			b := &runtimeBackend{root: filepath.Join(dataRoot, "runsc-root"), runsc: filepath.Join(t.TempDir(), "ttcd"), dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr, operations: operations, clientGone: gone}
+			remover := &runtimeBackend{}
+			if tc == "own" {
+				remover = b
+			}
+			removing := operations.beginRemoving(id, "x", remover)
+			t.Cleanup(removing)
+			// The removal goes on as the exec fails: it takes the branch from
+			// the record, unless it fails, and ends.
+			var ended atomic.Bool
+			failure := errors.New(`executing processes for container: executing command "cat /lineage" in sandbox: branch "x" does not exist`)
+			previous := embeddedExecFailure
+			t.Cleanup(func() { embeddedExecFailure = previous })
+			embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					switch tc {
+					case "removed":
+						removedInfo := info
+						removedInfo.Branches = info.Branches[:1]
+						if err := writeCurrentBundleFixture(record, removedInfo); err != nil {
+							t.Error(err)
+						}
+					case "client-gone":
+						close(gone)
+						return
+					case "own":
+						return
+					}
+					ended.Store(true)
+					removing()
+				}()
+				return 127, failure
+			}
+			type result struct {
+				status int
+				err    error
+			}
+			results := make(chan result, 1)
+			go func() {
+				status, err := b.exec(execRequest{target: selector{container: "demo", branch: "x"}, args: []string{"cat", "/lineage"}})
+				results <- result{status, err}
+			}()
+			var r result
+			select {
+			case r = <-results:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the exec waited for a removal that did not end")
+			}
+			if tc == "removed" {
+				if r.status != 1 || r.err == nil || r.err.Error() != "branch demo@x does not exist" || stderr.Len() != 0 {
+					t.Errorf("exec of a branch removed under it: status=%d err=%v stderr=%q, want 1 and that demo@x does not exist", r.status, r.err, stderr.String())
+				}
+				return
+			}
+			if r.status != 127 || r.err != nil || stderr.String() != failure.Error()+"\n" {
+				t.Errorf("exec of a branch there: status=%d err=%v stderr=%q, want 127 and the runtime's failure", r.status, r.err, stderr.String())
+			}
+			if tc == "kept" && !ended.Load() {
+				t.Error("the exec answered before the removal of its branch ended")
+			}
+		})
+	}
+}
+
 // A pause, a resume or an exec of a branch that a remote fork placed in a
 // runtime of its own, which a removal of the branch takes as the command
 // runs, is refused as one of a branch that does not exist. The removal
@@ -8631,8 +8730,9 @@ func TestExecRacingItsBranchRemoval(t *testing.T) {
 // placement: the runtime's teardown fails the command, or the command finds
 // the runtime's record gone, or the teardown takes the record as the command
 // records what it did. A branch whose record or placement goes so, its fork
-// not canceled, is refused alike; one whose fork goes on, or that the cancel
-// of another branch's fork does not take, fails as before.
+// not canceled, is refused alike, as is one that a removal on the node is
+// taking, which the command waits out; one whose fork goes on, or that the
+// cancel of another branch's fork does not take, fails as before.
 func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 	const (
 		family = "family"
@@ -8654,7 +8754,10 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 		// branchless has the runtime's record without the branch, as the
 		// cancel of a fork into a runtime the family had leaves it.
 		branchless bool
-		want       string
+		// removing has a removal of the branch under way on the node as the
+		// command runs, which takes the branch's placement and ends.
+		removing bool
+		want     string
 	}{
 		{name: "torn-down", verb: "pause", canceled: "x", runtime: "fails", want: gone},
 		{name: "torn-down-resume", verb: "resume", canceled: "x", runtime: "fails", want: gone},
@@ -8670,6 +8773,11 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 		{name: "branchless", verb: "pause", canceled: "x", branchless: true, want: gone},
 		{name: "live-after", verb: "pause", want: "loading physical runtime for web@x: "},
 		{name: "branchless-live", verb: "pause", branchless: true, want: "loading physical runtime branch for web@x: "},
+		{name: "removing", verb: "pause", runtime: "fails", removing: true, want: gone},
+		{name: "removing-resume", verb: "resume", runtime: "fails", removing: true, want: gone},
+		{name: "removing-exec", verb: "exec", runtime: "fails", removing: true, want: gone},
+		{name: "removing-after", verb: "pause", removing: true, want: gone},
+		{name: "removing-branchless", verb: "pause", branchless: true, removing: true, want: gone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -8770,8 +8878,24 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 			var stderr bytes.Buffer
 			b := &runtimeBackend{
 				root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-b",
-				stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr,
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr, operations: &familyOperations{},
 				distributedSource: &distributedSourceRuntime{placements: placements, transactions: transactions},
+			}
+			if tc.removing {
+				removing := b.operations.beginRemoving(fork, "x", &runtimeBackend{})
+				t.Cleanup(removing)
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					defer removing()
+					record, err := store.Lookup(family, "x")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if err := store.Remove(family, "x", record.Generation); err != nil {
+						t.Error(err)
+					}
+				}()
 			}
 			target := selector{container: "web", branch: "x"}
 			switch tc.verb {
@@ -9393,6 +9517,93 @@ exit 2
 		t.Fatalf("retrying the removal of a branch the Sentry no longer has: %v", err)
 	}
 	info, err := ttcbundle.Store{Root: dataRoot}.LoadContainer("web")
+	if err != nil {
+		t.Fatalf("LoadContainer: %v", err)
+	}
+	if len(info.Branches) != 1 || info.Branches[0].ID != "main" {
+		t.Errorf("branches after the removal: %+v, want main alone", info.Branches)
+	}
+}
+
+// A removal of a branch marks it as being removed, by its runtime and its name
+// there, from before it destroys the branch in the runtime until it has taken
+// the branch's record, for a command racing it, which takes no lock of the
+// family, to wait out (see awaitRemoval).
+func TestRemovalMarksItsBranchUntilItEnds(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+	// The runtime lists its branches, as the removal reads what to destroy,
+	// once the gate is open.
+	script := `#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+if [ "$3" = "list" ]; then
+	printf '[{"id":"` + id + `","pid":%s,"status":"running"}]\n' "$PPID"
+	exit 0
+fi
+if [ "$3" = "timetravel" ] && [ "$4" = "` + id + `" ] && [ "$5" = "branches" ]; then
+	touch "$0.reached"
+	while [ ! -e "$0.gate" ]; do sleep 0.01; done
+	echo '[{"ID":"main","ParentID":"","State":"running","ForkMetrics":{"SourceDowntime":0,"Kernel":{"Total":0},"Total":0}}]'
+	exit 0
+fi
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatalf("writing fake runsc: %v", err)
+	}
+	dataRoot := filepath.Join(dir, "data")
+	containerDir := filepath.Join(dataRoot, "containers", id)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatalf("creating bundle: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: id, Name: "demo", BundleDir: bundleDir, State: "running", CreatedAt: time.Now(),
+		Branches: []ttcbundle.BranchInfo{{ID: "main", State: "running"}, {ID: "child", ParentID: "main", State: "running"}},
+	}); err != nil {
+		t.Fatalf("writing metadata: %v", err)
+	}
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &familyOperations{}}
+	other := &runtimeBackend{}
+	removed := make(chan error, 1)
+	go func() { removed <- b.destroy(selector{container: "demo", branch: "child"}, true) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(runsc + ".reached"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the removal did not read its runtime's branches")
+		}
+	}
+	if !b.operations.beingRemoved(id, "child", other) {
+		t.Error("a removal under way left its branch unmarked")
+	}
+	if b.operations.beingRemoved(id, "main", other) || b.operations.beingRemoved(id, "child", b) {
+		t.Error("a removal marked another branch, or a branch for itself to wait out")
+	}
+	if err := os.WriteFile(runsc+".gate", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-removed:
+		if err != nil {
+			t.Fatalf("removing demo@child: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the removal did not end")
+	}
+	if b.operations.beingRemoved(id, "child", other) {
+		t.Error("a removal that ended left its branch marked")
+	}
+	info, err := ttcbundle.Store{Root: dataRoot}.LoadContainer(id)
 	if err != nil {
 		t.Fatalf("LoadContainer: %v", err)
 	}

@@ -144,6 +144,10 @@ type familyOperations struct {
 	// making a branch in a runtime waits for its releases under way, and
 	// beginRelease leaves alone a runtime a command is making a branch in.
 	releasing map[string]int
+	// removing has, by runtime and branch, the requests removing the branch
+	// from the runtime, from before they destroy it there until they have
+	// removed its record and placement (see runtimeBackend.awaitRemoval).
+	removing map[string][]*runtimeBackend
 }
 
 // condLocked returns the condition broadcast when an operation ends, or a
@@ -255,6 +259,91 @@ func (o *familyOperations) beingMade(runtime, branch string) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.making[runtime+"\x00"+branch] != 0
+}
+
+// beginRemoving marks the branch of runtime as being removed by owner, a
+// request's backend, until the returned function is called.
+func (o *familyOperations) beginRemoving(runtime, branch string, owner *runtimeBackend) func() {
+	if o == nil {
+		return func() {}
+	}
+	key := runtime + "\x00" + branch
+	o.mu.Lock()
+	if o.removing == nil {
+		o.removing = make(map[string][]*runtimeBackend)
+	}
+	o.removing[key] = append(o.removing[key], owner)
+	o.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			owners := o.removing[key]
+			if i := slices.Index(owners, owner); i >= 0 {
+				owners = slices.Delete(owners, i, i+1)
+			}
+			if len(owners) == 0 {
+				delete(o.removing, key)
+			} else {
+				o.removing[key] = owners
+			}
+			o.condLocked().Broadcast()
+		})
+	}
+}
+
+// removingLocked reports whether a request other than own is removing the
+// branch of runtime whose key is key.
+//
+// Preconditions: o.mu is locked.
+func (o *familyOperations) removingLocked(key string, own *runtimeBackend) bool {
+	return slices.ContainsFunc(o.removing[key], func(owner *runtimeBackend) bool { return owner != own })
+}
+
+// beingRemoved reports whether a request other than own is removing the
+// branch of runtime.
+func (o *familyOperations) beingRemoved(runtime, branch string, own *runtimeBackend) bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.removingLocked(runtime+"\x00"+branch, own)
+}
+
+// awaitRemovedUnless blocks until no request other than own is removing the
+// branch of runtime, unless canceled is closed first. It reports whether none
+// is.
+func (o *familyOperations) awaitRemovedUnless(runtime, branch string, own *runtimeBackend, canceled <-chan struct{}) bool {
+	if o == nil {
+		return true
+	}
+	if canceled != nil {
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-canceled:
+				o.mu.Lock()
+				o.condLocked().Broadcast()
+				o.mu.Unlock()
+			case <-stop:
+			}
+		}()
+	}
+	key := runtime + "\x00" + branch
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for o.removingLocked(key, own) {
+		select {
+		case <-canceled:
+			return false
+		default:
+		}
+		o.condLocked().Wait()
+	}
+	return true
 }
 
 func (o *familyOperations) begin(op *familyOperation) error {

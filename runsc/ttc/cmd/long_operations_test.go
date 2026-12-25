@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -791,5 +792,141 @@ func TestReleaseAndMakingExcludeEachOther(t *testing.T) {
 		done()
 	case <-time.After(5 * time.Second):
 		t.Fatal("making a branch did not go on once the release ended")
+	}
+}
+
+// A request removing a branch from a runtime marks it so until the removal has
+// taken the branch's record and placement, and a request that meets the
+// branch half removed waits the mark out: not its own, as a removal that goes
+// again through itself has it, nor another runtime's or branch's. A mark goes
+// once with each request's end of it, and a wait ends with its client.
+func TestRemovalsAreWaitedOut(t *testing.T) {
+	var none *familyOperations
+	none.beginRemoving("web", "x", nil)()
+	if none.beingRemoved("web", "x", nil) || !none.awaitRemovedUnless("web", "x", nil, nil) {
+		t.Fatal("a backend without operations saw a removal")
+	}
+	var operations familyOperations
+	remover, other := &runtimeBackend{}, &runtimeBackend{}
+	if operations.beingRemoved("web", "x", other) {
+		t.Fatal("a branch no request removes was being removed")
+	}
+	removed := operations.beginRemoving("web", "x", remover)
+	again := operations.beginRemoving("web", "x", remover)
+	if !operations.beingRemoved("web", "x", other) {
+		t.Fatal("a branch another request removes was not being removed")
+	}
+	if operations.beingRemoved("web", "x", remover) || !operations.awaitRemovedUnless("web", "x", remover, nil) {
+		t.Fatal("a request waited for its own removal")
+	}
+	if operations.beingRemoved("web", "y", other) || operations.beingRemoved("db", "x", other) || operations.beingRemoved("web\x00x", "", other) {
+		t.Fatal("a removal marked another branch")
+	}
+	waited := make(chan bool, 1)
+	go func() { waited <- operations.awaitRemovedUnless("web", "x", other, nil) }()
+	select {
+	case <-waited:
+		t.Fatal("a wait ended while the branch was being removed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	removed()
+	removed()
+	if !operations.beingRemoved("web", "x", other) {
+		t.Fatal("the end of one of a request's removals ended both")
+	}
+	select {
+	case <-waited:
+		t.Fatal("a wait ended while the branch was being removed still")
+	case <-time.After(50 * time.Millisecond):
+	}
+	again()
+	select {
+	case ended := <-waited:
+		if !ended {
+			t.Fatal("a wait that saw the removal end reported it under way")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a wait did not end with the removal")
+	}
+	if operations.beingRemoved("web", "x", other) || len(operations.removing) != 0 {
+		t.Fatalf("a removal that ended stayed marked: %v", operations.removing)
+	}
+	defer operations.beginRemoving("web", "x", remover)()
+	gone := make(chan struct{})
+	go func() { waited <- operations.awaitRemovedUnless("web", "x", other, gone) }()
+	select {
+	case <-waited:
+		t.Fatal("a wait ended while the branch was being removed")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(gone)
+	select {
+	case ended := <-waited:
+		if ended {
+			t.Fatal("a wait its client left reported the removal ended")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a wait did not end with its client")
+	}
+}
+
+// A request that meets a branch another request is removing waits the
+// removal out without the lifecycle lock, which the removal may need, and
+// takes the lock back; one that repairs, or that cannot give the lock up,
+// does not wait (see repairUnderLock).
+func TestAWaitForARemovalGivesTheLockUp(t *testing.T) {
+	var operations familyOperations
+	target := selector{container: "web", branch: "x"}
+	var lock sync.Mutex
+	hold := &lifecycleHold{acquire: func() func() { lock.Lock(); return lock.Unlock }}
+	hold.release = hold.acquire()
+	b := &runtimeBackend{operations: &operations, lifecycleLockHeld: true, lifecycleHold: hold}
+	if b.awaitRemoval(target) {
+		t.Fatal("a request waited out a removal no request had under way")
+	}
+	removing := operations.beginRemoving("web", "x", &runtimeBackend{})
+	waited := make(chan bool, 1)
+	go func() { waited <- b.awaitRemoval(target) }()
+	// The removal takes the lock as it ends.
+	locked := make(chan struct{})
+	go func() {
+		lock.Lock()
+		close(locked)
+		removing()
+		lock.Unlock()
+	}()
+	select {
+	case <-locked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the removal waited for the lock its waiter held")
+	}
+	select {
+	case removed := <-waited:
+		if !removed {
+			t.Fatal("a request that waited out a removal reported none")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait did not end with the removal")
+	}
+	if lock.TryLock() {
+		lock.Unlock()
+		t.Fatal("the wait did not take the lock back")
+	}
+	hold.unlock()
+	defer operations.beginRemoving("web", "x", &runtimeBackend{})()
+	for _, waiter := range []*runtimeBackend{
+		{operations: &operations, repairing: true},
+		{operations: &operations, lifecycleLockHeld: true},
+	} {
+		done := make(chan bool, 1)
+		go func(waiter *runtimeBackend) { done <- waiter.awaitRemoval(target) }(waiter)
+		select {
+		case removed := <-done:
+			if !removed {
+				t.Errorf("a request that met a removal (repairing %t) reported none", waiter.repairing)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a request that cannot give the lock up (repairing %t) waited out a removal", waiter.repairing)
+		}
 	}
 }

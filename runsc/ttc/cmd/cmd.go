@@ -9333,17 +9333,16 @@ func (b *runtimeBackend) resolveSelectorOnce(info ttcbundle.ContainerInfo, targe
 						var loadErr error
 						physical, loadErr = b.containerStore().LoadRuntimeContainer(physicalContainer)
 						if loadErr != nil {
-							// A removal of the branch, a remote fork's,
-							// canceled the fork, which took the runtime the
-							// fork made, and removes the placement next.
-							if errors.Is(loadErr, os.ErrNotExist) && b.forkCanceled(*placement) {
+							// A removal of the branch took its runtime, and
+							// removes the placement next.
+							if errors.Is(loadErr, os.ErrNotExist) && b.placedBranchRemoved(selector{container: physicalContainer, branch: physicalBranch}, *placement) {
 								return selector{}, ttcbundle.ContainerInfo{}, &removedClaimError{branch: target.String()}
 							}
 							return selector{}, ttcbundle.ContainerInfo{}, fmt.Errorf("loading physical runtime for %s: %w", target, loadErr)
 						}
 					}
 					if _, branchErr := persistentBranchInfo(physical, physicalBranch); branchErr != nil {
-						if b.forkCanceled(*placement) {
+						if b.placedBranchRemoved(selector{container: physical.ID, branch: physicalBranch}, *placement) {
 							return selector{}, ttcbundle.ContainerInfo{}, &removedClaimError{branch: target.String()}
 						}
 						return selector{}, ttcbundle.ContainerInfo{}, fmt.Errorf("loading physical runtime branch for %s: %w", target, branchErr)
@@ -16802,6 +16801,7 @@ func (b *runtimeBackend) branchRemovedSince(target selector) bool {
 // removal of their branch, and one that came after the teardown `loading
 // physical runtime for ...: container ... does not exist`.
 func (b *runtimeBackend) removedSince(given, resolved selector, info ttcbundle.ContainerInfo) bool {
+	b.awaitRemoval(resolved)
 	if b.branchRemovedSince(resolved) {
 		return true
 	}
@@ -16817,6 +16817,41 @@ func (b *runtimeBackend) removedSince(given, resolved selector, info ttcbundle.C
 		return errors.Is(err, os.ErrNotExist)
 	}
 	return b.forkCanceled(*placement)
+}
+
+// awaitRemoval waits for the removals of target, a branch of a runtime, that
+// other requests have under way on this node to end, and reports whether there
+// were any. A removal takes a branch from its runtime, then from the
+// runtime's record, then from the placements, holding the family's lock,
+// which an exec does not take. An exec that met the branch in between failed
+// in runsc's words, with 128, `executing command ... in sandbox: branch "x14"
+// does not exist` or `copying output of internal console ... in branch "x20":
+// branch "x20" is destroying`, in a probe of execs racing the removal of
+// their branch, and the resolution of one `loading physical runtime branch
+// for ww1@x27: branch "x27" does not exist`. It waits without the lifecycle
+// lock, as waitBusy does, and a request that cannot give the lock up, or that
+// repairs (see repairUnderLock), does not wait.
+func (b *runtimeBackend) awaitRemoval(target selector) bool {
+	if !b.operations.beingRemoved(target.container, target.branch, b) {
+		return false
+	}
+	if b.repairing || b.lifecycleLockHeld && b.lifecycleHold == nil {
+		return true
+	}
+	if b.lifecycleLockHeld {
+		b.lifecycleHold.unlock()
+		defer b.lifecycleHold.relock()
+	}
+	b.operations.awaitRemovedUnless(target.container, target.branch, b, b.clientGone)
+	return true
+}
+
+// placedBranchRemoved reports whether a removal has taken, or is taking, the
+// branch of physical, the runtime that placement places it in still, though
+// the runtime's record lacks it: a removal on this node, which it waits out,
+// or a removal's cancel of the fork that placed the branch.
+func (b *runtimeBackend) placedBranchRemoved(physical selector, placement cluster.PlacementRecord) bool {
+	return b.awaitRemoval(physical) || b.forkCanceled(placement)
 }
 
 // forkCanceled reports whether a removal has canceled the remote fork that
@@ -22247,6 +22282,9 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		return err
 	}
 	target = resolved
+	// A command that takes no lock of the family and meets the branch half
+	// removed waits the removal out (see awaitRemoval).
+	defer b.operations.beginRemoving(target.container, target.branch, b)()
 	if !corrupted {
 		if err := b.ensureDistributedSourceIndependent(info.ID, target.branch); err != nil {
 			return fmt.Errorf("settling remote branches before removing %s: %w", target, err)
