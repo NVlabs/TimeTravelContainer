@@ -598,7 +598,7 @@ func daemonCommandPlacementWithCatalog(dataRoot string, placements cluster.Place
 			// A branch removed, or never made: a command of a branch a removal
 			// had just removed was refused for a branch with "no placement
 			// record", which read as a damaged one.
-			return "", nil, fmt.Errorf("branch %s does not exist", selected)
+			return "", nil, &branchNotPlacedError{branch: selected}
 		default:
 			return "", nil, fmt.Errorf("resolving placement for %s: %w", selected, err)
 		}
@@ -826,6 +826,19 @@ func (e *removedClaimError) Error() string {
 // Unwrap returns os.ErrNotExist.
 func (e *removedClaimError) Unwrap() error {
 	return os.ErrNotExist
+}
+
+// branchNotPlacedError refuses to route a command that names a branch with
+// no placement: one a removal took, or one never made. Unlike
+// removedClaimError, it is not os.ErrNotExist, as the routing's refusal of
+// such a branch never was.
+type branchNotPlacedError struct {
+	branch selector
+}
+
+// Error implements error.Error.
+func (e *branchNotPlacedError) Error() string {
+	return fmt.Sprintf("branch %s does not exist", e.branch.String())
 }
 
 // claimedBranchName names the branch of claim as the command's arguments do,
@@ -4292,6 +4305,22 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	// it listed, to be removed.
 	removesCorrupted := request.Args[0] == "rm"
 	mutated := make([]string, 0, len(present))
+	// childTargets has, by operand, the targets of the children that mutate
+	// its branches as a command of them does, which name them last (see
+	// childTargetTaken), whether it has other children, and the refusal of
+	// the operand as one that does not exist.
+	type operandChildren struct {
+		targets []string
+		others  bool
+		gone    error
+	}
+	childTargets := make(map[string]*operandChildren)
+	childrenOf := func(operand string, gone error) *operandChildren {
+		if childTargets[operand] == nil {
+			childTargets[operand] = &operandChildren{gone: gone}
+		}
+		return childTargets[operand]
+	}
 	for _, operand := range present {
 		if strings.Contains(operand, "@") {
 			selected, err := parseSelector(operand)
@@ -4331,14 +4360,18 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			if node == "" {
 				node = s.clusterCapabilities.NodeID
 			}
+			own := childrenOf(operand, fmt.Errorf("branch %s does not exist", selected))
 			if placement.State == cluster.PlacementCorrupted {
 				if removesCorrupted {
 					children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + selected.branch}})
+					own.others = true
 				}
 			} else if transactionID := canceledTargets[info.ID+"\x00"+selected.branch]; transactionID != "" {
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + selected.branch, transactionID}})
+				own.others = true
 			} else {
 				children = append(children, child{node: node, args: append(append([]string(nil), mutation.prefix...), operand)})
+				own.targets = append(own.targets, operand)
 			}
 			followUps, err := afterRemoval(info.ID, selected.branch)
 			if err != nil {
@@ -4403,6 +4436,13 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			finalNode = s.clusterCapabilities.NodeID
 		}
 		branchPrefix := mutation.branchPrefix()
+		// A family refused as one that does not exist is named as the pass
+		// that planned it named it: rm's without the slashes around it.
+		familyName := operand
+		if request.Args[0] == "rm" {
+			familyName = strings.Trim(operand, "/")
+		}
+		own := childrenOf(operand, &ttcbundle.NotFoundError{Identifier: familyName})
 		for _, placement := range placements {
 			node := placement.OwnerNode
 			if node == "" {
@@ -4411,12 +4451,15 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			if placement.State == cluster.PlacementCorrupted {
 				if removesCorrupted {
 					children = append(children, child{node: s.clusterCapabilities.NodeID, args: []string{"_remove-corrupted-branch", info.ID + "@" + placement.BranchID}})
+					own.others = true
 				}
 			} else if transactionID := canceledTargets[info.ID+"\x00"+placement.BranchID]; transactionID != "" {
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + placement.BranchID, transactionID}})
+				own.others = true
 			} else {
 				target := operand + "@" + placement.BranchID
 				children = append(children, child{node: node, args: append(append([]string(nil), branchPrefix...), target)})
+				own.targets = append(own.targets, target)
 			}
 			followUps, err := afterRemoval(info.ID, placement.BranchID)
 			if err != nil {
@@ -4491,8 +4534,29 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	children = append(append(append(append(preflight, merged...), localCleanups...), finalizers...), postflight...)
 
 	type childOutcome = distributedChildOutcome
+	// taken has the targets of children that a removal took after the pass
+	// planned them (see childTargetTaken). Their children go again without
+	// them, as the pass would have planned them after the removal.
+	var takenMu sync.Mutex
+	taken := make(map[string]bool)
+	run := func(i int, node string, args []string) (int, string, error) {
+		for {
+			status, stderr, err := s.executeDistributedChild(request, i, node, args)
+			target, rest := childTargetTaken(args, status, stderr, err)
+			if target == "" {
+				return status, stderr, err
+			}
+			takenMu.Lock()
+			taken[target] = true
+			takenMu.Unlock()
+			if rest == nil {
+				return 0, "", nil
+			}
+			args = rest
+		}
+	}
 	execute := func(i int, child child) childOutcome {
-		status, stderr, err := s.executeDistributedChild(request, i, child.node, child.args)
+		status, stderr, err := run(i, child.node, child.args)
 		// A node's stop of several branches, one of which went to another
 		// node after the stop was planned, spans nodes: its branches are
 		// stopped one at a time, each routed as it is placed now.
@@ -4502,7 +4566,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 		}
 		outcome := childOutcome{stderr: stderr}
 		for _, one := range child.split {
-			oneStatus, oneStderr, oneErr := s.executeDistributedChild(request, i, one.node, one.args)
+			oneStatus, oneStderr, oneErr := run(i, one.node, one.args)
 			outcome.stderr += oneStderr
 			if outcome.err == nil && outcome.status == 0 {
 				outcome.status, outcome.err = oneStatus, oneErr
@@ -4549,6 +4613,20 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 		}
 		i = next
 	}
+	// An operand all of whose targets a removal took after the pass planned
+	// them, and that has no other children, is one that does not exist, as
+	// it was to a pass planned after the removal: a forced removal of it
+	// succeeds silently, and any other command of it is refused.
+	kept := mutated[:0]
+	for _, operand := range mutated {
+		own := childTargets[operand]
+		if own != nil && !own.others && len(own.targets) != 0 && !slices.ContainsFunc(own.targets, func(target string) bool { return !taken[target] }) {
+			missing = append(missing, own.gone)
+			continue
+		}
+		kept = append(kept, operand)
+	}
+	mutated = kept
 	var output strings.Builder
 	for _, operand := range mutated {
 		fmt.Fprintln(&output, operand)
@@ -4640,6 +4718,45 @@ func reportChildOutcomes(diagnostic *bytes.Buffer, outcomes []distributedChildOu
 		return true, 1, outcomes[failed].err
 	}
 	return true, outcomes[failed].status, nil
+}
+
+// childTargetTaken returns the target of args, a child command of a family's
+// mutation that names its targets last, that a removal took after the
+// mutation planned the child, and args without it, or nil if it named no
+// other. The child was refused, having done nothing, by its routing, which
+// found the target's placement gone (see branchNotPlacedError), or by its
+// node, which found it gone admitting the child (see
+// validateDaemonPlacementClaimsWithCatalog). A stop, a dehydration or a
+// removal of a family that the family's removal raced failed so, in the name
+// of a branch the removal took, `ttcd: branch wf5@x does not exist`, a forced
+// removal too, in a probe of such commands; and a dehydration of the family,
+// whose 260 ms the removal began in, failed so every time.
+func childTargetTaken(args []string, status int, stderr string, err error) (string, []string) {
+	if status == 0 && err == nil {
+		return "", nil
+	}
+	var unplaced *branchNotPlacedError
+	routed := errors.As(err, &unplaced)
+	first := len(args)
+	for first > 1 && strings.Contains(args[first-1], "@") {
+		first--
+	}
+	for i := first; i < len(args); i++ {
+		selected, ok := routedSelector(args[i])
+		if !ok {
+			continue
+		}
+		refused := routed && selected == unplaced.branch ||
+			err == nil && status == 1 && stderr == "ttcd: "+(&removedClaimError{branch: selected.String()}).Error()+"\n"
+		if !refused {
+			continue
+		}
+		if first == len(args)-1 {
+			return args[i], nil
+		}
+		return args[i], slices.Concat(args[:i:i], args[i+1:])
+	}
+	return "", nil
 }
 
 // executeDistributedChild runs args, the ordinal-th child command of a

@@ -5088,6 +5088,219 @@ func TestRemovalSettlesFamiliesForkedMeanwhile(t *testing.T) {
 	}
 }
 
+// A child of a family's mutation that its routing or its node refused, having
+// done nothing, for a target a removal took is the child without the target,
+// which goes again if it names others.
+func TestChildTargetTaken(t *testing.T) {
+	refusal := func(branch string) string { return "ttcd: branch " + branch + " does not exist\n" }
+	unplaced := func(container, branch string) error {
+		return &branchNotPlacedError{branch: selector{container: container, branch: branch}}
+	}
+	for _, test := range []struct {
+		name   string
+		args   []string
+		status int
+		stderr string
+		err    error
+		target string
+		rest   []string
+	}{
+		{name: "done", args: []string{"stop", "web@b1"}},
+		{name: "node, first", args: []string{"rm", "-f", "web@b1", "web@b2", "web@main"}, status: 1, stderr: refusal("web@b1"),
+			target: "web@b1", rest: []string{"rm", "-f", "web@b2", "web@main"}},
+		{name: "node, last", args: []string{"stop", "-t", "1", "web@b1", "web@main"}, status: 1, stderr: refusal("web@main"),
+			target: "web@main", rest: []string{"stop", "-t", "1", "web@b1"}},
+		{name: "node, only", args: []string{"dehydrate", "web@b1"}, status: 1, stderr: refusal("web@b1"), target: "web@b1"},
+		{name: "routing, middle", args: []string{"rm", "-f", "web@b1", "web@b2", "web@main"}, status: 1, err: unplaced("web", "b2"),
+			target: "web@b2", rest: []string{"rm", "-f", "web@b1", "web@main"}},
+		{name: "routing, only", args: []string{"stop", "web@b1"}, status: 1, err: unplaced("web", "b1"), target: "web@b1"},
+		// What the node or the routing refused is another branch, or for
+		// another reason, or the command did something.
+		{name: "node, another branch", args: []string{"stop", "web@b1"}, status: 1, stderr: refusal("web@b2")},
+		{name: "routing, another branch", args: []string{"stop", "web@b1"}, status: 1, err: unplaced("web", "b2")},
+		{name: "node, another status", args: []string{"stop", "web@b1"}, status: 2, stderr: refusal("web@b1")},
+		{name: "node, more said", args: []string{"stop", "web@b1"}, status: 1, stderr: "web@b1\n" + refusal("web@b1")},
+		{name: "command", args: []string{"stop", "web@b1"}, status: 1, stderr: "ttc: branch web@b1 does not exist\n"},
+		{name: "stale", args: []string{"stop", "web@b1"}, status: 1, stderr: "ttcd: stale routed command: branch web@b1 is unplaced\n"},
+		{name: "error", args: []string{"stop", "web@b1"}, status: 1, err: errors.New("branch web@b1 does not exist")},
+		{name: "no target", args: []string{"_remove-family-record", "family"}, status: 1, stderr: refusal("family")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target, rest := childTargetTaken(test.args, test.status, test.stderr, test.err)
+			if target != test.target || !slices.Equal(rest, test.rest) || (rest == nil) != (test.rest == nil) {
+				t.Errorf("childTargetTaken(%q) = (%q, %q), want (%q, %q)", test.args, target, rest, test.target, test.rest)
+			}
+		})
+	}
+	if err := unplaced("web", "b1"); err.Error() != "branch web@b1 does not exist" || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the routing's refusal is %q, os.ErrNotExist %t; want it as before", err, errors.Is(err, os.ErrNotExist))
+	}
+}
+
+// A family's stop, dehydration or removal that a removal raced skips the
+// branches the removal took after it planned them, which a node refused it as
+// branches that do not exist, or its routing found gone: it failed in their
+// names. One all of whose branches went so is refused as a family that does
+// not exist, or, forced, removed silently, as when the removal came first.
+func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		// all has the removal that races the command take every branch, and
+		// leave the family's record; otherwise it takes b1 alone.
+		all bool
+		// corrupted has the family a corrupted branch, b2, too, which only
+		// rm removes, and the racing removal leaves.
+		corrupted bool
+		// moved has a listing of the family's placements, as the routing of
+		// a command of several of its branches reads them, place b1 on
+		// node-b: a stop of b1 and main is stopped a branch at a time.
+		moved  bool
+		sent   []string
+		status int
+		stdout string
+		stderr string
+	}{
+		{name: "stop", args: []string{"stop", "-t", "1", "web"}, sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
+		{name: "dehydration", args: []string{"dehydrate", "web"}, sent: []string{"dehydrate web@b1", "dehydrate web@main"}, stdout: "web\n"},
+		{name: "forced removal", args: []string{"rm", "-f", "web"}, sent: []string{
+			"rm -f web@main web@b1", "rm -f web@main", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "web\n"},
+		{name: "stop of a branch", args: []string{"stop", "web@b1", "web@main"}, sent: []string{"stop web@b1 web@main", "stop web@main"},
+			status: 1, stdout: "web@main\n", stderr: "ttc: branch web@b1 does not exist\n"},
+		{name: "stop of branches that span nodes", args: []string{"stop", "web@b1", "web@main"}, moved: true, sent: []string{"stop web@b1", "stop web@main"},
+			status: 1, stdout: "web@main\n", stderr: "ttc: branch web@b1 does not exist\n"},
+		{name: "stop, every branch", args: []string{"stop", "web"}, all: true, sent: []string{"stop web@b1 web@main"},
+			status: 1, stderr: "ttc: container \"web\" does not exist\n"},
+		{name: "removal, every branch", args: []string{"rm", "web"}, all: true, sent: []string{
+			"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, status: 1, stderr: "ttc: container \"web\" does not exist\n"},
+		// The routing finds no family named with the slashes around it, and
+		// sends its branches unclaimed: they reach the node, whose refusal of
+		// them as removed skips them too.
+		{name: "removal by a name in slashes, every branch", args: []string{"rm", "/web/"}, all: true, sent: []string{
+			"rm /web/@main /web/@b1", "rm /web/@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, status: 1, stderr: "ttc: container \"web\" does not exist\n"},
+		{name: "forced removal, every branch", args: []string{"rm", "-f", "web"}, all: true, sent: []string{
+			"rm -f web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}},
+		// The removal of the family's corrupted branch is the command's.
+		{name: "removal, every branch but a corrupted one", args: []string{"rm", "web"}, all: true, corrupted: true, sent: []string{
+			"_remove-corrupted-branch family@b2", "rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "web\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			containerDir := filepath.Join(root, "containers", "family")
+			info := ttcbundle.ContainerInfo{ID: "family", Name: "web", NodeID: "node-a", BundleDir: filepath.Join(containerDir, "bundle")}
+			if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+				t.Fatal(err)
+			}
+			placements, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, branch := range []string{"main", "b1"} {
+				if _, err := placements.Create(cluster.PlacementRecord{
+					FamilyID: "family", FamilyName: "web", BranchID: branch, PhysicalContainer: "family", PhysicalBranch: branch,
+					OwnerNode: "node-a", OwnerIncarnation: "boot-node-a", State: cluster.PlacementRunning,
+				}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.corrupted {
+				if _, err := placements.Create(cluster.PlacementRecord{
+					FamilyID: "family", FamilyName: "web", BranchID: "b2", State: cluster.PlacementCorrupted,
+				}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unplace := func(branch string) bool {
+				record, err := placements.Lookup("family", branch)
+				if errors.Is(err, os.ErrNotExist) {
+					return false
+				}
+				if err == nil {
+					err = placements.Remove("family", branch, record.Generation)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+				return true
+			}
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			daemon := startRecordingNodeDaemon(t, nil)
+			// The node's daemon admits each child, refusing one that names a
+			// branch removed since it was routed, first that the removal took
+			// as it reached it; a removal it runs takes its branches.
+			raced := false
+			daemon.answerWith(func(request daemonRequest) (nodeDaemonFailure, bool) {
+				var targets []string
+				branches := make(map[string]string)
+				for _, arg := range request.Args[1:] {
+					if selected, ok := routedSelector(arg); ok && strings.Trim(selected.container, "/") == "web" {
+						targets = append(targets, arg)
+						branches[arg] = selected.branch
+					}
+				}
+				if len(targets) != 0 && !raced {
+					raced = true
+					if test.all {
+						unplace("main")
+					}
+					unplace("b1")
+				}
+				for _, target := range targets {
+					if _, err := placements.Lookup("family", branches[target]); errors.Is(err, os.ErrNotExist) {
+						return nodeDaemonFailure{status: 1, stderr: "ttcd: branch " + target + " does not exist\n"}, true
+					}
+				}
+				if request.Args[0] == "rm" {
+					for _, target := range targets {
+						unplace(branches[target])
+					}
+				}
+				if request.Args[0] == "_remove-corrupted-branch" {
+					unplace(strings.TrimPrefix(request.Args[1], "family@"))
+				}
+				return nodeDaemonFailure{}, false
+			})
+			server := &daemonServer{
+				dataRoot: root, socket: daemon.socket, clusterPlacements: placements,
+				clusterStore:     &memoryTransactionCatalog{records: map[string]cluster.Transaction{}},
+				clusterDirectory: directory, clusterCapabilities: &node.Capabilities,
+			}
+			if test.moved {
+				server.clusterPlacements = movedPlacements{PlacementCatalog: placements, branch: "b1", node: "node-b"}
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args, RequestID: "request"}, nil)
+			if err != nil || !handled || status != test.status || string(stdout) != test.stdout || string(stderr) != test.stderr {
+				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d stdout %q stderr %q", handled, status, stdout, stderr, err, test.status, test.stdout, test.stderr)
+			}
+			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
+				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+		})
+	}
+}
+
 // A command a cluster node coordinates, running it as child commands, is
 // journaled under its own request ID, as a standalone daemon's is: the ID is
 // known to inspect; sent again under it, the command is answered with its
