@@ -4370,8 +4370,15 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + selected.branch, transactionID}})
 				own.others = true
 			} else {
-				children = append(children, child{node: node, args: append(append([]string(nil), mutation.prefix...), operand)})
-				own.targets = append(own.targets, operand)
+				// A removal names the branch without the slashes around its
+				// family's name, which the routing resolves, and claims (see
+				// familyName below).
+				target := operand
+				if request.Args[0] == "rm" {
+					target = selected.String()
+				}
+				children = append(children, child{node: node, args: append(append([]string(nil), mutation.prefix...), target)})
+				own.targets = append(own.targets, target)
 			}
 			followUps, err := afterRemoval(info.ID, selected.branch)
 			if err != nil {
@@ -4436,8 +4443,12 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			finalNode = s.clusterCapabilities.NodeID
 		}
 		branchPrefix := mutation.branchPrefix()
-		// A family refused as one that does not exist is named as the pass
-		// that planned it named it: rm's without the slashes around it.
+		// The family is named, in its children and refused as one that does
+		// not exist, as the pass that planned it named it: rm's without the
+		// slashes around it, as docker rm's operand may have them. Named with
+		// them, the routing found no family of that name, and sent the
+		// children unclaimed: unfenced against a move of their branches, and
+		// refused by no node for a branch a removal took.
 		familyName := operand
 		if request.Args[0] == "rm" {
 			familyName = strings.Trim(operand, "/")
@@ -4457,7 +4468,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				children = append(children, child{node: node, args: []string{"_remove-canceled-fork-placement", info.ID + "@" + placement.BranchID, transactionID}})
 				own.others = true
 			} else {
-				target := operand + "@" + placement.BranchID
+				target := familyName + "@" + placement.BranchID
 				children = append(children, child{node: node, args: append(append([]string(nil), branchPrefix...), target)})
 				own.targets = append(own.targets, target)
 			}

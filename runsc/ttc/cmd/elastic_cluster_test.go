@@ -5175,12 +5175,13 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 		{name: "removal, every branch", args: []string{"rm", "web"}, all: true, sent: []string{
 			"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
 		}, status: 1, stderr: "ttc: container \"web\" does not exist\n"},
-		// The routing finds no family named with the slashes around it, and
-		// sends its branches unclaimed: they reach the node, whose refusal of
-		// them as removed skips them too.
+		// A family named with slashes around it, as docker rm's operands
+		// may be, has its branches named without them.
 		{name: "removal by a name in slashes, every branch", args: []string{"rm", "/web/"}, all: true, sent: []string{
-			"rm /web/@main /web/@b1", "rm /web/@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+			"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
 		}, status: 1, stderr: "ttc: container \"web\" does not exist\n"},
+		{name: "removal of a branch by a name in slashes", args: []string{"rm", "/web/@b1"}, sent: []string{"rm web@b1"},
+			status: 1, stderr: "ttc: branch web@b1 does not exist\n"},
 		{name: "forced removal, every branch", args: []string{"rm", "-f", "web"}, all: true, sent: []string{
 			"rm -f web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
 		}},
@@ -5251,6 +5252,10 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			// branch removed since it was routed, first that the removal took
 			// as it reached it; a removal it runs takes its branches.
 			raced := false
+			// unclaimed has the children that reached the node without a
+			// claim of each branch they name, as routing resolved them.
+			var unclaimedMu sync.Mutex
+			var unclaimed []string
 			daemon.answerWith(func(request daemonRequest) (nodeDaemonFailure, bool) {
 				var targets []string
 				branches := make(map[string]string)
@@ -5259,6 +5264,11 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 						targets = append(targets, arg)
 						branches[arg] = selected.branch
 					}
+				}
+				if len(request.PlacementClaims) != len(targets) {
+					unclaimedMu.Lock()
+					unclaimed = append(unclaimed, strings.Join(request.Args, " "))
+					unclaimedMu.Unlock()
 				}
 				if len(targets) != 0 && !raced {
 					raced = true
@@ -5296,6 +5306,11 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			}
 			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
 				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+			unclaimedMu.Lock()
+			defer unclaimedMu.Unlock()
+			if unclaimed != nil {
+				t.Errorf("the node was sent %q without a claim of each branch they name", unclaimed)
 			}
 		})
 	}
