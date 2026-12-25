@@ -3633,6 +3633,19 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 		accounted := !failed && slices.ContainsFunc(merged.Branches, func(branch BranchResourceStats) bool {
 			return branch.Target == merged.Container+"@"+target.branch
 		})
+		if !accounted {
+			// A removal of the family, which takes no lock a stats takes,
+			// removes the family's record, then its placements: a stats that
+			// met it failed in the words of the accounting of a runtime of
+			// the family, `accounting wf13@main: branch "main" does not
+			// exist`, in a probe of stats racing the removal of their
+			// family, whose placements were all there still. It is refused
+			// as a command of a family that does not exist once the record
+			// is gone.
+			if _, loadErr := store.LoadRuntimeContainer(info.ID); errors.Is(loadErr, os.ErrNotExist) {
+				return true, 1, nil, nil, &ttcbundle.NotFoundError{Identifier: target.container}
+			}
+		}
 		if !accounted && attempt < distributedStatsAttempts {
 			// A runtime's accounting failed, or none accounted target's
 			// branch, as a removal, which takes no lock a stats takes, took

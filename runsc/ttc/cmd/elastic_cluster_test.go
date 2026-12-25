@@ -5376,7 +5376,9 @@ func TestDistributedStatsOfABranchThatDoesNotExist(t *testing.T) {
 // accounting of its runtime failed or left out, is refused as one of a branch
 // that does not exist. A failure that no change of the placements follows is
 // the stats', as before, and one that changes do follow ends the stats after
-// a few accountings.
+// a few accountings; one that a removal of the family follows, which removes
+// the family's record before its placements, refuses the family as one that
+// does not exist.
 func TestDistributedStatsAccountsAgainAfterARemoval(t *testing.T) {
 	answer := func(targets ...string) nodeDaemonFailure {
 		local := FamilyResourceStats{Container: "web", Branches: []BranchResourceStats{}}
@@ -5401,10 +5403,13 @@ func TestDistributedStatsAccountsAgainAfterARemoval(t *testing.T) {
 		canceled string
 		// churn has each failed accounting of x1's runtime place a branch
 		// in a runtime of its own, which sorts after x1's.
-		churn  bool
-		status int
-		err    string
-		stderr string
+		churn bool
+		// familyRemoved has the accounting of x1's runtime remove the
+		// family's record.
+		familyRemoved bool
+		status        int
+		err           string
+		stderr        string
 		// accounted are the branches the stats accounts.
 		accounted []string
 		sent      []string
@@ -5428,6 +5433,8 @@ func TestDistributedStatsAccountsAgainAfterARemoval(t *testing.T) {
 			sent:      []string{"web@x1", "web@main"}},
 		{name: "churn", target: "main", x1: failed, churn: true, status: 1, stderr: failed.stderr,
 			sent: []string{"web@x1", "web@x1", "web@x1", "web@x1"}},
+		{name: "family-removed", target: "y1", x1: failed, familyRemoved: true, status: 1, err: `container "web" does not exist`,
+			sent: []string{"web@x1"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fork := func(branch string) cluster.PlacementRecord {
@@ -5449,6 +5456,11 @@ func TestDistributedStatsAccountsAgainAfterARemoval(t *testing.T) {
 							err = store.Remove("web", test.removed, record.Generation)
 						}
 						if err != nil {
+							t.Error(err)
+						}
+					}
+					if test.familyRemoved {
+						if err := os.RemoveAll(filepath.Join(root, "containers", "web")); err != nil {
 							t.Error(err)
 						}
 					}

@@ -9025,6 +9025,48 @@ exit 2
 	}
 }
 
+// A stats of a branch that its runtime's record lacks as it resolves it, as a
+// removal of its family took the branch from the record, or the record, is
+// refused as a command on a branch that does not exist, not in the record's
+// words.
+func TestStatsOfABranchItsRecordLacks(t *testing.T) {
+	dataRoot := t.TempDir()
+	const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+	containerDir := filepath.Join(dataRoot, "containers", id)
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcbundle.ContainerInfo{
+		ID: id, Name: "demo", BundleDir: bundleDir, State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: defaultBranchID, State: "running", StorageState: "local"}},
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+for arg; do
+	case $arg in
+	list) printf '[{"id":"` + id + `","pid":%s,"status":"running"}]\n' "$PPID"; exit 0;;
+	esac
+done
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, operations: &familyOperations{}}
+	_, err := b.resourceStats(selector{container: "demo", branch: "x"})
+	if err == nil || err.Error() != "branch demo@x does not exist" || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("resourceStats(demo@x) = %v, want it refused as a branch that does not exist", err)
+	}
+}
+
 // A stats that meets a branch of its family half removed, by a removal that
 // takes no lock a stats takes, failed in the runtime's words. It waits the
 // removal out and accounts the branches it left, or, if the removal took the

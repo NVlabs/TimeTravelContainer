@@ -23143,7 +23143,8 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 // resourceAccount is what an accounting of a family's resources (see
 // resourceStats) took stock of: the record of the runtime it accounted, as it
 // read it, and the branches of the runtime it accounted, by the selectors of
-// clients and of the runtime, in the same order.
+// clients and of the runtime, in the same order; until it took stock of the
+// branches, the branch it accounts the runtime by alone.
 type resourceAccount struct {
 	info     ttcbundle.ContainerInfo
 	given    []selector
@@ -23160,6 +23161,13 @@ func (b *runtimeBackend) accountResources(target selector, removed map[selector]
 	if err != nil {
 		return FamilyResourceStats{}, account, err
 	}
+	// A removal of the family that took target's branch from the record as
+	// the stats resolved it, or the record, failed the stats in the record's
+	// words, `accounting wf13@main: branch "main" does not exist`, in a probe
+	// of stats racing the removal of their family: the node resolves a family
+	// whose record went from its placements, with no branches.
+	account.info = info
+	account.given, account.resolved = []selector{target}, []selector{resolved}
 	if _, err := persistentBranchInfo(info, resolved.branch); err != nil {
 		return FamilyResourceStats{}, account, err
 	}
@@ -23211,7 +23219,7 @@ func (b *runtimeBackend) accountResources(target selector, removed map[selector]
 		}
 		return physical
 	}
-	account.info = info
+	account.given, account.resolved = nil, nil
 	for _, branch := range branches {
 		account.given = append(account.given, selector{container: target.container, branch: logicalBranchID(branch.ID)})
 		account.resolved = append(account.resolved, selector{container: info.ID, branch: branch.ID})
