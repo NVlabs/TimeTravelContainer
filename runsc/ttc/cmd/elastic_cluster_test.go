@@ -5179,6 +5179,61 @@ func TestCoordinatedCommandAnswersItsRequestIDAgain(t *testing.T) {
 	}
 }
 
+// A family whose record a node does not see yet, as its placements do, is
+// awaited until the record comes; but one whose record went, as a removal of
+// the family removes it before the placements, is refused as a family that
+// does not exist once the placements go too, not after the window a record
+// new to the shared root is awaited for.
+func TestLoadDistributedFamilyGivesUpOnARemovedFamily(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// removed has the family's placement removed; otherwise its record
+		// is written.
+		removed bool
+	}{{name: "record comes"}, {name: "placements go", removed: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			placement := runningWebBranch("main")
+			placement.FamilyID, placement.FamilyName, placement.PhysicalContainer = "app", "app", "app"
+			root, placements, _ := newCoordinatedFamilyFixture(t, []cluster.PlacementRecord{placement})
+			bundleDir := filepath.Join(root, "containers", "app", "bundle")
+			go func() {
+				time.Sleep(300 * time.Millisecond)
+				if test.removed {
+					record, err := placements.Lookup("app", "main")
+					if err == nil {
+						err = placements.Remove("app", "main", record.Generation)
+					}
+					if err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if err := os.MkdirAll(bundleDir, 0700); err != nil {
+					t.Error(err)
+				}
+				if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Error(err)
+				}
+				if err := writeCurrentBundleFixture(filepath.Join(root, "containers", "app", "container.json"), ttcbundle.ContainerInfo{ID: "app", Name: "app", BundleDir: bundleDir}); err != nil {
+					t.Error(err)
+				}
+			}()
+			start := time.Now()
+			info, err := loadDistributedFamily(ttcbundle.Store{Root: root}, placements, "app")
+			if elapsed := time.Since(start); elapsed < 250*time.Millisecond || elapsed > 5*time.Second {
+				t.Errorf("loadDistributedFamily took %v, want about 300 ms", elapsed)
+			}
+			if test.removed {
+				if !errors.Is(err, os.ErrNotExist) || err.Error() != `container "app" does not exist` {
+					t.Errorf("loadDistributedFamily = (%+v, %v), want the family refused as one that does not exist", info, err)
+				}
+			} else if err != nil || info.ID != "app" {
+				t.Errorf("loadDistributedFamily = (%+v, %v), want app's record", info, err)
+			}
+		})
+	}
+}
+
 // A family is resolved from its placements as Docker's daemon resolves a
 // container: a full ID, then an exact name, then an ID that the identifier is
 // the only family's prefix of; and refused in the container store's words if

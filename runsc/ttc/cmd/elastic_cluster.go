@@ -726,13 +726,25 @@ func loadDistributedFamily(store ttcbundle.Store, placements cluster.PlacementCa
 	// NFS attribute/negative-cache intervals are tens of seconds, so use the
 	// same bounded visibility window as shared snapshot artifacts.
 	deadline := time.Now().Add(30 * time.Second)
-	for {
+	for wait := 1; ; wait++ {
 		info, exactErr := store.LoadRuntimeContainer(familyID)
 		if exactErr == nil {
 			return info, nil
 		}
 		if !errors.Is(exactErr, os.ErrNotExist) || time.Now().After(deadline) {
 			return ttcbundle.ContainerInfo{}, fmt.Errorf("loading authority-visible container %q (%s): %w", identifier, familyID, exactErr)
+		}
+		// A removal of the family removes its record before its placements:
+		// a command that met it waited the whole window out for a record
+		// that would not come, then failed, `loading authority-visible
+		// container "wf17" (...): container "..." does not exist`, 30 s on,
+		// in a probe of stats racing the removal of their family. It is
+		// refused as one of a family that does not exist once the family's
+		// placements are gone too, which it reads every 100 ms.
+		if wait%4 == 0 {
+			if records, listErr := placements.ListFamily(familyID); listErr == nil && len(records) == 0 {
+				return ttcbundle.ContainerInfo{}, err
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
