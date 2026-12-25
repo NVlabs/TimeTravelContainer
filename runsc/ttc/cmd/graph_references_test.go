@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -404,7 +405,7 @@ func TestReconcileKeepsOwnedGraphReferenceIntents(t *testing.T) {
 			return nil, os.ErrNotExist
 		}},
 	}}
-	if err := backend.reconcileDistributedGraphReferences(true); err != nil {
+	if err := backend.reconcileDistributedGraphReferences(true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(loaded) != 1 || loaded[0] != "fork-2" {
@@ -413,6 +414,115 @@ func TestReconcileKeepsOwnedGraphReferenceIntents(t *testing.T) {
 	for _, path := range paths {
 		if intent, err := readGraphReferenceIntent(path); err != nil || intent.State != "active" {
 			t.Fatalf("owned intent %s is %+v (%v)", filepath.Base(path), intent, err)
+		}
+	}
+}
+
+// A starting node is still joining, and a joining node takes no
+// shared-reference lease: the start defers a release that only a coordinator
+// can take to the node's reference maintenance, its intent kept, instead of
+// waiting for a coordinator the cluster cannot elect until the node is ready.
+// A release that fails otherwise still fails the start's reconciliation.
+func TestStartDefersReleasesNoCoordinatorTakes(t *testing.T) {
+	shared := cluster.NewSharedCluster(t.TempDir())
+	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heartbeat.Stop)
+	self := cluster.AuthorityRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute, ControlURL: "http://node-a:7443", Epoch: 1}
+	if won, err := shared.ClaimEpoch(self); err != nil || !won {
+		t.Fatalf("claiming epoch 1: %t, %v", won, err)
+	}
+	if err := shared.WriteAuthority(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.PrepareEpoch(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+	node := cluster.NewAuthorityNode("node-a", 0, shared.ReadAuthority)
+	if err := node.Hold(cluster.AuthorityOptions{NodeID: "node-a", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	authority, err := cluster.NewAuthorityCatalog(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	allocation, err := authority.AllocateSnapshotOrigins(record.NodeID, record.Incarnation, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.PublishSnapshotOrigin(record.NodeID, record.Incarnation, allocation.First); err != nil {
+		t.Fatal(err)
+	}
+	// The node starts again, and joins.
+	if record, err = authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute); err != nil || record.State != cluster.NodeJoining {
+		t.Fatalf("registering again: %+v, %v", record, err)
+	}
+	if lease, err := authority.AcquireSharedGCLease(record.NodeID, record.Incarnation, 15*time.Second); err == nil {
+		t.Fatalf("a joining node took shared-GC lease %+v", lease)
+	}
+
+	root := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(root, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { graph.Close() })
+	backend := &runtimeBackend{
+		dataRoot: root, nodeID: "node-a", snapshotGraph: graph,
+		distributedSource: &distributedSourceRuntime{authority: authority, incarnation: record.Incarnation},
+	}
+	// The removals of two branches were interrupted: one released references
+	// from the published origin, the other from an origin the authority has
+	// never allocated.
+	paths := make(map[uint64]string)
+	for _, origin := range []uint64{allocation.First, allocation.First + 40} {
+		operation := fmt.Sprintf("branch-%d", origin)
+		object := fmt.Sprintf("%016x-03-0000000000000001", origin)
+		intent := graphReferenceIntent{
+			Version: graphReferenceIntentVersion, Purpose: graphReferencePurposeBranch, Operation: operation,
+			Container: "family", Branch: operation, State: "releasing", CreatedAt: time.Now().UTC(),
+			Groups: []graphReferenceGroup{{Origin: origin, Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: object}}, Retained: true}},
+		}
+		path, err := graphReferenceIntentPath(root, operation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeDurableJSON(path, &intent); err != nil {
+			t.Fatal(err)
+		}
+		paths[origin] = path
+	}
+	started := time.Now()
+	var log bytes.Buffer
+	err = backend.reconcileDistributedGraphReferences(true, &log)
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("the start's reconciliation took %v", elapsed)
+	}
+	published, unallocated := fmt.Sprintf("%q", fmt.Sprintf("branch-%d", allocation.First)), fmt.Sprintf("%q", fmt.Sprintf("branch-%d", allocation.First+40))
+	if err == nil || !strings.Contains(err.Error(), unallocated) || strings.Contains(err.Error(), published) {
+		t.Fatalf("the start's reconciliation returned %v, want only the unallocated origin's release", err)
+	}
+	if !strings.Contains(log.String(), "deferred graph-reference release "+published) || !strings.Contains(log.String(), "no active lease") {
+		t.Fatalf("no deferral logged: %q", log.String())
+	}
+	for origin, path := range paths {
+		intent, err := readGraphReferenceIntent(path)
+		if err != nil || intent.State != "releasing" || intent.Groups[0].Released {
+			t.Fatalf("release of origin %d: %+v (%v), want it pending", origin, intent, err)
 		}
 	}
 }

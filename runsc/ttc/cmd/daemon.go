@@ -7595,7 +7595,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 				clusterListener.Close()
 				return fmt.Errorf("recovering interrupted memory captures: %w", err)
 			}
-			if err := reconcileDistributedGraphReferencesAtStartup(targetBackend, clusterRuntime.lease); err != nil {
+			if err := reconcileDistributedGraphReferencesAtStartup(targetBackend, clusterRuntime.lease, stderr); err != nil {
 				clusterListener.Close()
 				return fmt.Errorf("recovering distributed graph references: %w", err)
 			}
@@ -7858,7 +7858,7 @@ func maintainDistributedGraphReferences(backend *runtimeBackend, stderr io.Write
 		if lock != nil {
 			unlock = lock()
 		}
-		err := backend.reconcileDistributedGraphReferences(false)
+		err := backend.reconcileDistributedGraphReferences(false, stderr)
 		backingErr := backend.reconcileConsumedMemoryBacking()
 		unlock()
 		if pass%reclaimRestoredMemoryPasses == 0 {
@@ -7887,8 +7887,9 @@ func maintainDistributedGraphReferences(backend *runtimeBackend, stderr io.Write
 // reconcileDistributedGraphReferencesAtStartup waits for the cluster
 // authority's holder, volatile providers, and shared-reference coordinator to become
 // reachable during a simultaneous restart. The node remains joining and no
-// guest runtime is resumed while this runs.
-func reconcileDistributedGraphReferencesAtStartup(backend *runtimeBackend, lease time.Duration) error {
+// guest runtime is resumed while this runs. A release it defers is told to
+// stderr.
+func reconcileDistributedGraphReferencesAtStartup(backend *runtimeBackend, lease time.Duration, stderr io.Writer) error {
 	timeout := 2*lease + 30*time.Second
 	if timeout < time.Minute {
 		timeout = time.Minute
@@ -7896,7 +7897,7 @@ func reconcileDistributedGraphReferencesAtStartup(backend *runtimeBackend, lease
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		if err := backend.reconcileDistributedGraphReferences(true); err == nil {
+		if err := backend.reconcileDistributedGraphReferences(true, stderr); err == nil {
 			return nil
 		} else {
 			lastErr = err

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -286,6 +287,33 @@ func advanceGraphReferenceRetain(path string, intent *graphReferenceIntent, muta
 }
 
 func (b *runtimeBackend) releaseDistributedGraphReferences(operation string) error {
+	return b.releaseDistributedGraphReferencesBy(operation, b.retryGraphReferenceMutation)
+}
+
+// releaseJoiningGraphReferences is the release a starting node resumes: one
+// attempt, deferred when no shared-reference coordinator or provider can take
+// it, and the deferral told to log, if not nil. A node takes the
+// shared-reference lease only once it is ready, and the node stays joining
+// until its start's reconciliation is done: the last node of a cluster,
+// restarted once its lease had run out with a release pending, retried that
+// release for 90 s, refused to start, and did the same at every start after.
+// The intent stays durable and keeps reserving its roots, and the node's
+// reference maintenance finishes it once a coordinator is active, as it does
+// a removal's deferred release.
+func (b *runtimeBackend) releaseJoiningGraphReferences(operation string, log io.Writer) error {
+	err := b.releaseDistributedGraphReferencesBy(operation, attemptGraphReferenceMutation)
+	if err == nil || !isSharedReferenceCoordinatorTransition(err) {
+		return err
+	}
+	if log != nil {
+		fmt.Fprintf(log, "ttcd: deferred graph-reference release %q until a shared coordinator is active: %v\n", operation, err)
+	}
+	return nil
+}
+
+// releaseDistributedGraphReferencesBy releases operation's intent, each
+// attempt at it made by attempt.
+func (b *runtimeBackend) releaseDistributedGraphReferencesBy(operation string, attempt func(func(context.Context) error) error) error {
 	if operation == "" || b == nil || b.distributedSource == nil || b.distributedSource.authority == nil || b.snapshotGraph == nil {
 		return nil
 	}
@@ -304,7 +332,7 @@ func (b *runtimeBackend) releaseDistributedGraphReferences(operation string) err
 	if err := writeDurableJSON(path, &intent); err != nil {
 		return err
 	}
-	if err := b.retryGraphReferenceMutation(func(ctx context.Context) error {
+	if err := attempt(func(ctx context.Context) error {
 		if b.sharedReferences != nil {
 			b.sharedReferences.claimMu.Lock()
 			defer b.sharedReferences.claimMu.Unlock()
@@ -346,9 +374,7 @@ func retryGraphReferenceMutation(run func(context.Context) error) error {
 	deadline := time.Now().Add(45 * time.Second)
 	var lastErr error
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := run(ctx)
-		cancel()
+		err := attemptGraphReferenceMutation(run)
 		if err == nil {
 			return nil
 		}
@@ -358,6 +384,17 @@ func retryGraphReferenceMutation(run func(context.Context) error) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// attemptGraphReferenceMutation makes one attempt at a graph-reference
+// mutation, as retryGraphReferenceMutation makes each of its attempts.
+func attemptGraphReferenceMutation(run func(context.Context) error) error {
+	if run == nil {
+		return errors.New("invalid graph-reference mutation")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return run(ctx)
 }
 
 // releaseDistributedGraphReferencesEventually preserves lifecycle
@@ -439,7 +476,7 @@ func (b *runtimeBackend) flushGraphReferenceReleases(timeout time.Duration) erro
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
-		if err := b.reconcileDistributedGraphReferences(false); err != nil {
+		if err := b.reconcileDistributedGraphReferences(false, b.stderr); err != nil {
 			lastErr = err
 		}
 		// Each of the node's own claims is checked now, not when its check
@@ -469,8 +506,11 @@ func (b *runtimeBackend) flushGraphReferenceReleases(timeout time.Duration) erro
 // node may resume execution. Retains are completed first; terminal or missing
 // branches are released. Release failures remain durable and retryable, while
 // an incomplete retain is fatal because executing without it could let an
-// origin collect pages still needed by this node.
-func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool) error {
+// origin collect pages still needed by this node. strictRetain is a start's
+// reconciliation, made while the node is still joining: a release then waits
+// for no coordinator, as releaseJoiningGraphReferences says, which tells log
+// of each release it defers.
+func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, log io.Writer) error {
 	if b == nil || b.distributedSource == nil {
 		return nil
 	}
@@ -518,7 +558,11 @@ func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool) 
 		}
 		branchPresent := loadErr == nil && containerHasGraphReferenceIntent(info, intent)
 		if graphReferenceIntentShouldRelease(intent, tx, txErr, branchPresent) {
-			if err := b.releaseDistributedGraphReferences(intent.Operation); err != nil {
+			release := b.releaseDistributedGraphReferences
+			if strictRetain {
+				release = func(operation string) error { return b.releaseJoiningGraphReferences(operation, log) }
+			}
+			if err := release(intent.Operation); err != nil {
 				retryable = errors.Join(retryable, fmt.Errorf("resuming graph reference release %q: %w", intent.Operation, err))
 			}
 			continue
