@@ -123,9 +123,23 @@ type AuthorityResult struct {
 	Error    string          `json:"error,omitempty"`
 }
 
+// Err returns the authority's refusal of the request, if it refused it. The
+// result keeps the refusal's words alone; a refusal for want of a record, or
+// for one that is there already, which the state machine makes os.ErrNotExist
+// or os.ErrExist, is that error again, as a catalog of records on the shared
+// root refuses it: a caller takes a record another command removed, or made,
+// for done by it. Two removals of a family with a remote fork, racing, failed
+// one of them in its words alone, `retiring removable distributed target
+// "fork-...": file does not exist`, where a retirement of a transaction the
+// other had retired was to be done.
 func (r AuthorityResult) Err() error {
-	if r.Error == "" {
+	switch r.Error {
+	case "":
 		return nil
+	case os.ErrNotExist.Error():
+		return os.ErrNotExist
+	case os.ErrExist.Error():
+		return os.ErrExist
 	}
 	return errors.New(r.Error)
 }

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -396,6 +397,41 @@ func TestAuthorityCatalogRenewsTheLeaseACommandWasRefusedFor(t *testing.T) {
 	}
 	if n := count(); n != 2 {
 		t.Errorf("%d renewals after 8 commands at once on a lapsed lease, want 2", n)
+	}
+}
+
+// The authority refuses a command for want of a record, or for one that is
+// there already, with os.ErrNotExist or os.ErrExist, in their words: a
+// retirement of a transaction another command retired, a placement another
+// command made. A refusal of any other kind keeps its words alone.
+func TestAuthorityRefusalsKeepTheirKind(t *testing.T) {
+	node := newTestHolder(t).node
+	registerReadyNode(t, node, "node-a", "incarnation-a")
+	catalog, err := NewAuthorityCatalog(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.Transactions().Delete("fork-0123456789abcdef0123456789abcdef", 1); !errors.Is(err, os.ErrNotExist) || err.Error() != "file does not exist" {
+		t.Errorf("retiring a transaction that is not there: %v, want os.ErrNotExist", err)
+	}
+	record := PlacementRecord{
+		FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementRunning,
+	}
+	if _, err := catalog.Create(record, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Create(record, time.Now()); !errors.Is(err, os.ErrExist) || err.Error() != "file already exists" {
+		t.Errorf("making a placement that is there: %v, want os.ErrExist", err)
+	}
+	for _, words := range []string{"stale transaction revision", "placement owner: file does not exist", "file does not exist."} {
+		err := AuthorityResult{Error: words}.Err()
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrExist) || err.Error() != words {
+			t.Errorf("the refusal %q is %v, os.ErrNotExist %t, os.ErrExist %t; want its words alone", words, err, errors.Is(err, os.ErrNotExist), errors.Is(err, os.ErrExist))
+		}
+	}
+	if err := (AuthorityResult{}).Err(); err != nil {
+		t.Errorf("a result with no refusal is %v", err)
 	}
 }
 

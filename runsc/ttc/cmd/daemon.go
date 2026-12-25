@@ -3915,7 +3915,14 @@ func (b *runtimeBackend) removeCanceledForkPlacement(target selector, transactio
 	}
 	record, err := placements.Lookup(target.container, target.branch)
 	if errors.Is(err, os.ErrNotExist) {
-		return transactions.Delete(transactionID, tx.Revision)
+		// The fork's placement is gone, and its transaction goes too, unless
+		// another removal of the family, racing this one, retired it since
+		// it was loaded: one of two removals racing so failed, `file does not
+		// exist`.
+		if err := transactions.Delete(transactionID, tx.Revision); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
 	}
 	if err != nil {
 		return err

@@ -548,6 +548,58 @@ func TestRemovalCancelsADrainingForkWhoseTargetIsGone(t *testing.T) {
 	}
 }
 
+// racedRetirements is a transaction authority that another command asks to
+// retire a transaction, or to change it, as this one asks to retire it:
+// the other is first.
+type racedRetirements struct {
+	*memoryTransactionCatalog
+	// change advances the transaction's revision, where it is retired
+	// otherwise.
+	change bool
+}
+
+func (c racedRetirements) Delete(id string, revision uint64) error {
+	c.mu.Lock()
+	if tx, ok := c.records[id]; ok && c.change {
+		tx.Revision++
+		c.records[id] = tx
+	} else {
+		delete(c.records, id)
+	}
+	c.mu.Unlock()
+	return c.memoryTransactionCatalog.Delete(id, revision)
+}
+
+// A removal of a family whose remote fork was canceled removes the fork's
+// placement, which a removal racing it may have removed already, and retires
+// the fork's transaction: retired by the other removal since, it is done.
+// One of two removals racing so failed, "file does not exist". A transaction
+// changed since still fails the removal.
+func TestRemovingACanceledForkAnotherRemovalRetired(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	for _, change := range []bool{false, true} {
+		transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{id: {
+			Identity: cluster.ForkIdentity{TransactionID: id, SourceNodeID: "node-a", TargetNodeID: "node-b", SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: "x"},
+			State:    cluster.TransactionCanceled, Revision: 9,
+		}}}
+		placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend := &runtimeBackend{
+			root: t.TempDir(), nodeID: "node-a",
+			distributedSource: &distributedSourceRuntime{placements: placements, transactions: racedRetirements{transactions, change}},
+		}
+		err = backend.removeCanceledForkPlacement(selector{container: "web", branch: "x"}, id)
+		if change && (err == nil || !strings.Contains(err.Error(), "stale transaction revision")) {
+			t.Errorf("removing a canceled fork whose transaction changed since: %v, want the authority's refusal", err)
+		}
+		if !change && err != nil {
+			t.Errorf("removing a canceled fork whose transaction another removal retired: %v", err)
+		}
+	}
+}
+
 // A transaction canceled before its preparation made the target's runtime,
 // as a migration whose source failed its capture is, has no runtime to
 // delete, and runsc's delete of it fails. The cancel failed with it: the
