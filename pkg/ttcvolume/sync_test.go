@@ -4,12 +4,16 @@
 package ttcvolume
 
 import (
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // A guest fsync is scoped to the branch's metadata: it makes the WAL durable
@@ -370,5 +374,62 @@ func TestFullSyncKeepsWhatWasMarkedDirtyMeanwhile(t *testing.T) {
 	repo.dirtyMu.Unlock()
 	if dirty {
 		t.Fatal("the next full fence did not sync the name marked dirty")
+	}
+}
+
+// A fence syncs the repository's own files many at a time, as it does those
+// of the pending markers a remote fork's import makes for the objects it
+// defers: one at a time, a fence that came while 9,943 markers were left took
+// 31 s on ext4, with the repository's fence held.
+func TestFenceSyncsRepositoryFilesConcurrently(t *testing.T) {
+	manager := openTestManager(t)
+	repo, err := manager.Create("concurrent-fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	const markers = 4 * repositorySyncParallelism
+	for i := 0; i < markers; i++ {
+		local := fmt.Sprintf("0000000000000001-02-%016x", 0x10+i)
+		if err := repo.markRemoteObjectPending(local, "0000000000000002-02-0000000000000020"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	running, most := 0, 0
+	synced := make(map[string]struct{})
+	saved := syncRepositoryFile
+	defer func() { syncRepositoryFile = saved }()
+	syncRepositoryFile = func(file *os.File) error {
+		mu.Lock()
+		running++
+		most = max(most, running)
+		if strings.HasPrefix(file.Name(), "remote/") {
+			synced[file.Name()] = struct{}{}
+		}
+		mu.Unlock()
+		time.Sleep(time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return saved(file)
+	}
+	if err := repo.SyncMetadata(); err != nil {
+		t.Fatal(err)
+	}
+	if len(synced) != markers {
+		t.Fatalf("the fence synced %d markers, want %d", len(synced), markers)
+	}
+	if most < 2 {
+		t.Fatal("the fence synced the repository's files one at a time")
+	}
+	if most > repositorySyncParallelism {
+		t.Fatalf("the fence synced %d files at once, want at most %d", most, repositorySyncParallelism)
+	}
+	repo.dirtyMu.Lock()
+	remaining := len(repo.dirtyFiles)
+	repo.dirtyMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("the fence left %d dirty files", remaining)
 	}
 }

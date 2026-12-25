@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostthread"
@@ -4393,26 +4394,51 @@ func (r *Repository) syncNamesLocked() (syncedNames, error) {
 	return synced, nil
 }
 
-// syncRepositoryFiles fsyncs repository-owned files by name.
+// repositorySyncParallelism bounds the repository's own files that one
+// durability fence syncs at once, as the data store's syncParallelism does its
+// objects: a file system folds concurrent fsyncs into shared journal commits,
+// where one at a time waits for a commit each. A remote fork's import gives
+// each object it defers a pending marker of its own, which the next fence
+// syncs unless the drain has retired it: a fence that came while 9,943 were
+// left synced them one at a time in 31 s on ext4, with the repository's fence
+// held, and every other branch of the repository waited.
+const repositorySyncParallelism = 64
+
+// syncRepositoryFile makes one repository file durable. Tests replace it.
+var syncRepositoryFile = (*os.File).Sync
+
+// syncRepositoryFiles fsyncs repository-owned files by name,
+// repositorySyncParallelism at a time.
 func (r *Repository) syncRepositoryFiles(names []string) error {
+	var group errgroup.Group
+	group.SetLimit(repositorySyncParallelism)
 	for _, name := range names {
-		file, err := r.openFile(name, os.O_RDONLY, 0)
-		if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(name, "branches/") {
-			// Another process removed the branch since this one wrote its
-			// pointer, and synced the removal: nothing is left to sync.
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("opening dirty repository file %q: %w", name, err)
-		}
-		err = file.Sync()
-		closeErr := file.Close()
-		if err != nil {
-			return fmt.Errorf("syncing dirty repository file %q: %w", name, err)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("closing dirty repository file %q: %w", name, closeErr)
-		}
+		group.Go(func() error {
+			hostthread.SyscallsEnd()
+			return r.syncRepositoryFileNamed(name)
+		})
+	}
+	return group.Wait()
+}
+
+// syncRepositoryFileNamed fsyncs the repository-owned file name.
+func (r *Repository) syncRepositoryFileNamed(name string) error {
+	file, err := r.openFile(name, os.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) && strings.HasPrefix(name, "branches/") {
+		// Another process removed the branch since this one wrote its
+		// pointer, and synced the removal: nothing is left to sync.
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening dirty repository file %q: %w", name, err)
+	}
+	err = syncRepositoryFile(file)
+	closeErr := file.Close()
+	if err != nil {
+		return fmt.Errorf("syncing dirty repository file %q: %w", name, err)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("closing dirty repository file %q: %w", name, closeErr)
 	}
 	return nil
 }

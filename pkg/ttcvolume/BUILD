@@ -27,6 +27,7 @@ go_library(
         "//pkg/hostthread",
         "//pkg/sparsefile",
         "//pkg/ttcsnapshot",
+        "@org_golang_x_sync//errgroup:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
