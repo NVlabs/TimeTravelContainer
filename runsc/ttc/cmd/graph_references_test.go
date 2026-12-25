@@ -1048,6 +1048,10 @@ func TestBranchCaptureImages(t *testing.T) {
 		var got []uint64
 		for _, image := range branchCaptureImages(info, test.branch) {
 			got = append(got, image.snapshot)
+			// The backing's image alone is parked.
+			if image.parked != (image.snapshot == 11) {
+				t.Errorf("image %d of %s parked=%t", image.snapshot, test.branch, image.parked)
+			}
 		}
 		if fmt.Sprint(got) != fmt.Sprint(test.want) {
 			t.Errorf("images of %s = %v, want %v", test.branch, got, test.want)
@@ -1058,6 +1062,36 @@ func TestBranchCaptureImages(t *testing.T) {
 	}
 	if images := branchCaptureImages(info, "fork"); len(images) != captureImagesLimit {
 		t.Errorf("a capture shares %d images, want at most %d", len(images), captureImagesLimit)
+	}
+}
+
+// A capture that cannot share the image of a branch says so, and one that
+// cannot share the image of one of the family's runtime memory backings, a
+// branch's that a dehydration superseded and the shared GC may since have
+// dropped the roots of, does not: every later dehydration of a branch on the
+// node warned that the image it was restored from could not be shared.
+func TestCaptureReuseIsQuietForParkedImages(t *testing.T) {
+	var stderr bytes.Buffer
+	// No graph: no image can be claimed.
+	b := &runtimeBackend{stderr: &stderr}
+	branch := captureImage{snapshot: 7, roots: []string{"root-7"}}
+	parked := captureImage{snapshot: 11, roots: []string{"root-11"}, parked: true}
+	for _, test := range []struct {
+		images   []captureImage
+		warnings int
+	}{
+		{[]captureImage{branch, parked}, 1},
+		{[]captureImage{parked}, 0},
+	} {
+		stderr.Reset()
+		reuse, release := b.captureReuse("capture", test.images)
+		release()
+		if len(reuse.Origins) != 0 {
+			t.Fatalf("a capture shares %v", reuse.Origins)
+		}
+		if got := strings.Count(stderr.String(), "ttc: warning: capturing all of the branch's memory"); got != test.warnings {
+			t.Errorf("sharing %+v warned %d times, want %d: %q", test.images, got, test.warnings, stderr.String())
+		}
 	}
 }
 

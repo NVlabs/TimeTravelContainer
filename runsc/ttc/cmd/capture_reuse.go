@@ -42,6 +42,9 @@ const captureAdoptionTables = 128
 type captureImage struct {
 	snapshot uint64
 	roots    []string
+	// parked says that the image is one of the family's runtime memory
+	// backings, which no branch names any more; see captureReuse.
+	parked bool
 }
 
 // captureImagesLimit bounds the images one capture adopts.
@@ -54,23 +57,23 @@ const captureImagesLimit = 4
 // pages.
 func branchCaptureImages(info ttcbundle.ContainerInfo, branchID string) []captureImage {
 	var images []captureImage
-	add := func(snapshot uint64, roots []string) {
+	add := func(snapshot uint64, roots []string, parked bool) {
 		if snapshot == 0 || len(roots) == 0 || len(images) == captureImagesLimit ||
 			slices.ContainsFunc(images, func(image captureImage) bool { return image.snapshot == snapshot }) {
 			return
 		}
-		images = append(images, captureImage{snapshot: snapshot, roots: slices.Clone(roots)})
+		images = append(images, captureImage{snapshot: snapshot, roots: slices.Clone(roots), parked: parked})
 	}
 	for _, branch := range info.Branches {
 		if branch.ID == branchID {
-			add(branch.SnapshotID, branch.MemoryRootObjects)
+			add(branch.SnapshotID, branch.MemoryRootObjects, false)
 		}
 	}
 	for _, branch := range info.Branches {
-		add(branch.SnapshotID, branch.MemoryRootObjects)
+		add(branch.SnapshotID, branch.MemoryRootObjects, false)
 	}
 	for _, backing := range info.RuntimeMemoryBackings {
-		add(backing.SnapshotID, backing.MemoryRootObjects)
+		add(backing.SnapshotID, backing.MemoryRootObjects, true)
 	}
 	return images
 }
@@ -86,7 +89,17 @@ func (b *runtimeBackend) captureReuse(prefix string, images []captureImage) (ttc
 	for index, image := range images {
 		origins, adopted, err := b.adoptCaptureImage(fmt.Sprintf("%s/adopted/%d/held", prefix, index), image)
 		if err != nil {
-			if b.stderr != nil {
+			// A backing's image is shared if it can be, and is no loss
+			// otherwise: the image of a branch that a dehydration has
+			// superseded, which the family keeps while any loader of its
+			// runtime on the node is not done, as a branch restored on
+			// demand never is. The shared GC drops what of it no image
+			// refers to, its roots first, and the branch's pages it had are
+			// in the images that refer to the rest. Every later dehydration
+			// of a branch on the node warned that the image it was restored
+			// from could not be shared, "immutable TTC origin N omits
+			// reachable object", naming the superseded image.
+			if b.stderr != nil && !image.parked {
 				fmt.Fprintf(b.stderr, "ttc: warning: capturing all of the branch's memory, as the image it was restored from could not be shared: %v\n", err)
 			}
 			continue
