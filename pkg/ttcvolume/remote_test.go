@@ -170,6 +170,122 @@ func TestRemoteSourceServesOnlyItsBranch(t *testing.T) {
 	}
 }
 
+// sealBranch seals the branch "sealed" of source with one file, and returns
+// the file's object and its bytes.
+func sealBranch(t *testing.T, source *Repository) (string, string) {
+	t.Helper()
+	const data = "bytes of the sealed branch"
+	ino, err := source.CreateRegular(MainBranch, RootInode, "file", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := source.WriteAt(MainBranch, ino, []byte(data), 0); err != nil || n != len(data) {
+		t.Fatalf("WriteAt: %d, %v", n, err)
+	}
+	if err := source.Fork(MainBranch, "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	served, err := source.BranchObjects("sealed")
+	if err != nil || len(served) != 1 {
+		t.Fatalf("the sealed branch's objects: %v, %v", served, err)
+	}
+	for object := range served {
+		return object, data
+	}
+	panic("unreachable")
+}
+
+// pullWithin pulls object from a server of sources, and fails the test unless
+// it answers data within 5 s.
+func pullWithin(t *testing.T, sources []RemoteObjectSource, key RemoteSourceKey, object, data string) {
+	t.Helper()
+	var token RemoteToken
+	copy(token[:], []byte("one-branch-token"))
+	server, client := net.Pipe()
+	defer client.Close()
+	go ServeRemoteObjects(server, token, sources)
+	remote := &remoteObjectClient{conn: client, token: token, source: key}
+	answered := make(chan error, 1)
+	go func() {
+		got, err := remote.request(remotePull, object, 0, uint32(len(data)))
+		if err == nil && string(got) != data {
+			err = fmt.Errorf("pulled %q", got)
+		}
+		answered <- err
+	}()
+	select {
+	case err := <-answered:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not answer in 5 s")
+	}
+}
+
+// TestRemoteSourceServesWhileItsRepositoriesAreFenced serves a sealed branch
+// while mutations hold the fences of its repository and of another repository
+// of the runtime. A runtime's drain of its own import holds the fence while it
+// reads metadata from the import's source, which may be a runtime draining an
+// import from this one: two runtimes that forked to each other waited on each
+// other for good.
+func TestRemoteSourceServesWhileItsRepositoriesAreFenced(t *testing.T) {
+	manager := openTestManager(t)
+	source, err := manager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	object, data := sealBranch(t, source)
+	other, err := manager.Create("other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	fenced := make(chan struct{})
+	release := make(chan struct{})
+	var holders sync.WaitGroup
+	defer holders.Wait()
+	defer close(release)
+	for _, repository := range []*Repository{other, source} {
+		holders.Add(1)
+		go func() {
+			defer holders.Done()
+			_ = repository.withLock(func() error {
+				fenced <- struct{}{}
+				<-release
+				return nil
+			})
+		}()
+		<-fenced
+	}
+	key := RemoteSourceKey(sha256.Sum256([]byte("rootfs-upper")))
+	pullWithin(t, []RemoteObjectSource{
+		{Key: RemoteSourceKey(sha256.Sum256([]byte("other"))), Repository: other, Branch: "sealed", BaseOf: MainBranch},
+		{Key: key, Repository: source, Branch: "sealed", BaseOf: MainBranch},
+	}, key, object, data)
+}
+
+// TestRemoteSourceServesABranchSealedAfterItOpened serves a branch that
+// another handle of the repository sealed after the serving one loaded its
+// graph.
+func TestRemoteSourceServesABranchSealedAfterItOpened(t *testing.T) {
+	manager := openTestManager(t)
+	source, err := manager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	early, err := manager.Open("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer early.Close()
+	object, data := sealBranch(t, source)
+	key := RemoteSourceKey(sha256.Sum256([]byte("rootfs-upper")))
+	pullWithin(t, []RemoteObjectSource{{Key: key, Repository: early, Branch: "sealed"}}, key, object, data)
+}
+
 func TestRemoteClientPreservesFirstTerminalProtocolError(t *testing.T) {
 	server, client := net.Pipe()
 	defer client.Close()

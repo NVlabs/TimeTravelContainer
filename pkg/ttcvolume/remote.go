@@ -213,11 +213,20 @@ type branchObjectCatalog struct {
 	unexpanded []ttcsnapshot.ObjectID
 }
 
+// newBranchObjectCatalog reads the branch's records and roots without the
+// repository's mutation fence, which a server must never wait for: a runtime's
+// drain of its own import holds the fence while it reads metadata from the
+// import's source, which may be a runtime whose drain reads from this server,
+// and the two would wait on each other for good. A runtime offers every one of
+// its repositories as a source, so the fence of one that does not hold the
+// branch must not be waited on either. The branch is one a capture sealed,
+// which no process writes, and the base is read only for whether it has a diff
+// base.
 func (r *Repository) newBranchObjectCatalog(branchID, baseOf string) (*branchObjectCatalog, error) {
 	if branchID == "" {
 		return nil, errors.New("filesystem source names no branch")
 	}
-	branch, err := r.Branch(branchID)
+	branch, err := r.readBranch(branchID)
 	if err != nil {
 		return nil, err
 	}
@@ -226,16 +235,33 @@ func (r *Repository) newBranchObjectCatalog(branchID, baseOf string) (*branchObj
 		names = append(names, graphBaseRootName(branchID))
 	}
 	if baseOf != "" && baseOf != branchID {
-		if other, err := r.Branch(baseOf); err == nil && other.BaseRoot != "" {
+		if other, err := r.readBranch(baseOf); err == nil && other.BaseRoot != "" {
 			names = append(names, graphBaseRootName(baseOf))
 		}
 	}
-	c := &branchObjectCatalog{repository: r, allowed: make(map[ttcsnapshot.ObjectID]struct{}, len(names))}
-	for _, name := range names {
-		root, ok := r.graph.Root(name)
-		if !ok {
-			return nil, fmt.Errorf("branch %q has no snapshot graph root %q", branchID, name)
+	lookup := func() ([]ttcsnapshot.ObjectID, string) {
+		roots := make([]ttcsnapshot.ObjectID, 0, len(names))
+		for _, name := range names {
+			root, ok := r.graph.Root(name)
+			if !ok {
+				return nil, name
+			}
+			roots = append(roots, root)
 		}
+		return roots, ""
+	}
+	roots, missing := lookup()
+	if missing != "" {
+		// Another process sealed the branch after this one loaded the graph.
+		if err := r.graph.Reload(); err != nil {
+			return nil, err
+		}
+		if roots, missing = lookup(); missing != "" {
+			return nil, fmt.Errorf("branch %q has no snapshot graph root %q", branchID, missing)
+		}
+	}
+	c := &branchObjectCatalog{repository: r, allowed: make(map[ttcsnapshot.ObjectID]struct{}, len(names))}
+	for _, root := range roots {
 		c.allowed[root] = struct{}{}
 		c.unexpanded = append(c.unexpanded, root)
 	}
