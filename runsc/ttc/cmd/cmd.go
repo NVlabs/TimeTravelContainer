@@ -4081,9 +4081,38 @@ func (b *runtimeBackend) removeWholeContainers(targets []selector, force bool) (
 		if !named {
 			continue
 		}
-		if placed, err := b.familyPlacedBeyond(info.ID, branches); err != nil {
+		placed, records, err := b.familyPlacedBeyond(info.ID, branches)
+		if err != nil {
 			return removed, err
 		} else if placed {
+			continue
+		}
+		// The family's branches are claimed first, as a removal of one of
+		// them claims it (see claimUnplacedForRemoval). Unclaimed, a
+		// stopped family's branches were claimed by another node's removal
+		// of one of them, racing this one, which removed the family under
+		// it: both failed, "branch ...@x is still owned by node "n2"" and
+		// "container ... does not exist", in 5 of 22 cases of a probe, and
+		// left placements of a family without a record, which no removal
+		// could take. A branch another removal took meanwhile leaves the
+		// family to be removed branch by branch. A branch this node runs, as
+		// the family's placements above have it, is no other removal's to
+		// take, and its placement is not read again: each read is one of the
+		// cluster's authority.
+		taken := false
+		for _, branch := range info.Branches {
+			if record, ok := records[branch.ID]; ok && record.OwnerNode == b.nodeID &&
+				(record.State == cluster.PlacementRunning || record.State == cluster.PlacementPaused) {
+				continue
+			}
+			if err := b.claimUnplacedForRemoval(info.ID, branch.ID, info.ID, branch.ID); missingTarget(err) {
+				taken = true
+				break
+			} else if err != nil {
+				return removed, err
+			}
+		}
+		if taken {
 			continue
 		}
 		if err := b.remove(info.ID, force, false); err != nil {
@@ -4100,25 +4129,27 @@ func (b *runtimeBackend) removeWholeContainers(targets []selector, force bool) (
 }
 
 // familyPlacedBeyond reports whether a placement of the family names a branch
-// that branches does not.
-func (b *runtimeBackend) familyPlacedBeyond(familyID string, branches map[string]selector) (bool, error) {
+// that branches does not, and returns the family's placements by branch.
+func (b *runtimeBackend) familyPlacedBeyond(familyID string, branches map[string]selector) (bool, map[string]cluster.PlacementRecord, error) {
 	if b.nodeID == "" {
-		return false, nil
+		return false, nil, nil
 	}
 	placements, err := b.placementCatalog()
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	records, err := placements.ListFamily(familyID)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
+	byBranch := make(map[string]cluster.PlacementRecord, len(records))
 	for _, record := range records {
 		if _, ok := branches[record.BranchID]; !ok {
-			return true, nil
+			return true, nil, nil
 		}
+		byBranch[record.BranchID] = record
 	}
-	return false, nil
+	return false, byBranch, nil
 }
 
 func runAutoRemoveNow(args []string, backend backend) error {
@@ -13951,6 +13982,12 @@ func (b *runtimeBackend) removeLogicalBranchPlacement(familyID, branchID string)
 // claimed, failed, and left a placement that no command could load or
 // remove; a start that had read the record before could have run the branch
 // from the storage the removal deleted.
+//
+// A branch whose placement it found, and finds gone after, another node's
+// removal took, which claimed it first: it is a branch that does not exist,
+// which rm --force ignores. Taken for unplaced, it let the removal go on
+// with the family's record as it had read it before, which failed,
+// "container ... does not exist".
 func (b *runtimeBackend) claimUnplacedForRemoval(familyID, branchID, physicalContainer, physicalBranch string) error {
 	if b.nodeID == "" || b.distributedSource == nil || b.distributedSource.directory == nil {
 		return nil
@@ -13960,14 +13997,21 @@ func (b *runtimeBackend) claimUnplacedForRemoval(familyID, branchID, physicalCon
 		return err
 	}
 	delay := 25 * time.Millisecond
+	// seen is whether the branch had a placement: one without, of a family
+	// made before placements were, is the removal's as it is.
+	seen := false
 	for {
 		record, err := placements.Lookup(familyID, branchID)
 		if errors.Is(err, os.ErrNotExist) {
+			if seen {
+				return noSuchBranchError{branch: branchID}
+			}
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		seen = true
 		target := selector{container: familyID, branch: branchID}
 		switch {
 		case record.State == cluster.PlacementUnplaced:

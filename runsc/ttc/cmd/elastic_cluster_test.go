@@ -6730,6 +6730,25 @@ func TestRemovalClaimsAnUnplacedBranchFirst(t *testing.T) {
 	}
 	claimedHere("failed-start")
 
+	// A removal elsewhere claimed it first, and took it: it is a branch that
+	// does not exist, which rm --force ignores.
+	taken := create("taken", "node-b", cluster.PlacementMaterializing, now)
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = placements.Remove("web", "taken", taken.Generation)
+	}()
+	if err := backend.claimUnplacedForRemoval("web", "taken", "web", "taken"); !missingTarget(err) {
+		t.Fatalf("removing a branch another removal took meanwhile: %v, want it missing", err)
+	}
+
+	// A removal elsewhere claimed it just before this one, and took it.
+	create("raced", "", cluster.PlacementUnplaced, now)
+	backend.distributedSource.placements = claimedFirst{PlacementStore: placements, branch: "raced"}
+	if err := backend.claimUnplacedForRemoval("web", "raced", "web", "raced"); !missingTarget(err) {
+		t.Fatalf("removing a branch another removal claimed first and took: %v, want it missing", err)
+	}
+	backend.distributedSource.placements = placements
+
 	// A start elsewhere claimed it first, and ran it there.
 	started := create("started", "node-b", cluster.PlacementMaterializing, now)
 	go func() {
@@ -6768,6 +6787,205 @@ func TestRemovalClaimsAnUnplacedBranchFirst(t *testing.T) {
 	}
 	if record, err := placements.Lookup("web", "unclaimed"); err != nil || record.Generation != unclaimed.Generation || record.State != cluster.PlacementUnplaced {
 		t.Fatalf("a draining node's removal: placement %+v, %v, want it as it was", record, err)
+	}
+}
+
+// claimedFirst is a placement catalog in which another node's removal claims
+// branch, and takes it, just before this node claims it.
+type claimedFirst struct {
+	*cluster.PlacementStore
+	branch string
+}
+
+func (c claimedFirst) ClaimUnplaced(family, branch, owner, incarnation, physicalContainer, physicalBranch string, generation uint64, state cluster.PlacementState, now time.Time) (*cluster.PlacementRecord, error) {
+	if branch == c.branch {
+		claimed, err := c.PlacementStore.ClaimUnplaced(family, branch, "node-b", "boot-node-b", physicalContainer, physicalBranch, generation, state, now)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.PlacementStore.Remove(family, branch, claimed.Generation); err != nil {
+			return nil, err
+		}
+	}
+	return c.PlacementStore.ClaimUnplaced(family, branch, owner, incarnation, physicalContainer, physicalBranch, generation, state, now)
+}
+
+// removalWitness is a placement catalog that records the branches whose
+// placements were removed without node's claim, and counts the placements read
+// while the family's record, at record, is there.
+type removalWitness struct {
+	*cluster.PlacementStore
+	node      string
+	record    string
+	mu        sync.Mutex
+	unclaimed []string
+	early     int
+}
+
+func (c *removalWitness) Lookup(family, branch string) (*cluster.PlacementRecord, error) {
+	if _, err := os.Stat(c.record); err == nil {
+		c.mu.Lock()
+		c.early++
+		c.mu.Unlock()
+	}
+	return c.PlacementStore.Lookup(family, branch)
+}
+
+func (c *removalWitness) Remove(family, branch string, generation uint64) error {
+	if record, err := c.PlacementStore.Lookup(family, branch); err == nil && record.OwnerNode != c.node {
+		c.mu.Lock()
+		c.unclaimed = append(c.unclaimed, branch)
+		c.mu.Unlock()
+	}
+	return c.PlacementStore.Remove(family, branch, generation)
+}
+
+// A node's removal of every branch of a family removes the family whole once
+// it has claimed the family's branches, as a removal of one of them claims
+// it. Unclaimed, a stopped family's branch was claimed by another node's
+// removal of it, racing this one, which removed the family under it: both
+// failed, and left placements of a family without a record. A branch that
+// another removal claimed first, and took meanwhile, leaves the family to be
+// removed branch by branch. The branches this node runs are its own, and
+// their placements are not read again; a branch another node runs refuses the
+// removal before it removes anything.
+func TestWholeFamilyRemovalClaimsItsBranches(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// state and owner are those of each branch's placement.
+		state cluster.PlacementState
+		owner string
+		// taken has another node's removal of x claim it first, and take it.
+		taken bool
+		// removed is whether the family goes whole; elsewhere whether the
+		// removal is refused, as one of a branch another node runs.
+		removed   bool
+		elsewhere bool
+	}{
+		{name: "stopped", state: cluster.PlacementUnplaced, removed: true},
+		{name: "taken", state: cluster.PlacementUnplaced, taken: true},
+		{name: "running here", state: cluster.PlacementRunning, owner: "node-a", removed: true},
+		{name: "running elsewhere", state: cluster.PlacementRunning, owner: "node-b", elsewhere: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			runsc := filepath.Join(dir, "runsc")
+			script := `#!/bin/sh
+if [ "$1" = "--root" ] && [ "$2" = "/runtime" ] && [ "$3" = "list" ]; then
+	echo '[]'
+	exit 0
+fi
+echo "unexpected command: $*" >&2
+exit 2
+`
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			dataRoot := filepath.Join(dir, "data")
+			bundleDir := filepath.Join(dataRoot, "containers", "family", "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := ttcbundle.ContainerInfo{
+				ID: "family", Name: "web", State: "exited", BundleDir: bundleDir,
+				Branches: []ttcbundle.BranchInfo{{ID: defaultBranchID, State: "exited"}, {ID: "x", ParentID: defaultBranchID, State: "exited"}},
+			}
+			record := filepath.Join(dataRoot, "containers", "family", "container.json")
+			if err := writeCurrentBundleFixture(record, info); err != nil {
+				t.Fatal(err)
+			}
+			store, err := cluster.OpenPlacementStore(filepath.Join(dataRoot, "cluster", "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(dataRoot, "cluster", "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			incarnation := ""
+			switch test.owner {
+			case "node-a":
+				incarnation = node.Incarnation
+			case "node-b":
+				incarnation = "boot-node-b"
+			}
+			for _, branch := range []string{defaultBranchID, "x"} {
+				placement := cluster.PlacementRecord{FamilyID: "family", FamilyName: "web", BranchID: branch, State: test.state}
+				if test.owner != "" {
+					placement.OwnerNode, placement.OwnerIncarnation = test.owner, incarnation
+					placement.PhysicalContainer, placement.PhysicalBranch = "family", branch
+				}
+				if _, err := store.Create(placement, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.taken {
+				// Another node's removal of x claimed it first, and takes it:
+				// x leaves the family's record, and then its placement goes.
+				unplaced, err := store.Lookup("family", "x")
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed, err := store.ClaimUnplaced("family", "x", "node-b", "boot-node-b", "family", "x", unplaced.Generation, cluster.PlacementMaterializing, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				left := info
+				left.Branches = info.Branches[:1]
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					_ = writeCurrentBundleFixture(record, left)
+					_ = store.Remove("family", "x", claimed.Generation)
+				}()
+			}
+			placements := &removalWitness{PlacementStore: store, node: "node-a", record: record}
+			b := &runtimeBackend{
+				root: "/runtime", runsc: runsc, dataRoot: dataRoot, localRoot: t.TempDir(), nodeID: "node-a",
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				distributedSource: &distributedSourceRuntime{directory: directory, placements: placements, transactions: &listedTransactions{}},
+			}
+			removed, err := b.removeWholeContainers([]selector{{container: "web", branch: defaultBranchID}, {container: "web", branch: "x"}}, true)
+			var elsewhere *remoteBranchOwnershipError
+			if test.elsewhere {
+				if !errors.As(err, &elsewhere) || elsewhere.owner != "node-b" {
+					t.Errorf("removing a family another node runs: %v, want it refused as node-b's", err)
+				}
+			} else if err != nil {
+				t.Fatalf("removing the family whole: %v", err)
+			}
+			_, loadErr := b.containerStore().LoadContainer("family")
+			if !test.removed {
+				if len(removed) != 0 || loadErr != nil {
+					t.Errorf("removed %v whole, the family's record %v; want the family left as it was", removed, loadErr)
+				}
+				return
+			}
+			if len(removed) != 2 || !errors.Is(loadErr, os.ErrNotExist) {
+				t.Errorf("removed %v whole, the family's record %v; want both branches removed with it", removed, loadErr)
+			}
+			for _, branch := range []string{defaultBranchID, "x"} {
+				if record, err := store.Lookup("family", branch); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the placement of %s: %+v, %v, want it removed", branch, record, err)
+				}
+			}
+			if len(placements.unclaimed) != 0 {
+				t.Errorf("removed the placements of %v without claiming them", placements.unclaimed)
+			}
+			if test.owner == "node-a" && placements.early != 0 {
+				t.Errorf("read %d placements of the family's branches before removing it; want none read but its listing", placements.early)
+			}
+		})
 	}
 }
 
