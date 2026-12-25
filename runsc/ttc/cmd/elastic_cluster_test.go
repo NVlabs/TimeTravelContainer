@@ -3185,6 +3185,204 @@ func TestPlacementReconciliationOfOneFamily(t *testing.T) {
 	}
 }
 
+// A remote fork into a node that holds its family already imports its
+// branch into the family's record there: the target's publication names the
+// branch in the record, paused, and the authority's publication of the fork
+// then places it. A reconciliation of the family in between, as a command on
+// another of its branches on the node ran, placed the branch first as one of
+// the record's own, and every publication of the fork failed, "file exists",
+// until the fork gave up two minutes on, its branch left on the node. The
+// reconciliation leaves a fork's branch to the fork's publication until the
+// fork has published it, and places the family's other branches as before.
+func TestPlacementReconciliationLeavesAForkToItsPublication(t *testing.T) {
+	shared := cluster.NewSharedCluster(t.TempDir())
+	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heartbeat.Stop)
+	self := cluster.AuthorityRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute, ControlURL: "http://node-a:7443", Epoch: 1}
+	if won, err := shared.ClaimEpoch(self); err != nil || !won {
+		t.Fatalf("claiming epoch 1: %t, %v", won, err)
+	}
+	if err := shared.WriteAuthority(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.PrepareEpoch(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+	authorityNode := cluster.NewAuthorityNode("node-a", 0, shared.ReadAuthority)
+	if err := authorityNode.Hold(cluster.AuthorityOptions{NodeID: "node-a", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authorityNode.Close() })
+	authority, err := cluster.NewAuthorityCatalog(authorityNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incarnations := make(map[string]string)
+	for _, id := range []string{"node-a", "node-b"} {
+		record, err := authority.Register(testElasticCapacityRecord(id, 0, 1<<60), time.Now(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		incarnations[id] = record.Incarnation
+	}
+
+	// web@main runs on node-b, and a remote fork of it into the family on
+	// node-a has restored its branch there, paused.
+	placements := authority.Placements()
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+		OwnerNode: "node-b", OwnerIncarnation: incarnations["node-b"], State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	digest := "sha256:" + strings.Repeat("1", 64)
+	now := time.Now()
+	transactions := authority.Transactions()
+	if err := transactions.Create(&cluster.Transaction{
+		Identity: cluster.ForkIdentity{
+			TransactionID: fork, SourceNodeID: "node-b", TargetNodeID: "node-a",
+			SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: fork, TargetVisibleBranch: "copy",
+			ImageDigest: digest, RootfsDigest: digest, RepositoryID: "repository",
+		},
+		State: cluster.TransactionPreparing, Revision: 1, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := transactions.Advance(fork, 1, cluster.TransactionTargetReserved, "", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tx, err = transactions.BindSession(fork, tx.Revision, "sha256:"+strings.Repeat("a", 64), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for _, next := range []cluster.TransactionState{cluster.TransactionTargetRestoring, cluster.TransactionTargetPaused} {
+		if tx, err = transactions.Advance(fork, tx.Revision, next, "", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The family's record on node-a names main on node-b, a branch of its
+	// own, which runs, and the fork's, which the fork's target has published
+	// in it.
+	root, local := t.TempDir(), t.TempDir()
+	runtimeRoot := filepath.Join(t.TempDir(), "runtime")
+	containerDir := filepath.Join(root, "containers", "web")
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", NodeID: "node-a", BundleDir: filepath.Join(containerDir, "bundle"),
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "main", NodeID: "node-b", State: "running", CreatedAt: time.Unix(1, 0).UTC()},
+			{ID: "local", NodeID: "node-a", State: "running", CreatedAt: time.Unix(2, 0).UTC()},
+			{ID: "copy", ParentID: "main", NodeID: "node-a", State: "paused", StorageState: "local", SourceNode: "node-b", CreatedAt: time.Unix(3, 0).UTC(), DistributedForkTransactionID: fork},
+		},
+	}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	// The family's Sentry runs on node-a: the runtime lists its sandbox, of
+	// a stand-in Sentry whose PID is in "$0.pid".
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+shift 2
+case "$1" in
+list)
+	printf '[{"id":"web","pid":%s,"status":"running"}]\n' "$(cat "$0.pid")"
+	exit 0 ;;
+esac
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	stdin, hold, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Close()
+	defer stdin.Close()
+	sentry := exec.Command("bash", "-c", "exec -a 'ttc-sentry[web]' bash -c 'while :; do read -t 30 || :; done' -- --root="+runtimeRoot+" web")
+	sentry.Stdin = stdin
+	if err := sentry.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = sentry.Process.Kill()
+		_ = sentry.Wait()
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		processes, err := sentryProcessesForRuntimeRoot(runtimeRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(processes) == 1 && processes[0].PID == sentry.Process.Pid && processes[0].ContainerID == "web" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the stand-in Sentry %d was not found: %+v", sentry.Process.Pid, processes)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := os.WriteFile(runsc+".pid", []byte(fmt.Sprint(sentry.Process.Pid)), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr strings.Builder
+	backend := &runtimeBackend{
+		root: runtimeRoot, runsc: runsc, dataRoot: root, localRoot: local, nodeID: "node-a",
+		operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr,
+		distributedSource: &distributedSourceRuntime{
+			directory: authority, placements: placements, transactions: transactions, authority: authority,
+			incarnation: incarnations["node-a"],
+		},
+	}
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf: %v", err)
+	}
+	if record, err := placements.Lookup("web", "local"); err != nil || record.OwnerNode != "node-a" || record.State != cluster.PlacementRunning {
+		t.Fatalf("the family's own branch was not placed: %+v, %v", record, err)
+	}
+	if record, err := placements.Lookup("web", "copy"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the reconciliation placed the branch of a fork under way: %+v, %v", record, err)
+	}
+
+	// The fork publishes its branch, which the authority places.
+	publisher, ok := transactions.(cluster.AtomicTargetPublisher)
+	if !ok {
+		t.Fatal("the authority's transactions publish no fork's target")
+	}
+	published, err := publisher.PublishTarget(fork, tx.Revision, true, "web", "copy", "web", "copy", incarnations["node-a"])
+	if err != nil {
+		t.Fatalf("publishing the fork: %v", err)
+	}
+	if published.State != cluster.TransactionPublished {
+		t.Fatalf("the fork is %s after its publication", published.State)
+	}
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf after the publication: %v", err)
+	}
+	record, err := placements.Lookup("web", "copy")
+	if err != nil || record.OwnerNode != "node-a" || record.State != cluster.PlacementPaused || record.ParentBranch != "main" {
+		t.Fatalf("the fork's placement is %+v, %v", record, err)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("the reconciliation warned: %s", stderr.String())
+	}
+}
+
 // The cleanup of runtime branches a node does not own leaves alone one that a
 // command there is making: a fork's new branch runs before its record names
 // it, as a checkpoint's hidden branch does all its life.

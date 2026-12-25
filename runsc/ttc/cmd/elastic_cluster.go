@@ -1297,6 +1297,18 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 					// placement yet. Only the authority's publish/cutover operation may do so.
 					continue
 				}
+				// So is a remote fork's branch that its target imported into
+				// a family the node holds already: the target's publication
+				// names it in the family's record before the authority's
+				// publication of the fork places it. Placed here in between,
+				// as a command on another of the family's branches had it,
+				// the branch held its name, and every publication of the fork
+				// failed, "file exists", until the fork gave up two minutes on.
+				if authorityState != nil && branch.DistributedForkTransactionID != "" {
+					if tx, ok := authorityState.Transactions[branch.DistributedForkTransactionID]; ok && remoteForkUnderWay(tx) {
+						continue
+					}
+				}
 				// A missing placement may be enrolled only while this node accepts
 				// new ownership. Pressured/draining nodes frequently retain a
 				// physical source briefly after migration or removal has deleted its
