@@ -9947,6 +9947,112 @@ func TestAnImportWaitsOutTheWholeRemovalOfItsRuntime(t *testing.T) {
 	}
 }
 
+// A remote fork's reservation of its import into a runtime waits for a
+// release of the runtime under way to end before it reads the runtime's
+// record, and keeps a release from beginning until the record names the
+// import. Reserved into the record of a runtime that a removal of its last
+// branch was deleting whole, the import found the record gone when it made
+// its branch, and its fork failed.
+func TestAnImportsReservationWaitsOutTheReleaseOfItsRuntime(t *testing.T) {
+	b, _, store, _, _ := importingRuntimeFixture(t)
+	setImports(t, store, nil)
+	b.operations = &familyOperations{}
+	r := &daemonTargetRuntime{backend: b, nodeID: "node-a"}
+	source, err := store.LoadRuntimeContainer("family")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve := func(transaction, branch string) <-chan error {
+		reserved := make(chan error, 1)
+		go func() {
+			_, err := r.reserveImport(context.Background(), ttcbundle.DistributedForkOptions{
+				SourceContainer: "family", TargetName: "fork-x",
+				TargetBranch: transaction + "-" + branch, VisibleBranch: branch,
+				ParentBranch: defaultBranchID, TransactionID: transaction,
+				NodeID: "node-a", SourceNode: "node-b", Source: &source,
+			})
+			reserved <- err
+		}()
+		return reserved
+	}
+	imported := func(transaction string) bool {
+		t.Helper()
+		info, err := store.LoadRuntimeContainer("fork-x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ok := info.DistributedForkImports[transaction]
+		return ok
+	}
+	awaitReserved := func(reserved <-chan error) {
+		t.Helper()
+		select {
+		case err := <-reserved:
+			if err != nil {
+				t.Fatalf("reserving the import: %v", err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatal("the reservation did not return")
+		}
+	}
+
+	// A release under way, as a removal's taking the runtime whole.
+	released, ok := b.operations.beginRelease("fork-x")
+	if !ok {
+		t.Fatal("the runtime could not be released")
+	}
+	reserved := reserve("tx3", "e")
+	select {
+	case err := <-reserved:
+		released()
+		t.Fatalf("the import was reserved while its runtime was being released: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if imported("tx3") {
+		t.Error("the import went into the record of a runtime being released")
+	}
+	released()
+	awaitReserved(reserved)
+	if !imported("tx3") {
+		t.Error("the runtime's record does not name the import")
+	}
+
+	// A release beginning while the reservation writes the record, which
+	// the lock on the record holds up.
+	lock, err := os.OpenFile(filepath.Join(store.Root, "containers", "fork-x", ".metadata.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	reserved = reserve("tx4", "f")
+	deadline := time.Now().Add(15 * time.Second)
+	for !b.operations.beingMade("fork-x", "f") {
+		if time.Now().After(deadline) {
+			t.Fatal("the reservation did not mark the branch it makes")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if done, ok := b.operations.beginRelease("fork-x"); ok {
+		done()
+		t.Error("the runtime was released while an import was being reserved into it")
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	awaitReserved(reserved)
+	if !imported("tx4") {
+		t.Error("the runtime's record does not name the second import")
+	}
+	if done, ok := b.operations.beginRelease("fork-x"); ok {
+		done()
+	} else {
+		t.Error("the reservation's mark outlived it")
+	}
+}
+
 // interruptedDehydrationFixture is a standalone family, web, whose branch main
 // is recorded as dehydrating while its Sentry holds a capture that was never
 // made durable: what ttcd leaves if it dies in the middle of a dehydration.

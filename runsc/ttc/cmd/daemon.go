@@ -1202,7 +1202,7 @@ func (r *daemonTargetRuntime) Reserve(ctx context.Context, tx *cluster.Transacti
 	// name. An older incarnation with the same logical name may therefore remain
 	// paused in this Sentry while it serves sparse pages to another node; neither
 	// incarnation blocks the other and authority placement selects the current one.
-	prepared, err := r.backend.containerStore().PrepareDistributedFork(ctx, ttcbundle.DistributedForkOptions{
+	prepared, err := r.reserveImport(ctx, ttcbundle.DistributedForkOptions{
 		SourceContainer: tx.Identity.SourceContainer, TargetName: targetName,
 		SourcePhysicalBranch: tx.SourcePhysicalBranch,
 		TargetBranch:         tx.Identity.TargetBranch, VisibleBranch: tx.Identity.VisibleTargetBranch(),
@@ -1259,6 +1259,29 @@ func (r *daemonTargetRuntime) importTargetName(name, id string) string {
 		return id
 	}
 	return name
+}
+
+// reserveImport reserves the import that opts describes into the container
+// that goes by opts.TargetName, or into one made for it, as
+// PrepareDistributedFork does, and marks the branch the import makes there as
+// being made meanwhile (see familyOperations.making). The mark waits for a
+// release of the container under way to end, and keeps one from beginning
+// until the container's record names the import, which a release that begins
+// later reads (see removeRuntimeWhole). Reserved without it, an import went
+// into the record of a runtime that a removal of the runtime's last branch,
+// which had read the record before, was deleting whole: the import's restore
+// found the record gone, "materializing target image cache: container ...
+// does not exist", and its remote fork failed, in a run of the four-client
+// probe. Waiting, the reservation finds the container gone and makes the
+// import one of its own. The caller holds the family's target lock, under
+// which Prepare waits for releases too.
+func (r *daemonTargetRuntime) reserveImport(ctx context.Context, opts ttcbundle.DistributedForkOptions) (ttcbundle.Prepared, error) {
+	branch := opts.VisibleBranch
+	if opts.Migration {
+		branch = opts.TargetBranch
+	}
+	defer r.backend.operations.beginMaking(opts.TargetName, branch)()
+	return r.backend.containerStore().PrepareDistributedFork(ctx, opts)
 }
 
 // reusablePhysicalTarget returns one active physical Sentry for family on
