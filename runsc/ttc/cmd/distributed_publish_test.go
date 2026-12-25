@@ -24,6 +24,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/runsc/specutils"
+	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 )
 
@@ -153,6 +155,155 @@ func TestRetiringNodeSettlesAnOriginPublicationDoesNotFind(t *testing.T) {
 	err := publishRetiringOrigins([]ttcsnapshot.SnapshotID{11}, filesystem, inGraph, publish, publish, settle)
 	if err == nil || !strings.Contains(err.Error(), "publishing remaining filesystem origin 11") || len(settled) != 0 {
 		t.Fatalf("retiring an origin whose dependency is absent: %v, settled %v", err, settled)
+	}
+}
+
+// A retiring node publishes what its repositories hold. A fork of a
+// dehydrated branch copies the branch's image to the node that runs it, and
+// the copy's catalog refers to the image, which the shared GC retires once
+// the node the branch ran on again removed it: publishing the catalog failed
+// the retirement for good, "resolving filesystem origin 229 dependency 61:
+// file does not exist". The retirement discards the copies of branches that
+// no longer run on the node first, and keeps those whose branch's state they
+// may hold, and every copy of a family that a transaction still reads from
+// the node.
+func TestRetiringNodeDiscardsCopiesOfSharedImages(t *testing.T) {
+	root := t.TempDir()
+	manager, err := ttcvolume.OpenManager(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The image, which another node published of a branch.
+	source, err := manager.CreatePrivateWithOrigin(filepath.Join(root, "source"), "source", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ino, err := source.CreateRegular(ttcvolume.MainBranch, ttcvolume.RootInode, "payload", 0600, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(ttcvolume.MainBranch, ino, []byte("payload"), 0); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot(ttcvolume.MainBranch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatal(err)
+	}
+	descriptor.Shared = true
+	// The family's repository here, with a copy of the image for each branch.
+	containerDir := filepath.Join(root, "containers", "family")
+	path := filepath.Join(containerDir, "repositories", "upper")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.CreatePrivateWithOrigin(path, "family", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copies := []string{"b-removed", "b-shared", "b-elsewhere", "b-here", "b-publishing", "b-importing"}
+	catalogs := make(map[string]ttcsnapshot.SnapshotID)
+	for i, branch := range copies {
+		catalogs[branch] = ttcsnapshot.SnapshotID(202 + 2*i)
+		if err := repository.ImportRemoteBranchDescriptorWithOrigins(descriptor, branch, ttcsnapshot.SnapshotID(201+2*i), catalogs[branch]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	repositories := fmt.Sprintf(`[{"source":"/upper","path":%q,"branch":"main","copy_mode":"full-copy","private":true}]`, path)
+	config, err := json.Marshal(map[string]any{"annotations": map[string]string{specutils.AnnotationTTCVolumeRepositories: repositories}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: "family", Name: "family", BundleDir: bundleDir,
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "main", NodeID: "node-b"},
+			{ID: "shared", FilesystemBranch: "b-shared", Unplaced: true, StorageState: "shared"},
+			{ID: "elsewhere", FilesystemBranch: "b-elsewhere", NodeID: "node-b"},
+			{ID: "here", FilesystemBranch: "b-here", NodeID: "node-a"},
+			{ID: "publishing", FilesystemBranch: "b-publishing", Unplaced: true, StorageState: "publishing"},
+		},
+		DistributedForkImports: map[string]ttcbundle.DistributedForkImport{
+			"import": {BranchID: "importing", FilesystemBranch: "b-importing"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The control state of two dehydrated branches' copies.
+	control := func(branch string) string {
+		return existingMemoryBranchDir(root, "family", "dehydrated", ttcbundle.BranchInfo{FilesystemBranch: branch})
+	}
+	for _, branch := range []string{"b-removed", "b-here"} {
+		if err := os.MkdirAll(control(branch), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(control(branch), "control.json"), []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	branches := func() []string {
+		t.Helper()
+		names, err := manager.PrivateBranches(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(names)
+		return names
+	}
+	all := branches()
+	backend := &runtimeBackend{dataRoot: root, nodeID: "node-a"}
+	reading := &cluster.AuthorityState{Transactions: map[string]cluster.Transaction{"fork": {
+		Identity:     cluster.ForkIdentity{TransactionID: "fork", SourceNodeID: "node-a", SourceContainer: "family"},
+		SourceNeeded: true,
+	}}}
+	if err := backend.discardColdImageCopies(reading); err != nil {
+		t.Fatal(err)
+	}
+	if got := branches(); !slices.Equal(got, all) {
+		t.Fatalf("branches while a transaction reads the family from the node = %v, want all of %v", got, all)
+	}
+	for range 2 {
+		if err := backend.discardColdImageCopies(&cluster.AuthorityState{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := branches(), []string{"b-here", "b-importing", "b-publishing", "main"}; !slices.Equal(got, want) {
+		t.Fatalf("branches after the discard = %v, want %v", got, want)
+	}
+	if _, err := os.Stat(control("b-removed")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the removed branch's copy kept its control state (%v)", err)
+	}
+	if _, err := os.Stat(control("b-here")); err != nil {
+		t.Fatalf("the control state of a branch placed here: %v", err)
+	}
+	// What the discarded copies held of the image is gone, for the
+	// retirement to abandon their origins instead of publishing them.
+	repository, err = manager.OpenPrivate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	for branch, catalog := range catalogs {
+		empty, err := repository.OriginEmpty(catalog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		discarded := branch == "b-removed" || branch == "b-shared" || branch == "b-elsewhere"
+		if empty != discarded {
+			t.Fatalf("catalog origin %d of %s empty=%t, want %t", catalog, branch, empty, discarded)
+		}
 	}
 }
 

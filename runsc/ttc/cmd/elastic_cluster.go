@@ -6585,6 +6585,24 @@ func authorityProtectsLocalContainer(state *cluster.AuthorityState, nodeID, cont
 	return false
 }
 
+// authorityReadsLocalSource reports whether a transaction of state still
+// reads containerID, a family's physical container, from node, its source.
+func authorityReadsLocalSource(state *cluster.AuthorityState, nodeID, containerID string) bool {
+	if state == nil || nodeID == "" || containerID == "" {
+		return false
+	}
+	for _, transaction := range state.Transactions {
+		sourcePhysical := transaction.SourcePhysicalContainer
+		if sourcePhysical == "" {
+			sourcePhysical = transaction.Identity.SourceContainer
+		}
+		if transaction.SourceNeeded && transaction.Identity.SourceNodeID == nodeID && sourcePhysical == containerID {
+			return true
+		}
+	}
+	return false
+}
+
 // reclaimUnownedLocalFamilyState completes an evacuation's local-tier fence.
 // Moving authority placement is not enough: the source may still have a paused
 // Sentry serving sparse state. First remove every physical branch whose source

@@ -2829,6 +2829,15 @@ func (b *runtimeBackend) publishRemainingVolatileOrigins() error {
 	if b == nil || b.distributedSource == nil || b.distributedSource.authority == nil || b.nodeID == "" {
 		return nil
 	}
+	// A copy of a shared image has nothing to publish, and may refer to an
+	// image that is gone: see discardColdImageCopies.
+	transactions, err := b.distributedSource.authority.AuthorityStateOf(cluster.AuthorityQuery{Transactions: cluster.All[string]()})
+	if err != nil {
+		return fmt.Errorf("reading the transactions that read from the node: %w", err)
+	}
+	if err := b.discardColdImageCopies(transactions); err != nil {
+		return fmt.Errorf("discarding copies of shared images: %w", err)
+	}
 	// drainNode has fenced and evacuated every runtime. Seal the repositories'
 	// final working generations before consulting the coarse authority provider
 	// directory; publishing a raw working origin is invalid, while creating a
@@ -2934,6 +2943,145 @@ func publishRetiringOrigins(origins []ttcsnapshot.SnapshotID, filesystem map[ttc
 		}
 	}
 	return nil
+}
+
+// discardColdImageCopies discards, from the repositories of this retiring
+// node's families, the copies of shared images that they hold for branches
+// that no longer run here, before the node publishes what the repositories
+// hold. A fork of a dehydrated branch, or a copy from one, makes such a copy
+// of the branch's image on the node that runs it (see ensureLocalColdBranch),
+// and a branch that ran here from its image, and has been published or moved
+// since, leaves its own. Each only caches what the shared store keeps of its
+// branch, and its catalog, which a retirement publishes, refers to the image.
+// The shared GC retires the image once no branch or claim needs it, as once
+// the node the copied branch ran on again removed it: the node's retirement
+// then failed for good, "publishing prepared filesystem origin 229: resolving
+// filesystem origin 229 dependency 61: file does not exist". What else the
+// repository holds of the catalog, a fork's branch or another node's claim,
+// stays and is published.
+//
+// A copy stays for a branch whose state it may hold: one placed here, one
+// unplaced whose publication has not completed, and one being imported here.
+// So do the copies of a family that a transaction still reads from the node,
+// state's.
+func (b *runtimeBackend) discardColdImageCopies(state *cluster.AuthorityState) error {
+	store := b.containerStore()
+	containers, err := store.ContainersWithActiveState()
+	if err != nil {
+		return fmt.Errorf("listing the node's families: %w", err)
+	}
+	var result error
+	for _, info := range containers {
+		if authorityReadsLocalSource(state, b.nodeID, info.ID) {
+			continue
+		}
+		copies, err := b.coldImageCopiesOf(info)
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("finding the copies of shared images that %s holds: %w", info.Name, err))
+			continue
+		}
+		if len(copies) == 0 {
+			continue
+		}
+		done, ok := b.operations.beginRelease(info.ID)
+		if !ok {
+			continue
+		}
+		for _, filesystemBranch := range copies {
+			cached := ttcbundle.BranchInfo{FilesystemBranch: filesystemBranch}
+			// The control state of a dehydrated branch's copy goes first: a
+			// copy found with it is taken as current, and not made again.
+			if err := os.RemoveAll(existingMemoryBranchDir(b.activeDataRoot(), info.ID, "dehydrated", cached)); err != nil {
+				result = errors.Join(result, fmt.Errorf("discarding the control state of %s's copy %s: %w", info.Name, filesystemBranch, err))
+				continue
+			}
+			if err := store.RemoveBranchFilesystems(info.ID, cached); err != nil {
+				result = errors.Join(result, fmt.Errorf("discarding %s's copy %s: %w", info.Name, filesystemBranch, err))
+			}
+		}
+		done()
+	}
+	return result
+}
+
+// coldImageCopiesOf returns, by the filesystem branch that removes them, the
+// copies of shared images that the repositories of the family in info hold
+// here, see discardColdImageCopies.
+func (b *runtimeBackend) coldImageCopiesOf(info ttcbundle.ContainerInfo) ([]string, error) {
+	spec, err := b.containerStore().LoadSpecOf(info)
+	if err != nil {
+		return nil, err
+	}
+	configs, err := specutils.TTCVolumeRepositories(spec)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]struct{})
+	seen := make(map[string]bool)
+	for _, config := range configs {
+		path := filepath.Clean(config.Path)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		catalogs, err := ttcvolume.RemoteCatalogs(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for id, branch := range catalogs {
+			if !branch.RemoteShared {
+				continue
+			}
+			if filesystemBranch, ok := coldImageCopy(info, config, id, b.nodeID); ok {
+				found[filesystemBranch] = struct{}{}
+			}
+		}
+	}
+	copies := make([]string, 0, len(found))
+	for filesystemBranch := range found {
+		copies = append(copies, filesystemBranch)
+	}
+	sort.Strings(copies)
+	return copies, nil
+}
+
+// coldImageCopy reports whether id, a branch of the family in info's
+// repository config that expands a shared image, is a copy that no branch
+// runs from on node (see discardColdImageCopies), and the filesystem branch
+// that removes it.
+func coldImageCopy(info ttcbundle.ContainerInfo, config specutils.TTCVolumeRepository, id, node string) (string, bool) {
+	// The repository's own branch, the family's main or a named volume's,
+	// stays.
+	if id == ttcvolume.MainBranch || id == config.Branch {
+		return "", false
+	}
+	for _, pending := range info.DistributedForkImports {
+		if repositoryPhysicalBranch(config, pending.FilesystemBranch) == id {
+			return "", false
+		}
+	}
+	for _, branch := range info.Branches {
+		filesystemBranch := branch.FilesystemBranch
+		if filesystemBranch == "" {
+			if branch.ID == "main" {
+				filesystemBranch = ttcvolume.MainBranch
+			} else {
+				filesystemBranch = ttcvolume.ScopedBranchID(info.ID, branch.ID)
+			}
+		}
+		if repositoryPhysicalBranch(config, filesystemBranch) != id {
+			continue
+		}
+		if branch.Unplaced {
+			return filesystemBranch, branch.StorageState == "shared"
+		}
+		return filesystemBranch, branch.NodeID != "" && branch.NodeID != node
+	}
+	// The branch was removed.
+	return id, true
 }
 
 func distributedRootfsDigest(info ttcbundle.ContainerInfo, sourceBranch, repositoryID string) (string, error) {
