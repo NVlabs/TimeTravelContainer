@@ -5265,6 +5265,44 @@ func TestDistributedBranchRemovalListsItsFamilyOnce(t *testing.T) {
 	}
 }
 
+// A stats of a branch that does not exist is refused in the words every
+// other command of one is refused in, which name it with its family.
+func TestDistributedStatsOfABranchThatDoesNotExist(t *testing.T) {
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "web")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{ID: "web", Name: "web", NodeID: "node-b", BundleDir: bundleDir}); err != nil {
+		t.Fatal(err)
+	}
+	store, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Create(cluster.PlacementRecord{
+		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main",
+		OwnerNode: "node-b", OwnerIncarnation: "boot-b", State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	server := &daemonServer{
+		dataRoot: root, clusterPlacements: store,
+		clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+	}
+	handled, status, stdout, stderr := server.coordinate(daemonRequest{Args: []string{"stats", "web@gone"}})
+	if !handled || status != 1 || len(stdout) != 0 {
+		t.Fatalf("handled=%t status=%d stdout=%q, want a handled failure", handled, status, stdout)
+	}
+	if want := "ttcd: branch web@gone does not exist\n"; string(stderr) != want {
+		t.Errorf("stderr=%q, want %q", stderr, want)
+	}
+}
+
 // A coordinated stop stops the branches of each node with one stop, which
 // signals them all before it waits for any, and those of all nodes at once:
 // stopped one at a time, each branch whose init ignored its signal held the

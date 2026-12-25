@@ -3605,7 +3605,11 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 		}
 	}
 	if !foundTarget {
-		return true, 1, nil, nil, fmt.Errorf("branch %q does not exist", target.branch)
+		// In the words every other command of a branch that does not exist
+		// is refused in (see the router's): `branch "x13" does not exist`,
+		// without its family, in a probe of stats racing the removal of
+		// their branch.
+		return true, 1, nil, nil, fmt.Errorf("branch %s does not exist", target)
 	}
 	authorityByBranch := make(map[string]cluster.BranchAuthority)
 	if s.distributedSource != nil && s.distributedSource.authority != nil {
