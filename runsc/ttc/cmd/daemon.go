@@ -6967,6 +6967,24 @@ func ownerLossRetry(request daemonRequest, automaticPlacement bool, err error, l
 	return true
 }
 
+// rerouteLostCommand routes request again, which node owner lost before it
+// answered, as its branches are placed now, and reports whether the command
+// still admits an unplaced branch to a node chosen for it, as automatic says
+// it did. One whose branch a node placed meanwhile, as the node it was
+// admitted to does as it starts the command, no longer does: it goes to that
+// node, and waits for it as for any other, a refused connection no longer
+// proving that the command never reached the node. Taken for one of an
+// unplaced branch, the start of a branch that the node chosen for it had
+// placed when it was killed was sent to another node, which refused it:
+// "branch is already placed on node "n3", not requested node "n2"".
+func rerouteLostCommand(dataRoot string, placements cluster.PlacementCatalog, request daemonRequest, owner string, automatic bool) (string, []daemonPlacementClaim, bool) {
+	rerouted, claims, err := daemonCommandPlacementWithCatalog(dataRoot, placements, request.Args)
+	if err != nil {
+		return owner, request.PlacementClaims, automatic
+	}
+	return rerouted, claims, automatic && rerouted == ""
+}
+
 // staleRouteFilter holds back the first frame of a routed command's answer
 // until it knows whether the answer is the owner's refusal of a stale route:
 // that refusal, and the status after it, it keeps from the client, and
@@ -8568,9 +8586,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 					if routing != nil {
 						placements = routing
 					}
-					if rerouted, claims, routeErr := daemonCommandPlacementWithCatalog(s.dataRoot, placements, request.Args); routeErr == nil {
-						owner, request.PlacementClaims = rerouted, claims
-					}
+					owner, request.PlacementClaims, automaticPlacement = rerouteLostCommand(s.dataRoot, placements, request, owner, automaticPlacement)
 				}
 				continue
 			}

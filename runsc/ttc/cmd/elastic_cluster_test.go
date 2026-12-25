@@ -432,6 +432,67 @@ func TestRoutingWaitsForAClaimUnderWay(t *testing.T) {
 	}
 }
 
+// A command that its node lost before it answered goes again as its
+// branches are placed now. The start of a branch that the node it was
+// admitted to placed before it was killed goes to that node, and waits for
+// it: taken for the start of an unplaced branch, whose node refused the
+// connection, it went to another node, which refused it, "branch is already
+// placed on node "n3", not requested node "n2"".
+func TestALostStartOfABranchItsNodePlacedWaitsForTheNode(t *testing.T) {
+	root := t.TempDir()
+	for _, info := range []ttcbundle.ContainerInfo{
+		{ID: "web", Name: "web", Branches: []ttcbundle.BranchInfo{{ID: "main", State: "running"}, {ID: "b", State: "exited"}, {ID: "d", State: "exited"}}},
+		{ID: "cold", Name: "cold", Branches: []ttcbundle.BranchInfo{{ID: "main", State: "exited"}}},
+	} {
+		containerDir := filepath.Join(root, "containers", info.ID)
+		if err := os.MkdirAll(filepath.Join(containerDir, "bundle"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(containerDir, "bundle", "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		info.BundleDir = filepath.Join(containerDir, "bundle")
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []cluster.PlacementRecord{
+		{FamilyID: "web", BranchID: "main", State: cluster.PlacementRunning},
+		// The start's own claim, which its node made before it was killed.
+		{FamilyID: "web", BranchID: "b", State: cluster.PlacementMaterializing},
+		{FamilyID: "web", BranchID: "d", State: cluster.PlacementCorrupted},
+		{FamilyID: "cold", BranchID: "main", State: cluster.PlacementUnplaced},
+	} {
+		if record.State != cluster.PlacementCorrupted && record.State != cluster.PlacementUnplaced {
+			record.PhysicalContainer, record.PhysicalBranch = record.FamilyID, record.BranchID
+			record.OwnerNode, record.OwnerIncarnation = "n3", "boot-3"
+		}
+		if _, err := placements.Create(record, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost := daemonRequest{Args: []string{"start", "web@b"}, PlacementNode: "n3", AutomaticPlacement: true}
+	owner, claims, automatic := rerouteLostCommand(root, placements, lost, "n3", true)
+	if owner != "n3" || len(claims) != 1 || claims[0].BranchID != "b" || automatic {
+		t.Errorf("a lost start of a branch its node placed goes to %q with claims %+v, automatic %t; want to n3, claiming b, no longer automatic", owner, claims, automatic)
+	}
+	// One of a branch that no node places, which its node lost before it
+	// placed it, still admits it.
+	lost.Args = []string{"start", "cold@main"}
+	if owner, _, automatic := rerouteLostCommand(root, placements, lost, "n3", true); owner != "" || !automatic {
+		t.Errorf("a lost start of an unplaced branch goes to %q, automatic %t; want unrouted, still automatic", owner, automatic)
+	}
+	// One that cannot be routed again goes as it went.
+	lost.Args, lost.PlacementClaims = []string{"start", "web@d"}, []daemonPlacementClaim{{FamilyID: "web", BranchID: "d"}}
+	if owner, claims, automatic := rerouteLostCommand(root, placements, lost, "n3", true); owner != "n3" || len(claims) != 1 || !automatic {
+		t.Errorf("a lost start that routing refuses goes to %q with claims %+v, automatic %t; want as before: n3, its claim, automatic", owner, claims, automatic)
+	}
+}
+
 // A migration places its branch on its target at its cutover. A command of
 // the branch meanwhile waits for it, and goes to the target, rather than be
 // refused for the migration's sake, "retry after cutover"; one of a branch
