@@ -77,7 +77,7 @@ func decodeBinaryManifest(data []byte) (SnapshotManifest, error) {
 	if binary.BigEndian.Uint32(data[len(body):]) != crc32.Checksum(body, castagnoli) {
 		return SnapshotManifest{}, errors.New("shared snapshot manifest fails its checksum")
 	}
-	d := graphDecoder{data: body, pos: len(manifestMagic)}
+	d := graphDecoder{data: body, pos: len(manifestMagic), catalogs: make(map[string]string)}
 	var manifest SnapshotManifest
 	manifest.Version = int(d.integer(31))
 	manifest.Snapshot = SnapshotID(d.uvarint())

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 // checkpointFixture returns a graph state with every kind of field a
@@ -121,6 +122,102 @@ func TestGraphCheckpointRoundTrip(t *testing.T) {
 		if !reflect.DeepEqual(got, states[index]) {
 			t.Fatalf("state %d decodes otherwise than encoded", index)
 		}
+	}
+}
+
+// catalogsShared fails t unless the objects that name one source catalog
+// share one string of it, and returns how many objects name one.
+func catalogsShared(t *testing.T, how string, objects []Object) int {
+	t.Helper()
+	first := make(map[string]*byte)
+	named := 0
+	for _, object := range objects {
+		if object.SourceCatalog == "" {
+			continue
+		}
+		named++
+		data := unsafe.StringData(object.SourceCatalog)
+		if seen, ok := first[object.SourceCatalog]; !ok {
+			first[object.SourceCatalog] = data
+		} else if seen != data {
+			t.Fatalf("%s: objects of catalog %q hold strings of their own", how, object.SourceCatalog)
+		}
+	}
+	return named
+}
+
+// The objects a checkpoint, a manifest or the journal records of one replay
+// decode that name one source catalog share one string of it.
+func TestDecodedObjectsShareCatalogs(t *testing.T) {
+	random := rand.New(rand.NewSource(4))
+	state := checkpointFixture(random, 200)
+	want := 0
+	for _, object := range state.Objects {
+		if object.SourceCatalog != "" {
+			want++
+		}
+	}
+	if want < 10 {
+		t.Fatalf("the fixture names %d catalogs", want)
+	}
+	data, err := encodeGraphCheckpoint(&state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeGraphCheckpoint(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var objects []Object
+	for _, object := range decoded.Objects {
+		objects = append(objects, object)
+	}
+	if got := catalogsShared(t, "a checkpoint", objects); got != want {
+		t.Fatalf("a checkpoint decodes %d objects of a catalog, want %d", got, want)
+	}
+
+	manifest := manifestFixture(random, 200)
+	want = 0
+	for _, packed := range manifest.Objects {
+		if packed.Object.SourceCatalog != "" {
+			want++
+		}
+	}
+	if data, err = encodeSharedManifest(&manifest); err != nil {
+		t.Fatal(err)
+	}
+	decodedManifest, err := decodeSharedManifest(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects = objects[:0]
+	for _, packed := range decodedManifest.Objects {
+		objects = append(objects, packed.Object)
+	}
+	if got := catalogsShared(t, "a manifest", objects); want < 10 || got != want {
+		t.Fatalf("a manifest decodes %d objects of a catalog, want %d", got, want)
+	}
+
+	catalogs := make(map[string]string)
+	objects = objects[:0]
+	for round := 0; round < 3; round++ {
+		record := journalFixture(random)
+		data, err := encodeJournalRecord(&record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := decodeJournalRecordSharing(data, catalogs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, op := range decoded.Ops {
+			if op.PutObject != nil {
+				objects = append(objects, *op.PutObject)
+			}
+		}
+	}
+	if got := catalogsShared(t, "journal records", objects); got != 3 {
+		t.Fatalf("journal records decode %d objects of a catalog, want 3", got)
 	}
 }
 

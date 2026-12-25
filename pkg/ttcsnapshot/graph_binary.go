@@ -465,6 +465,9 @@ type graphDecoder struct {
 	// bytes and edges from, in turn.
 	dataArena []byte
 	edgeArena []Edge
+	// catalogs, if not nil, holds each source catalog decoded so far, by
+	// itself: the objects decoded share one string of it.
+	catalogs map[string]string
 }
 
 func (d *graphDecoder) fail(format string, args ...any) {
@@ -576,6 +579,22 @@ func (d *graphDecoder) string() string {
 	return string(d.take(d.uvarint()))
 }
 
+// catalog decodes an object's source catalog, which all the objects one
+// import made name: with catalogs, they share one string of it. A string of
+// its own took an allocation and 80 bytes of each of 500,000 objects.
+func (d *graphDecoder) catalog() string {
+	value := d.take(d.uvarint())
+	if d.catalogs == nil {
+		return string(value)
+	}
+	if catalog, ok := d.catalogs[string(value)]; ok {
+		return catalog
+	}
+	catalog := string(value)
+	d.catalogs[catalog] = catalog
+	return catalog
+}
+
 // bytes decodes a byte string into memory of its own, or of the data arena.
 func (d *graphDecoder) bytes() []byte {
 	n := d.uvarint()
@@ -664,7 +683,7 @@ func (d *graphDecoder) object() Object {
 		}
 	}
 	if flags&objectFlagSource != 0 {
-		object.SourceCatalog = d.string()
+		object.SourceCatalog = d.catalog()
 		object.SourceObject = d.objectID()
 	}
 	return object
@@ -860,7 +879,14 @@ func (d *graphDecoder) op() journalOp {
 
 // decodeJournalRecord decodes a journal record without its frame.
 func decodeJournalRecord(data []byte) (journalRecord, error) {
-	d := graphDecoder{data: data}
+	return decodeJournalRecordSharing(data, nil)
+}
+
+// decodeJournalRecordSharing is decodeJournalRecord, but if catalogs is not
+// nil, the objects it decodes take the strings of their source catalogs from
+// it, and it adds those it lacks.
+func decodeJournalRecordSharing(data []byte, catalogs map[string]string) (journalRecord, error) {
+	d := graphDecoder{data: data, catalogs: catalogs}
 	var record journalRecord
 	record.Sequence = d.uvarint()
 	if count := d.count(); d.err == nil {
@@ -897,7 +923,7 @@ func decodeGraphCheckpoint(data []byte) (graphState, error) {
 	if binary.BigEndian.Uint32(data[len(body):]) != crc32.Checksum(body, castagnoli) {
 		return graphState{}, errors.New("TTC snapshot graph checkpoint fails its checksum")
 	}
-	d := graphDecoder{data: body, pos: len(checkpointMagic)}
+	d := graphDecoder{data: body, pos: len(checkpointMagic), catalogs: make(map[string]string)}
 	objects := d.count()
 	// Each byte and edge of the objects takes at least one byte.
 	dataBytes := d.count()

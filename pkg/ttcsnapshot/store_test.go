@@ -342,6 +342,102 @@ func TestExternallyCoordinatedReloadReplaysJournalSuffix(t *testing.T) {
 	}
 }
 
+// The objects a load decodes that one import made share one string of its
+// catalog, whether the checkpoint holds them, the journal, or the end of it
+// a reload replays.
+func TestLoadedObjectsShareTheirCatalogs(t *testing.T) {
+	dir := t.TempDir()
+	writer, err := OpenExternallyCoordinated(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	reader, err := OpenExternallyCoordinated(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	withExternalTransaction(t, writer, func() {
+		for index := 0; index < 6; index++ {
+			origin, err := writer.AllocateWorking()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A string of its own, as each import's catalog is.
+			catalog := fmt.Sprintf("repository:root:%d", index%2)
+			root := ObjectID{Snapshot: 9, Kind: ObjectKindMetadata, Ordinal: uint64(1 + index)}
+			if _, err := writer.ImportDeferredFilesystemRoot(origin, fmt.Sprintf("branch/b%d", index), catalog, root); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	shared := func(graph *Store, how string) {
+		t.Helper()
+		var objects []Object
+		for _, object := range graph.state.Objects {
+			objects = append(objects, object)
+		}
+		if got := catalogsShared(t, how, objects); got != 6 {
+			t.Fatalf("%s: %d objects of a catalog, want 6", how, got)
+		}
+	}
+	if err := reader.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	shared(reader, "a reload")
+	load := func(how string) {
+		t.Helper()
+		graphStates.mu.Lock()
+		graphStates.entries = make(map[graphFileIdentity]*cachedGraphState)
+		graphStates.objects = 0
+		graphStates.mu.Unlock()
+		graph, err := OpenExternallyCoordinated(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer graph.Close()
+		shared(graph, how)
+	}
+	load("a load of the journal")
+	withExternalTransaction(t, writer, func() {
+		if err := writer.CheckpointExternallyCoordinated(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	load("a load of the checkpoint")
+}
+
+// The index of imported objects a load rebuilds is sized before it is
+// filled: growing it to the 500,000 objects of a family's imports took 70 MB.
+func TestDeferredIndexRebuildIsSized(t *testing.T) {
+	graph := &Store{state: newGraphState()}
+	for index := 0; index < 5000; index++ {
+		id := ObjectID{Snapshot: 1, Kind: ObjectKindMetadata, Ordinal: uint64(1 + index)}
+		graph.state.Objects[id] = Object{ID: id, State: ObjectLive, Refs: 1, SourceCatalog: "catalog", SourceObject: ObjectID{Snapshot: 9, Kind: ObjectKindMetadata, Ordinal: uint64(1 + index)}}
+	}
+	id := ObjectID{Snapshot: 1, Kind: ObjectKindFile, Ordinal: 6000}
+	graph.state.Objects[id] = Object{ID: id, State: ObjectLive, Refs: 1}
+	graph.rebuildDeferredObjectsLocked()
+	if len(graph.deferredObjects) != 5000 {
+		t.Fatalf("the index holds %d objects, want 5000", len(graph.deferredObjects))
+	}
+	keys := make([]deferredKey, 0, len(graph.deferredObjects))
+	for key := range graph.deferredObjects {
+		keys = append(keys, key)
+	}
+	var index map[deferredKey]ObjectID
+	sized := testing.AllocsPerRun(5, func() {
+		// Kept, as the store keeps its index.
+		index = make(map[deferredKey]ObjectID, len(keys))
+		for _, key := range keys {
+			index[key] = ObjectID{}
+		}
+	})
+	if rebuilt := testing.AllocsPerRun(5, graph.rebuildDeferredObjectsLocked); rebuilt > sized {
+		t.Fatalf("rebuilding the index took %v allocations, a sized index %v", rebuilt, sized)
+	}
+}
+
 func TestExternallyCoordinatedCheckpointSwitchesGeneration(t *testing.T) {
 	dir := t.TempDir()
 	writer, err := OpenExternallyCoordinated(dir)

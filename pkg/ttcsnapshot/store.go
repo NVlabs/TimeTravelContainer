@@ -1624,7 +1624,15 @@ func (s *Store) loadGeneration(head graphHead, repairTail bool) error {
 }
 
 func (s *Store) rebuildDeferredObjectsLocked() {
-	s.deferredObjects = make(map[deferredKey]ObjectID)
+	// Sized first: growing it to the 500,000 objects of a family's imports
+	// took 70 MB.
+	count := 0
+	for _, object := range s.state.Objects {
+		if object.SourceCatalog != "" && !object.SourceObject.IsZero() {
+			count++
+		}
+	}
+	s.deferredObjects = make(map[deferredKey]ObjectID, count)
 	for _, object := range s.state.Objects {
 		if object.SourceCatalog != "" && !object.SourceObject.IsZero() {
 			s.deferredObjects[deferredObjectKey(object.SourceCatalog, object.SourceObject)] = object.ID
@@ -1857,6 +1865,8 @@ func (s *Store) replayJournal(repairTail bool) error {
 		return err
 	}
 	s.journalEnd, s.journalWeight = int64(start), int64(start)
+	// The objects of one import's records share their catalog's string.
+	catalogs := make(map[string]string)
 	for offset := 0; offset < len(frames); {
 		at := int64(start + offset)
 		data, length, complete, err := nextJournalRecord(frames[offset:])
@@ -1873,7 +1883,7 @@ func (s *Store) replayJournal(repairTail bool) error {
 			}
 			break
 		}
-		record, err := decodeJournalRecord(data)
+		record, err := decodeJournalRecordSharing(data, catalogs)
 		if err != nil {
 			return fmt.Errorf("decoding TTC snapshot graph journal record at %d: %w", at, err)
 		}
@@ -2192,6 +2202,8 @@ func (s *Store) replayJournalSuffix(repairTail bool) error {
 	offset := 0
 	var records []journalRecord
 	var weight int64
+	// The objects of one import's records share their catalog's string.
+	catalogs := make(map[string]string)
 	for offset < len(journal) {
 		recordStart := base + int64(offset)
 		data, length, complete, err := nextJournalRecord(journal[offset:])
@@ -2206,7 +2218,7 @@ func (s *Store) replayJournalSuffix(repairTail bool) error {
 			}
 			break
 		}
-		record, err := decodeJournalRecord(data)
+		record, err := decodeJournalRecordSharing(data, catalogs)
 		if err != nil {
 			return fmt.Errorf("decoding TTC snapshot graph journal record at %d: %w", recordStart, err)
 		}
