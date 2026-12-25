@@ -7075,6 +7075,18 @@ func runPort(args []string, stdout, stderr io.Writer, backend backend) error {
 			}
 		}
 		bindings = filtered
+		// A branch that no binding of its family names and that does not
+		// exist is refused, as every other command of one is: the list was
+		// empty, as of a branch without published ports, in a probe of the
+		// read commands of ww1@nosuch. A binding outlives its branch on a node
+		// of a cluster, until it is unpublished, and is listed.
+		if len(bindings) == 0 {
+			if ports, ok := backend.(portBranchBackend); ok {
+				if err := ports.portBranchExists(target); err != nil {
+					return err
+				}
+			}
+		}
 		if *jsonOutput {
 			encoder := json.NewEncoder(stdout)
 			encoder.SetIndent("", "  ")
@@ -15192,6 +15204,31 @@ func (b *runtimeBackend) publishPort(target selector, binding ttcbundle.PortBind
 			return fmt.Errorf("starting listener: %w (metadata rollback also failed: %v)", err, rollbackErr)
 		}
 		return fmt.Errorf("starting listener: %w", err)
+	}
+	return nil
+}
+
+// portBranchBackend is a backend that tells whether a branch whose published
+// ports a command lists exists.
+type portBranchBackend interface {
+	// portBranchExists refuses target, a branch, as a command of a branch
+	// that does not exist is refused, if it does not exist.
+	portBranchExists(target selector) error
+}
+
+// portBranchExists implements portBranchBackend: on a node of a cluster, as
+// the node's published-port ingress knows the branch, by its placement,
+// whatever its state; otherwise by its family's record.
+func (b *runtimeBackend) portBranchExists(target selector) error {
+	if b.usesEphemeralPortIngress() {
+		return b.portIngress.Exists(target)
+	}
+	info, err := b.resolveContainer(target.container)
+	if err != nil {
+		return err
+	}
+	if _, err := persistentBranchInfo(info, target.branch); err != nil {
+		return fmt.Errorf("branch %s does not exist", target)
 	}
 	return nil
 }

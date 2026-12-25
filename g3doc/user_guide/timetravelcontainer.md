@@ -1421,11 +1421,13 @@ ttc port ls --json web@child
 ttc port unpublish web@child 127.0.0.1:8082:80
 ```
 
-`publish`, `unpublish`, and `port ls` all require a full branch selector.
+`publish`, `unpublish`, and `port ls` all require a full branch selector,
+and `port ls` refuses a branch that does not exist, as other commands do.
 In a cluster, run `ttc port ls --json` against the publishing daemon to
 inspect its local listeners, and publish them again after that daemon
-restarts. Publishing the same branch on another node creates an independent
-ingress listener there.
+restarts. A listener outlives the removal of its branch, and that daemon
+keeps listing it until it is unpublished. Publishing the same branch on
+another node creates an independent ingress listener there.
 
 Live-fork policy deliberately distinguishes internal from external flows:
 

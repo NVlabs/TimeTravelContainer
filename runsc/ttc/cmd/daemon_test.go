@@ -3450,6 +3450,50 @@ func TestPrepareControlOnlyClusterProbesComputeSeed(t *testing.T) {
 	}
 }
 
+// A control-only gateway, which runs a port command itself, tells whether a
+// branch whose published ports a port ls lists exists from a read of the
+// authority's placements, whatever the branch's state.
+func TestControlOnlyPortBranchExists(t *testing.T) {
+	var queries atomic.Int32
+	authority := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		_ = json.NewEncoder(w).Encode(cluster.AuthorityState{Placements: map[string]cluster.PlacementRecord{
+			"main": {FamilyID: "family", FamilyName: "app", BranchID: "main", PhysicalContainer: "physical", PhysicalBranch: "main", OwnerNode: "compute-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning},
+			"x":    {FamilyID: "family", FamilyName: "app", BranchID: "x", State: cluster.PlacementUnplaced},
+		}})
+	}))
+	defer authority.Close()
+	client, err := cluster.NewPlainClient(authority.URL, "login-gateway", "test-cluster-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := &controlOnlyCluster{nodeID: "login-gateway", peers: []controlOnlyPeer{{nodeID: "compute-a", url: authority.URL, client: client}}}
+	gateway := &runtimeBackend{portIngress: newRoutedPortIngressManager(controlOnlyPortIngressRouter{cluster: control, root: t.TempDir()})}
+	for _, tc := range []struct {
+		target  selector
+		wantErr string
+	}{
+		{target: selector{container: "app", branch: "main"}},
+		{target: selector{container: "app", branch: "x"}},
+		{target: selector{container: "family", branch: "x"}},
+		{target: selector{container: "app", branch: "nosuch"}, wantErr: "branch app@nosuch does not exist"},
+		{target: selector{container: "web", branch: "main"}, wantErr: "branch web@main does not exist"},
+	} {
+		before := queries.Load()
+		err := gateway.portBranchExists(tc.target)
+		if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+			t.Errorf("portBranchExists(%s)=%v, want %q", tc.target, err, tc.wantErr)
+		}
+		if queries.Load() != before+1 {
+			t.Errorf("portBranchExists(%s) read the authority %d times, want once", tc.target, queries.Load()-before)
+		}
+	}
+	unavailable := &runtimeBackend{portIngress: newRoutedPortIngressManager(controlOnlyPortIngressRouter{})}
+	if err := unavailable.portBranchExists(selector{container: "app", branch: "main"}); err == nil || err.Error() != "control-only cluster is unavailable" {
+		t.Errorf("portBranchExists with no cluster=%v", err)
+	}
+}
+
 // Between holders, a join asks again.
 func TestJoinAuthorityWaitsForAHolder(t *testing.T) {
 	calls := 0

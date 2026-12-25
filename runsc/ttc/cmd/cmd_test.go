@@ -1175,6 +1175,130 @@ func TestPortCommandsAreBranchAware(t *testing.T) {
 	}
 }
 
+// A port ls of a branch that no binding of its family names is refused if the
+// branch does not exist, as every other command of one is, and lists nothing
+// if it does; a binding of a branch is listed whether or not the branch still
+// exists, as one outlives its branch on a node of a cluster until it is
+// unpublished, and asks nothing of the branch.
+func TestPortListRefusesABranchThatDoesNotExist(t *testing.T) {
+	missing := errors.New("branch web@nosuch does not exist")
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		exists      error
+		wantStatus  int
+		wantStdout  string
+		wantStderr  string
+		wantChecked []selector
+	}{
+		{name: "missing", args: []string{"web@nosuch"}, exists: missing, wantStatus: 1, wantStderr: "ttc: branch web@nosuch does not exist\n", wantChecked: []selector{{container: "web", branch: "nosuch"}}},
+		{name: "missing json", args: []string{"--json", "web@nosuch"}, exists: missing, wantStatus: 1, wantStderr: "ttc: branch web@nosuch does not exist\n", wantChecked: []selector{{container: "web", branch: "nosuch"}}},
+		{name: "unpublished", args: []string{"web@child"}, wantStdout: "TARGET", wantChecked: []selector{{container: "web", branch: "child"}}},
+		{name: "unpublished json", args: []string{"--json", "web@child"}, wantStdout: "[]\n", wantChecked: []selector{{container: "web", branch: "child"}}},
+		{name: "published", args: []string{"web@main"}, exists: missing, wantStdout: "web@main"},
+		{name: "gone", args: []string{"web@gone"}, exists: errors.New("branch web@gone does not exist"), wantStdout: "web@gone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &fakeBackend{portBranchErr: tc.exists, portList: []ttcbundle.PortBinding{
+				{HostIP: "127.0.0.1", HostPort: 8080, ContainerPort: 80, Protocol: "tcp", BranchID: "main"},
+				{HostIP: "127.0.0.1", HostPort: 8081, ContainerPort: 80, Protocol: "tcp", BranchID: "gone"},
+			}}
+			var stdout, stderr bytes.Buffer
+			status := runCommand(append([]string{"port", "ls"}, tc.args...), &stdout, &stderr, b)
+			if status != tc.wantStatus || stderr.String() != tc.wantStderr {
+				t.Fatalf("port ls %v: status=%d, stderr=%q; want %d, %q", tc.args, status, stderr.String(), tc.wantStatus, tc.wantStderr)
+			}
+			if tc.wantStdout == "" && stdout.Len() != 0 || !strings.Contains(stdout.String(), tc.wantStdout) {
+				t.Errorf("port ls %v: stdout=%q, want %q in it", tc.args, stdout.String(), tc.wantStdout)
+			}
+			if strings.Count(stdout.String(), "web@") > 1 {
+				t.Errorf("port ls %v: stdout=%q lists more than its branch", tc.args, stdout.String())
+			}
+			if !slices.Equal(b.portBranchChecked, tc.wantChecked) {
+				t.Errorf("port ls %v asked of %v, want %v", tc.args, b.portBranchChecked, tc.wantChecked)
+			}
+		})
+	}
+}
+
+// A node tells whether a branch whose published ports a port ls lists exists,
+// as a command of a branch that does not exist is refused, by its family's
+// record on a single node, and by its placement, whatever its state, in a
+// cluster, where the node holds no record of a branch placed on another.
+func TestPortBranchExists(t *testing.T) {
+	root := t.TempDir()
+	bundleDir := filepath.Join(root, "containers", "web", "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	info := ttcbundle.ContainerInfo{ID: "web", Name: "web", BundleDir: bundleDir, NetworkMode: "ttc", Branches: []ttcbundle.BranchInfo{
+		{ID: "main", State: "running", CreatedAt: time.Now()},
+		{ID: "x", State: "exited", CreatedAt: time.Now()},
+	}}
+	if err := writeCurrentBundleFixture(filepath.Join(root, "containers", "web", "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, placement := range []cluster.PlacementRecord{
+		{FamilyID: "family", FamilyName: "app", BranchID: "main", PhysicalContainer: "physical", PhysicalBranch: "main", OwnerNode: "node-b", OwnerIncarnation: "boot-b", State: cluster.PlacementRunning},
+		{FamilyID: "family", FamilyName: "app", BranchID: "x", State: cluster.PlacementUnplaced},
+	} {
+		if _, err := placements.Create(placement, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	single := &runtimeBackend{dataRoot: root, portIngress: newPortIngressManager(&daemonServer{dataRoot: root})}
+	clustered := &runtimeBackend{dataRoot: root, portIngress: newPortIngressManager(&daemonServer{dataRoot: root, clusterPlacements: placements})}
+	unreadable := &runtimeBackend{dataRoot: root, portIngress: newPortIngressManager(&daemonServer{dataRoot: root, clusterPlacements: unreadablePlacements{placements}})}
+	standalone := newPortIngressManager(&daemonServer{dataRoot: root})
+	notFound := (&ttcbundle.NotFoundError{Identifier: "nosuch"}).Error()
+	for _, tc := range []struct {
+		name    string
+		exists  func(selector) error
+		target  selector
+		wantErr string
+	}{
+		{name: "single main", exists: single.portBranchExists, target: selector{container: "web", branch: "main"}},
+		{name: "single exited", exists: single.portBranchExists, target: selector{container: "web", branch: "x"}},
+		{name: "single missing", exists: single.portBranchExists, target: selector{container: "web", branch: "nosuch"}, wantErr: "branch web@nosuch does not exist"},
+		{name: "single removed", exists: single.portBranchExists, target: selector{container: "web", branch: "y"}, wantErr: "branch web@y does not exist"},
+		{name: "single other family", exists: single.portBranchExists, target: selector{container: "nosuch", branch: "main"}, wantErr: notFound},
+		{name: "cluster main", exists: clustered.portBranchExists, target: selector{container: "app", branch: "main"}},
+		{name: "cluster unplaced", exists: clustered.portBranchExists, target: selector{container: "app", branch: "x"}},
+		{name: "cluster by ID", exists: clustered.portBranchExists, target: selector{container: "family", branch: "x"}},
+		{name: "cluster missing", exists: clustered.portBranchExists, target: selector{container: "app", branch: "nosuch"}, wantErr: "branch app@nosuch does not exist"},
+		{name: "cluster record only", exists: clustered.portBranchExists, target: selector{container: "web", branch: "main"}, wantErr: "branch web@main does not exist"},
+		{name: "cluster unreadable", exists: unreadable.portBranchExists, target: selector{container: "app", branch: "main"}, wantErr: "reading placement: input/output error"},
+		{name: "router main", exists: standalone.Exists, target: selector{container: "web", branch: "main"}},
+		{name: "router missing", exists: standalone.Exists, target: selector{container: "web", branch: "nosuch"}, wantErr: "branch web@nosuch does not exist"},
+		{name: "router other family", exists: standalone.Exists, target: selector{container: "nosuch", branch: "main"}, wantErr: notFound},
+		{name: "no ingress", exists: (*portIngressManager)(nil).Exists, target: selector{container: "web", branch: "main"}, wantErr: "published-port ingress is unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.exists(tc.target)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr) {
+				t.Fatalf("exists(%s)=%v, want %q", tc.target, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// unreadablePlacements is a placement catalog whose placements cannot be read
+// one by one.
+type unreadablePlacements struct {
+	cluster.PlacementCatalog
+}
+
+func (unreadablePlacements) Lookup(family, branch string) (*cluster.PlacementRecord, error) {
+	return nil, errors.New("reading placement: input/output error")
+}
+
 func TestParsePublishedPortsAssignsInitialBranch(t *testing.T) {
 	bindings, err := parsePublishedPorts([]string{"127.0.0.1:8080:80"})
 	if err != nil {
@@ -12424,6 +12548,8 @@ type fakeBackend struct {
 	publishedBinding    ttcbundle.PortBinding
 	portListContainer   string
 	portList            []ttcbundle.PortBinding
+	portBranchErr       error
+	portBranchChecked   []selector
 	unpublishedTarget   selector
 	unpublishedBinding  ttcbundle.PortBinding
 	paused              selector
@@ -12719,6 +12845,11 @@ func (b *fakeBackend) publishPort(target selector, binding ttcbundle.PortBinding
 func (b *fakeBackend) listPorts(container string) ([]ttcbundle.PortBinding, error) {
 	b.portListContainer = container
 	return append([]ttcbundle.PortBinding(nil), b.portList...), b.err
+}
+
+func (b *fakeBackend) portBranchExists(target selector) error {
+	b.portBranchChecked = append(b.portBranchChecked, target)
+	return b.portBranchErr
 }
 
 func (b *fakeBackend) unpublishPort(target selector, binding ttcbundle.PortBinding) error {

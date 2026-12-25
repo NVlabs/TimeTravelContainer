@@ -59,6 +59,10 @@ type portIngressManager struct {
 type portIngressRouter interface {
 	Resolve(selector) (selector, error)
 	ResolveFamily(string) (string, error)
+	// Exists refuses a branch, as a command of a branch that does not exist
+	// is refused, if it does not exist: in a cluster, if the authority has
+	// no placement of it, whatever its state.
+	Exists(selector) error
 	// Forward connects a connection to a port of the guest of a target,
 	// which it resolves as Resolve does, from the same reads of the
 	// authority that route the connection.
@@ -223,6 +227,31 @@ func isContainerID(s string) bool {
 
 func (r daemonPortIngressRouter) serverStore() ttcbundle.Store {
 	return ttcbundle.Store{Root: r.server.dataRoot, ActiveRoot: r.server.localRoot, CPUFeatures: r.server.cpuFeatures, CPUTopology: r.server.cpuTopology}
+}
+
+// Exists implements portIngressRouter.Exists, from the placement catalog in a
+// cluster, or the family's record.
+func (r daemonPortIngressRouter) Exists(target selector) error {
+	if r.server == nil {
+		return errors.New("published-port daemon is unavailable")
+	}
+	if r.server.clusterPlacements == nil {
+		info, err := r.serverStore().LoadContainer(target.container)
+		if err != nil {
+			return err
+		}
+		if _, err := persistentBranchInfo(info, target.branch); err != nil {
+			return fmt.Errorf("branch %s does not exist", target)
+		}
+		return nil
+	}
+	if _, _, _, err := r.placementOf(target); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("branch %s does not exist", target)
+		}
+		return err
+	}
+	return nil
 }
 
 func (r daemonPortIngressRouter) ResolveFamily(container string) (string, error) {
@@ -429,6 +458,19 @@ func (r controlOnlyPortIngressRouter) resolve(ctx context.Context, target select
 	return placement, nil
 }
 
+// Exists implements portIngressRouter.Exists, from a read of the
+// authority's placements.
+func (r controlOnlyPortIngressRouter) Exists(target selector) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	state, err := r.placements(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = controlOnlyPlacement(state, target)
+	return err
+}
+
 func (r controlOnlyPortIngressRouter) ResolveFamily(container string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -485,6 +527,15 @@ func (m *portIngressManager) List(container string) ([]ttcbundle.PortBinding, er
 		}
 	}
 	return result, nil
+}
+
+// Exists refuses target, a branch, if it does not exist (see
+// portIngressRouter.Exists).
+func (m *portIngressManager) Exists(target selector) error {
+	if m == nil || m.router == nil {
+		return errors.New("published-port ingress is unavailable")
+	}
+	return m.router.Exists(target)
 }
 
 func (m *portIngressManager) Unpublish(target selector, binding ttcbundle.PortBinding) error {
