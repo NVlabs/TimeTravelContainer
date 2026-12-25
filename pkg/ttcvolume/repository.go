@@ -562,7 +562,8 @@ func (r *Repository) PrepareBranchPublication(branchID string) ([]ttcsnapshot.Sn
 // prepareWholeBranchPublication is PrepareBranchPublication, but publishing
 // the catalogs of shared images too, as every catalog was before: a retiring
 // node publishes all it provides, and other nodes may still read its
-// catalogs by their own identities.
+// catalogs by their own identities. What the node never read of them, it
+// publishes as deferred stubs.
 func (r *Repository) prepareWholeBranchPublication(branchID string) ([]ttcsnapshot.SnapshotID, error) {
 	r.lockRemoteLifecycleForMaterialization()
 	defer r.remoteLifecycleMu.Unlock()
@@ -680,7 +681,15 @@ func (r *Repository) prepareBranchPublication(branchID string, byReference bool)
 				continue
 			}
 			object, ok := r.graph.Object(id)
-			if !ok || object.State != ttcsnapshot.ObjectLive || object.Deferred {
+			// A retiring node fetches nothing: the sources its runtimes read
+			// through went with them. What none of them read, it publishes as
+			// it is, a deferred stub, which the publication path-compresses
+			// through the stub's source in the shared store: the diff base of
+			// an import of a dehydrated branch that the node forked, which a
+			// Sentry's drain leaves lazy. The retirement refused the base for
+			// good, "filesystem graph object ... is missing, deferred, or not
+			// live", and the node never stopped.
+			if !ok || object.State != ttcsnapshot.ObjectLive || object.Deferred && byReference {
 				return fmt.Errorf("filesystem graph object %s is missing, deferred, or not live", id)
 			}
 			snapshot, ok := r.graph.Snapshot(id.Snapshot)

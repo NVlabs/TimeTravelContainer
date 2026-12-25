@@ -2414,6 +2414,120 @@ func TestMaterializeAttachedRemoteObjectsLeavesAnUnsourcedImport(t *testing.T) {
 	}
 }
 
+// A node that forks a dehydrated branch imports the branch's shared image
+// beside the fork, with the branch's diff base, which nothing there reads
+// and which a Sentry's drain leaves lazy. The node's retirement prepares
+// every branch of its repositories for publication, and refused the
+// import's base, a deferred stub, for good: "filesystem graph object ... is
+// missing, deferred, or not live". It publishes the stub as it is, and the
+// publication path-compresses it through its source in the shared store.
+func TestRetirementPublishesAnImportsLazyDiffBase(t *testing.T) {
+	sourceManager := openTestManager(t)
+	source, err := sourceManager.Create("source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	ino, err := source.CreateRegular(MainBranch, RootInode, "artifact", 0644, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt(MainBranch, ino, []byte("base"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork(MainBranch, "dehydrated"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.Fork("dehydrated", "sealed"); err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := source.DescribeRemoteSnapshot("dehydrated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if descriptor.BaseRoot.IsZero() || descriptor.BaseRoot == descriptor.Root {
+		t.Fatalf("descriptor roots current=%s base=%s", descriptor.Root, descriptor.BaseRoot)
+	}
+	descriptor.Shared = true
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, snapshot := range source.graph.Inspect().Snapshots {
+		if snapshot.State != ttcsnapshot.SnapshotWorking {
+			if err := shared.Publish(context.Background(), source.graph, snapshot.ID, source.data); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	targetManager := openTestManager(t)
+	target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, "target"), "target", descriptor, "imported", 100, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	tx, err := target.BeginForkWithOrigins("imported", "fork", 102, 103)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	serverErr := attachTestRemote(t, source, target, "dehydrated", "fork", testSharedCatalog{store: shared})
+	if err := target.MaterializeAttachedRemoteObjects(); err != nil {
+		t.Fatalf("draining the fork's source: %v", err)
+	}
+	select {
+	case err := <-serverErr:
+		if err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the fork's source remained attached after the drain")
+	}
+	if got := readAll(t, target, "fork", ino); got != "changed" {
+		t.Fatalf("the fork reads %q once its source is gone, want %q", got, "changed")
+	}
+	base, ok := target.graph.Root(graphBaseRootName("imported"))
+	if !ok {
+		t.Fatal("the import has no diff base")
+	}
+	if stub, ok := target.graph.Object(base); !ok || !stub.Deferred {
+		t.Fatalf("the import's diff base %s after the drain (%+v, %t), want a deferred stub", base, stub, ok)
+	}
+
+	retired, err := target.PrepareRetirementPublication()
+	if err != nil {
+		t.Fatalf("preparing the retirement: %v", err)
+	}
+	if !slices.Contains(retired, base.Snapshot) {
+		t.Fatalf("retirement origins %v omit %d, the import's base's", retired, base.Snapshot)
+	}
+	for _, origin := range retired {
+		if empty, err := target.OriginEmpty(origin); err != nil || empty {
+			continue
+		}
+		if err := target.PublishOriginHandoff(context.Background(), shared, origin); err != nil {
+			t.Fatalf("publishing retired origin %d: %v", origin, err)
+		}
+	}
+	published, err := shared.Object(base)
+	if err != nil {
+		t.Fatalf("the import's diff base %s was not published: %v", base, err)
+	}
+	want, ok := source.graph.Object(descriptor.BaseRoot)
+	if !ok {
+		t.Fatalf("the source has no diff base %s", descriptor.BaseRoot)
+	}
+	if published.Deferred || !bytes.Equal(published.Data, want.Data) || !slices.Equal(published.Children, want.Children) {
+		t.Fatalf("published diff base %+v, want its source %+v", published, want)
+	}
+}
+
 // RemoteCatalogs names, by branch, the catalog each branch of a repository
 // still expands, a local fork inheriting its source's, from the branch
 // records alone.
