@@ -1511,3 +1511,157 @@ func TestReserveRemoteTargetDoesNotRetryDrainingNode(t *testing.T) {
 		t.Fatalf("reservation error=%v attempts=%d, want original error after one attempt", err, attempts.Load())
 	}
 }
+
+// An export of a branch that came to its node by a remote fork or a migration
+// waits, until its deadline, for that import's handoff of the branch's memory
+// to the shared store, whose image it then shares: while the import is
+// published, and while it drains by the handoff until the branch's record
+// names the image. It does not wait for an import that drains eagerly or has
+// ended, for a branch no import made, or once its own transaction has ended.
+func TestExportWaitsForItsImportHandoff(t *testing.T) {
+	transactions, err := cluster.OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:" + strings.Repeat("1", 64)
+	now := time.Now()
+	id := func(n int) string { return fmt.Sprintf("fork-0123456789abcdef0123456789abcd%02d", n) }
+	// Imports 1-3 brought branches b1-b3 of "physical" to node-b; exports
+	// 11-14 take b1-b4 on to node-c, and export 15 b1 too.
+	create := func(tx, source, target, sourceContainer, sourceBranch, targetContainer, targetBranch string) {
+		t.Helper()
+		if err := transactions.Create(&cluster.Transaction{
+			Identity: cluster.ForkIdentity{
+				TransactionID: tx, SourceNodeID: source, TargetNodeID: target,
+				SourceContainer: sourceContainer, SourceBranch: sourceBranch, TargetContainer: targetContainer,
+				TargetBranch: targetBranch, TargetVisibleBranch: "v" + targetBranch,
+				ImageDigest: digest, RootfsDigest: digest, RepositoryID: "repository",
+			},
+			State: cluster.TransactionPreparing, Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish := func(tx string) *cluster.Transaction {
+		t.Helper()
+		record, err := transactions.Advance(tx, 1, cluster.TransactionTargetReserved, "", now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if record, err = transactions.BindSession(tx, record.Revision, "sha256:"+strings.Repeat("a", 64), now); err != nil {
+			t.Fatal(err)
+		}
+		for _, next := range []cluster.TransactionState{cluster.TransactionTargetRestoring, cluster.TransactionTargetPaused} {
+			if record, err = transactions.Advance(tx, record.Revision, next, "", now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if record, err = transactions.Publish(tx, record.Revision, false, true, now); err != nil {
+			t.Fatal(err)
+		}
+		return record
+	}
+	for n := 1; n <= 3; n++ {
+		create(id(n), "node-a", "node-b", "web", "main", "physical", fmt.Sprintf("b%d", n))
+	}
+	for n := 11; n <= 15; n++ {
+		branch := fmt.Sprintf("b%d", n-10)
+		if n == 15 {
+			branch = "b1"
+		}
+		create(id(n), "node-b", "node-c", "physical", branch, "other", id(n))
+	}
+	imported := publish(id(1))
+	// Import 2 drains eagerly, by no handoff; import 3 was canceled.
+	eager := publish(id(2))
+	if _, err := transactions.Advance(id(2), eager.Revision, cluster.TransactionDraining, "", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := transactions.Advance(id(3), 1, cluster.TransactionCanceled, "", now); err != nil {
+		t.Fatal(err)
+	}
+	// Export 15 was canceled.
+	if _, err := transactions.Advance(id(15), 1, cluster.TransactionCanceled, "", now); err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "physical")
+	info := ttcbundle.ContainerInfo{
+		ID: "physical", Name: "physical", NodeID: "node-b", BundleDir: filepath.Join(containerDir, "bundle"),
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "b1", NodeID: "node-b", State: "running", CreatedAt: time.Unix(1, 0).UTC(), DistributedForkTransactionID: id(1)},
+			{ID: "b2", NodeID: "node-b", State: "running", CreatedAt: time.Unix(2, 0).UTC(), DistributedForkTransactionID: id(2)},
+			{ID: "b3", NodeID: "node-b", State: "running", CreatedAt: time.Unix(3, 0).UTC(), DistributedForkTransactionID: id(3)},
+			{ID: "b4", NodeID: "node-b", State: "running", CreatedAt: time.Unix(4, 0).UTC()},
+		},
+	}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	write := func() {
+		t.Helper()
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write()
+	backend := &runtimeBackend{dataRoot: root, nodeID: "node-b", distributedSource: &distributedSourceRuntime{transactions: transactions}}
+
+	retried := make(chan string, 16)
+	later := time.Now().Add(time.Minute)
+	waits := func(export string, deadline time.Time) bool {
+		return backend.deferExportForImportHandoff("physical", export, deadline, func() { retried <- export })
+	}
+	check := func(what, export string, want bool) {
+		t.Helper()
+		if got := waits(export, later); got != want {
+			t.Fatalf("%s: the export waits=%t, want %t", what, got, want)
+		}
+	}
+	check("an import awaiting its handoff", id(11), true)
+	select {
+	case export := <-retried:
+		if export != id(11) {
+			t.Fatalf("export %s looked again, want %s", export, id(11))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiting export did not look again")
+	}
+	if waits(id(11), time.Now()) {
+		t.Fatal("the export waits past its deadline")
+	}
+	check("an export that was canceled", id(15), false)
+	check("an import that drains eagerly", id(12), false)
+	check("an import that was canceled", id(13), false)
+	check("a branch no import made", id(14), false)
+
+	handoff := cluster.GraphHandoffDescriptor{
+		GraphManifest: "cluster/memory-manifests/import.manifest", GraphSnapshot: 9,
+		GraphRootObjects: "0000000000000009-03-0000000000000c62",
+	}
+	if imported, err = transactions.BindGraphHandoff(id(1), imported.Revision, handoff, now); err != nil {
+		t.Fatal(err)
+	}
+	check("an import whose handoff is bound", id(11), true)
+	if imported, err = transactions.Advance(id(1), imported.Revision, cluster.TransactionDraining, "", now); err != nil {
+		t.Fatal(err)
+	}
+	check("an import draining by its handoff", id(11), true)
+	info.Branches[0].SnapshotID = 9
+	info.Branches[0].MemoryRootObjects = []string{handoff.GraphRootObjects}
+	write()
+	check("a branch whose record names the image", id(11), false)
+	info.Branches[0].SnapshotID, info.Branches[0].MemoryRootObjects = 0, nil
+	write()
+	if _, err := transactions.Advance(id(1), imported.Revision, cluster.TransactionCanceled, "", now); err != nil {
+		t.Fatal(err)
+	}
+	check("an import that ended", id(11), false)
+	for len(retried) != 0 {
+		<-retried
+	}
+}

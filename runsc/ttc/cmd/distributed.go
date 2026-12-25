@@ -2298,6 +2298,74 @@ func (b *runtimeBackend) distributedExportImages(containerID, transactionID stri
 	return branchCaptureImages(info, branchID)
 }
 
+// deferExportForImportHandoff schedules retry, distributedImportHandoffRetry
+// later, and reports true, if the export of the source branch of transaction,
+// in containerID, is to wait for its import's handoff, until deadline. The
+// branch came here by a remote fork or a migration whose own source has yet
+// to hand the branch's memory to the shared store, as it does on its own once
+// it has exported it. Exported then, every page of the branch was written
+// again, and published beside the image of the same memory that the handoff
+// published: a remote fork migrated on at once held its 1.5 GiB four times
+// over. Exported once the handoff names that image, it shares its pages.
+func (b *runtimeBackend) deferExportForImportHandoff(containerID, transactionID string, deadline time.Time, retry func()) bool {
+	if !time.Now().Before(deadline) || !b.exportAwaitsImportHandoff(containerID, transactionID) {
+		return false
+	}
+	if _, terminal := b.distributedSource.sourceTransactionTerminalAction(transactionID); terminal {
+		return false
+	}
+	b.distributedSource.scheduleHandoffAfter(distributedImportHandoffRetry, retry)
+	return true
+}
+
+// exportAwaitsImportHandoff reports whether the source branch of transaction,
+// in containerID, still pages its memory in from the source of the remote fork
+// or migration that made it, which has yet to hand that memory to the shared
+// store: the import is published, or draining by a handoff, and the branch's
+// record names no image of it, whose pages an export would share. An import
+// that drains eagerly, as a node's drain has it, has no image to await, and
+// one that has ended none either.
+func (b *runtimeBackend) exportAwaitsImportHandoff(containerID, transactionID string) bool {
+	if b.distributedSource == nil || b.distributedSource.transactions == nil {
+		return false
+	}
+	tx, err := b.distributedSource.transactions.Load(transactionID)
+	if err != nil {
+		return false
+	}
+	branchID := tx.SourcePhysicalBranch
+	if branchID == "" {
+		branchID = tx.Identity.SourceBranch
+	}
+	info, err := b.containerStore().LoadContainer(containerID)
+	if err != nil {
+		return false
+	}
+	for _, branch := range info.Branches {
+		if branch.ID != branchID {
+			continue
+		}
+		if branch.DistributedForkTransactionID == "" || branch.DistributedForkTransactionID == transactionID ||
+			(branch.SnapshotID != 0 && len(branch.MemoryRootObjects) != 0) {
+			return false
+		}
+		imported, err := b.distributedSource.transactions.Load(branch.DistributedForkTransactionID)
+		if err != nil {
+			return false
+		}
+		// The target binds a handoff to a published import, records its image
+		// in the branch's record, and only then drains by it.
+		switch imported.State {
+		case cluster.TransactionPublished:
+			return true
+		case cluster.TransactionDraining:
+			return imported.GraphHandoff != nil
+		}
+		return false
+	}
+	return false
+}
+
 // publishGraphManifestDependencies makes every immutable chunk named by a
 // flattened restore manifest independently readable before its new root is
 // advertised. An interrupted export may leave a later capture rooted in a new
@@ -4274,9 +4342,20 @@ func (b *runtimeBackend) handoffDistributedFork(peer *cluster.Client, sourceCont
 // frozen snapshot ledger waits before it exports again.
 const distributedHandoffFreezeRetry = time.Second
 
+// distributedImportHandoffRetry is how long a graph handoff whose source
+// branch awaits its own import's handoff waits before it looks again; see
+// exportAwaitsImportHandoff.
+const distributedImportHandoffRetry = time.Second
+
 // handoffDistributedForkUntil is handoffDistributedFork, which waits out, until
-// deadline, the freezes of the snapshots its export references.
+// deadline, the freezes of the snapshots its export references, and the
+// handoff of the memory its source branch still pages in from elsewhere.
 func (b *runtimeBackend) handoffDistributedForkUntil(peer *cluster.Client, sourceContainer, transactionID string, revision uint64, relay *distributedPageRelay, deadline time.Time) {
+	if b.deferExportForImportHandoff(sourceContainer, transactionID, deadline, func() {
+		b.handoffDistributedForkUntil(peer, sourceContainer, transactionID, revision, relay, deadline)
+	}) {
+		return
+	}
 	// A successful handoff makes its transaction-scoped pack and intent
 	// unreachable. Collection must follow the terminal transition here rather
 	// than relying on the daemon's periodic maintenance loop: an elastic source
