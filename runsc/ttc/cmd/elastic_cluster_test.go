@@ -5170,10 +5170,16 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 		// admitted has the removal take b1 as the command, admitted, runs on
 		// it, which fails in the node's words.
 		admitted bool
-		sent     []string
-		status   int
-		stdout   string
-		stderr   string
+		// takes has the node's removal, admitted, fail for the branches
+		// another removal took as it ran, b1, or "all", which it refuses as
+		// ones that do not exist, having removed the others; kept leaves b1
+		// placed.
+		takes  string
+		kept   bool
+		sent   []string
+		status int
+		stdout string
+		stderr string
 	}{
 		{name: "stop", args: []string{"stop", "-t", "1", "web"}, sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
 		{name: "dehydration", args: []string{"dehydrate", "web"}, sent: []string{"dehydrate web@b1", "dehydrate web@main"}, stdout: "web\n"},
@@ -5214,6 +5220,17 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			sent: []string{"stop -t 1 web@b1 web@main"}, status: 1, stderr: forkGone},
 		{name: "stop, a branch removed as it ran", args: []string{"stop", "-t", "1", "web"}, admitted: true,
 			sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
+		// A removal that another removal took a branch from as it ran
+		// removed the others; one it took every branch from is refused as
+		// a family that does not exist, once.
+		{name: "removal, a branch taken as it ran", args: []string{"rm", "/web/"}, takes: "b1", sent: []string{
+			"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, stdout: "/web/\n"},
+		{name: "removal, every branch taken as it ran", args: []string{"rm", "/web/"}, takes: "all", sent: []string{
+			"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
+		}, status: 1, stderr: "ttc: container \"web\" does not exist\n"},
+		{name: "removal, a branch refused that is placed", args: []string{"rm", "/web/"}, takes: "b1", kept: true,
+			sent: []string{"rm web@main web@b1"}, status: 1, stderr: "ttc: branch \"b1\" does not exist\n"},
 		// A removal's children remove placements themselves: one that fails,
 		// having removed its branches, fails the command.
 		{name: "removal failing, its branches removed", args: []string{"rm", "-f", "web"}, fails: true,
@@ -5314,7 +5331,7 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 					unclaimed = append(unclaimed, strings.Join(request.Args, " "))
 					unclaimedMu.Unlock()
 				}
-				if len(targets) != 0 && !raced && !test.fails && !test.admitted {
+				if len(targets) != 0 && !raced && !test.fails && !test.admitted && test.takes == "" {
 					raced = true
 					if test.fork != "" {
 						transactions.mu.Lock()
@@ -5342,6 +5359,20 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 						unplace("b1")
 						return nodeDaemonFailure{status: 1, stderr: "ttc: coordinating explicit stop of web@b1: branch web@b1 does not exist\n"}, true
 					}
+				}
+				if request.Args[0] == "rm" && test.takes != "" {
+					var refused string
+					for _, target := range targets {
+						if !test.kept || branches[target] != "b1" {
+							unplace(branches[target])
+						}
+						if test.takes == "all" {
+							refused += "ttc: container \"web\" does not exist\n"
+						} else if branches[target] == test.takes {
+							refused += "ttc: branch \"" + test.takes + "\" does not exist\n"
+						}
+					}
+					return nodeDaemonFailure{status: 1, stderr: refused}, true
 				}
 				if request.Args[0] == "rm" {
 					for _, target := range targets {
@@ -5375,6 +5406,58 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			defer unclaimedMu.Unlock()
 			if unclaimed != nil {
 				t.Errorf("the node was sent %q without a claim of each branch they name", unclaimed)
+			}
+		})
+	}
+}
+
+// A removal's child that failed only for the targets another removal took as
+// it ran, refusing them as ones that do not exist, removed the others, if none
+// of its targets is placed any more: they are taken. Any other failure is the
+// command's.
+func TestRemovalTargetsTaken(t *testing.T) {
+	placements, err := cluster.OpenPlacementStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{FamilyID: "family", FamilyName: "web", BranchID: "kept", State: cluster.PlacementUnplaced}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	server := &daemonServer{clusterPlacements: placements}
+	branches := map[string]familyBranch{
+		"web@main": {family: "family", branch: "main"}, "web@b1": {family: "family", branch: "b1"},
+		"web@kept": {family: "family", branch: "kept"}, "db@b1": {family: "other", branch: "b1"},
+	}
+	missing := func(branch string) string { return "ttc: " + noSuchBranchError{branch: branch}.Error() + "\n" }
+	familyGone := "ttc: " + (&ttcbundle.NotFoundError{Identifier: "web"}).Error() + "\n"
+	for _, test := range []struct {
+		name   string
+		args   []string
+		status int
+		stderr string
+		err    error
+		want   []string
+	}{
+		{name: "a branch", args: []string{"rm", "web@main", "web@b1"}, status: 1, stderr: missing("b1"), want: []string{"web@b1"}},
+		{name: "a branch, forced", args: []string{"rm", "-f", "web@main", "web@b1"}, status: 1, stderr: missing("main"), want: []string{"web@main"}},
+		{name: "both branches", args: []string{"rm", "web@main", "web@b1"}, status: 1, stderr: missing("main") + missing("b1"), want: []string{"web@b1", "web@main"}},
+		{name: "the family, for both", args: []string{"rm", "web@main", "web@b1"}, status: 1, stderr: familyGone + familyGone, want: []string{"web@b1", "web@main"}},
+		// One target failed so: which, the words do not say.
+		{name: "the family, for one", args: []string{"rm", "web@main", "web@b1"}, status: 1, stderr: familyGone},
+		{name: "a branch of two families", args: []string{"rm", "web@b1", "db@b1"}, status: 1, stderr: missing("b1")},
+		{name: "a target placed", args: []string{"rm", "web@kept", "web@b1"}, status: 1, stderr: missing("b1")},
+		{name: "another failure", args: []string{"rm", "web@main"}, status: 1, stderr: "ttc: reconciling snapshot providers: boom\n"},
+		{name: "another failure beside", args: []string{"rm", "web@main", "web@b1"}, status: 1, stderr: "ttc: boom\n" + missing("b1")},
+		{name: "another branch", args: []string{"rm", "web@main"}, status: 1, stderr: missing("b1")},
+		{name: "succeeded", args: []string{"rm", "web@main"}, stderr: missing("main")},
+		{name: "routing", args: []string{"rm", "web@main"}, status: 1, stderr: missing("main"), err: errors.New("boom")},
+		{name: "cut short", args: []string{"rm", "web@main"}, status: 1, stderr: strings.TrimSuffix(missing("main"), "\n")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := server.removalTargetsTaken(test.args, test.status, test.stderr, test.err, branches)
+			slices.Sort(got)
+			if !slices.Equal(got, test.want) || (got == nil) != (test.want == nil) {
+				t.Errorf("removalTargetsTaken(%q, %d, %q, %v) = %q, want %q", test.args, test.status, test.stderr, test.err, got, test.want)
 			}
 		})
 	}

@@ -4552,7 +4552,9 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 	// taken has the targets of children that a removal took after the pass
 	// planned them (see childTargetTaken), or, but for a removal's, as they
 	// ran (see childTargetRemoved). Their children go again without them, as
-	// the pass would have planned them after the removal.
+	// the pass would have planned them after the removal. A removal's child
+	// that another removal took targets from as it ran removed the others
+	// (see removalTargetsTaken).
 	var takenMu sync.Mutex
 	taken := make(map[string]bool)
 	run := func(i int, node string, args []string) (int, string, error) {
@@ -4561,6 +4563,16 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			target, rest := childTargetTaken(args, status, stderr, err)
 			if target == "" && (status != 0 || err != nil) && request.Args[0] != "rm" {
 				target, rest = s.childTargetRemoved(args, childBranches)
+			}
+			if target == "" && request.Args[0] == "rm" {
+				if gone := s.removalTargetsTaken(args, status, stderr, err, childBranches); gone != nil {
+					takenMu.Lock()
+					for _, target := range gone {
+						taken[target] = true
+					}
+					takenMu.Unlock()
+					return 0, "", nil
+				}
 			}
 			if target == "" {
 				return status, stderr, err
@@ -4816,6 +4828,75 @@ func (s *daemonServer) childTargetRemoved(args []string, branches map[string]fam
 		return args[i], slices.Concat(args[:i:i], args[i+1:])
 	}
 	return "", nil
+}
+
+// removalTargetsTaken returns the targets of args, a removal's child command
+// that names its targets last and failed, that another removal took as the
+// child ran, if the child failed only for them: each line of its standard
+// error refuses one of them as a branch, or a family, that does not exist, and
+// none of its targets is placed any more. A node's removal tries each of its
+// targets, as docker rm does, and the others, those it did not refuse, it
+// removed. It waits for another node's removal that claimed a branch first,
+// and finds the branch gone after (see claimUnplacedForRemoval), or finds it
+// gone from its family's record, or the family gone. A removal of a family
+// named in slashes, /wfN/, racing an rm -f of it, failed so, in its child's
+// words, `branch "x" does not exist`, in 3 of 41 cases of a probe, and others
+// were refused `container "wfN" does not exist` twice, once for each branch.
+// A family that does not exist is so for each of its targets that failed so,
+// a line each: all of them, or the lines do not say which. branches has the
+// branch of each target.
+func (s *daemonServer) removalTargetsTaken(args []string, status int, stderr string, err error, branches map[string]familyBranch) []string {
+	if status == 0 || err != nil || !strings.HasSuffix(stderr, "\n") {
+		return nil
+	}
+	first := len(args)
+	for first > 1 && strings.Contains(args[first-1], "@") {
+		first--
+	}
+	targets := args[first:]
+	for _, target := range targets {
+		if branch, ok := branches[target]; !ok || !s.branchRemovedUnder(branch) {
+			return nil
+		}
+	}
+	var gone []string
+	families := make(map[string]int)
+	for _, line := range strings.Split(strings.TrimSuffix(stderr, "\n"), "\n") {
+		var named []string
+		family := ""
+		for _, target := range targets {
+			selected, ok := routedSelector(target)
+			if !ok {
+				return nil
+			}
+			if line == "ttc: "+(noSuchBranchError{branch: selected.branch}).Error() {
+				named = append(named, target)
+			} else if line == "ttc: "+(&ttcbundle.NotFoundError{Identifier: selected.container}).Error() {
+				family = selected.container
+			}
+		}
+		switch {
+		case len(named) == 1:
+			gone = append(gone, named[0])
+		case len(named) == 0 && family != "":
+			families[family]++
+		default:
+			return nil
+		}
+	}
+	for family, lines := range families {
+		var of []string
+		for _, target := range targets {
+			if selected, _ := routedSelector(target); selected.container == family {
+				of = append(of, target)
+			}
+		}
+		if len(of) != lines {
+			return nil
+		}
+		gone = append(gone, of...)
+	}
+	return gone
 }
 
 // branchRemovedUnder reports whether a removal took branch: its placement is
