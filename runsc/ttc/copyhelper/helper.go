@@ -289,6 +289,17 @@ func WriteArchive(source string, followLink, sparse bool, output io.Writer) erro
 			return err
 		}
 		if info.IsDir() {
+			// A directory of the kernel's interfaces, as /proc and /sys are
+			// in the container, goes without its files, as in docker cp's
+			// copy, which reads the root filesystem the runtime mounts them
+			// on: they have no contents to keep, and a /proc file, whose
+			// size stat(2) gives as 0, failed the copy, "archive/tar: write
+			// too long".
+			if kernel, err := kernelFilesystem(hostPath); err != nil {
+				return err
+			} else if kernel {
+				return nil
+			}
 			entries, err := os.ReadDir(hostPath)
 			if err != nil {
 				return err
