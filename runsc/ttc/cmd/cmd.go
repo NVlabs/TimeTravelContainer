@@ -9333,10 +9333,19 @@ func (b *runtimeBackend) resolveSelectorOnce(info ttcbundle.ContainerInfo, targe
 						var loadErr error
 						physical, loadErr = b.containerStore().LoadRuntimeContainer(physicalContainer)
 						if loadErr != nil {
+							// A removal of the branch, a remote fork's,
+							// canceled the fork, which took the runtime the
+							// fork made, and removes the placement next.
+							if errors.Is(loadErr, os.ErrNotExist) && b.forkCanceled(*placement) {
+								return selector{}, ttcbundle.ContainerInfo{}, &removedClaimError{branch: target.String()}
+							}
 							return selector{}, ttcbundle.ContainerInfo{}, fmt.Errorf("loading physical runtime for %s: %w", target, loadErr)
 						}
 					}
 					if _, branchErr := persistentBranchInfo(physical, physicalBranch); branchErr != nil {
+						if b.forkCanceled(*placement) {
+							return selector{}, ttcbundle.ContainerInfo{}, &removedClaimError{branch: target.String()}
+						}
 						return selector{}, ttcbundle.ContainerInfo{}, fmt.Errorf("loading physical runtime branch for %s: %w", target, branchErr)
 					}
 					target.container = physical.ID
@@ -11495,7 +11504,7 @@ func (b *runtimeBackend) exec(request execRequest) (retStatus int, retErr error)
 			// a container removed meanwhile. It failed with runsc's words,
 			// and 128, "executing processes for container: executing command
 			// ... in sandbox: branch "B" does not exist".
-			if b.branchRemovedSince(request.target) {
+			if b.removedSince(given, request.target, info) {
 				return 1, fmt.Errorf("branch %s does not exist", given)
 			}
 			if b.stderr != nil {
@@ -16780,6 +16789,56 @@ func (b *runtimeBackend) branchRemovedSince(target selector) bool {
 	return err != nil
 }
 
+// removedSince reports whether given, a branch as a command's client named
+// it, which the command resolved to resolved, in the runtime whose record was
+// info, is gone since or going, as a removal racing the command takes it:
+// gone from its runtime's record, or with the record, or from the
+// authority's placements, or placed still by a remote fork that a removal
+// has canceled. A removal of a remote fork's branch that takes the runtime
+// made for the fork cancels the fork, which takes the runtime, without the
+// family's lock, and removes the branch's placement next, with it. A pause
+// that the runtime's teardown failed failed in runsc's words, `no control
+// socket found for sandbox "fork-..."`, in a probe of pauses racing the
+// removal of their branch, and one that came after the teardown `loading
+// physical runtime for ...: container ... does not exist`.
+func (b *runtimeBackend) removedSince(given, resolved selector, info ttcbundle.ContainerInfo) bool {
+	if b.branchRemovedSince(resolved) {
+		return true
+	}
+	if b.nodeID == "" {
+		return false
+	}
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return false
+	}
+	placement, err := placements.Lookup(logicalFamilyID(info), given.branch)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return b.forkCanceled(*placement)
+}
+
+// forkCanceled reports whether a removal has canceled the remote fork that
+// placed a branch on this node as placement places it, whose placement the
+// removal removes next (see removeCanceledForkPlacement).
+func (b *runtimeBackend) forkCanceled(placement cluster.PlacementRecord) bool {
+	transactions, err := b.transactionCatalog()
+	if err != nil {
+		return false
+	}
+	listed, err := transactions.List()
+	if err != nil {
+		return false
+	}
+	for _, tx := range listed {
+		if tx.State == cluster.TransactionCanceled && canceledForkOwnsPlacement(tx, placement, b.nodeID) {
+			return true
+		}
+	}
+	return false
+}
+
 func memoryBranchDir(dataRoot, containerID, kind string, branch ttcbundle.BranchInfo) string {
 	return filepath.Join(dataRoot, "containers", containerID, "memory", kind, ttcbundle.MemoryBranchKey(branch))
 }
@@ -17567,12 +17626,21 @@ func (b *runtimeBackend) pause(target selector) error {
 		return err
 	}
 	if _, err := b.command("timetravel", resolved.container, "pause", resolved.branch); err != nil {
+		if b.removedSince(target, resolved, info) {
+			return &removedClaimError{branch: target.String()}
+		}
 		return runtimeStateRefusal(err, "pause", target, resolved.branch)
 	}
 	if b.dataRoot == "" {
 		return nil
 	}
-	return b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "paused")
+	if err := b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "paused"); err != nil {
+		if b.removedSince(target, resolved, info) {
+			return &removedClaimError{branch: target.String()}
+		}
+		return err
+	}
+	return nil
 }
 
 func (b *runtimeBackend) resume(target selector) error {
@@ -17584,12 +17652,21 @@ func (b *runtimeBackend) resume(target selector) error {
 		return err
 	}
 	if _, err := b.command("timetravel", resolved.container, "resume", resolved.branch); err != nil {
+		if b.removedSince(target, resolved, info) {
+			return &removedClaimError{branch: target.String()}
+		}
 		return runtimeStateRefusal(err, "resume", target, resolved.branch)
 	}
 	if b.dataRoot == "" {
 		return nil
 	}
-	return b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "running")
+	if err := b.containerStore().UpdateBranchState(resolved.container, resolved.branch, "running"); err != nil {
+		if b.removedSince(target, resolved, info) {
+			return &removedClaimError{branch: target.String()}
+		}
+		return err
+	}
+	return nil
 }
 
 func (b *runtimeBackend) setQuarantine(target selector, enabled bool) error {

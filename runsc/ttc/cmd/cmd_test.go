@@ -8624,6 +8624,195 @@ func TestExecRacingItsBranchRemoval(t *testing.T) {
 	}
 }
 
+// A pause, a resume or an exec of a branch that a remote fork placed in a
+// runtime of its own, which a removal of the branch takes as the command
+// runs, is refused as one of a branch that does not exist. The removal
+// cancels the fork, which takes the runtime, and then removes the branch's
+// placement: the runtime's teardown fails the command, or the command finds
+// the runtime's record gone, or the teardown takes the record as the command
+// records what it did. A branch whose record or placement goes so, its fork
+// not canceled, is refused alike; one whose fork goes on, or that the cancel
+// of another branch's fork does not take, fails as before.
+func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
+	const (
+		family = "family"
+		fork   = "fork-0123456789abcdef0123456789abcdef"
+		other  = "fork-fedcba9876543210fedcba9876543210"
+	)
+	const gone = "branch web@x does not exist"
+	for _, tc := range []struct {
+		name, verb string
+		// canceled is the branch whose fork a removal canceled, if any.
+		canceled string
+		// runtime is what the runtime does with the command: "fails" it, as
+		// the teardown does, or "succeeds", the teardown taking the runtime's
+		// record after; "" has the teardown take the record before.
+		runtime string
+		// unplaced has the branch's placement go once the command resolved
+		// the branch.
+		unplaced bool
+		// branchless has the runtime's record without the branch, as the
+		// cancel of a fork into a runtime the family had leaves it.
+		branchless bool
+		want       string
+	}{
+		{name: "torn-down", verb: "pause", canceled: "x", runtime: "fails", want: gone},
+		{name: "torn-down-resume", verb: "resume", canceled: "x", runtime: "fails", want: gone},
+		{name: "after", verb: "pause", canceled: "x", want: gone},
+		{name: "recording", verb: "pause", canceled: "x", runtime: "succeeds", want: gone},
+		{name: "recording-resume", verb: "resume", canceled: "x", runtime: "succeeds", want: gone},
+		{name: "recording-uncanceled", verb: "pause", runtime: "succeeds", want: gone},
+		{name: "unplaced", verb: "pause", runtime: "fails", unplaced: true, want: gone},
+		{name: "exec", verb: "exec", canceled: "x", runtime: "fails", want: gone},
+		{name: "live", verb: "pause", runtime: "fails", want: "no control socket"},
+		{name: "other-canceled", verb: "pause", canceled: "y", runtime: "fails", want: "no control socket"},
+		{name: "exec-live", verb: "exec", runtime: "fails", want: "no control socket"},
+		{name: "branchless", verb: "pause", canceled: "x", branchless: true, want: gone},
+		{name: "live-after", verb: "pause", want: "loading physical runtime for web@x: "},
+		{name: "branchless-live", verb: "pause", branchless: true, want: "loading physical runtime branch for web@x: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeContainer := func(info ttcbundle.ContainerInfo) {
+				t.Helper()
+				containerDir := filepath.Join(root, "containers", info.ID)
+				info.BundleDir = filepath.Join(containerDir, "bundle")
+				if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+					t.Fatal(err)
+				}
+			}
+			created := time.Unix(1, 0).UTC()
+			writeContainer(ttcbundle.ContainerInfo{
+				ID: family, Name: "web", State: "running",
+				Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", StorageState: "local", CreatedAt: created}},
+			})
+			state := "running"
+			if tc.verb == "resume" {
+				state = "paused"
+			}
+			recorded := "x"
+			if tc.branchless {
+				recorded = "z"
+			}
+			writeContainer(ttcbundle.ContainerInfo{
+				ID: fork, Name: fork, State: state, DistributedFamilyID: family, DistributedForkTransactionID: fork,
+				Branches: []ttcbundle.BranchInfo{{ID: recorded, ParentID: "main", State: state, StorageState: "local", CreatedAt: created}},
+			})
+			store, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			placementState := cluster.PlacementRunning
+			if tc.verb == "resume" {
+				placementState = cluster.PlacementPaused
+			}
+			for branch, physical := range map[string]string{"x": fork, "y": other} {
+				if _, err := store.Create(cluster.PlacementRecord{
+					FamilyID: family, FamilyName: "web", BranchID: branch, OwnerNode: "node-b", OwnerIncarnation: "boot-b",
+					PhysicalContainer: physical, PhysicalBranch: branch, State: placementState,
+				}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			placements := &racingPlacements{PlacementCatalog: store}
+			if tc.unplaced {
+				placements.afterLookup = func() {
+					record, err := store.Lookup(family, "x")
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					if err := store.Remove(family, "x", record.Generation); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			// Each branch's fork, which a removal of the branch canceled.
+			transactions := &memoryTransactionCatalog{records: make(map[string]cluster.Transaction)}
+			for branch, id := range map[string]string{"x": fork, "y": other} {
+				state := cluster.TransactionDraining
+				if tc.canceled == branch {
+					state = cluster.TransactionCanceled
+				}
+				transactions.records[id] = cluster.Transaction{
+					Identity: cluster.ForkIdentity{
+						TransactionID: id, SourceNodeID: "node-a", TargetNodeID: "node-b",
+						SourceContainer: family, SourceBranch: "main", TargetContainer: family, TargetBranch: branch, TargetVisibleBranch: branch,
+					},
+					State: state, Revision: 9,
+				}
+			}
+			tornDown := filepath.Join(root, "torn-down")
+			script := "#!/bin/sh\necho unexpected >&2\nexit 3\n"
+			switch tc.runtime {
+			case "fails":
+				script = "#!/bin/sh\necho 'pausing live branch \"x\": no control socket found for sandbox \"" + fork + "\"' >&2\nexit 1\n"
+			case "succeeds":
+				script = "#!/bin/sh\nmv '" + filepath.Join(root, "containers", fork) + "' '" + tornDown + "'\n"
+			case "":
+				if tc.branchless {
+					break
+				}
+				if err := os.Rename(filepath.Join(root, "containers", fork), tornDown); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runsc := filepath.Join(t.TempDir(), "runsc")
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			var stderr bytes.Buffer
+			b := &runtimeBackend{
+				root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-b",
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: &stderr,
+				distributedSource: &distributedSourceRuntime{placements: placements, transactions: transactions},
+			}
+			target := selector{container: "web", branch: "x"}
+			switch tc.verb {
+			case "pause":
+				err = b.pause(target)
+			case "resume":
+				err = b.resume(target)
+			case "exec":
+				// The exec's runtime fails it as the teardown does.
+				failure := errors.New(`executing processes for container: no control socket found for sandbox "` + fork + `"`)
+				previous := embeddedExecFailure
+				t.Cleanup(func() { embeddedExecFailure = previous })
+				embeddedExecFailure = func([]string, []string, bool, io.Reader, io.Writer, io.Writer, *os.File) (int, error) {
+					return 128, failure
+				}
+				b.runsc = filepath.Join(t.TempDir(), "ttcd")
+				var status int
+				status, err = b.exec(execRequest{target: target, args: []string{"cat", "/lineage"}})
+				if tc.want != gone {
+					if status != 128 || err != nil || !strings.Contains(stderr.String(), tc.want) {
+						t.Fatalf("exec of a live branch its runtime failed: status=%d err=%v stderr=%q, want 128 and the runtime's failure", status, err, stderr.String())
+					}
+					return
+				}
+				if status != 1 {
+					t.Errorf("exec of a branch being removed: status=%d, want 1", status)
+				}
+			}
+			if tc.want == gone {
+				if err == nil || err.Error() != gone {
+					t.Fatalf("%s of a branch being removed: %v, want %q", tc.verb, err, gone)
+				}
+				return
+			}
+			if err == nil || err.Error() == gone || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s of a branch not being removed: %v, want the failure as before, %q", tc.verb, err, tc.want)
+			}
+		})
+	}
+}
+
 // embeddedExec, which a cp's helper runs through, writes the failure of the
 // exec it ran to stderr, if it has one, and returns the exec's status.
 func TestEmbeddedExecWritesItsFailure(t *testing.T) {
