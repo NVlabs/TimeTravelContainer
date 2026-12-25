@@ -5499,6 +5499,112 @@ func TestRemovalOfAFamilyWithoutARecord(t *testing.T) {
 	}
 }
 
+// plannedPlacements is a catalog whose first listing of a family, from which
+// a removal of the family plans its children, has branch placed on node; the
+// routing of the children reads the family as it is.
+type plannedPlacements struct {
+	cluster.PlacementCatalog
+	branch, node string
+	mu           sync.Mutex
+	listed       bool
+}
+
+func (p *plannedPlacements) ListFamily(family string) ([]cluster.PlacementRecord, error) {
+	records, err := p.PlacementCatalog.ListFamily(family)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.listed {
+		p.listed = true
+		for i := range records {
+			if records[i].BranchID == p.branch {
+				records[i].OwnerNode = p.node
+			}
+		}
+	}
+	return records, err
+}
+
+// A removal of a family sends the removals of its unplaced branches, which
+// any node may remove, to the node of its last placed branch, where they
+// follow that branch's and are one command with it, which removes the family
+// whole; with no branch placed, to the node that coordinates the removal.
+func TestRemovalSendsAFamilysUnplacedBranchesWithItsPlacedOnes(t *testing.T) {
+	unplaced := func(branch string) cluster.PlacementRecord {
+		return cluster.PlacementRecord{FamilyID: "web", FamilyName: "web", BranchID: branch, State: cluster.PlacementUnplaced}
+	}
+	finalizers := []string{"_reclaim-removed-family-local web web", "_remove-family-record web"}
+	for _, test := range []struct {
+		name string
+		// x is the node that the removal's plan has web@x placed on, if it
+		// has it placed, and y has web@y placed on node-a, the node that
+		// coordinates; both run there.
+		x    string
+		y    bool
+		sent []string
+	}{
+		{name: "a branch placed on another node", x: "node-b", sent: append([]string{"rm -f web@x web@main"}, finalizers...)},
+		{name: "a branch placed here", x: "node-a", sent: append([]string{"rm -f web@x web@main"}, finalizers...)},
+		{name: "branches placed on two nodes", x: "node-b", y: true, sent: append([]string{"rm -f web@x", "rm -f web@y web@main"}, finalizers...)},
+		{name: "no branch placed", sent: append([]string{"rm -f web@x web@main"}, finalizers...)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			branches := []cluster.PlacementRecord{unplaced("main"), unplaced("x")}
+			if test.x != "" {
+				branches[1] = runningWebBranch("x")
+			}
+			if test.y {
+				branches = append(branches, runningWebBranch("y"))
+			}
+			root, store, transactions := newCoordinatedFamilyFixture(t, branches)
+			placements := cluster.PlacementCatalog(store)
+			if test.x != "" {
+				placements = &plannedPlacements{PlacementCatalog: store, branch: "x", node: test.x}
+			}
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			daemon := startRecordingNodeDaemon(t, nil)
+			// The node's removal of a branch of the family removes its
+			// placement.
+			daemon.answerWith(func(request daemonRequest) (nodeDaemonFailure, bool) {
+				if request.Args[0] != "rm" {
+					return nodeDaemonFailure{}, false
+				}
+				for _, arg := range request.Args[1:] {
+					if selected, ok := routedSelector(arg); ok {
+						if record, err := store.Lookup("web", selected.branch); err == nil {
+							if err := store.Remove("web", selected.branch, record.Generation); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				}
+				return nodeDaemonFailure{}, false
+			})
+			server := &daemonServer{
+				dataRoot: root, socket: daemon.socket, clusterPlacements: placements, clusterStore: transactions,
+				clusterDirectory: directory, clusterCapabilities: &node.Capabilities,
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: []string{"rm", "-f", "web"}, RequestID: "request"}, nil)
+			if err != nil || !handled || status != 0 || string(stdout) != "web\n" || len(stderr) != 0 {
+				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want the family removed", handled, status, stdout, stderr, err)
+			}
+			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
+				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+		})
+	}
+}
+
 // A removal's child that failed only for the targets another removal took as
 // it ran, refusing them as ones that do not exist, removed the others, if none
 // of its targets is placed any more: they are taken. Any other failure is the

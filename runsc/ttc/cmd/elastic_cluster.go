@@ -4472,6 +4472,23 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			familyName = strings.Trim(operand, "/")
 		}
 		own := childrenOf(operand, &ttcbundle.NotFoundError{Identifier: familyName})
+		// The removals of the family's unplaced branches, which any node may
+		// remove, go to the node of its last placed branch, if one is: they
+		// follow that branch's removal there, and are one command with it,
+		// which removes the family whole (see removeWholeContainers). Sent to
+		// this node, those of a family stopped just before, the publication
+		// of one of its branches still under way, were one command on each
+		// of two nodes, one after the other, and the removal took 588 ms
+		// against 270 ms for the family running.
+		unplacedNode := s.clusterCapabilities.NodeID
+		if request.Args[0] == "rm" {
+			for i := len(placements) - 1; i >= 0; i-- {
+				if placements[i].OwnerNode != "" {
+					unplacedNode = placements[i].OwnerNode
+					break
+				}
+			}
+		}
 		for _, placement := range placements {
 			node := placement.OwnerNode
 			if node == "" {
@@ -4487,6 +4504,9 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				own.others = true
 			} else {
 				target := familyName + "@" + placement.BranchID
+				if placement.OwnerNode == "" {
+					node = unplacedNode
+				}
 				children = append(children, child{node: node, args: append(append([]string(nil), branchPrefix...), target)})
 				own.targets = append(own.targets, target)
 				childBranches[target] = familyBranch{family: info.ID, branch: placement.BranchID}
