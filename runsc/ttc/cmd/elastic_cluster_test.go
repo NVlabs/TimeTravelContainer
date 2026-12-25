@@ -5303,6 +5303,167 @@ func TestDistributedStatsOfABranchThatDoesNotExist(t *testing.T) {
 	}
 }
 
+// A coordinated stats whose accounting of a runtime failed, as a removal took
+// the branch the stats addressed the runtime's accounting by, accounts the
+// family again as it is placed after the removal, or as the removal leaves it
+// that canceled the fork that placed the branch, which removes the branch's
+// placement last; and one whose own branch a removal took, which the
+// accounting of its runtime failed or left out, is refused as one of a branch
+// that does not exist. A failure that no change of the placements follows is
+// the stats', as before, and one that changes do follow ends the stats after
+// a few accountings.
+func TestDistributedStatsAccountsAgainAfterARemoval(t *testing.T) {
+	answer := func(targets ...string) nodeDaemonFailure {
+		local := FamilyResourceStats{Container: "web", Branches: []BranchResourceStats{}}
+		for _, target := range targets {
+			local.Branches = append(local.Branches, BranchResourceStats{Target: "web@" + target, State: "running", StorageState: "local"})
+		}
+		encoded, err := json.Marshal(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return nodeDaemonFailure{stdout: string(encoded) + "\n"}
+	}
+	gone := nodeDaemonFailure{status: 1, stderr: "ttc: accounting web@x1: branch web@x1 does not exist\n"}
+	failed := nodeDaemonFailure{status: 1, stderr: "ttc: accounting web@x1: no control socket found\n"}
+	for _, test := range []struct {
+		name, target string
+		// x1 is the answer to the accounting of x1's runtime, which also has
+		// y1, and unplaces the branch x1 has removed, if any.
+		x1      nodeDaemonFailure
+		removed string
+		// canceled is the branch whose fork a removal canceled, if any.
+		canceled string
+		// churn has each failed accounting of x1's runtime place a branch
+		// in a runtime of its own, which sorts after x1's.
+		churn  bool
+		status int
+		err    string
+		stderr string
+		// accounted are the branches the stats accounts.
+		accounted []string
+		sent      []string
+	}{
+		{name: "address", target: "y1", x1: gone, removed: "x1",
+			accounted: []string{"web@main", "web@y1"},
+			sent:      []string{"web@x1", "web@y1", "web@main"}},
+		{name: "own", target: "x1", x1: gone, removed: "x1", status: 1, err: "branch web@x1 does not exist",
+			sent: []string{"web@x1"}},
+		{name: "canceled", target: "main", x1: gone, canceled: "x1",
+			accounted: []string{"web@main", "web@y1"},
+			sent:      []string{"web@x1", "web@y1", "web@main"}},
+		{name: "own-canceled", target: "x1", x1: gone, canceled: "x1", status: 1, err: "branch web@x1 does not exist",
+			sent: []string{"web@x1"}},
+		{name: "left-out", target: "y1", x1: answer("x1"), removed: "y1", status: 1, err: "branch web@y1 does not exist",
+			sent: []string{"web@x1", "web@main"}},
+		{name: "failed", target: "y1", x1: failed, status: 1, stderr: failed.stderr,
+			sent: []string{"web@x1"}},
+		{name: "left-out-placed", target: "y1", x1: answer("x1"),
+			accounted: []string{"web@main", "web@x1"},
+			sent:      []string{"web@x1", "web@main"}},
+		{name: "churn", target: "main", x1: failed, churn: true, status: 1, stderr: failed.stderr,
+			sent: []string{"web@x1", "web@x1", "web@x1", "web@x1"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fork := func(branch string) cluster.PlacementRecord {
+				placement := runningWebBranch(branch)
+				placement.PhysicalContainer = "fork-1"
+				return placement
+			}
+			root, store, transactions := newCoordinatedFamilyFixture(t, []cluster.PlacementRecord{runningWebBranch("main"), fork("x1"), fork("y1")})
+			daemon := startRecordingNodeDaemon(t, nil)
+			churned := 0
+			daemon.answerWith(func(request daemonRequest) (nodeDaemonFailure, bool) {
+				switch addressed := request.Args[len(request.Args)-1]; addressed {
+				case "web@main":
+					return answer("main"), true
+				case "web@x1":
+					if test.removed != "" {
+						record, err := store.Lookup("web", test.removed)
+						if err == nil {
+							err = store.Remove("web", test.removed, record.Generation)
+						}
+						if err != nil {
+							t.Error(err)
+						}
+					}
+					if test.churn {
+						churned++
+						placement := runningWebBranch(fmt.Sprintf("z%d", churned))
+						placement.PhysicalContainer = fmt.Sprintf("other-%d", churned)
+						if _, err := store.Create(placement, time.Now()); err != nil {
+							t.Error(err)
+						}
+					}
+					return test.x1, true
+				case "web@y1":
+					return answer("y1"), true
+				default:
+					t.Errorf("sent an accounting of %s", addressed)
+					return answer(), true
+				}
+			})
+			server := &daemonServer{
+				dataRoot: root, socket: daemon.socket, clusterPlacements: store, clusterStore: transactions,
+				clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"},
+			}
+			if test.canceled != "" {
+				server.clusterStore = &memoryTransactionCatalog{records: map[string]cluster.Transaction{
+					"fork-tx": {
+						Identity: cluster.ForkIdentity{
+							TransactionID: "fork-tx", SourceNodeID: "node-b", TargetNodeID: "node-a",
+							SourceContainer: "web", SourceBranch: "main", TargetContainer: "web",
+							TargetBranch: test.canceled, TargetVisibleBranch: test.canceled,
+						},
+						State: cluster.TransactionCanceled, Revision: 9,
+					},
+				}}
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedStats(daemonRequest{Args: []string{"stats", "--json", "web@" + test.target}})
+			if !handled || status != test.status {
+				t.Fatalf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d", handled, status, stdout, stderr, err, test.status)
+			}
+			if test.err != "" {
+				if err == nil || err.Error() != test.err {
+					t.Errorf("err=%v, want %q", err, test.err)
+				}
+			} else if err != nil {
+				t.Errorf("err=%v, want none", err)
+			}
+			if test.stderr != "" && !strings.Contains(string(stderr), test.stderr) {
+				t.Errorf("stderr=%q, want %q", stderr, test.stderr)
+			}
+			if test.accounted != nil {
+				var stats FamilyResourceStats
+				if err := json.Unmarshal(stdout, &stats); err != nil {
+					t.Fatalf("decoding %q: %v", stdout, err)
+				}
+				var accounted []string
+				for _, branch := range stats.Branches {
+					accounted = append(accounted, branch.Target)
+				}
+				if !slices.Equal(accounted, test.accounted) {
+					t.Errorf("accounted %q, want %q", accounted, test.accounted)
+				}
+				if len(stderr) != 0 {
+					t.Errorf("stderr=%q, want the diagnostics of the last accounting alone, none", stderr)
+				}
+			}
+			var sent []string
+			for _, command := range daemon.take() {
+				addressed, ok := strings.CutPrefix(command, "_stats-local --json ")
+				if !ok {
+					t.Errorf("sent %q, want accountings alone", command)
+				}
+				sent = append(sent, addressed)
+			}
+			if !slices.Equal(sent, test.sent) {
+				t.Errorf("accountings sent %q, want %q", sent, test.sent)
+			}
+		})
+	}
+}
+
 // A coordinated stop stops the branches of each node with one stop, which
 // signals them all before it waits for any, and those of all nodes at once:
 // stopped one at a time, each branch whose init ignored its signal held the

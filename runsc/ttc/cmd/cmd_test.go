@@ -8843,15 +8843,228 @@ exit 2
 	}
 }
 
+// A stats that meets a branch of its family half removed, by a removal that
+// takes no lock a stats takes, failed in the runtime's words. It waits the
+// removal out and accounts the branches it left, or, if the removal took the
+// stats' own branch, is refused as a command on a branch that does not exist;
+// and it fails as before if the removal ended without taking the branch.
+func TestStatsAccountsTheBranchesARemovalLeaves(t *testing.T) {
+	for _, tc := range []struct {
+		name, target string
+		// removed has the removal take x from the record.
+		removed bool
+		// want is the stats' failure; "" has it account main alone.
+		want string
+	}{
+		{name: "sibling", target: defaultBranchID, removed: true},
+		{name: "own", target: "x", removed: true, want: "branch demo@x does not exist"},
+		{name: "kept", target: defaultBranchID, want: `branch "x" is destroying`},
+		{name: "own-kept", target: "x", want: `branch "x" is destroying`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataRoot := t.TempDir()
+			const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+			containerDir := filepath.Join(dataRoot, "containers", id)
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			info := ttcbundle.ContainerInfo{
+				ID: id, Name: "demo", BundleDir: bundleDir, State: "running",
+				Branches: []ttcbundle.BranchInfo{
+					{ID: defaultBranchID, State: "running", StorageState: "local"},
+					{ID: "x", ParentID: defaultBranchID, State: "running", StorageState: "local"},
+				},
+			}
+			record := filepath.Join(containerDir, "container.json")
+			if err := writeCurrentBundleFixture(record, info); err != nil {
+				t.Fatal(err)
+			}
+			// The runtime runs the family, and fails each publication of
+			// x's metadata as a removal destroying x does.
+			runsc := filepath.Join(t.TempDir(), "runsc")
+			script := `#!/bin/sh
+for arg; do
+	case $arg in
+	list) printf '[{"id":"` + id + `","pid":%s,"status":"running"}]\n' "$PPID"; exit 0;;
+	filesystem-publish)
+		case " $* " in
+		*" x "*) echo 'publishing filesystem metadata for branches: branch "x" is destroying' >&2; exit 1;;
+		esac
+		exit 0;;
+	stats) echo '{"branches":[{"id":"main","state":"running","private_bytes":4096,"total_bytes":4096}],"unique_bytes":4096}'; exit 0;;
+	esac
+done
+echo "unexpected command: $*" >&2
+exit 2
+`
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, operations: &familyOperations{}}
+			// Another request's removal has destroyed x in the runtime; it
+			// takes x from the record, unless it fails, and ends.
+			removing := b.operations.beginRemoving(id, "x", &runtimeBackend{})
+			t.Cleanup(removing)
+			go func() {
+				time.Sleep(200 * time.Millisecond)
+				if tc.removed {
+					removedInfo := info
+					removedInfo.Branches = info.Branches[:1]
+					if err := writeCurrentBundleFixture(record, removedInfo); err != nil {
+						t.Error(err)
+					}
+				}
+				removing()
+			}()
+			type answer struct {
+				stats FamilyResourceStats
+				err   error
+			}
+			done := make(chan answer, 1)
+			go func() {
+				stats, err := b.resourceStats(selector{container: "demo", branch: tc.target})
+				done <- answer{stats, err}
+			}()
+			var got answer
+			select {
+			case got = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the stats waited for a removal that did not end")
+			}
+			if tc.want != "" {
+				if got.err == nil || !strings.Contains(got.err.Error(), tc.want) {
+					t.Fatalf("stats of demo@%s: %v, want %q", tc.target, got.err, tc.want)
+				}
+				if tc.removed && got.err.Error() != tc.want {
+					t.Errorf("stats of demo@%s: %v, want only %q", tc.target, got.err, tc.want)
+				}
+				return
+			}
+			if got.err != nil {
+				t.Fatalf("stats of demo@%s: %v, want the branches the removal left accounted", tc.target, got.err)
+			}
+			var targets []string
+			for _, branch := range got.stats.Branches {
+				targets = append(targets, branch.Target)
+			}
+			if !slices.Equal(targets, []string{"demo@main"}) || got.stats.ResidentMemoryUniqueBytes != 4096 {
+				t.Errorf("stats of demo@%s accounted %q, %d resident bytes, want demo@main alone, 4096", tc.target, targets, got.stats.ResidentMemoryUniqueBytes)
+			}
+		})
+	}
+}
+
+// A stats of a branch of a remote fork's runtime that meets a sibling whose
+// fork a removal canceled, which takes the runtime's sibling without the
+// family's lock and removes its placement next, accounts the branches the
+// removal leaves, though the sibling is placed and recorded still.
+func TestStatsLeavesOutABranchWhoseForkARemovalCanceled(t *testing.T) {
+	const (
+		family = "family"
+		fork   = "fork-0123456789abcdef0123456789abcdef"
+	)
+	root := t.TempDir()
+	writeContainer := func(info ttcbundle.ContainerInfo) {
+		t.Helper()
+		containerDir := filepath.Join(root, "containers", info.ID)
+		info.BundleDir = filepath.Join(containerDir, "bundle")
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created := time.Unix(1, 0).UTC()
+	writeContainer(ttcbundle.ContainerInfo{
+		ID: family, Name: "web", State: "running",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", StorageState: "local", CreatedAt: created}},
+	})
+	writeContainer(ttcbundle.ContainerInfo{
+		ID: fork, Name: fork, State: "running", DistributedFamilyID: family, DistributedForkTransactionID: fork,
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "x", ParentID: "main", State: "running", StorageState: "local", CreatedAt: created},
+			{ID: "y", ParentID: "x", State: "running", StorageState: "local", CreatedAt: created},
+		},
+	})
+	store, err := cluster.OpenPlacementStore(filepath.Join(root, "cluster", "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, branch := range []string{"x", "y"} {
+		if _, err := store.Create(cluster.PlacementRecord{
+			FamilyID: family, FamilyName: "web", BranchID: branch, OwnerNode: "node-b", OwnerIncarnation: "boot-b",
+			PhysicalContainer: fork, PhysicalBranch: branch, State: cluster.PlacementRunning,
+		}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{
+		fork: {
+			Identity: cluster.ForkIdentity{
+				TransactionID: fork, SourceNodeID: "node-a", TargetNodeID: "node-b",
+				SourceContainer: family, SourceBranch: "main", TargetContainer: family, TargetBranch: "x", TargetVisibleBranch: "x",
+			},
+			State: cluster.TransactionCanceled, Revision: 9,
+		},
+	}}
+	// The runtime fails each publication of x's metadata, as the cancel's
+	// teardown of x does.
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := `#!/bin/sh
+for arg; do
+	case $arg in
+	filesystem-publish)
+		case " $* " in
+		*" x "*) echo 'publishing filesystem metadata for branches: no control socket found for sandbox' >&2; exit 1;;
+		esac
+		exit 0;;
+	stats) echo '{"branches":[{"id":"y","state":"running","private_bytes":4096,"total_bytes":4096}],"unique_bytes":4096}'; exit 0;;
+	esac
+done
+echo "unexpected command: $*" >&2
+exit 2
+`
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{
+		root: filepath.Join(root, "runsc-root"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-b",
+		stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, operations: &familyOperations{},
+		distributedSource: &distributedSourceRuntime{placements: store, transactions: transactions},
+	}
+	stats, err := b.resourceStats(selector{container: "web", branch: "y"})
+	if err != nil {
+		t.Fatalf("stats of web@y: %v, want the branches the removal leaves accounted", err)
+	}
+	// The node names the branches by its runtime, which the cluster's
+	// entry names by the family.
+	var branches []string
+	for _, branch := range stats.Branches {
+		_, id, _ := strings.Cut(branch.Target, "@")
+		branches = append(branches, id)
+	}
+	if !slices.Equal(branches, []string{"y"}) || stats.ResidentMemoryUniqueBytes != 4096 {
+		t.Errorf("stats of web@y accounted branches %q, %d resident bytes, want y alone, 4096", branches, stats.ResidentMemoryUniqueBytes)
+	}
+}
+
 // A pause, a resume or an exec of a branch that a remote fork placed in a
-// runtime of its own, or a top, a diff, a wait or a logs, which a removal of
-// the branch takes as the command runs, is refused as one of a branch that
-// does not exist. The removal cancels the fork, which takes the runtime, and
-// then removes the branch's placement: the runtime's teardown fails the
-// command, or the command finds the runtime's record gone, or the teardown
-// takes the record as the command records what it did. A branch whose record
-// or placement goes so, its fork not canceled, is refused alike, as is one
-// that a removal on the node is taking, which the command waits out; one
+// runtime of its own, or a top, a diff, a wait, a logs or a stats, which a
+// removal of the branch takes as the command runs, is refused as one of a
+// branch that does not exist. The removal cancels the fork, which takes the
+// runtime, and then removes the branch's placement: the runtime's teardown
+// fails the command, or the command finds the runtime's record gone, or the
+// teardown takes the record as the command records what it did. A branch whose
+// record or placement goes so, its fork not canceled, is refused alike, as is
+// one that a removal on the node is taking, which the command waits out; one
 // whose fork goes on, or that the cancel of another branch's fork does not
 // take, fails as before.
 func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
@@ -8905,6 +9118,12 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 		{name: "logs", verb: "logs", canceled: "x", runtime: "fails", want: gone},
 		{name: "top-live", verb: "top", runtime: "fails", want: "no control socket"},
 		{name: "wait-live", verb: "wait", runtime: "fails", want: "no control socket"},
+		{name: "stats", verb: "stats", canceled: "x", runtime: "fails", want: gone},
+		{name: "stats-after", verb: "stats", canceled: "x", want: gone},
+		{name: "stats-removing", verb: "stats", runtime: "fails", removing: true, want: gone},
+		{name: "stats-live", verb: "stats", runtime: "fails", want: "no control socket"},
+		{name: "stats-other-canceled", verb: "stats", canceled: "y", runtime: "fails", want: "no control socket"},
+		{name: "stats-recording", verb: "stats", runtime: "succeeds", want: gone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -9038,6 +9257,8 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 				_, err = b.wait(target)
 			case "logs":
 				err = b.logs(target, logsOptions{Tail: -1})
+			case "stats":
+				_, err = b.resourceStats(target)
 			case "exec":
 				// The exec's runtime fails it as the teardown does.
 				failure := errors.New(`executing processes for container: no control socket found for sandbox "` + fork + `"`)

@@ -23063,19 +23063,79 @@ func addResourceBytes(target *ResourceBytes, privateBytes, sharedBytes uint64) {
 	target.TotalBytes = target.PrivateBytes + target.SharedBytes
 }
 
+// resourceStatsAttempts bounds the accountings of a family's resources that
+// one stats makes, each after the last failed as a removal took a branch it
+// accounted (see resourceStats).
+const resourceStatsAttempts = 4
+
+// resourceStats accounts the resources of the family of target, a branch: of
+// the branches of target's runtime, those this node runs, on a node of a
+// cluster. A removal of one of them takes no lock a stats takes, and one that
+// took a branch from the runtime as a stats accounted it failed the stats in
+// the runtime's words, `accounting ww1@main: publishing live filesystem
+// metadata of ...: timetravel filesystem-publish failed: publishing
+// filesystem metadata for branches ["main" "x13"]: branch "x13" does not
+// exist`, in a probe of stats racing the removal of a branch of their family.
+// A stats that fails so accounts again, once the removals of the branches it
+// accounted under way on the node are waited out, the branches left; or it
+// is refused as a command on a branch that does not exist, if a removal took
+// target's.
 func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, error) {
+	removed := make(map[selector]bool)
+	for attempt := 1; ; attempt++ {
+		result, account, err := b.accountResources(target, removed)
+		if err == nil || attempt == resourceStatsAttempts {
+			return result, err
+		}
+		gone := b.removalsSince(account)
+		if len(gone) == 0 {
+			return result, err
+		}
+		for i, resolved := range account.resolved {
+			if !gone[resolved] {
+				continue
+			}
+			if account.given[i] == target {
+				return FamilyResourceStats{}, &removedClaimError{branch: target.String()}
+			}
+			removed[resolved] = true
+		}
+	}
+}
+
+// resourceAccount is what an accounting of a family's resources (see
+// resourceStats) took stock of: the record of the runtime it accounted, as it
+// read it, and the branches of the runtime it accounted, by the selectors of
+// clients and of the runtime, in the same order.
+type resourceAccount struct {
+	info     ttcbundle.ContainerInfo
+	given    []selector
+	resolved []selector
+}
+
+// accountResources makes an accounting of resourceStats, of the branches it
+// accounts but those in removed, by their selectors in the runtime, which a
+// removal took as an accounting before it ran. It returns what it took stock
+// of, as far as it got.
+func (b *runtimeBackend) accountResources(target selector, removed map[selector]bool) (FamilyResourceStats, resourceAccount, error) {
+	var account resourceAccount
 	resolved, info, err := b.resolveSelector(target)
 	if err != nil {
-		return FamilyResourceStats{}, err
+		return FamilyResourceStats{}, account, err
 	}
 	if _, err := persistentBranchInfo(info, resolved.branch); err != nil {
-		return FamilyResourceStats{}, err
+		return FamilyResourceStats{}, account, err
 	}
 	result := FamilyResourceStats{Container: info.Name}
 	if result.Container == "" {
 		result.Container = target.container
 	}
-	branches := append([]ttcbundle.BranchInfo(nil), info.Branches...)
+	branches := make([]ttcbundle.BranchInfo, 0, len(info.Branches))
+	for _, branch := range info.Branches {
+		if !removed[selector{container: info.ID, branch: branch.ID}] {
+			branches = append(branches, branch)
+		}
+	}
 	physicalToLogical := make(map[string]string)
 	if b.nodeID != "" {
 		// The family's placements alone: listing the cluster's grew with
@@ -23114,8 +23174,13 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 		}
 		return physical
 	}
+	account.info = info
+	for _, branch := range branches {
+		account.given = append(account.given, selector{container: target.container, branch: logicalBranchID(branch.ID)})
+		account.resolved = append(account.resolved, selector{container: info.ID, branch: branch.ID})
+	}
 	if err := b.publishLiveFilesystemMetadata(info.ID, branches...); err != nil {
-		return FamilyResourceStats{}, err
+		return FamilyResourceStats{}, account, err
 	}
 	sort.Slice(branches, func(i, j int) bool { return branches[i].ID < branches[j].ID })
 	result.Branches = make([]BranchResourceStats, 0, len(branches))
@@ -23191,11 +23256,11 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 
 	spec, err := b.containerStore().LoadSpecOf(info)
 	if err != nil {
-		return FamilyResourceStats{}, err
+		return FamilyResourceStats{}, account, err
 	}
 	repositories, err := specutils.TTCVolumeRepositories(spec)
 	if err != nil {
-		return FamilyResourceStats{}, err
+		return FamilyResourceStats{}, account, err
 	}
 	for _, config := range repositories {
 		if len(filesystemBranches) == 0 {
@@ -23203,12 +23268,12 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 		}
 		dir, err := os.Open(config.Path)
 		if err != nil {
-			return FamilyResourceStats{}, err
+			return FamilyResourceStats{}, account, err
 		}
 		repository, openErr := ttcvolume.OpenRepositoryFD(dir, ttcvolume.CopyMode(config.CopyMode))
 		_ = dir.Close()
 		if openErr != nil {
-			return FamilyResourceStats{}, openErr
+			return FamilyResourceStats{}, account, openErr
 		}
 		filesystemIDs := make([]string, 0, len(filesystemBranches))
 		seenFilesystemIDs := make(map[string]struct{}, len(filesystemBranches))
@@ -23226,17 +23291,17 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 			for _, physicalBranch := range filesystemIDs {
 				if err := repository.AttachImmutableMetadataSource(physicalBranch, b.snapshotShared.Object); err != nil {
 					repository.Close()
-					return FamilyResourceStats{}, fmt.Errorf("attaching shared filesystem metadata for %s: %w", physicalBranch, err)
+					return FamilyResourceStats{}, account, fmt.Errorf("attaching shared filesystem metadata for %s: %w", physicalBranch, err)
 				}
 			}
 		}
 		usage, usageErr := repository.BranchSetUsage(filesystemIDs)
 		closeErr := repository.Close()
 		if usageErr != nil {
-			return FamilyResourceStats{}, usageErr
+			return FamilyResourceStats{}, account, usageErr
 		}
 		if closeErr != nil {
-			return FamilyResourceStats{}, closeErr
+			return FamilyResourceStats{}, account, closeErr
 		}
 		result.FilesystemUniqueBytes += usage.UniqueBytes
 		for _, branchUsage := range usage.Branches {
@@ -23258,14 +23323,14 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 			continue
 		}
 		if err := validateGraphRootObjects(branch.SnapshotID, branch.MemoryRoots, branch.MemoryRootObjects); err != nil {
-			return FamilyResourceStats{}, fmt.Errorf("accounting %s@%s memory roots: %w", result.Container, branch.ID, err)
+			return FamilyResourceStats{}, account, fmt.Errorf("accounting %s@%s memory roots: %w", result.Container, branch.ID, err)
 		}
 		roots := make([]ttcsnapshot.ObjectID, len(branch.MemoryRootObjects))
 		allLocal := b.snapshotGraph != nil
 		for index, encoded := range branch.MemoryRootObjects {
 			id, err := ttcsnapshot.ParseObjectID(encoded)
 			if err != nil {
-				return FamilyResourceStats{}, err
+				return FamilyResourceStats{}, account, err
 			}
 			roots[index] = id
 			if allLocal {
@@ -23278,18 +23343,18 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 		} else {
 			immutable, err := b.immutableSnapshotCatalog(context.Background(), roots, "")
 			if err != nil {
-				return FamilyResourceStats{}, fmt.Errorf("resolving immutable memory catalog for %s@%s: %w", result.Container, branch.ID, err)
+				return FamilyResourceStats{}, account, fmt.Errorf("resolving immutable memory catalog for %s@%s: %w", result.Container, branch.ID, err)
 			}
 			catalog = immutable
 		}
 		objects, err := ttcsnapshot.ReachableBulkObjects(catalog, roots)
 		if err != nil {
-			return FamilyResourceStats{}, fmt.Errorf("traversing memory roots for %s@%s: %w", result.Container, branch.ID, err)
+			return FamilyResourceStats{}, account, fmt.Errorf("traversing memory roots for %s@%s: %w", result.Container, branch.ID, err)
 		}
 		memoryObjects := make(map[ttcsnapshot.ObjectID]uint64)
 		for id, size := range objects {
 			if id.Kind != ttcsnapshot.ObjectKindMemoryChunk {
-				return FamilyResourceStats{}, fmt.Errorf("memory root for %s@%s reaches non-memory bulk object %s", result.Container, branch.ID, id)
+				return FamilyResourceStats{}, account, fmt.Errorf("memory root for %s@%s reaches non-memory bulk object %s", result.Container, branch.ID, id)
 			}
 			memoryObjects[id] = size
 			objectBranches[id]++
@@ -23299,7 +23364,7 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 		if result.SnapshotGraph != nil {
 			reachable, err := ttcsnapshot.ReachableObjects(catalog, roots)
 			if err != nil {
-				return FamilyResourceStats{}, fmt.Errorf("traversing graph roots for %s@%s: %w", result.Container, branch.ID, err)
+				return FamilyResourceStats{}, account, fmt.Errorf("traversing graph roots for %s@%s: %w", result.Container, branch.ID, err)
 			}
 			for _, object := range reachable {
 				familyReachableObjects[object.ID] = struct{}{}
@@ -23333,7 +23398,7 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 	if residentErr == nil {
 		var resident boot.FamilyResidentMemory
 		if err := json.Unmarshal(output, &resident); err != nil {
-			return FamilyResourceStats{}, fmt.Errorf("decoding resident memory accounting: %w", err)
+			return FamilyResourceStats{}, account, fmt.Errorf("decoding resident memory accounting: %w", err)
 		}
 		result.ResidentMemoryUniqueBytes = resident.UniqueBytes
 		for _, branchMemory := range resident.Branches {
@@ -23349,17 +23414,86 @@ func (b *runtimeBackend) resourceStats(target selector) (FamilyResourceStats, er
 		for _, branch := range branches {
 			state := normalizeLifecycleState(branch.State)
 			if state == "running" || state == "paused" {
-				return FamilyResourceStats{}, residentErr
+				return FamilyResourceStats{}, account, residentErr
 			}
 		}
 	}
 	if usage, present, cacheErr := b.containerStore().ImageCacheUsage(info.Digest, info.Platform); cacheErr != nil {
-		return FamilyResourceStats{}, cacheErr
+		return FamilyResourceStats{}, account, cacheErr
 	} else if present {
 		result.ImageCacheBytes = usage.CompleteBytes
 		result.ImageCacheTotalBytes = usage.TotalBytes
 	}
-	return result, nil
+	return result, account, nil
+}
+
+// removalsSince returns which of the branches that account accounted are gone
+// since or going, as removedSince reports of one branch, once removals of
+// them under way on the node are waited out, reading the runtime's record,
+// the family's placements and the cluster's transactions once for them all.
+func (b *runtimeBackend) removalsSince(account resourceAccount) map[selector]bool {
+	removed := make(map[selector]bool)
+	if len(account.resolved) == 0 {
+		return removed
+	}
+	for _, resolved := range account.resolved {
+		b.awaitRemoval(resolved)
+	}
+	if b.dataRoot != "" {
+		latest, err := b.containerStore().LoadRuntimeContainer(account.info.ID)
+		if errors.Is(err, os.ErrNotExist) {
+			for _, resolved := range account.resolved {
+				removed[resolved] = true
+			}
+			return removed
+		}
+		if err == nil {
+			for _, resolved := range account.resolved {
+				if _, err := persistentBranchInfo(latest, resolved.branch); err != nil {
+					removed[resolved] = true
+				}
+			}
+		}
+	}
+	if b.nodeID == "" {
+		return removed
+	}
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return removed
+	}
+	records, err := placements.ListFamily(logicalFamilyID(account.info))
+	if err != nil {
+		return removed
+	}
+	placed := make(map[string]cluster.PlacementRecord, len(records))
+	for _, record := range records {
+		placed[record.BranchID] = record
+	}
+	var canceled []cluster.Transaction
+	if transactions, err := b.transactionCatalog(); err == nil {
+		if listed, err := transactions.List(); err == nil {
+			for _, tx := range listed {
+				if tx.State == cluster.TransactionCanceled {
+					canceled = append(canceled, tx)
+				}
+			}
+		}
+	}
+	for i, given := range account.given {
+		placement, ok := placed[given.branch]
+		if !ok {
+			removed[account.resolved[i]] = true
+			continue
+		}
+		for _, tx := range canceled {
+			if canceledForkOwnsPlacement(tx, placement, b.nodeID) {
+				removed[account.resolved[i]] = true
+				break
+			}
+		}
+	}
+	return removed
 }
 
 func deferFilesystemAccounting(branch ttcbundle.BranchInfo, volatileTransactions map[string]bool) bool {

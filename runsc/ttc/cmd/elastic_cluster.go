@@ -3569,17 +3569,19 @@ func coordinatedCommand(args []string) bool {
 // repository can only describe branches resident in that runtime; trying to
 // account a split family from one owner either drops sibling Sentries or
 // reports false sharing. The authority placements define the authoritative partition.
+// A removal of a branch of the family that the accounting meets has it
+// account the family again, as it is placed after the removal.
 func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int, []byte, []byte, error) {
 	if len(request.Args) < 2 || request.Args[0] != "stats" {
 		return false, 0, nil, nil, nil
 	}
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
-	var diagnostic bytes.Buffer
-	fs.SetOutput(&diagnostic)
+	var usage bytes.Buffer
+	fs.SetOutput(&usage)
 	jsonOutput := fs.Bool("json", false, "")
 	fs.Bool("no-stream", false, "")
 	if err := fs.Parse(request.Args[1:]); err != nil {
-		return true, 1, nil, diagnostic.Bytes(), nil
+		return true, 1, nil, usage.Bytes(), nil
 	}
 	if fs.NArg() != 1 {
 		return true, 1, nil, nil, errors.New("usage: ttc stats [--json] [--no-stream] CONTAINER@BRANCH")
@@ -3597,25 +3599,92 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 	if err != nil {
 		return true, 1, nil, nil, err
 	}
-	foundTarget := false
-	for _, placement := range placements {
-		if placement.BranchID == target.branch {
-			foundTarget = true
-			break
+	placed := func(placements []cluster.PlacementRecord) bool {
+		return slices.ContainsFunc(placements, func(placement cluster.PlacementRecord) bool { return placement.BranchID == target.branch })
+	}
+	for attempt := 1; ; attempt++ {
+		if !placed(placements) {
+			// In the words every other command of a branch that does not
+			// exist is refused in (see the router's): `branch "x13" does not
+			// exist`, without its family, in a probe of stats racing the
+			// removal of their branch.
+			return true, 1, nil, nil, fmt.Errorf("branch %s does not exist", target)
 		}
+		merged, status, diagnostic, err := s.accountDistributedFamily(request, info, target, placements)
+		failed := status != 0 || err != nil
+		accounted := !failed && slices.ContainsFunc(merged.Branches, func(branch BranchResourceStats) bool {
+			return branch.Target == merged.Container+"@"+target.branch
+		})
+		if !accounted && attempt < distributedStatsAttempts {
+			// A runtime's accounting failed, or none accounted target's
+			// branch, as a removal, which takes no lock a stats takes, took
+			// a branch: the one by which the stats addressed its runtime's
+			// accounting, which then failed, in a probe of stats racing the
+			// removal of their branch, or target's, which its runtime's
+			// accounting left out (see resourceStats). The node of the
+			// accounting waited such removals out, which take the
+			// placements of their branches last; but not one that canceled
+			// the remote fork that placed the branch, whose placement went
+			// after the accounting of the fork's runtime failed, `accounting
+			// ww1@x4: branch ww1@x4 does not exist`, for a stats of main, in
+			// a probe of stats of main racing the removal of a remote fork's
+			// lone branch. The stats accounts the family again as it is
+			// placed now, if that changed, or is refused as one of a branch
+			// that does not exist.
+			if current, listErr := s.unremovedFamilyPlacements(info.ID); listErr == nil &&
+				(!placed(current) || !slices.Equal(distributedStatsPartitions(current), distributedStatsPartitions(placements))) {
+				placements = current
+				continue
+			}
+		}
+		if failed {
+			return true, status, nil, diagnostic, err
+		}
+		sort.Slice(merged.Branches, func(i, j int) bool { return merged.Branches[i].Target < merged.Branches[j].Target })
+		var output bytes.Buffer
+		if err := writeResourceStats(&output, merged, *jsonOutput); err != nil {
+			return true, 1, nil, diagnostic, err
+		}
+		return true, 0, output.Bytes(), diagnostic, nil
 	}
-	if !foundTarget {
-		// In the words every other command of a branch that does not exist
-		// is refused in (see the router's): `branch "x13" does not exist`,
-		// without its family, in a probe of stats racing the removal of
-		// their branch.
-		return true, 1, nil, nil, fmt.Errorf("branch %s does not exist", target)
+}
+
+// distributedStatsAttempts bounds the accountings of a family that a
+// coordinated stats makes, each after the last failed as a removal took a
+// branch it addressed a runtime's accounting by (see executeDistributedStats).
+const distributedStatsAttempts = 4
+
+// unremovedFamilyPlacements returns the placements of the branches of the
+// family whose ID is family but those a removal is taking that placements
+// show: placed by a remote fork that a removal canceled, which removes the
+// branch's placement next (see removeCanceledForkPlacement).
+func (s *daemonServer) unremovedFamilyPlacements(family string) ([]cluster.PlacementRecord, error) {
+	placements, err := logicalFamilyPlacements(s.clusterPlacements, family)
+	if err != nil {
+		return nil, err
 	}
+	transactions, _, err := s.familyMutationTransactions()
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(placements, func(placement cluster.PlacementRecord) bool {
+		return slices.ContainsFunc(transactions, func(tx cluster.Transaction) bool {
+			return tx.State == cluster.TransactionCanceled && canceledForkOwnsPlacement(tx, placement, placement.OwnerNode)
+		})
+	}), nil
+}
+
+// accountDistributedFamily makes an accounting of executeDistributedStats, of
+// the family whose record is info as placements place it, and returns it
+// unsorted, with the status of the runtime's accounting that failed, if one
+// did, and the diagnostics of all.
+func (s *daemonServer) accountDistributedFamily(request daemonRequest, info ttcbundle.ContainerInfo, target selector, placements []cluster.PlacementRecord) (FamilyResourceStats, int, []byte, error) {
+	var diagnostic bytes.Buffer
 	authorityByBranch := make(map[string]cluster.BranchAuthority)
 	if s.distributedSource != nil && s.distributedSource.authority != nil {
 		authorities, authorityErr := s.distributedSource.authority.Branches()
 		if authorityErr != nil {
-			return true, 1, nil, nil, fmt.Errorf("reading branch authority for stats: %w", authorityErr)
+			return FamilyResourceStats{}, 1, nil, fmt.Errorf("reading branch authority for stats: %w", authorityErr)
 		}
 		for _, authority := range authorities {
 			if authority.FamilyID == info.ID {
@@ -3668,25 +3737,26 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 		}
 		var status int
 		var stdout, stderr string
+		var err error
 		if node == s.clusterCapabilities.NodeID {
 			status, stdout, stderr, err = s.executeLocalDistributedCommand(child)
 		} else {
 			peer, peerErr := s.distributedSource.peer(node, false)
 			if peerErr != nil {
-				return true, 1, nil, diagnostic.Bytes(), peerErr
+				return FamilyResourceStats{}, 1, diagnostic.Bytes(), peerErr
 			}
 			status, stdout, stderr, err = executeRemoteDaemonRequest(context.Background(), peer, child)
 		}
 		diagnostic.WriteString(stderr)
 		if err != nil {
-			return true, 1, nil, diagnostic.Bytes(), fmt.Errorf("accounting branches on node %q: %w", node, err)
+			return FamilyResourceStats{}, 1, diagnostic.Bytes(), fmt.Errorf("accounting branches on node %q: %w", node, err)
 		}
 		if status != 0 {
-			return true, status, nil, diagnostic.Bytes(), nil
+			return FamilyResourceStats{}, status, diagnostic.Bytes(), nil
 		}
 		var local FamilyResourceStats
 		if err := json.Unmarshal([]byte(stdout), &local); err != nil {
-			return true, 1, nil, diagnostic.Bytes(), fmt.Errorf("decoding stats from node %q: %w", node, err)
+			return FamilyResourceStats{}, 1, diagnostic.Bytes(), fmt.Errorf("decoding stats from node %q: %w", node, err)
 		}
 		// Node-local accounting operates on transaction-scoped physical
 		// containers. Physical branch IDs are projected to logical IDs by the
@@ -3696,7 +3766,7 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 		for i := range local.Branches {
 			_, branchID, ok := strings.Cut(local.Branches[i].Target, "@")
 			if !ok || branchID == "" {
-				return true, 1, nil, diagnostic.Bytes(), fmt.Errorf("node %q returned invalid resource target %q", node, local.Branches[i].Target)
+				return FamilyResourceStats{}, 1, diagnostic.Bytes(), fmt.Errorf("node %q returned invalid resource target %q", node, local.Branches[i].Target)
 			}
 			local.Branches[i].Target = merged.Container + "@" + branchID
 		}
@@ -3717,12 +3787,7 @@ func (s *daemonServer) executeDistributedStats(request daemonRequest) (bool, int
 			imageAccounted[node] = struct{}{}
 		}
 	}
-	sort.Slice(merged.Branches, func(i, j int) bool { return merged.Branches[i].Target < merged.Branches[j].Target })
-	var output bytes.Buffer
-	if err := writeResourceStats(&output, merged, *jsonOutput); err != nil {
-		return true, 1, nil, diagnostic.Bytes(), err
-	}
-	return true, 0, output.Bytes(), diagnostic.Bytes(), nil
+	return merged, 0, diagnostic.Bytes(), nil
 }
 
 // familyMutationTransactions returns the cluster's transactions, in the order
