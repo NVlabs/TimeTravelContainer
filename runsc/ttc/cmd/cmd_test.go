@@ -12762,6 +12762,46 @@ func TestColdBranchManifestLeavesOutTheNodesFiles(t *testing.T) {
 	}
 }
 
+// A removal of a branch on another node than the one that captured it
+// cancels nothing in that node's queue. The record of the branch's
+// container stays when the container is a physical runtime that hosts other
+// branches of the family, and the intent failed for good, "branch "c4n5"
+// does not exist": the node's retirement waited for it. A publication of a
+// branch that its container's record no longer holds, nor the authority, is
+// superseded, as one whose container's record is gone.
+func TestPublicationOfABranchRemovedFromItsRuntimeIsSuperseded(t *testing.T) {
+	sharedRoot := t.TempDir()
+	containerDir := filepath.Join(sharedRoot, "containers", "runtime")
+	info := ttcbundle.ContainerInfo{
+		ID: "runtime", Name: "runtime", BundleDir: filepath.Join(containerDir, "bundle"),
+		Branches: []ttcbundle.BranchInfo{{ID: "kept", State: "exited", PublicationID: "publication-kept", StorageState: "publishing"}},
+	}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	publisher := &branchPublisher{sharedRoot: sharedRoot, localRoot: t.TempDir()}
+	for _, container := range []string{"runtime", "removed"} {
+		intent := ttcstorage.Intent{
+			Container: container, Branch: "c4n5", AuthorityContainer: "family", AuthorityBranch: "c4n5",
+			PublicationID: "publication-1", Kind: "dehydrate", CaptureReady: true,
+		}
+		if _, err := publisher.Publish(context.Background(), intent); !errors.Is(err, ttcstorage.ErrPublicationSuperseded) {
+			t.Fatalf("publishing a branch removed from %s: %v, want it superseded", container, err)
+		}
+		if _, err := publisher.CaptureAvailable(intent); !errors.Is(err, ttcstorage.ErrPublicationSuperseded) {
+			t.Fatalf("waiting for the capture of a branch removed from %s: %v, want it superseded", container, err)
+		}
+	}
+	// The record still holds the branch: its publication is its own.
+	intent := ttcstorage.Intent{Container: "runtime", Branch: "kept", PublicationID: "publication-other", Kind: "dehydrate", CaptureReady: true}
+	if _, err := publisher.Publish(context.Background(), intent); !errors.Is(err, ttcstorage.ErrPublicationSuperseded) || !strings.Contains(err.Error(), "branch now names") {
+		t.Fatalf("publishing a branch that names another publication: %v", err)
+	}
+}
+
 // A fork that failed after it forked a repository, as one that a GPU refuses
 // does, left its source in the fresh origin the fork gave it. The failed fork
 // abandoned that origin with the rest, and every later publication of the

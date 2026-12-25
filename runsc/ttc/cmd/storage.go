@@ -624,9 +624,12 @@ func (p *branchPublisher) PublicationState(container, branch, publicationID stri
 // retried, failing, for good, and every drain of the queue, as a node's stop,
 // waited for it.
 func (p *branchPublisher) branchRemoved(intent ttcstorage.Intent, err error) bool {
-	if !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
+	return errors.Is(err, os.ErrNotExist) && p.authorityDroppedBranch(intent)
+}
+
+// authorityDroppedBranch reports whether the authority holds no branch of
+// the name intent publishes, as once a removal took the branch.
+func (p *branchPublisher) authorityDroppedBranch(intent ttcstorage.Intent) bool {
 	if p.authority == nil {
 		return true
 	}
@@ -634,20 +637,36 @@ func (p *branchPublisher) branchRemoved(intent ttcstorage.Intent, err error) boo
 	if family == "" || branch == "" {
 		family, branch = intent.Container, intent.Branch
 	}
-	_, err = p.authority.Branch(family, branch)
+	_, err := p.authority.Branch(family, branch)
 	return errors.Is(err, os.ErrNotExist)
+}
+
+// publishedBranch returns the records of the container and the branch that
+// intent publishes, and ErrPublicationSuperseded once the branch was
+// removed. A physical runtime's record outlives a branch it hosted: a
+// removal takes the branch out of the record, which stays while it hosts
+// other branches of the family. A removal on another node left the intent
+// of such a branch failing for good, "branch "c4n5" does not exist", and
+// the node's retirement waited for it: "waiting for durable branch
+// publication: 1 publications remain pending".
+func (p *branchPublisher) publishedBranch(store ttcbundle.Store, intent ttcstorage.Intent) (ttcbundle.ContainerInfo, ttcbundle.BranchInfo, error) {
+	info, err := store.LoadContainer(intent.Container)
+	if p.branchRemoved(intent, err) {
+		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("%w: the branch was removed: %v", ttcstorage.ErrPublicationSuperseded, err)
+	}
+	if err != nil {
+		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, err
+	}
+	branch, err := persistentBranchInfo(info, intent.Branch)
+	if err != nil && p.authorityDroppedBranch(intent) {
+		return ttcbundle.ContainerInfo{}, ttcbundle.BranchInfo{}, fmt.Errorf("%w: the branch was removed: %v", ttcstorage.ErrPublicationSuperseded, err)
+	}
+	return info, branch, err
 }
 
 func (p *branchPublisher) Publish(ctx context.Context, intent ttcstorage.Intent) (ttcstorage.Result, error) {
 	store := ttcbundle.Store{Root: p.sharedRoot, ActiveRoot: p.localRoot}
-	info, err := store.LoadContainer(intent.Container)
-	if p.branchRemoved(intent, err) {
-		return ttcstorage.Result{}, fmt.Errorf("%w: the branch was removed: %v", ttcstorage.ErrPublicationSuperseded, err)
-	}
-	if err != nil {
-		return ttcstorage.Result{}, err
-	}
-	branch, err := persistentBranchInfo(info, intent.Branch)
+	info, branch, err := p.publishedBranch(store, intent)
 	if err != nil {
 		return ttcstorage.Result{}, err
 	}
@@ -1263,14 +1282,7 @@ func installColdExecConsolePack(activeRoot string, info ttcbundle.ContainerInfo,
 
 func (p *branchPublisher) CaptureAvailable(intent ttcstorage.Intent) (bool, error) {
 	store := ttcbundle.Store{Root: p.sharedRoot, ActiveRoot: p.localRoot}
-	info, err := store.LoadContainer(intent.Container)
-	if p.branchRemoved(intent, err) {
-		return false, fmt.Errorf("%w: the branch was removed: %v", ttcstorage.ErrPublicationSuperseded, err)
-	}
-	if err != nil {
-		return false, err
-	}
-	branch, err := persistentBranchInfo(info, intent.Branch)
+	info, branch, err := p.publishedBranch(store, intent)
 	if err != nil {
 		return false, err
 	}
