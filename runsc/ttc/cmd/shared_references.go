@@ -863,9 +863,9 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 
 	// Query every unfenced execution incarnation. If one cannot prove its
 	// claims, GC remains unavailable, but normal reads and execution continue.
-	// Claims must be part of ImportOrigin's initial baseline: importing an
-	// unreferenced object first would correctly make it reclaiming, after which
-	// a later retain is forbidden from resurrecting it.
+	// Claims must be part of each origin's initial baseline: the rebuild
+	// reclaims the objects nothing refers to once every origin is in, after
+	// which a later retain is forbidden from resurrecting them.
 	claimReferences, err := s.activeSharedClaimReferences(state, lease.ExpiresAt)
 	if err != nil {
 		return fail(err)
@@ -904,9 +904,9 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			objects[index] = packed.Object
 		}
 		// Retain every provider baseline long enough to import all origins.
-		// Parent origins may sort after their children, and ImportOrigin correctly
-		// forbids resurrecting a zero-count object. Namespacing ordinary roots
-		// avoids collisions between repositories; incoming-edge bridge names stay
+		// Parent origins may sort after their children, and the ledger forbids
+		// resurrecting a zero-count object. Namespacing ordinary roots avoids
+		// collisions between repositories; incoming-edge bridge names stay
 		// canonical so a subsequently imported parent can replace them in place.
 		references := make(map[string]ttcsnapshot.ObjectID, len(manifest.References))
 		for name, object := range manifest.References {
@@ -944,10 +944,26 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			}
 			references[name] = object
 		}
-		if err := ledger.ImportOrigin(manifest.Snapshot, objects, references); err != nil {
+		// A parent origin's structural edges into this one come in with the
+		// parent, and its baseline names only the references the origin had
+		// when its manifest was written: an object that a later origin's edges
+		// alone refer to has none in it. Imported one at a time, the object was
+		// reclaiming before its parent came in, and the parent's import failed
+		// for good, "object ... references unavailable owned child ...": no
+		// node could take the shared GC, and a draining node's stop, waiting
+		// for its handoffs, waited for good. The objects nothing refers to are
+		// reclaimed once every origin is in.
+		if err := ledger.ImportOriginUnreclaimed(manifest.Snapshot, objects, references); err != nil {
 			return fail(fmt.Errorf("importing shared origin %d during rebuild: %w", manifest.Snapshot, err))
 		}
 		imported[manifest.Snapshot] = struct{}{}
+	}
+	origins := make([]ttcsnapshot.SnapshotID, 0, len(imported))
+	for origin := range imported {
+		origins = append(origins, origin)
+	}
+	if err := ledger.ReclaimUnreferenced(origins); err != nil {
+		return fail(fmt.Errorf("reclaiming unreferenced shared objects during rebuild: %w", err))
 	}
 	// All structural cross-origin edges and authoritative roots are now
 	// present. Remove the temporary provider baselines; only authority-selected cold

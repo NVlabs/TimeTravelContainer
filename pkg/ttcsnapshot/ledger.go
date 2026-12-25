@@ -491,6 +491,25 @@ func (state *referenceLedgerState) enqueue(parent ObjectID, edge Edge, retain bo
 // Work is proportional to objects created by this origin, which publication
 // already serializes; ordinary fork remains a root-only operation.
 func (ledger *ReferenceLedger) ImportOrigin(origin SnapshotID, objects []Object, references map[string]ObjectID) error {
+	return ledger.importOrigin(origin, objects, references, true)
+}
+
+// ImportOriginUnreclaimed is ImportOrigin for one of the origins a
+// coordinator's rebuild imports together, and leaves the origin's objects that
+// nothing refers to live. Only an origin imported after it may refer to them:
+// an origin's manifest holds the references it had when it was written, and a
+// later origin's objects refer to its objects by structural edges, which come
+// in with the later origin. Imported one at a time, an object nothing else
+// referred to was reclaiming before the later origin came in, and the later
+// origin's import failed for good, "object ... references unavailable owned
+// child ...". ReclaimUnreferenced reclaims them once every origin is in.
+func (ledger *ReferenceLedger) ImportOriginUnreclaimed(origin SnapshotID, objects []Object, references map[string]ObjectID) error {
+	return ledger.importOrigin(origin, objects, references, false)
+}
+
+// importOrigin imports origin unless the ledger has it. reclaim reclaims the
+// origin's objects that nothing refers to once it is in.
+func (ledger *ReferenceLedger) importOrigin(origin SnapshotID, objects []Object, references map[string]ObjectID, reclaim bool) error {
 	if ledger == nil || origin == 0 {
 		return errors.New("invalid reference-ledger origin import")
 	}
@@ -499,18 +518,40 @@ func (ledger *ReferenceLedger) ImportOrigin(origin SnapshotID, objects []Object,
 	if _, exists := ledger.state.Origins[origin]; exists {
 		return nil
 	}
-	return ledger.importLocked(origin, objects, references)
+	return ledger.importLocked(origin, objects, references, reclaim)
 }
 
 // importLocked imports origin into the ledger's state. A refused import is
 // undone.
-func (ledger *ReferenceLedger) importLocked(origin SnapshotID, objects []Object, references map[string]ObjectID) error {
+func (ledger *ReferenceLedger) importLocked(origin SnapshotID, objects []Object, references map[string]ObjectID, reclaim bool) error {
 	return ledger.mutateLocked(func(state *referenceLedgerState) error {
-		return state.importOrigin(origin, objects, references)
+		return state.importOrigin(origin, objects, references, reclaim)
 	})
 }
 
-func (state *referenceLedgerState) importOrigin(origin SnapshotID, objects []Object, references map[string]ObjectID) error {
+// ReclaimUnreferenced reclaims the objects of origins, imported by
+// ImportOriginUnreclaimed, that nothing refers to, as ImportOrigin reclaims an
+// origin's at its import.
+func (ledger *ReferenceLedger) ReclaimUnreferenced(origins []SnapshotID) error {
+	if ledger == nil {
+		return errors.New("invalid reference-ledger reclamation")
+	}
+	ledger.mu.Lock()
+	defer ledger.mu.Unlock()
+	return ledger.mutateLocked(func(state *referenceLedgerState) error {
+		for _, origin := range origins {
+			for id := range state.originIDs(origin) {
+				if entry := state.Objects[id]; entry.State == ObjectLive && entry.Refs == 0 {
+					entry.State = ObjectReclaiming
+					state.putObject(id, entry)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (state *referenceLedgerState) importOrigin(origin SnapshotID, objects []Object, references map[string]ObjectID, reclaim bool) error {
 	if origin == 0 {
 		return errors.New("invalid reference-ledger origin import")
 	}
@@ -631,6 +672,9 @@ func (state *referenceLedgerState) importOrigin(origin SnapshotID, objects []Obj
 		if err := state.retain(effectiveName, references[name]); err != nil {
 			return fmt.Errorf("importing reference %q: %w", effectiveName, err)
 		}
+	}
+	if !reclaim {
+		return nil
 	}
 	for _, object := range objects {
 		if entry := state.Objects[object.ID]; entry.Refs == 0 {

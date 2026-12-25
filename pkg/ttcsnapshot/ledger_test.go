@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -211,6 +212,91 @@ func TestReferenceLedgerImportRequiresCompleteBaseline(t *testing.T) {
 	}
 	if collected, err := ledger.Collect(1); err != nil || collected != 1 {
 		t.Fatalf("Collect=(%d,%v)", collected, err)
+	}
+}
+
+// A coordinator's rebuild imports every shared origin in turn, each with the
+// references its manifest named when it was written. An object that only a
+// later origin's structural edges refer to has none in its own: imported one
+// at a time it was reclaiming before that origin came in, which then could
+// not. Imported unreclaimed, it is counted, and the objects nothing refers to
+// are reclaimed once every origin is in.
+func TestReferenceLedgerUnreclaimedImportsKeepWhatALaterOriginRefersTo(t *testing.T) {
+	chunk := ledgerObject(30, 1, ObjectKindMemoryChunk)
+	table := ledgerObject(31, 2, ObjectKindMemoryTable, Edge{Slot: 0, Child: chunk.ID})
+	unreferenced := ledgerObject(31, 3, ObjectKindMemoryTable)
+	node := ledgerObject(32, 3, ObjectKindMemoryNode, Edge{Slot: 1, Child: table.ID})
+	imports := []struct {
+		origin     SnapshotID
+		objects    []Object
+		references map[string]ObjectID
+	}{
+		{30, []Object{chunk}, map[string]ObjectID{"root/provider/30/capture": chunk.ID}},
+		// The table's manifest names only the edges of parents that died
+		// since, which a rebuild leaves out.
+		{31, []Object{table, unreferenced}, nil},
+		{32, []Object{node}, map[string]ObjectID{"root/provider/32/fork": node.ID}},
+	}
+	ledger := NewReferenceLedger()
+	var err error
+	for _, imported := range imports {
+		if err = ledger.ImportOrigin(imported.origin, imported.objects, imported.references); err != nil {
+			break
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), "references unavailable owned child "+table.ID.String()) {
+		t.Fatalf("importing one origin at a time: %v, want the table's parent refused", err)
+	}
+
+	ledger = NewReferenceLedger()
+	for _, imported := range imports {
+		if err := ledger.ImportOriginUnreclaimed(imported.origin, imported.objects, imported.references); err != nil {
+			t.Fatalf("importing origin %d unreclaimed: %v", imported.origin, err)
+		}
+	}
+	// An origin ReclaimUnreferenced is not given keeps its objects.
+	stray := ledgerObject(33, 1, ObjectKindMemoryChunk)
+	if err := ledger.ImportOriginUnreclaimed(33, []Object{stray}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.ReclaimUnreferenced([]SnapshotID{30, 31, 32}); err != nil {
+		t.Fatal(err)
+	}
+	checkLedgerIndexes(t, ledger)
+	check := func(step string, want map[ObjectID]ledgerEntry) {
+		t.Helper()
+		for id, entry := range want {
+			got, ok := ledger.state.Objects[id]
+			if !ok || got.State != entry.State || got.Refs != entry.Refs {
+				t.Fatalf("%s: object %s is %+v (present %t), want state %d with %d references", step, id, got, ok, entry.State, entry.Refs)
+			}
+		}
+	}
+	check("after the reclamation", map[ObjectID]ledgerEntry{
+		chunk.ID:        {State: ObjectLive, Refs: 2},
+		table.ID:        {State: ObjectLive, Refs: 1},
+		unreferenced.ID: {State: ObjectReclaiming},
+		node.ID:         {State: ObjectLive, Refs: 1},
+		stray.ID:        {State: ObjectLive},
+	})
+	if err := ledger.ReclaimUnreferenced([]SnapshotID{33}); err != nil {
+		t.Fatal(err)
+	}
+	checkLedgerIndexes(t, ledger)
+	check("after reclaiming the stray origin", map[ObjectID]ledgerEntry{stray.ID: {State: ObjectReclaiming}})
+	if collected, err := ledger.Collect(10); err != nil || collected != 2 {
+		t.Fatalf("Collect=(%d,%v), want the two unreferenced objects", collected, err)
+	}
+	// The fork's root holds the node, which holds the table.
+	if err := ledger.ApplyReference("release-fork", "root/provider/32/fork", node.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if collected, err := ledger.Collect(10); err != nil || collected != 2 {
+		t.Fatalf("Collect=(%d,%v), want the node and the table", collected, err)
+	}
+	checkLedgerIndexes(t, ledger)
+	if objects := ledger.Inspect().Objects; len(objects) != 1 || objects[chunk.ID] != 1 {
+		t.Fatalf("objects left %v, want the chunk its root holds", objects)
 	}
 }
 
