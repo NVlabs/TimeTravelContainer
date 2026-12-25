@@ -5,6 +5,7 @@ package ttcsnapshot
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -4276,14 +4277,18 @@ func TestGraphReopenFromCachedState(t *testing.T) {
 }
 
 // validateGraphState takes a consistent graph and refuses each
-// inconsistency of its references.
+// inconsistency of its references, alike whether its objects' IDs pack into
+// keys or not.
 func TestValidateGraphStateReferences(t *testing.T) {
 	root := ObjectID{Snapshot: 1, Kind: ObjectKindMetadata, Ordinal: 1}
 	child := ObjectID{Snapshot: 1, Kind: ObjectKindInode, Ordinal: 2}
-	consistent := func() graphState {
-		return graphState{
+	// The objects' IDs pack where the snapshot's next ordinal is 1,000, and
+	// not where it is past the last that packs, as is an object's there.
+	nexts := []uint64{1000, 1<<packedOrdinalBits + 1}
+	consistent := func(next uint64) graphState {
+		state := graphState{
 			Version: formatVersion, NextSnapshot: 2,
-			Snapshots: map[SnapshotID]Snapshot{1: {ID: 1, State: SnapshotWorking, NextOrdinal: 3}},
+			Snapshots: map[SnapshotID]Snapshot{1: {ID: 1, State: SnapshotWorking, NextOrdinal: next}},
 			Objects: map[ObjectID]Object{
 				root:  {ID: root, State: ObjectLive, Refs: 1, Children: []Edge{{Slot: 0, Child: child}}},
 				child: {ID: child, State: ObjectLive, Refs: 2},
@@ -4292,31 +4297,98 @@ func TestValidateGraphStateReferences(t *testing.T) {
 			Pins:   map[string]ObjectID{"construct/x": child},
 			Frozen: map[SnapshotID]bool{}, Handoffs: map[SnapshotID]SnapshotLedgerHandoff{},
 		}
+		// Enough roots that their references are sorted.
+		for index := uint64(0); index < 200; index++ {
+			id := ObjectID{Snapshot: 1, Kind: ObjectKindFile, Ordinal: 10 + index}
+			state.Objects[id] = Object{ID: id, State: ObjectLive, Refs: 1}
+			state.Roots[fmt.Sprintf("filesystem/f%d", index)] = id
+		}
+		if next > 1<<packedOrdinalBits {
+			id := ObjectID{Snapshot: 1, Kind: ObjectKindFile, Ordinal: 1 << packedOrdinalBits}
+			state.Objects[id] = Object{ID: id, State: ObjectLive, Refs: 1}
+			state.Roots["filesystem/last"] = id
+		}
+		return state
 	}
-	state := consistent()
-	if err := validateGraphState(&state); err != nil {
-		t.Fatal(err)
+	for _, next := range nexts {
+		state := consistent(next)
+		if err := validateGraphState(&state); err != nil {
+			t.Fatalf("next ordinal %d: %v", next, err)
+		}
 	}
 	missing := ObjectID{Snapshot: 1, Kind: ObjectKindInode, Ordinal: 3}
-	for name, corrupt := range map[string]func(*graphState){
-		"missing child": func(state *graphState) {
+	for _, test := range []struct {
+		name    string
+		corrupt func(*graphState)
+		want    string
+	}{
+		{"missing child", func(state *graphState) {
 			object := state.Objects[root]
 			object.Children = append(object.Children, Edge{Slot: 1, Child: missing})
 			state.Objects[root] = object
-		},
-		"missing root":        func(state *graphState) { state.Roots["filesystem/other"] = missing },
-		"missing pin":         func(state *graphState) { state.Pins["construct/y"] = missing },
-		"too few references":  func(state *graphState) { delete(state.Pins, "construct/x") },
-		"too many references": func(state *graphState) { state.Pins["construct/y"] = root },
-		"key of another object": func(state *graphState) {
+		}, "references missing child"},
+		{"missing child of an ID that does not pack", func(state *graphState) {
+			object := state.Objects[root]
+			object.Children = append(object.Children, Edge{Slot: 1, Child: ObjectID{Snapshot: 1, Kind: ObjectKindInode, Ordinal: 1 << 40}})
+			state.Objects[root] = object
+		}, "references missing child"},
+		{"missing root", func(state *graphState) { state.Roots["filesystem/other"] = missing }, "references missing object"},
+		{"missing root of an ID that does not pack", func(state *graphState) {
+			state.Roots["filesystem/other"] = ObjectID{Snapshot: 1 << 40, Kind: ObjectKindMetadata, Ordinal: 1}
+		}, "references missing object"},
+		{"missing pin", func(state *graphState) { state.Pins["construct/y"] = missing }, "references missing object"},
+		{"too few references", func(state *graphState) { delete(state.Pins, "construct/x") }, "has 2 references, graph has 1"},
+		{"too many references", func(state *graphState) { state.Pins["construct/y"] = root }, "has 1 references, graph has 2"},
+		{"live object of no references", func(state *graphState) {
+			state.Objects[missing] = Object{ID: missing, State: ObjectLive}
+		}, "state disagrees with reference count 0"},
+		{"key of another object", func(state *graphState) {
 			state.Objects[missing] = state.Objects[child]
 			delete(state.Objects, child)
-		},
+		}, "does not match"},
 	} {
-		state := consistent()
-		corrupt(&state)
-		if err := validateGraphState(&state); err == nil {
-			t.Errorf("%s: the graph was taken", name)
+		var errs []string
+		for _, next := range nexts {
+			state := consistent(next)
+			test.corrupt(&state)
+			err := validateGraphState(&state)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("%s, next ordinal %d: %v, want an error of %q", test.name, next, err, test.want)
+			}
+			errs = append(errs, err.Error())
+		}
+		if errs[0] != errs[1] {
+			t.Errorf("%s: %q where the IDs pack, %q where they do not", test.name, errs[0], errs[1])
+		}
+	}
+}
+
+// An object ID's key, where it has one, sorts as the ID does and unpacks to
+// it.
+func TestPackedObjectIDs(t *testing.T) {
+	random := rand.New(rand.NewSource(5))
+	ids := []ObjectID{{}, {Snapshot: 1<<packedSnapshotBits - 1, Kind: 255, Ordinal: 1<<packedOrdinalBits - 1}}
+	for index := 0; index < 1000; index++ {
+		ids = append(ids, ObjectID{
+			Snapshot: SnapshotID(random.Uint64() >> (64 - packedSnapshotBits)), Kind: ObjectKind(random.Intn(256)),
+			Ordinal: random.Uint64() >> (64 - packedOrdinalBits),
+		})
+	}
+	for _, id := range ids {
+		key, ok := packObjectID(id)
+		if !ok || unpackObjectID(key) != id {
+			t.Fatalf("%+v packs (%t) into %#x, which unpacks to %+v", id, ok, key, unpackObjectID(key))
+		}
+		for _, other := range ids[:100] {
+			otherKey, _ := packObjectID(other)
+			if got, want := cmp.Compare(key, otherKey), compareObjectIDs(id, other); got != want {
+				t.Fatalf("%+v and %+v compare %d by key, %d by ID", id, other, got, want)
+			}
+		}
+	}
+	for _, id := range []ObjectID{{Snapshot: 1 << packedSnapshotBits, Kind: 1, Ordinal: 1}, {Snapshot: 1, Kind: 1, Ordinal: 1 << packedOrdinalBits}} {
+		if _, ok := packObjectID(id); ok {
+			t.Fatalf("%+v packs", id)
 		}
 	}
 }
