@@ -233,7 +233,7 @@ func normalizeCopyCommandArgs(args []string) ([]string, error) {
 	return append(normalized, source, destination), nil
 }
 
-func runCopy(args []string, stdout, _ io.Writer, backend backend) error {
+func runCopy(args []string, stdout, stderr io.Writer, backend backend) error {
 	copyBackend, ok := backend.(copyCommandBackend)
 	if !ok {
 		return errors.New("cp is not supported by this backend")
@@ -277,14 +277,19 @@ func runCopy(args []string, stdout, _ io.Writer, backend backend) error {
 	if source != "-" {
 		reader, writer := io.Pipe()
 		producer := make(chan error, 1)
+		var sockets []string
 		go func() {
-			err := writeCopyArchive(source, opts.followLink, writer)
+			err := writeCopyArchiveSkipping(source, opts.followLink, writer, func(socket string) {
+				sockets = append(sockets, socket)
+			})
 			_ = writer.CloseWithError(err)
 			producer <- err
 		}()
 		importErr := copyBackend.importContainerPath(destinationEndpoint.target, destinationEndpoint.path, opts.archive, false, reader)
 		_ = reader.CloseWithError(importErr)
-		return errors.Join(importErr, <-producer)
+		err := errors.Join(importErr, <-producer)
+		warnUncopiedSockets(stderr, sockets)
+		return err
 	}
 	if input == nil {
 		return errors.New("cp from '-' requires standard input")
@@ -775,7 +780,17 @@ func readCopyXattrs(name string) (map[string]string, error) {
 	return xattrs, nil
 }
 
+// writeCopyArchive writes the archive of a host source that a copy into a
+// container unpacks. A socket, which a tar stream cannot hold, is left out,
+// as docker cp leaves it out and copies the rest: it failed the copy,
+// "archive/tar: sockets not supported".
 func writeCopyArchive(source string, followLink bool, output io.Writer) error {
+	return writeCopyArchiveSkipping(source, followLink, output, nil)
+}
+
+// writeCopyArchiveSkipping is writeCopyArchive, calling skipped, unless it is
+// nil, with the path of each socket that it leaves out.
+func writeCopyArchiveSkipping(source string, followLink bool, output io.Writer, skipped func(string)) error {
 	contents := copySourceContents(source)
 	physical := filepath.Clean(strings.TrimSuffix(source, string(filepath.Separator)+"."))
 	if physical == "" {
@@ -813,6 +828,12 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 		info, err := os.Lstat(hostPath)
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSocket != 0 {
+			if skipped != nil {
+				skipped(hostPath)
+			}
+			return nil
 		}
 		linkTarget := ""
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -896,6 +917,14 @@ func writeCopyArchive(source string, followLink bool, output io.Writer) error {
 		return fmt.Errorf("archiving %q: %w", source, err)
 	}
 	return writer.Close()
+}
+
+// warnUncopiedSockets tells of each socket that a copy from the host left
+// out, as docker cp does.
+func warnUncopiedSockets(stderr io.Writer, sockets []string) {
+	for _, socket := range sockets {
+		fmt.Fprintf(stderr, "ttc: warning: not copying %s: a socket cannot be copied\n", socket)
+	}
 }
 
 func cleanCopyArchivePath(name string) (string, error) {

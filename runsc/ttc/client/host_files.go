@@ -175,15 +175,24 @@ flags:
 		}
 		reader, writer := io.Pipe()
 		written := make(chan error, 1)
+		var sockets []string
 		go func() {
 			// ttcd's copy helper unpacks a sparse member with its holes.
-			err := copyhelper.WriteArchive(source, followLink, true, writer)
+			err := copyhelper.WriteArchiveSkipping(source, followLink, true, writer, func(socket string) {
+				sockets = append(sockets, socket)
+			})
 			_ = writer.CloseWithError(err)
 			written <- err
 		}()
 		finish := func(status int) int {
 			_ = reader.Close()
-			if err := <-written; err != nil && status == 0 {
+			err := <-written
+			// The copy leaves the sockets out, as docker cp does, which
+			// tells of each too.
+			for _, socket := range sockets {
+				fmt.Fprintf(stderr, "ttc: warning: not copying %s: a socket cannot be copied\n", socket)
+			}
+			if err != nil && status == 0 {
 				fmt.Fprintf(stderr, "ttc: copying %s: %v\n", source, err)
 				return 1
 			}

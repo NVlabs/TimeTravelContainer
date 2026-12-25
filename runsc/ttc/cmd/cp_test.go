@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -951,6 +952,109 @@ func TestRunCopyStreamsBothDirections(t *testing.T) {
 			t.Fatalf("prepared import data=%q raw=%t", backend.copyImportData, backend.copyImportRaw)
 		}
 	})
+}
+
+// A copy from the host leaves a socket out, which a tar stream cannot hold,
+// and warns of it, as docker cp does, and copies the rest, whether this
+// daemon unpacks the archive or routes it to the node of the container: it
+// failed, "archive/tar: sockets not supported". A socket named alone copies
+// as nothing.
+func TestCopyFromTheHostLeavesSocketsOut(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "f"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Bound by its relative name, which a long temporary path would not fit.
+	t.Chdir(source)
+	listener, err := net.Listen("unix", "socket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	socket := filepath.Join(source, "socket")
+	warning := "ttc: warning: not copying " + socket + ": a socket cannot be copied\n"
+	names := func(archive io.Reader) []string {
+		t.Helper()
+		var names []string
+		reader := tar.NewReader(archive)
+		for {
+			header, err := reader.Next()
+			if err == io.EOF {
+				return names
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, header.Name)
+		}
+	}
+
+	for _, test := range []struct {
+		source string
+		want   []string
+	}{
+		{source, []string{"data/", "data/f"}},
+		{socket, nil},
+	} {
+		var archive bytes.Buffer
+		var skipped []string
+		if err := writeCopyArchiveSkipping(test.source, false, &archive, func(name string) { skipped = append(skipped, name) }); err != nil {
+			t.Fatalf("archiving %s: %v", test.source, err)
+		}
+		if got := names(&archive); !slices.Equal(got, test.want) || !slices.Equal(skipped, []string{socket}) {
+			t.Fatalf("the archive of %s holds %q, skipping %q", test.source, got, skipped)
+		}
+	}
+
+	backend := &fakeBackend{}
+	var stderr bytes.Buffer
+	if err := runCopy([]string{source, "demo@child:/destination"}, io.Discard, &stderr, backend); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(bytes.NewReader(backend.copyImportData)); !slices.Equal(got, []string{"data/", "data/f"}) {
+		t.Fatalf("the copy imported %q", got)
+	}
+	if stderr.String() != warning {
+		t.Fatalf("stderr=%q, want %q", stderr.String(), warning)
+	}
+
+	// A daemon routing the copy to the node of the container tells its
+	// caller of the socket.
+	args := []string{"cp", source, "demo@main:/destination"}
+	route, ok, err := parseDistributedCopyRoute(args)
+	if err != nil || !ok {
+		t.Fatalf("parse upload = (%+v, %t, %v)", route, ok, err)
+	}
+	stderr.Reset()
+	_, input, _, cleanup, err := prepareDistributedCopyUpload(t.TempDir(), daemonRequest{Args: args}, route, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	if stderr.String() != warning {
+		t.Fatalf("stderr=%q, want %q", stderr.String(), warning)
+	}
+	framed := bufio.NewReader(input)
+	if _, err := framed.ReadBytes('\n'); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	for {
+		typ, frame, err := readDaemonFrame(framed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typ == daemonFrameEOF {
+			break
+		}
+		archive.Write(frame)
+	}
+	if got := names(&archive); !slices.Equal(got, []string{"data/", "data/f"}) {
+		t.Fatalf("the routed copy carries %q", got)
+	}
 }
 
 func TestOfflineCopyState(t *testing.T) {

@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -44,6 +46,67 @@ func TestRoundTrip(t *testing.T) {
 	}
 	if got, err := os.Readlink(filepath.Join(destination, "tree", "link")); err != nil || got != "nested/value" {
 		t.Fatalf("round-trip link=%q err=%v", got, err)
+	}
+}
+
+// A tar stream cannot hold a socket: a copy leaves it out, as docker cp
+// does, and copies the rest. It failed the copy, "archive/tar: sockets not
+// supported". A socket named alone copies as nothing.
+func TestSocketsAreLeftOut(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "tree")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "plain"), []byte("plain"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Bound by its relative name, which a long temporary path would not fit.
+	t.Chdir(source)
+	listener, err := net.Listen("unix", "socket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	socket := filepath.Join(source, "socket")
+	archive := func(source string) ([]string, []string) {
+		t.Helper()
+		var stream bytes.Buffer
+		var skipped []string
+		if err := WriteArchiveSkipping(source, false, false, &stream, func(name string) { skipped = append(skipped, name) }); err != nil {
+			t.Fatalf("archiving %s: %v", source, err)
+		}
+		reader := tar.NewReader(&stream)
+		var names []string
+		for {
+			header, err := reader.Next()
+			if err == io.EOF {
+				return names, skipped
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			names = append(names, header.Name)
+		}
+	}
+	if names, skipped := archive(source); !slices.Equal(names, []string{"tree/", "tree/plain"}) || !slices.Equal(skipped, []string{socket}) {
+		t.Fatalf("the archive of a directory holding a socket holds %v, skipping %v", names, skipped)
+	}
+	if names, skipped := archive(socket); len(names) != 0 || !slices.Equal(skipped, []string{socket}) {
+		t.Fatalf("the archive of a socket holds %v, skipping %v", names, skipped)
+	}
+	var stream bytes.Buffer
+	if err := WriteArchive(source, false, false, &stream); err != nil {
+		t.Fatal(err)
+	}
+	destination := t.TempDir()
+	if err := ExtractArchive(&stream, destination, false, os.Geteuid(), os.Getegid(), false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(destination, "tree", "plain")); err != nil || string(got) != "plain" {
+		t.Fatalf("the copied file holds %q (%v)", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(destination, "tree", "socket")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the socket was copied (%v)", err)
 	}
 }
 

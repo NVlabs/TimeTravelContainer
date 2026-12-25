@@ -6895,7 +6895,7 @@ func (s *controlOnlyDaemonServer) handle(conn net.Conn, serverErrors io.Writer) 
 	var copyUploadFlow *daemonStdinFlow
 	var cleanupCopyUpload func()
 	if copyCommand && !copyRoute.sourceContainer && copyRoute.source != "-" {
-		request, input, copyUploadFlow, cleanupCopyUpload, err = prepareDistributedCopyUpload(s.localRoot, request, copyRoute)
+		request, input, copyUploadFlow, cleanupCopyUpload, err = prepareDistributedCopyUpload(s.localRoot, request, copyRoute, daemonFrameWriter{conn: conn, mu: &writeMu, typ: daemonFrameStderr})
 		if err != nil {
 			writeError(err)
 			return
@@ -8567,7 +8567,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 			var copyUploadFlow *daemonStdinFlow
 			var cleanupCopyUpload func()
 			if copyCommand && !copyRoute.sourceContainer && copyRoute.source != "-" {
-				proxiedRequest, input, copyUploadFlow, cleanupCopyUpload, err = prepareDistributedCopyUpload(s.localRoot, proxiedRequest, copyRoute)
+				proxiedRequest, input, copyUploadFlow, cleanupCopyUpload, err = prepareDistributedCopyUpload(s.localRoot, proxiedRequest, copyRoute, daemonFrameWriter{conn: conn, mu: &writeMu, typ: daemonFrameStderr})
 				if err != nil {
 					writeError(err)
 					return

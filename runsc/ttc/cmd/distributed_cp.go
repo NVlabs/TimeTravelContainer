@@ -141,8 +141,9 @@ func putDaemonFrameLength(destination []byte, length uint32) {
 // prepareDistributedCopyUpload captures a host source at the ingress daemon
 // before routing the command. Spooling first prevents a local read failure from
 // leaving a partially imported tree on the remote owner. The spool lives on
-// TTC_LOCAL_ROOT and is removed as soon as the routed command completes.
-func prepareDistributedCopyUpload(localRoot string, request daemonRequest, route distributedCopyRoute) (daemonRequest, io.Reader, *daemonStdinFlow, func(), error) {
+// TTC_LOCAL_ROOT and is removed as soon as the routed command completes. It
+// tells stderr of each socket that the archive leaves out.
+func prepareDistributedCopyUpload(localRoot string, request daemonRequest, route distributedCopyRoute, stderr io.Writer) (daemonRequest, io.Reader, *daemonStdinFlow, func(), error) {
 	temporaryRoot := filepath.Join(localRoot, "tmp")
 	if err := os.MkdirAll(temporaryRoot, 0700); err != nil {
 		return daemonRequest{}, nil, nil, nil, fmt.Errorf("creating distributed cp staging directory: %w", err)
@@ -160,10 +161,14 @@ func prepareDistributedCopyUpload(localRoot string, request daemonRequest, route
 		cleanup()
 		return daemonRequest{}, nil, nil, nil, err
 	}
-	if err := writeCopyArchive(route.source, route.opts.followLink, archive); err != nil {
+	var sockets []string
+	if err := writeCopyArchiveSkipping(route.source, route.opts.followLink, archive, func(socket string) {
+		sockets = append(sockets, socket)
+	}); err != nil {
 		cleanup()
 		return daemonRequest{}, nil, nil, nil, err
 	}
+	warnUncopiedSockets(stderr, sockets)
 	if _, err := archive.Seek(0, io.SeekStart); err != nil {
 		cleanup()
 		return daemonRequest{}, nil, nil, nil, err

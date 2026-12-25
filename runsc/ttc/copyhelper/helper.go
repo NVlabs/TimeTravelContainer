@@ -177,8 +177,17 @@ var lstat = os.Lstat
 // WriteArchive writes a tar stream rooted at source. If sparse, a file with
 // holes goes as a sparse member that holds its data alone, in GNU's PAX
 // format 1.0, which ExtractArchive unpacks with the holes; a reader that
-// does not know the format reads the member apart from the file.
+// does not know the format reads the member apart from the file. A socket,
+// which a tar stream cannot hold, is left out, as docker cp leaves it out
+// and copies the rest: it failed the copy, "archive/tar: sockets not
+// supported".
 func WriteArchive(source string, followLink, sparse bool, output io.Writer) error {
+	return WriteArchiveSkipping(source, followLink, sparse, output, nil)
+}
+
+// WriteArchiveSkipping is WriteArchive, calling skipped, unless it is nil,
+// with the path of each socket that it leaves out.
+func WriteArchiveSkipping(source string, followLink, sparse bool, output io.Writer, skipped func(string)) error {
 	contents := sourceContents(source)
 	physical := filepath.Clean(strings.TrimSuffix(source, string(filepath.Separator)+"."))
 	if physical == "" {
@@ -216,6 +225,12 @@ func WriteArchive(source string, followLink, sparse bool, output io.Writer) erro
 		info, err := lstat(hostPath)
 		if err != nil {
 			return err
+		}
+		if info.Mode()&os.ModeSocket != 0 {
+			if skipped != nil {
+				skipped(hostPath)
+			}
+			return nil
 		}
 		linkTarget := ""
 		if info.Mode()&os.ModeSymlink != 0 {

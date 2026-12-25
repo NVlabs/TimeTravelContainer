@@ -5,6 +5,7 @@ package client
 
 import (
 	"archive/tar"
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -209,6 +210,52 @@ func TestPrepareMemberCopyFromTheHost(t *testing.T) {
 	}
 	if status := finish(0); status != 0 {
 		t.Fatalf("status=%d", status)
+	}
+}
+
+// A copy from the host leaves a socket out and warns of it, as docker cp
+// does, and copies the rest: it failed, "archive/tar: sockets not
+// supported".
+func TestPrepareMemberCopyLeavesSocketsOut(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(source, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "f"), []byte("hello"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Bound by its relative name, which a long temporary path would not fit.
+	t.Chdir(source)
+	listener, err := net.Listen("unix", "socket")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	var stderr bytes.Buffer
+	_, stdin, _, finish, err := prepareMemberCopy([]string{"cp", source, "box@main:/tmp/"}, nil, io.Discard, &stderr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	reader := tar.NewReader(stdin)
+	for {
+		header, err := reader.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, header.Name)
+	}
+	if !reflect.DeepEqual(names, []string{"data/", "data/f"}) {
+		t.Fatalf("the archive holds %q", names)
+	}
+	if status := finish(0); status != 0 {
+		t.Fatalf("status=%d: %s", status, stderr.String())
+	}
+	if want := "ttc: warning: not copying " + filepath.Join(source, "socket") + ": a socket cannot be copied\n"; stderr.String() != want {
+		t.Fatalf("stderr=%q, want %q", stderr.String(), want)
 	}
 }
 
