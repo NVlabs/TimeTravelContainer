@@ -12253,12 +12253,23 @@ func writeLogData(output io.Writer, stream byte, data []byte) error {
 	return nil
 }
 
-func (b *runtimeBackend) logs(target selector, options logsOptions) error {
+func (b *runtimeBackend) logs(target selector, options logsOptions) (err error) {
 	// The branch's record, which resolving it read, has what the logs need.
 	resolved, container, err := b.resolveSelector(target)
 	if err != nil {
 		return err
 	}
+	// Reading the logs takes no lock of the family. A removal of the branch
+	// racing it detaches the branch's console clients and refuses new ones,
+	// and refused the logs so, `console clients for 7782...@x14 are being
+	// detached`, in a probe of read commands racing the removal of their
+	// branch.
+	given := target
+	defer func() {
+		if err != nil {
+			err = b.removedOr(err, given, resolved, container)
+		}
+	}()
 	target = resolved
 	releaseClient, err := b.registerConsoleClient(target)
 	if err != nil {
@@ -16817,6 +16828,17 @@ func (b *runtimeBackend) removedSince(given, resolved selector, info ttcbundle.C
 		return errors.Is(err, os.ErrNotExist)
 	}
 	return b.forkCanceled(*placement)
+}
+
+// removedOr returns err, the failure of a command on the branch given,
+// resolved as resolved in the runtime whose record info is, or, if a removal
+// took the branch meanwhile (see removedSince), the refusal of a command on a
+// branch that does not exist, which names it as given.
+func (b *runtimeBackend) removedOr(err error, given, resolved selector, info ttcbundle.ContainerInfo) error {
+	if b.removedSince(given, resolved, info) {
+		return &removedClaimError{branch: given.String()}
+	}
+	return err
 }
 
 // awaitRemoval waits for the removals of target, a branch of a runtime, that
@@ -22720,7 +22742,15 @@ func (b *runtimeBackend) processes(target selector) ([]ProcessInfo, error) {
 	if err := branchNotRunning(info, resolved.branch); err != nil {
 		return nil, err
 	}
-	return b.processesOf(resolved)
+	// A listing takes no lock of the family. A removal of the branch racing
+	// it failed it in the runtime's words, `timetravel ps failed: listing
+	// processes in live branch "x14": branch "x14" is destroying`, in a probe
+	// of read commands racing the removal of their branch.
+	processes, err := b.processesOf(resolved)
+	if err != nil {
+		return nil, b.removedOr(err, target, resolved, info)
+	}
+	return processes, nil
 }
 
 // processesOfMany is processesOf of each of targets. With the runtime
@@ -22872,6 +22902,20 @@ func (b *runtimeBackend) diff(target selector) ([]BranchPathChange, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A diff takes no lock of the family. A removal of the branch racing it
+	// failed it in the runtime's words, `timetravel filesystem-publish failed:
+	// publishing filesystem metadata for branches ["x14"]: branch "x14" does
+	// not exist`, in a probe of read commands racing the removal of their
+	// branch.
+	changes, err := b.diffOf(resolved, info)
+	if err != nil {
+		return nil, b.removedOr(err, target, resolved, info)
+	}
+	return changes, nil
+}
+
+// diffOf is diff of resolved, a branch of the runtime whose record info is.
+func (b *runtimeBackend) diffOf(resolved selector, info ttcbundle.ContainerInfo) ([]BranchPathChange, error) {
 	branch, err := persistentBranchInfo(info, resolved.branch)
 	if err != nil {
 		return nil, err
@@ -23376,6 +23420,7 @@ func (b *runtimeBackend) wait(target selector) (uint32, error) {
 	if err != nil {
 		return 0, err
 	}
+	given := target
 	target = resolved
 	// A completed branch remains waitable after its runtime and console helper
 	// are discarded. Avoid invoking runsc for a process-free cold branch: doing
@@ -23412,9 +23457,14 @@ func (b *runtimeBackend) wait(target selector) (uint32, error) {
 		return result.Status, nil
 	}
 
+	// A wait takes no lock of the family. A removal of the branch racing it
+	// failed it in the runtime's words, `timetravel wait failed: waiting in
+	// live branch "x14": branch "x14" is destroying, unavailable for lifetime
+	// control`, in a probe of read commands racing the removal of their
+	// branch.
 	status, found, err := b.waitForConsoleStatus(target)
 	if err != nil {
-		return 0, fmt.Errorf("%w; checking persistent wait status: %v", commandErr, err)
+		return 0, b.removedOr(fmt.Errorf("%w; checking persistent wait status: %v", commandErr, err), given, target, info)
 	}
 	if found {
 		if err := b.completeWaitedInitExit(target, status); err != nil {
@@ -23425,7 +23475,7 @@ func (b *runtimeBackend) wait(target selector) (uint32, error) {
 	if status, lost := b.lostRuntimeWaitStatus(target); lost {
 		return status, nil
 	}
-	return 0, commandErr
+	return 0, b.removedOr(commandErr, given, target, info)
 }
 
 // completeWaitedInitExit closes the ordering gap between wait observing PID 1

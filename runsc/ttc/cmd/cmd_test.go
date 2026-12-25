@@ -8723,16 +8723,137 @@ func TestExecWaitsOutTheRemovalOfItsBranch(t *testing.T) {
 	}
 }
 
+// A top, a diff, a wait or a logs that meets its branch half removed, by a
+// removal that takes no lock any of them takes, failed in the runtime's words,
+// or, the logs, the removal's refusal of new console clients. Each waits the
+// removal out and is refused as a command on a branch that does not exist,
+// and fails as before if the removal ended without taking the branch. A wait
+// whose branch's removal took the runtime's record, as one of the runtime's
+// last branch does, before the wait read its persistent status, is refused
+// alike.
+func TestReadCommandsWaitOutTheRemovalOfTheirBranch(t *testing.T) {
+	for _, command := range []string{"top", "diff", "wait", "logs", "wait-whole"} {
+		for _, removed := range []bool{true, false} {
+			if command == "wait-whole" && !removed {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/removed=%t", command, removed), func(t *testing.T) {
+				dataRoot := t.TempDir()
+				const id = "377aca746c7c7ecadb7407b5e58f8346eef2fc4e227eca41b2b609b83b1c2a7e"
+				containerDir := filepath.Join(dataRoot, "containers", id)
+				bundleDir := filepath.Join(containerDir, "bundle")
+				if err := os.MkdirAll(bundleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				info := ttcbundle.ContainerInfo{
+					ID: id, Name: "demo", BundleDir: bundleDir, State: "running",
+					Branches: []ttcbundle.BranchInfo{
+						{ID: defaultBranchID, State: "running", StorageState: "local"},
+						{ID: "x", ParentID: defaultBranchID, State: "running", StorageState: "local"},
+					},
+				}
+				record := filepath.Join(containerDir, "container.json")
+				if err := writeCurrentBundleFixture(record, info); err != nil {
+					t.Fatal(err)
+				}
+				// The runtime runs the family, and fails each command on x as a
+				// removal destroying x does; with wait-whole, the removal, of
+				// the runtime's last branch, takes the runtime's record too.
+				runsc := filepath.Join(t.TempDir(), "runsc")
+				takes := ""
+				if command == "wait-whole" {
+					takes = "mv '" + containerDir + "' '" + filepath.Join(dataRoot, "gone") + "'; "
+				}
+				script := `#!/bin/sh
+for arg; do
+	case $arg in
+	list) printf '[{"id":"` + id + `","pid":%s,"status":"running"}]\n' "$PPID"; exit 0;;
+	ps|wait|filesystem-publish) ` + takes + `echo "$arg in live branch \"x\": branch \"x\" is destroying" >&2; exit 1;;
+	esac
+done
+echo "unexpected command: $*" >&2
+exit 2
+`
+				if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+				server := &daemonServer{}
+				b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard, operations: &familyOperations{}, consoleSidecars: server, cancelClient: func() {}}
+				// The removal has destroyed x in the runtime, and detached its
+				// console clients; it takes x from the record, unless it fails,
+				// and ends.
+				removing := b.operations.beginRemoving(id, "x", &runtimeBackend{})
+				t.Cleanup(removing)
+				releaseClients, err := server.QuiesceConsoleClients(selector{container: id, branch: "x"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(releaseClients)
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					if removed && command != "wait-whole" {
+						removedInfo := info
+						removedInfo.Branches = info.Branches[:1]
+						if err := writeCurrentBundleFixture(record, removedInfo); err != nil {
+							t.Error(err)
+						}
+					}
+					removing()
+				}()
+				target := selector{container: "demo", branch: "x"}
+				var want string
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					switch command {
+					case "top":
+						_, err = b.processes(target)
+						want = "is destroying"
+					case "diff":
+						_, err = b.diff(target)
+						want = "is destroying"
+					case "wait", "wait-whole":
+						_, err = b.wait(target)
+						want = "is destroying"
+					case "logs":
+						err = b.logs(target, logsOptions{Tail: -1})
+						want = "are being detached"
+					}
+					done <- err
+				}()
+				select {
+				case err = <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s waited for a removal that did not end", command)
+				}
+				if removed {
+					if err == nil || err.Error() != "branch demo@x does not exist" {
+						t.Errorf("%s of a branch removed under it: %v, want that demo@x does not exist", command, err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s of a branch there: %v, want the failure as before, %q", command, err, want)
+				}
+			})
+		}
+	}
+}
+
 // A pause, a resume or an exec of a branch that a remote fork placed in a
-// runtime of its own, which a removal of the branch takes as the command
-// runs, is refused as one of a branch that does not exist. The removal
-// cancels the fork, which takes the runtime, and then removes the branch's
-// placement: the runtime's teardown fails the command, or the command finds
-// the runtime's record gone, or the teardown takes the record as the command
-// records what it did. A branch whose record or placement goes so, its fork
-// not canceled, is refused alike, as is one that a removal on the node is
-// taking, which the command waits out; one whose fork goes on, or that the
-// cancel of another branch's fork does not take, fails as before.
+// runtime of its own, or a top, a diff, a wait or a logs, which a removal of
+// the branch takes as the command runs, is refused as one of a branch that
+// does not exist. The removal cancels the fork, which takes the runtime, and
+// then removes the branch's placement: the runtime's teardown fails the
+// command, or the command finds the runtime's record gone, or the teardown
+// takes the record as the command records what it did. A branch whose record
+// or placement goes so, its fork not canceled, is refused alike, as is one
+// that a removal on the node is taking, which the command waits out; one
+// whose fork goes on, or that the cancel of another branch's fork does not
+// take, fails as before.
 func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 	const (
 		family = "family"
@@ -8778,6 +8899,12 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 		{name: "removing-exec", verb: "exec", runtime: "fails", removing: true, want: gone},
 		{name: "removing-after", verb: "pause", removing: true, want: gone},
 		{name: "removing-branchless", verb: "pause", branchless: true, removing: true, want: gone},
+		{name: "top", verb: "top", canceled: "x", runtime: "fails", want: gone},
+		{name: "diff", verb: "diff", canceled: "x", runtime: "fails", want: gone},
+		{name: "wait", verb: "wait", canceled: "x", runtime: "fails", want: gone},
+		{name: "logs", verb: "logs", canceled: "x", runtime: "fails", want: gone},
+		{name: "top-live", verb: "top", runtime: "fails", want: "no control socket"},
+		{name: "wait-live", verb: "wait", runtime: "fails", want: "no control socket"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -8903,6 +9030,14 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 				err = b.pause(target)
 			case "resume":
 				err = b.resume(target)
+			case "top":
+				_, err = b.processes(target)
+			case "diff":
+				_, err = b.diff(target)
+			case "wait":
+				_, err = b.wait(target)
+			case "logs":
+				err = b.logs(target, logsOptions{Tail: -1})
 			case "exec":
 				// The exec's runtime fails it as the teardown does.
 				failure := errors.New(`executing processes for container: no control socket found for sandbox "` + fork + `"`)
