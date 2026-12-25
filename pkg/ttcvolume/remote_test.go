@@ -2528,6 +2528,151 @@ func TestRetirementPublishesAnImportsLazyDiffBase(t *testing.T) {
 	}
 }
 
+// A retiring node may hold an import of a shared image that nothing on it
+// read, its tree a deferred stub: no runtime attached a source for it, and
+// the sources the node's runtimes read through went with them. The
+// retirement proved each branch of an imported catalog independent of its
+// source, and refused the import: "proving branch ... filesystem
+// independence: filesystem root ... is missing", "deferred TTC catalog ...
+// has no attached authoritative source". It leaves such an import lazy and
+// publishes its stubs as they are, through their sources in the shared
+// store. A private import, which a drain makes local before its source
+// goes, is refused still, and so is a shared one whose source fails.
+func TestRetirementPublishesAnUnreadImport(t *testing.T) {
+	errSourceFailed := errors.New("the source failed")
+	for _, tc := range []struct {
+		name    string
+		private bool
+		fork    bool
+		failing bool
+	}{
+		{name: "an unread import"},
+		{name: "an unread import and its fork", fork: true},
+		{name: "an unread private import", private: true},
+		{name: "an import whose source fails", failing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceManager := openTestManager(t)
+			source, err := sourceManager.Create("source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer source.Close()
+			ino, err := source.CreateRegular(MainBranch, RootInode, "artifact", 0644, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := source.WriteAt(MainBranch, ino, []byte("base"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.Fork(MainBranch, "dehydrated"); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := source.WriteAt("dehydrated", ino, []byte("changed"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := source.Fork("dehydrated", "sealed"); err != nil {
+				t.Fatal(err)
+			}
+			descriptor, err := source.DescribeRemoteSnapshot("dehydrated")
+			if err != nil {
+				t.Fatal(err)
+			}
+			descriptor.Shared = !tc.private
+			shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(t.TempDir(), "shared"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, snapshot := range source.graph.Inspect().Snapshots {
+				if snapshot.State != ttcsnapshot.SnapshotWorking {
+					if err := shared.Publish(context.Background(), source.graph, snapshot.ID, source.data); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+
+			targetManager := openTestManager(t)
+			target, err := targetManager.ImportPrivateRemoteDescriptorWithOrigins(filepath.Join(targetManager.root, "target"), "target", descriptor, "imported", 100, 101)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+			if tc.fork {
+				tx, err := target.BeginForkWithOrigins("imported", "fork", 102, 103)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.failing {
+				failing := func(ttcsnapshot.ObjectID) (ttcsnapshot.Object, error) {
+					return ttcsnapshot.Object{}, errSourceFailed
+				}
+				if err := target.AttachImmutableMetadataSource("imported", failing); err != nil {
+					t.Fatal(err)
+				}
+			}
+			root, ok := target.graph.Root(graphRootName("imported"))
+			if !ok {
+				t.Fatal("the import has no root")
+			}
+			if stub, ok := target.graph.Object(root); !ok || !stub.Deferred {
+				t.Fatalf("the import's root %s (%+v, %t), want a deferred stub", root, stub, ok)
+			}
+
+			retired, err := target.PrepareRetirementPublication()
+			switch {
+			case tc.private:
+				if !errors.Is(err, ttcsnapshot.ErrDeferredSourceUnattached) {
+					t.Fatalf("preparing the retirement of a private import: %v, want its refusal for want of a source", err)
+				}
+				return
+			case tc.failing:
+				if !errors.Is(err, errSourceFailed) {
+					t.Fatalf("preparing the retirement of an import whose source fails: %v, want %v", err, errSourceFailed)
+				}
+				return
+			case err != nil:
+				t.Fatalf("preparing the retirement: %v", err)
+			}
+			// The import is no more independent of the image for being
+			// retired.
+			for _, id := range []string{"imported", "fork"} {
+				if id == "fork" && !tc.fork {
+					continue
+				}
+				if branch, err := target.Branch(id); err != nil || branch.RemoteCatalog == "" {
+					t.Fatalf("branch %q after the retirement (%+v, %v), want it still bound to its catalog", id, branch, err)
+				}
+			}
+			if !slices.Contains(retired, root.Snapshot) {
+				t.Fatalf("retirement origins %v omit %d, the import's root's", retired, root.Snapshot)
+			}
+			for _, origin := range retired {
+				if empty, err := target.OriginEmpty(origin); err != nil || empty {
+					continue
+				}
+				if err := target.PublishOriginHandoff(context.Background(), shared, origin); err != nil {
+					t.Fatalf("publishing retired origin %d: %v", origin, err)
+				}
+			}
+			published, err := shared.Object(root)
+			if err != nil {
+				t.Fatalf("the import's root %s was not published: %v", root, err)
+			}
+			want, ok := source.graph.Object(descriptor.Root)
+			if !ok {
+				t.Fatalf("the source has no root %s", descriptor.Root)
+			}
+			if published.Deferred || !bytes.Equal(published.Data, want.Data) || !slices.Equal(published.Children, want.Children) {
+				t.Fatalf("published root %+v, want its source %+v", published, want)
+			}
+		})
+	}
+}
+
 // A node that started a dehydrated branch mirrors the branch's shared image,
 // and its capture of the branch, published by reference, names what it
 // reaches of the mirror by the image's own identities, while the node's graph

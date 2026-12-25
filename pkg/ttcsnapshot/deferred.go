@@ -10,6 +10,11 @@ import (
 	"slices"
 )
 
+// ErrDeferredSourceUnattached is the refusal of a deferred stub that no
+// source is attached to expand: a catalog's resolver is transient, and a
+// process that reads the catalog attaches one for itself.
+var ErrDeferredSourceUnattached = errors.New("no attached authoritative source")
+
 // AttachDeferredResolver attaches the transient data-plane resolver for one
 // foreign catalog. The catalog identity and local/source object mapping are
 // durable, but connections are deliberately reattached after restore.
@@ -169,7 +174,7 @@ func (s *Store) expandDeferredLockedAfter(id ObjectID, ordinalFloor uint64) (Obj
 	object := s.state.Objects[id]
 	resolver, ok := s.deferredResolvers[object.SourceCatalog]
 	if !ok || resolver.load == nil {
-		return Object{}, false, ordinalFloor, fmt.Errorf("deferred TTC catalog %q has no attached authoritative source", object.SourceCatalog)
+		return Object{}, false, ordinalFloor, fmt.Errorf("deferred TTC catalog %q has %w", object.SourceCatalog, ErrDeferredSourceUnattached)
 	}
 	catalog := object.SourceCatalog
 	sourceID := object.SourceObject

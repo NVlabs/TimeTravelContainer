@@ -619,6 +619,20 @@ func (r *Repository) prepareBranchPublication(branchID string, byReference bool)
 					continue
 				}
 				objects, err := r.branchObjects(candidate)
+				if err != nil && candidate.RemoteShared && errors.Is(err, ttcsnapshot.ErrDeferredSourceUnattached) {
+					// Only a retirement proves a shared image's import here,
+					// and a retiring node expands nothing, as it fetches
+					// nothing: the sources its runtimes read through went
+					// with them. An import that none of them read, its tree
+					// a deferred stub, is not independent of the image, and
+					// stays lazy; the walk below publishes its stubs as they
+					// are, through their sources in the shared store, as it
+					// does an import's lazy diff base. The retirement refused
+					// such an import, "filesystem root ... is missing",
+					// "deferred TTC catalog ... has no attached authoritative
+					// source", and the node's stop with it.
+					continue
+				}
 				if err != nil {
 					return fmt.Errorf("proving branch %q filesystem independence: %w", candidate.ID, err)
 				}
