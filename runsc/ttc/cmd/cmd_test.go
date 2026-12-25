@@ -1273,7 +1273,7 @@ func TestPortBranchExists(t *testing.T) {
 		{name: "cluster unplaced", exists: clustered.portBranchExists, target: selector{container: "app", branch: "x"}},
 		{name: "cluster by ID", exists: clustered.portBranchExists, target: selector{container: "family", branch: "x"}},
 		{name: "cluster missing", exists: clustered.portBranchExists, target: selector{container: "app", branch: "nosuch"}, wantErr: "branch app@nosuch does not exist"},
-		{name: "cluster record only", exists: clustered.portBranchExists, target: selector{container: "web", branch: "main"}, wantErr: "branch web@main does not exist"},
+		{name: "cluster record only", exists: clustered.portBranchExists, target: selector{container: "web", branch: "main"}, wantErr: `container "web" does not exist`},
 		{name: "cluster unreadable", exists: unreadable.portBranchExists, target: selector{container: "app", branch: "main"}, wantErr: "reading placement: input/output error"},
 		{name: "router main", exists: standalone.Exists, target: selector{container: "web", branch: "main"}},
 		{name: "router missing", exists: standalone.Exists, target: selector{container: "web", branch: "nosuch"}, wantErr: "branch web@nosuch does not exist"},
@@ -1287,6 +1287,64 @@ func TestPortBranchExists(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A port command of a family that does not exist, on a node of a cluster, is
+// refused as every other command of one is, where it said "file does not
+// exist"; one of a branch its family's placements lack, as one of a branch
+// that does not exist.
+func TestPortCommandsOfAFamilyThatDoesNotExist(t *testing.T) {
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "family", FamilyName: "app", BranchID: "main", PhysicalContainer: "physical", PhysicalBranch: "main",
+		OwnerNode: "node-b", OwnerIncarnation: "boot-b", State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	manager := newPortIngressManager(&daemonServer{clusterPlacements: placements})
+	defer manager.Close()
+	binding := ttcbundle.PortBinding{HostIP: "127.0.0.1", HostPort: 1, ContainerPort: 80, Protocol: "tcp"}
+	missing := selector{container: "nosuch", branch: "main"}
+	notFound := `container "nosuch" does not exist`
+	for _, tc := range []struct {
+		name    string
+		run     func() error
+		wantErr string
+	}{
+		{name: "publish", run: func() error { return manager.Publish(missing, binding) }, wantErr: notFound},
+		{name: "unpublish", run: func() error { return manager.Unpublish(missing, binding) }, wantErr: notFound},
+		{name: "ls", run: func() error { _, err := manager.List("nosuch"); return err }, wantErr: notFound},
+		{name: "exists", run: func() error { return manager.Exists(missing) }, wantErr: notFound},
+		{name: "publish of a missing branch", run: func() error {
+			return manager.Publish(selector{container: "app", branch: "nosuch"}, binding)
+		}, wantErr: "branch app@nosuch does not exist"},
+		{name: "publish of an unreadable catalog", run: func() error {
+			return newPortIngressManager(&daemonServer{clusterPlacements: unlistablePlacements{placements}}).Publish(missing, binding)
+		}, wantErr: "listing placements: input/output error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.run()
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if tc.wantErr == notFound && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("err=%v is not os.ErrNotExist", err)
+			}
+		})
+	}
+}
+
+// unlistablePlacements is a placement catalog whose placements cannot be
+// listed.
+type unlistablePlacements struct {
+	cluster.PlacementCatalog
+}
+
+func (unlistablePlacements) List() ([]cluster.PlacementRecord, error) {
+	return nil, errors.New("input/output error")
 }
 
 // unreadablePlacements is a placement catalog whose placements cannot be read

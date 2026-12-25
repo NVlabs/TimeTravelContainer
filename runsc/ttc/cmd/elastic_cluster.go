@@ -670,11 +670,13 @@ func resolvePlacementFamily(placements cluster.PlacementCatalog, identifier stri
 
 // placementFamilyIn is resolvePlacementFamily of the placements in records:
 // as Store.LoadContainer, a full ID, then an exact name, then an ID that
-// identifier is the only family's prefix of.
+// identifier is the only family's prefix of; and in its words if no family
+// is, or more than one, as a port command of a family on a node of a cluster
+// says, where it said "file does not exist".
 func placementFamilyIn(records []cluster.PlacementRecord, identifier string) (string, error) {
 	identifier = strings.TrimPrefix(identifier, "/")
 	if identifier == "" {
-		return "", os.ErrNotExist
+		return "", &ttcbundle.NotFoundError{Identifier: identifier}
 	}
 	named := make(map[string]struct{})
 	prefixed := make(map[string]struct{})
@@ -692,13 +694,17 @@ func placementFamilyIn(records []cluster.PlacementRecord, identifier string) (st
 	if len(named) != 0 {
 		matched = named
 	}
-	if len(matched) != 1 {
-		return "", os.ErrNotExist
+	switch {
+	case len(named) > 1:
+		return "", fmt.Errorf("container name %q is ambiguous", identifier)
+	case len(matched) > 1:
+		// Docker's words.
+		return "", fmt.Errorf("multiple IDs found with provided prefix: %s", identifier)
 	}
 	for id := range matched {
 		return id, nil
 	}
-	panic("unreachable")
+	return "", &ttcbundle.NotFoundError{Identifier: identifier}
 }
 
 // loadDistributedFamily uses the authority's display identity to bypass transient NFS

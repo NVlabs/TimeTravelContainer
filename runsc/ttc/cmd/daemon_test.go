@@ -3450,25 +3450,38 @@ func TestPrepareControlOnlyClusterProbesComputeSeed(t *testing.T) {
 	}
 }
 
-// A control-only gateway, which runs a port command itself, tells whether a
-// branch whose published ports a port ls lists exists from a read of the
-// authority's placements, whatever the branch's state.
-func TestControlOnlyPortBranchExists(t *testing.T) {
-	var queries atomic.Int32
+// gatewayPlacements are the placements of family app, by name, that
+// fakeGatewayRouter's authority answers with.
+var gatewayPlacements = map[string]cluster.PlacementRecord{
+	"main": {FamilyID: "family", FamilyName: "app", BranchID: "main", PhysicalContainer: "physical", PhysicalBranch: "main", OwnerNode: "compute-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning},
+	"x":    {FamilyID: "family", FamilyName: "app", BranchID: "x", State: cluster.PlacementUnplaced},
+}
+
+// fakeGatewayRouter is a control-only gateway's published-port router, whose
+// one compute node answers every read of the authority with placements, and
+// the count of those reads.
+func fakeGatewayRouter(t *testing.T, placements map[string]cluster.PlacementRecord) (controlOnlyPortIngressRouter, *atomic.Int32) {
+	t.Helper()
+	queries := new(atomic.Int32)
 	authority := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries.Add(1)
-		_ = json.NewEncoder(w).Encode(cluster.AuthorityState{Placements: map[string]cluster.PlacementRecord{
-			"main": {FamilyID: "family", FamilyName: "app", BranchID: "main", PhysicalContainer: "physical", PhysicalBranch: "main", OwnerNode: "compute-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning},
-			"x":    {FamilyID: "family", FamilyName: "app", BranchID: "x", State: cluster.PlacementUnplaced},
-		}})
+		_ = json.NewEncoder(w).Encode(cluster.AuthorityState{Placements: placements})
 	}))
-	defer authority.Close()
+	t.Cleanup(authority.Close)
 	client, err := cluster.NewPlainClient(authority.URL, "login-gateway", "test-cluster-token", time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	control := &controlOnlyCluster{nodeID: "login-gateway", peers: []controlOnlyPeer{{nodeID: "compute-a", url: authority.URL, client: client}}}
-	gateway := &runtimeBackend{portIngress: newRoutedPortIngressManager(controlOnlyPortIngressRouter{cluster: control, root: t.TempDir()})}
+	return controlOnlyPortIngressRouter{cluster: control, root: t.TempDir()}, queries
+}
+
+// A control-only gateway, which runs a port command itself, tells whether a
+// branch whose published ports a port ls lists exists from a read of the
+// authority's placements, whatever the branch's state.
+func TestControlOnlyPortBranchExists(t *testing.T) {
+	router, queries := fakeGatewayRouter(t, gatewayPlacements)
+	gateway := &runtimeBackend{portIngress: newRoutedPortIngressManager(router)}
 	for _, tc := range []struct {
 		target  selector
 		wantErr string
@@ -3477,7 +3490,7 @@ func TestControlOnlyPortBranchExists(t *testing.T) {
 		{target: selector{container: "app", branch: "x"}},
 		{target: selector{container: "family", branch: "x"}},
 		{target: selector{container: "app", branch: "nosuch"}, wantErr: "branch app@nosuch does not exist"},
-		{target: selector{container: "web", branch: "main"}, wantErr: "branch web@main does not exist"},
+		{target: selector{container: "web", branch: "main"}, wantErr: `container "web" does not exist`},
 	} {
 		before := queries.Load()
 		err := gateway.portBranchExists(tc.target)
@@ -3491,6 +3504,41 @@ func TestControlOnlyPortBranchExists(t *testing.T) {
 	unavailable := &runtimeBackend{portIngress: newRoutedPortIngressManager(controlOnlyPortIngressRouter{})}
 	if err := unavailable.portBranchExists(selector{container: "app", branch: "main"}); err == nil || err.Error() != "control-only cluster is unavailable" {
 		t.Errorf("portBranchExists with no cluster=%v", err)
+	}
+}
+
+// A port command of a family that does not exist is refused on a control-only
+// gateway as every other command of one is, where a port publish said the
+// branch did not exist; one of a branch its family lacks, as one of a branch
+// that does not exist.
+func TestControlOnlyPortCommandsOfAFamilyThatDoesNotExist(t *testing.T) {
+	router, _ := fakeGatewayRouter(t, gatewayPlacements)
+	manager := newRoutedPortIngressManager(router)
+	binding := ttcbundle.PortBinding{HostIP: "127.0.0.1", HostPort: 1, ContainerPort: 80, Protocol: "tcp"}
+	missing := selector{container: "nosuch", branch: "main"}
+	notFound := `container "nosuch" does not exist`
+	for _, tc := range []struct {
+		name    string
+		run     func() error
+		wantErr string
+	}{
+		{name: "publish", run: func() error { return manager.Publish(missing, binding) }, wantErr: notFound},
+		{name: "unpublish", run: func() error { return manager.Unpublish(missing, binding) }, wantErr: notFound},
+		{name: "ls", run: func() error { _, err := manager.List("nosuch"); return err }, wantErr: notFound},
+		{name: "resolve", run: func() error { _, err := router.Resolve(missing); return err }, wantErr: notFound},
+		{name: "publish of a missing branch", run: func() error {
+			return manager.Publish(selector{container: "app", branch: "nosuch"}, binding)
+		}, wantErr: "branch app@nosuch does not exist"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.run()
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("err=%v, want %q", err, tc.wantErr)
+			}
+			if tc.wantErr == notFound && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("err=%v is not os.ErrNotExist", err)
+			}
+		})
 	}
 }
 

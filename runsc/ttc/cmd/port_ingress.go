@@ -172,13 +172,20 @@ func (r daemonPortIngressRouter) placementOf(target selector) (string, *cluster.
 	placements := r.server.clusterPlacements
 	source := r.server.distributedSource
 	if source == nil || source.authority == nil {
-		family, err := resolvePlacementFamily(placements, target.container)
+		if placements == nil {
+			return "", nil, nil, errors.New("placement catalog is unavailable")
+		}
+		records, err := placements.List()
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("resolving placement family %q: %w", target.container, err)
+			return "", nil, nil, fmt.Errorf("listing placements: %w", err)
+		}
+		family, err := placementFamilyIn(records, target.container)
+		if err != nil {
+			return "", nil, nil, err
 		}
 		placement, err := placements.Lookup(family, target.branch)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, placementLookupError(target, err)
 		}
 		return family, placement, nil, nil
 	}
@@ -202,13 +209,24 @@ func (r daemonPortIngressRouter) placementOf(target selector) (string, *cluster.
 	}
 	family, err := placementFamilyIn(state.PlacementList(), target.container)
 	if err != nil {
-		return "", nil, nil, fmt.Errorf("resolving placement family %q: %w", target.container, err)
+		return "", nil, nil, err
 	}
 	placement, err := state.PlacementOf(family, target.branch)
 	if err != nil {
-		return "", nil, nil, err
+		return "", nil, nil, placementLookupError(target, err)
 	}
 	return family, placement, &claimedBranchAuthority{family: family, branch: target.branch, state: state}, nil
+}
+
+// placementLookupError is err, of looking up the placement of target's
+// branch, as a command of the branch says it: a branch without a placement
+// does not exist, where a port command on a node of a cluster said "file does
+// not exist".
+func placementLookupError(target selector, err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("branch %s does not exist", target)
+	}
+	return err
 }
 
 // isContainerID reports whether s has the form of a container's ID: 64
@@ -229,8 +247,8 @@ func (r daemonPortIngressRouter) serverStore() ttcbundle.Store {
 	return ttcbundle.Store{Root: r.server.dataRoot, ActiveRoot: r.server.localRoot, CPUFeatures: r.server.cpuFeatures, CPUTopology: r.server.cpuTopology}
 }
 
-// Exists implements portIngressRouter.Exists, from the placement catalog in a
-// cluster, or the family's record.
+// Exists implements portIngressRouter.Exists, from the branch's placement in
+// a cluster, or the family's record.
 func (r daemonPortIngressRouter) Exists(target selector) error {
 	if r.server == nil {
 		return errors.New("published-port daemon is unavailable")
@@ -245,13 +263,8 @@ func (r daemonPortIngressRouter) Exists(target selector) error {
 		}
 		return nil
 	}
-	if _, _, _, err := r.placementOf(target); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("branch %s does not exist", target)
-		}
-		return err
-	}
-	return nil
+	_, _, _, err := r.placementOf(target)
+	return err
 }
 
 func (r daemonPortIngressRouter) ResolveFamily(container string) (string, error) {
@@ -404,8 +417,13 @@ func controlOnlyPlacement(state *cluster.AuthorityState, target selector) (clust
 		return cluster.PlacementRecord{}, errors.New("cluster authority is unavailable")
 	}
 	var found *cluster.PlacementRecord
+	family := false
 	for _, record := range state.Placements {
-		if record.BranchID != target.branch || (record.FamilyID != target.container && record.FamilyName != target.container) {
+		if record.FamilyID != target.container && record.FamilyName != target.container {
+			continue
+		}
+		family = true
+		if record.BranchID != target.branch {
 			continue
 		}
 		if found != nil && found.FamilyID != record.FamilyID {
@@ -414,7 +432,12 @@ func controlOnlyPlacement(state *cluster.AuthorityState, target selector) (clust
 		copy := record
 		found = &copy
 	}
-	if found == nil {
+	switch {
+	case !family:
+		// As every other command of a family that does not exist is refused,
+		// where a port publish said the branch did not exist.
+		return cluster.PlacementRecord{}, &ttcbundle.NotFoundError{Identifier: target.container}
+	case found == nil:
 		return cluster.PlacementRecord{}, fmt.Errorf("branch %s does not exist", target)
 	}
 	return *found, nil
@@ -483,7 +506,7 @@ func (r controlOnlyPortIngressRouter) ResolveFamily(container string) (string, e
 			return record.FamilyID, nil
 		}
 	}
-	return "", fmt.Errorf("container %q does not exist", container)
+	return "", &ttcbundle.NotFoundError{Identifier: container}
 }
 
 func (r controlOnlyPortIngressRouter) Forward(ctx context.Context, target selector, port uint16, conn net.Conn) error {

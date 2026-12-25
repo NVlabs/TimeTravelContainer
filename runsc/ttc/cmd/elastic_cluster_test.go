@@ -5181,27 +5181,37 @@ func TestCoordinatedCommandAnswersItsRequestIDAgain(t *testing.T) {
 
 // A family is resolved from its placements as Docker's daemon resolves a
 // container: a full ID, then an exact name, then an ID that the identifier is
-// the only family's prefix of.
+// the only family's prefix of; and refused in the container store's words if
+// no family is, or more than one.
 func TestPlacementFamilyResolvesAsDocker(t *testing.T) {
 	records := []cluster.PlacementRecord{
 		{FamilyID: "c6047aa", FamilyName: "cd5", BranchID: "main"},
 		{FamilyID: "c6047aa", FamilyName: "cd5", BranchID: "child"},
 		{FamilyID: "d1234bb", FamilyName: "c6", BranchID: "main"},
 		{FamilyID: "c6111cc", FamilyName: "web", BranchID: "main"},
+		{FamilyID: "e5555dd", FamilyName: "twin", BranchID: "main"},
+		{FamilyID: "e6666ee", FamilyName: "twin", BranchID: "main"},
 	}
 	for identifier, want := range map[string]string{
 		"c6047aa": "c6047aa", "cd5": "c6047aa", "/cd5": "c6047aa", "c6": "d1234bb",
-		"c60": "c6047aa", "c61": "c6111cc", "d1": "d1234bb", "c": "", "zz": "", "": "",
+		"c60": "c6047aa", "c61": "c6111cc", "d1": "d1234bb", "e5": "e5555dd",
 	} {
 		got, err := placementFamilyIn(records, identifier)
-		if want == "" {
-			if !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("placementFamilyIn(%q) = (%q, %v), want none", identifier, got, err)
-			}
-			continue
-		}
 		if err != nil || got != want {
 			t.Errorf("placementFamilyIn(%q) = (%q, %v), want %q", identifier, got, err, want)
+		}
+	}
+	for identifier, want := range map[string]string{
+		"zz": `container "zz" does not exist`, "": `container "" does not exist`,
+		"c": "multiple IDs found with provided prefix: c", "e": "multiple IDs found with provided prefix: e",
+		"twin": `container name "twin" is ambiguous`,
+	} {
+		got, err := placementFamilyIn(records, identifier)
+		if err == nil || err.Error() != want {
+			t.Errorf("placementFamilyIn(%q) = (%q, %v), want %q", identifier, got, err, want)
+		}
+		if notFound := strings.HasSuffix(want, "does not exist"); errors.Is(err, os.ErrNotExist) != notFound {
+			t.Errorf("placementFamilyIn(%q) = %v, is os.ErrNotExist %t, want %t", identifier, err, !notFound, notFound)
 		}
 	}
 }
