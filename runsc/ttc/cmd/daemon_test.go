@@ -600,6 +600,98 @@ func TestRemovingACanceledForkAnotherRemovalRetired(t *testing.T) {
 	}
 }
 
+// A remote fork's target that became independent before a removal of its
+// family canceled it is removed as any branch is, holding its family's
+// lifecycle: the removal waits for a stop of the branch, here in its grace
+// period, and looks at the fork again. Removed meanwhile, it is gone;
+// published unplaced by the stop, it is destroyed as a stopped branch is,
+// from its durable record, which here there is none of; placed since on
+// another node, it fails. Taking no lock of the family, the removal
+// destroyed the fork's runtime under the stop, which failed, "releasing
+// stopped execution state for ...: container "fork-..." does not exist".
+func TestRemovingAnIndependentForkWaitsForItsFamily(t *testing.T) {
+	const id = "fork-0123456789abcdef0123456789abcdef"
+	for _, test := range []struct {
+		name string
+		// meanwhile is what a command on the family does to the fork's
+		// placement, record, as the removal waits.
+		meanwhile func(placements *cluster.PlacementStore, record cluster.PlacementRecord) error
+		// gone is whether the removal finds the fork gone; otherwise it
+		// fails, saying want.
+		gone bool
+		want string
+	}{
+		{name: "removed meanwhile", gone: true, meanwhile: func(placements *cluster.PlacementStore, record cluster.PlacementRecord) error {
+			return placements.Remove(record.FamilyID, record.BranchID, record.Generation)
+		}},
+		{name: "published unplaced meanwhile", want: "loading durable physical branch for web@x", meanwhile: func(placements *cluster.PlacementStore, record cluster.PlacementRecord) error {
+			_, err := placements.Unplace(record.FamilyID, record.BranchID, record.OwnerNode, record.OwnerIncarnation, record.Generation, time.Now())
+			return err
+		}},
+		{name: "placed on another node meanwhile", want: "placement changed before removal", meanwhile: func(placements *cluster.PlacementStore, record cluster.PlacementRecord) error {
+			unplaced, err := placements.Unplace(record.FamilyID, record.BranchID, record.OwnerNode, record.OwnerIncarnation, record.Generation, time.Now())
+			if err != nil {
+				return err
+			}
+			_, err = placements.ClaimUnplaced(record.FamilyID, record.BranchID, "node-c", "boot-c", "web", "x", unplaced.Generation, cluster.PlacementRunning, time.Now())
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{id: {
+				Identity: cluster.ForkIdentity{TransactionID: id, SourceNodeID: "node-b", TargetNodeID: "node-a", SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: "x"},
+				State:    cluster.TransactionIndependent, Revision: 9,
+			}}}
+			placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := placements.Create(cluster.PlacementRecord{FamilyID: "web", BranchID: "x", PhysicalContainer: id, PhysicalBranch: "x", OwnerNode: "node-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning}, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			operations := &familyOperations{}
+			stop := &familyOperation{longOperation: longOperation{branch: "x", state: "stopping"}, id: "web", name: "web", started: time.Now(), owner: &runtimeBackend{}}
+			if err := operations.begin(stop); err != nil {
+				t.Fatal(err)
+			}
+			backend := &runtimeBackend{
+				root: t.TempDir(), nodeID: "node-a", stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				operations:        operations,
+				distributedSource: &distributedSourceRuntime{placements: placements, transactions: transactions},
+			}
+			done := make(chan error, 1)
+			go func() { done <- backend.removeCanceledForkPlacement(selector{container: "web", branch: "x"}, id) }()
+			select {
+			case err := <-done:
+				t.Fatalf("the removal went on under a stop of the branch: %v", err)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if err := test.meanwhile(placements, *record); err != nil {
+				t.Fatal(err)
+			}
+			operations.end(stop)
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the removal waited on once the stop was done")
+			}
+			if test.gone {
+				if err != nil {
+					t.Errorf("removing an independent fork that a stop's family removed meanwhile: %v", err)
+				}
+				if tx, loadErr := transactions.Load(id); !errors.Is(loadErr, os.ErrNotExist) {
+					t.Errorf("the fork's transaction remains: %+v, %v", tx, loadErr)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Errorf("removing the independent fork: %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
 // A transaction canceled before its preparation made the target's runtime,
 // as a migration whose source failed its capture is, has no runtime to
 // delete, and runsc's delete of it fails. The cancel failed with it: the

@@ -3885,6 +3885,13 @@ func cancelRemoteForkTarget(ctx context.Context, peer *cluster.Client, transacti
 // ordinary branch destruction would incorrectly require that runtime to still
 // exist. Removing the authority's placement also performs the user-visible lineage splice.
 func (b *runtimeBackend) removeCanceledForkPlacement(target selector, transactionID string) error {
+	return b.removeCanceledForkTarget(target, transactionID, false)
+}
+
+// removeCanceledForkTarget is removeCanceledForkPlacement; held is whether
+// it holds the lifecycle of target's family, which it takes to remove a
+// target that became independent.
+func (b *runtimeBackend) removeCanceledForkTarget(target selector, transactionID string, held bool) error {
 	if b == nil || b.nodeID == "" || b.distributedSource == nil {
 		return errors.New("canceled-fork placement removal requires a clustered daemon")
 	}
@@ -3927,15 +3934,33 @@ func (b *runtimeBackend) removeCanceledForkPlacement(target selector, transactio
 	if err != nil {
 		return err
 	}
-	if !canceledForkOwnsPlacement(*tx, *record, b.nodeID) {
+	independent := tx.State == cluster.TransactionIndependent
+	if independent && !held {
+		// The target crossed the draining barrier after the coordinator
+		// planned cancellation but before its preflight ran. Cancellation
+		// intentionally leaves an independent runtime intact, which is
+		// removed below as any other branch is, holding its family's
+		// lifecycle, as a removal of the branch does. This internal request
+		// takes no lock of the family (see daemonCommandFamilyTargets): it
+		// destroyed the runtime under a stop of the branch, which then
+		// failed, "releasing stopped execution state for ...: container
+		// "fork-..." does not exist", in 4 and 7 of 41 cases of a probe of
+		// a family's stop racing its removal. Held, the fork is looked at
+		// again: what ran on the family meanwhile may have removed it.
+		unlock := b.holdFamilyLifecycle(b.familyID(target.container))
+		defer unlock()
+		return b.removeCanceledForkTarget(target, transactionID, true)
+	}
+	// A stop of an independent target, which the lifecycle waited for,
+	// published the branch unplaced, as it does any stopped branch, which
+	// names the fork's runtime no longer: it is removed as one.
+	if !canceledForkOwnsPlacement(*tx, *record, b.nodeID) && !(independent && record.State == cluster.PlacementUnplaced) {
 		return fmt.Errorf("canceled fork target %s placement changed before removal", target)
 	}
-	if tx.State == cluster.TransactionIndependent {
-		// The target crossed the draining barrier after the coordinator planned
-		// cancellation but before its preflight ran. Cancellation intentionally
-		// leaves an independent runtime intact; remove it through the same path as
-		// any other running branch so Sentry, filesystems, and placement metadata
-		// are reclaimed together.
+	if independent {
+		// Removed through the same path as any other branch, so that
+		// Sentry, filesystems, and placement metadata are reclaimed
+		// together.
 		return b.destroy(target, true)
 	}
 	if tx.State != cluster.TransactionCanceled && tx.State != cluster.TransactionFailed {
