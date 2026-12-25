@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/processutil"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
 )
 
@@ -211,6 +212,9 @@ const bootstrapRuntimePrefix = "ttc-bootstrap-"
 type runscStateSummary struct {
 	id  string
 	pid int
+	// pidIdentity is the specutils.ProcessIdentity of the Sentry's process,
+	// or 0 where the host has none.
+	pidIdentity uint64
 }
 
 // readRunscStateSummary reads the sandbox ID and PID from runsc's state file
@@ -223,13 +227,30 @@ func readRunscStateSummary(path string) (runscStateSummary, error) {
 	var state struct {
 		ID      string `json:"id"`
 		Sandbox struct {
-			PID int `json:"pid"`
+			PID         int    `json:"pid"`
+			PIDIdentity uint64 `json:"pidIdentity"`
 		} `json:"sandbox"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
 		return runscStateSummary{}, err
 	}
-	return runscStateSummary{id: state.ID, pid: state.Sandbox.PID}, nil
+	return runscStateSummary{id: state.ID, pid: state.Sandbox.PID, pidIdentity: state.Sandbox.PIDIdentity}, nil
+}
+
+// killSandboxSentry kills the Sentry of the sandbox that state describes, if
+// it still runs: the process that runsc recorded, if its arguments are those
+// of a Sentry of that sandbox in runtimeRoot. A process that took the PID
+// since is another's, and is left alone.
+func killSandboxSentry(runtimeRoot string, state runscStateSummary) error {
+	if state.pid <= 0 {
+		return nil
+	}
+	arguments, err := processutil.Arguments(state.pid)
+	if err != nil || len(arguments) < 2 || !strings.HasPrefix(filepath.Base(arguments[0]), "ttc-sentry[") ||
+		arguments[len(arguments)-1] != state.id || !processUsesRuntimeRoot(arguments, runtimeRoot) {
+		return nil
+	}
+	return specutils.KillProcess(state.pid, state.pidIdentity)
 }
 
 // isRunscRuntimeEntry reports whether entry, of runsc's root, is runsc's state
@@ -267,6 +288,20 @@ func sweepRunscRuntime(runtimeRoot string, deleteSandbox func(id string) error, 
 		}
 		if deleteSandbox == nil {
 			continue
+		}
+		if bootstrap {
+			// The start that made the bootstrap may still run, left by the
+			// daemon that this process was before it restarted in place, or
+			// by one that was killed. It holds the sandbox's lock while it
+			// waits for the Sentry, which a lease fence may have stopped for
+			// good, and runsc delete waits for the lock: a node whose lease
+			// lapsed in a start, and that restarted to wait for the cluster,
+			// waited in this sweep instead, never served again, and left the
+			// cluster, whose authority it held, waiting for it. Killed, the
+			// Sentry fails the start, which lets the lock go.
+			if err := killSandboxSentry(runtimeRoot, state); err != nil {
+				warn("killing the Sentry of the bootstrap sandbox %q of an interrupted start: %v", state.id, err)
+			}
 		}
 		if err := deleteSandbox(state.id); err != nil {
 			if bootstrap {

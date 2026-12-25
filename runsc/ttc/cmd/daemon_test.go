@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	ttcpolicy "gvisor.dev/gvisor/pkg/ttcremote"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
 	"gvisor.dev/gvisor/runsc/ttc/protocol"
@@ -1326,6 +1327,160 @@ func TestSweepDaemonFilesRemovesWhatServesNoProcess(t *testing.T) {
 	} {
 		if _, err := os.Stat(path); (err == nil) != want {
 			t.Errorf("%s: stat error %v, want kept=%t", path, err, want)
+		}
+	}
+}
+
+// startSandboxProcess starts a process named name whose arguments end with
+// root's --root flag and then id, as those of a Sentry of sandbox id do, and
+// returns it with a channel that its exit closes.
+func startSandboxProcess(t *testing.T, name, root, id string) (*exec.Cmd, <-chan struct{}) {
+	t.Helper()
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skipf("no shell: %v", err)
+	}
+	command := &exec.Cmd{Path: shell, Args: []string{name, "-c", "read line", "--root=" + root, id}}
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = command.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = command.Process.Kill()
+		_ = stdin.Close()
+		<-exited
+	})
+	return command, exited
+}
+
+// A node whose lease lapsed while a start ran its bootstrap restarted, its
+// Sentries stopped, and its startup sweep deleted the bootstrap: runsc delete
+// waited for the sandbox's lock, which the start, left running by the
+// node's earlier image, held while it waited for the stopped Sentry. The node
+// never served again, and the cluster, whose authority it held, waited for it.
+func TestSweepKillsTheSentryOfAnInterruptedStartsBootstrapFirst(t *testing.T) {
+	if !testLinuxHost {
+		t.Skip("a lease fence stops the Sentries of Linux hosts")
+	}
+	originalBoot := hostBootID
+	t.Cleanup(func() { hostBootID = originalBoot })
+	hostBootID = func() (string, error) { return "this-boot", nil }
+	layout := newDaemonLayout(shortDaemonTestRoot(t))
+	runtimeRoot := filepath.Join(layout.root, "runtime", "runsc")
+	for _, dir := range []string{layout.run, layout.tmp, runtimeRoot} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(layout.run, daemonBootName), []byte("this-boot\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := func(id string) string {
+		return filepath.Join(runtimeRoot, id+"_sandbox:"+id+".lock")
+	}
+	writeState := func(id string, pid int, identity uint64) {
+		state := fmt.Sprintf(`{"id":%q,"sandbox":{"pid":%d,"pidIdentity":%d}}`, id, pid, identity)
+		if err := os.WriteFile(filepath.Join(runtimeRoot, id+"_sandbox:"+id+".state"), []byte(state), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockPath(id), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The bootstrap of the interrupted start: its Sentry is stopped, and the
+	// start holds the sandbox's lock until the Sentry ends.
+	stopped := bootstrapRuntimePrefix + "1"
+	sentry, sentryExited := startSandboxProcess(t, "ttc-sentry[f@family]", runtimeRoot, stopped)
+	identity, err := specutils.ProcessIdentity(sentry.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Kill(sentry.Process.Pid, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	writeState(stopped, sentry.Process.Pid, identity)
+	start, err := os.Open(lockPath(stopped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer start.Close()
+	if err := syscall.Flock(int(start.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-sentryExited
+		_ = start.Close()
+	}()
+	// The states of other bootstraps name processes that are not their
+	// Sentries, which the sweep leaves alone: a Sentry of another sandbox,
+	// one of another runtime root, a runsc command for the bootstrap, and,
+	// on hosts with process identities, one of a PID that another process
+	// took.
+	others := map[string]<-chan struct{}{}
+	for i, process := range []struct{ name, root, id string }{
+		{"ttc-sentry[g@family]", runtimeRoot, "family"},
+		{"ttc-sentry[h@family]", filepath.Join(layout.root, "other"), bootstrapRuntimePrefix + "3"},
+		{"runsc", runtimeRoot, bootstrapRuntimePrefix + "4"},
+		{"ttc-sentry[i@family]", runtimeRoot, bootstrapRuntimePrefix + "5"},
+	} {
+		id := fmt.Sprintf("%s%d", bootstrapRuntimePrefix, i+2)
+		recorded := uint64(0)
+		if i == 3 {
+			if identity == 0 {
+				continue
+			}
+			recorded = identity
+		}
+		command, exited := startSandboxProcess(t, process.name, process.root, process.id)
+		writeState(id, command.Process.Pid, recorded)
+		others[id] = exited
+	}
+	deleted := map[string]bool{}
+	var warnings bytes.Buffer
+	sweepDaemonFiles(layout, runtimeRoot, func(id string) error {
+		// runsc delete waits for the sandbox's lock; this, a while.
+		lock, err := os.Open(lockPath(id))
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		deadline := time.Now().Add(3 * time.Second)
+		for syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the lock of %s is held", id)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		deleted[id] = true
+		return nil
+	}, &warnings)
+	if !deleted[stopped] {
+		t.Errorf("the bootstrap of the interrupted start was not deleted: its deletion waited for the start, which waited for its stopped Sentry; warnings: %s", warnings.String())
+	}
+	select {
+	case <-sentryExited:
+		if status, ok := sentry.ProcessState.Sys().(syscall.WaitStatus); !ok || status.Signal() != syscall.SIGKILL {
+			t.Errorf("the bootstrap's Sentry ended with %v, want killed", sentry.ProcessState)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the bootstrap's stopped Sentry still runs")
+	}
+	for id, exited := range others {
+		select {
+		case <-exited:
+			t.Errorf("the sweep killed the process that the state of %s names, which is not its Sentry", id)
+		case <-time.After(200 * time.Millisecond):
+		}
+		if !deleted[id] {
+			t.Errorf("the bootstrap %s was not deleted; warnings: %s", id, warnings.String())
 		}
 	}
 }
