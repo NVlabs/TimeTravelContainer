@@ -5411,6 +5411,94 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 	}
 }
 
+// A removal of a family that nothing records any more, its placements all
+// that is left of it, removes them once its record, not seen, could have
+// been: forced, it removed nothing and said nothing. Other commands of such a
+// family are refused as before, and a family that nothing names does not
+// exist.
+func TestRemovalOfAFamilyWithoutARecord(t *testing.T) {
+	defer func(wait time.Duration) { authorityVisibleRecordWait = wait }(authorityVisibleRecordWait)
+	authorityVisibleRecordWait = 100 * time.Millisecond
+	removal := []string{"rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family"}
+	forced := []string{"rm -f web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family"}
+	for _, test := range []struct {
+		name   string
+		args   []string
+		sent   []string
+		status int
+		stdout string
+		stderr string
+	}{
+		{name: "removal", args: []string{"rm", "web"}, sent: removal, stdout: "web\n"},
+		{name: "forced removal", args: []string{"rm", "-f", "web"}, sent: forced, stdout: "web\n"},
+		{name: "stop", args: []string{"stop", "web"}, status: 1,
+			stderr: "ttc: loading authority-visible container \"web\" (family): container \"family\" does not exist\n"},
+		{name: "removal of a family nothing names", args: []string{"rm", "db"}, status: 1, stderr: "ttc: container \"db\" does not exist\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			placements, err := cluster.OpenPlacementStore(filepath.Join(root, "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, branch := range []string{"main", "b1"} {
+				if _, err := placements.Create(cluster.PlacementRecord{FamilyID: "family", FamilyName: "web", BranchID: branch, State: cluster.PlacementUnplaced}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			directory, err := cluster.OpenNodeDirectory(filepath.Join(root, "nodes"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			node, err := directory.Register(testElasticCapacityRecord("node-a", 0, 1<<60), now, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			daemon := startRecordingNodeDaemon(t, nil)
+			// The node's removal of a branch of the family removes its
+			// placement.
+			daemon.answerWith(func(request daemonRequest) (nodeDaemonFailure, bool) {
+				if request.Args[0] != "rm" {
+					return nodeDaemonFailure{}, false
+				}
+				for _, arg := range request.Args[1:] {
+					if selected, ok := routedSelector(arg); ok {
+						if record, err := placements.Lookup("family", selected.branch); err == nil {
+							if err := placements.Remove("family", selected.branch, record.Generation); err != nil {
+								t.Error(err)
+							}
+						}
+					}
+				}
+				return nodeDaemonFailure{}, false
+			})
+			server := &daemonServer{
+				dataRoot: root, socket: daemon.socket, clusterPlacements: placements,
+				clusterStore:     &memoryTransactionCatalog{records: map[string]cluster.Transaction{}},
+				clusterDirectory: directory, clusterCapabilities: &node.Capabilities,
+			}
+			handled, status, stdout, stderr, err := server.executeDistributedFamilyMutation(daemonRequest{Args: test.args, RequestID: "request"}, nil)
+			if err != nil || !handled || status != test.status || string(stdout) != test.stdout || string(stderr) != test.stderr {
+				t.Errorf("handled=%t status=%d stdout=%q stderr=%q err=%v, want status %d stdout %q stderr %q", handled, status, stdout, stderr, err, test.status, test.stdout, test.stderr)
+			}
+			if sent := daemon.take(); !slices.Equal(sent, test.sent) {
+				t.Errorf("the node was sent %q, want %q", sent, test.sent)
+			}
+			left, err := placements.ListFamily("family")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kept := len(left) != 0; kept != (test.sent == nil) {
+				t.Errorf("the family's placements left: %+v", left)
+			}
+		})
+	}
+}
+
 // A removal's child that failed only for the targets another removal took as
 // it ran, refusing them as ones that do not exist, removed the others, if none
 // of its targets is placed any more: they are taken. Any other failure is the

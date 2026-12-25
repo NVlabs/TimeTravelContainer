@@ -7532,6 +7532,169 @@ exit 2
 	check("in a runtime that cannot be listed", b, placements, false)
 }
 
+// recordlessFamilyFixture is failedStartFixture's backend, a cluster node,
+// node-a, whose family demo has the placements records, made at the times
+// they have, and no record: demo's record is moved to the path returned.
+func recordlessFamilyFixture(t *testing.T, records ...cluster.PlacementRecord) (*runtimeBackend, *cluster.PlacementStore, string) {
+	t.Helper()
+	b, _ := failedStartFixture(t, "", nil)
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if _, err := placements.Create(record, record.UpdatedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.nodeID = "node-a"
+	b.distributedSource = &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}}
+	moved := filepath.Join(b.dataRoot, "moved-demo")
+	if err := os.Rename(filepath.Join(b.dataRoot, "containers", "demo"), moved); err != nil {
+		t.Fatal(err)
+	}
+	return b, placements, moved
+}
+
+// A drain removes a claim its node holds of a branch of a family that nothing
+// records any more, as a removal that failed after it deleted the family's
+// record leaves one, once the record could have been seen: kept, the drain
+// refused it. A claim of a family whose record is seen late, or whose runtime
+// has a record, stays, and so does one another node holds.
+func TestDrainRemovesAClaimOfAFamilyWithoutARecord(t *testing.T) {
+	defer func(wait time.Duration) { authorityVisibleRecordWait = wait }(authorityVisibleRecordWait)
+	for _, test := range []struct {
+		name  string
+		owner string
+		// runtime has a runtime of the family a record, which is read before
+		// the window is waited out, and late has the family's record seen
+		// 0.3 s on.
+		runtime bool
+		late    bool
+		release bool
+	}{
+		{name: "no record", owner: "node-a", release: true},
+		{name: "a runtime's record", owner: "node-a", runtime: true},
+		{name: "a record seen late", owner: "node-a", late: true},
+		{name: "claimed by another node", owner: "node-b"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			authorityVisibleRecordWait = 200 * time.Millisecond
+			if test.runtime || test.late {
+				authorityVisibleRecordWait = time.Minute
+			}
+			created := time.Now()
+			b, placements, moved := recordlessFamilyFixture(t, cluster.PlacementRecord{
+				FamilyID: "demo", BranchID: defaultBranchID, PhysicalContainer: "demo", PhysicalBranch: defaultBranchID,
+				OwnerNode: test.owner, OwnerIncarnation: "inc", State: cluster.PlacementMaterializing, UpdatedAt: created,
+			})
+			if test.runtime {
+				bundleDir := filepath.Join(b.dataRoot, "containers", "fork-run", "bundle")
+				if err := os.MkdirAll(bundleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCurrentBundleFixture(filepath.Join(b.dataRoot, "containers", "fork-run", "container.json"), ttcbundle.ContainerInfo{
+					ID: "fork-run", Name: "fork-run", BundleDir: bundleDir, State: "exited",
+					DistributedFamilyID: "demo", DistributedPhysicalRuntime: true,
+					Branches: []ttcbundle.BranchInfo{{ID: "fork-run", State: "exited", StorageState: "shared"}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.late {
+				time.AfterFunc(300*time.Millisecond, func() {
+					if err := os.Rename(moved, filepath.Join(b.dataRoot, "containers", "demo")); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			released, err := b.releaseStaleClaims()
+			if err != nil {
+				t.Fatal(err)
+			}
+			waited := time.Since(created)
+			if released != test.release {
+				t.Errorf("released %t, want %t", released, test.release)
+			}
+			claim, err := placements.Lookup("demo", defaultBranchID)
+			if test.release {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the claim is %+v (%v), want it removed", claim, err)
+				}
+				if waited < authorityVisibleRecordWait {
+					t.Errorf("removed %v after the claim, before the record could have been seen", waited)
+				}
+			} else if err != nil || claim.State != cluster.PlacementMaterializing || claim.OwnerNode != test.owner {
+				t.Errorf("the claim is %+v (%v), want it kept", claim, err)
+			}
+			if (test.runtime || test.late) && waited > 10*time.Second {
+				t.Errorf("the drain took %v", waited)
+			}
+		})
+	}
+}
+
+// A removal of a branch of a family that nothing records any more removes the
+// branch's placement, all that is left of it, once the record could have been
+// seen since the family's placements last changed. One that another node
+// holds, or that is placed running, stays, and a branch that is not placed
+// does not exist.
+func TestRemovingABranchOfAFamilyWithoutARecord(t *testing.T) {
+	defer func(wait time.Duration) { authorityVisibleRecordWait = wait }(authorityVisibleRecordWait)
+	authorityVisibleRecordWait = 200 * time.Millisecond
+	for _, test := range []struct {
+		name   string
+		branch string
+		state  cluster.PlacementState
+		owner  string
+		// changed has another branch's placement, b1, change as the removal
+		// begins, and main's long before.
+		changed bool
+		err     string
+	}{
+		{name: "unplaced", state: cluster.PlacementUnplaced},
+		{name: "corrupted", state: cluster.PlacementCorrupted},
+		{name: "claimed here", state: cluster.PlacementMaterializing, owner: "node-a"},
+		{name: "another branch changed since", state: cluster.PlacementUnplaced, changed: true},
+		{name: "claimed elsewhere", state: cluster.PlacementMaterializing, owner: "node-b", err: `branch demo@main belongs to cluster node "node-b"`},
+		{name: "running here", state: cluster.PlacementRunning, owner: "node-a", err: "branch demo@main is placed running, but its family has no record"},
+		{name: "no such branch", branch: "nosuch", state: cluster.PlacementUnplaced, err: `branch "nosuch" does not exist`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			created := time.Now()
+			main := cluster.PlacementRecord{FamilyID: "demo", FamilyName: "demo", BranchID: defaultBranchID, State: test.state, UpdatedAt: created}
+			if test.owner != "" {
+				main.PhysicalContainer, main.PhysicalBranch, main.OwnerNode, main.OwnerIncarnation = "demo", defaultBranchID, test.owner, "inc"
+			}
+			records := []cluster.PlacementRecord{main}
+			if test.changed {
+				records[0].UpdatedAt = created.Add(-time.Hour)
+				records = append(records, cluster.PlacementRecord{FamilyID: "demo", FamilyName: "demo", BranchID: "b1", State: cluster.PlacementUnplaced, UpdatedAt: created})
+			}
+			b, placements, _ := recordlessFamilyFixture(t, records...)
+			branch := test.branch
+			if branch == "" {
+				branch = defaultBranchID
+			}
+			err := b.destroy(selector{container: "demo", branch: branch}, false)
+			waited := time.Since(created)
+			if (err == nil) != (test.err == "") || (err != nil && err.Error() != test.err) {
+				t.Errorf("the removal: %v, want %q", err, test.err)
+			}
+			_, lookupErr := placements.Lookup("demo", defaultBranchID)
+			if removed := errors.Is(lookupErr, os.ErrNotExist); removed != (test.err == "") {
+				t.Errorf("main's placement removed %t (%v), want %t", removed, lookupErr, test.err == "")
+			}
+			if test.err == "" && waited < authorityVisibleRecordWait {
+				t.Errorf("removed %v after the family's placements last changed, before its record could have been seen", waited)
+			}
+		})
+	}
+}
+
 // hiddenRuntimeFixture is a cluster node's backend with a family whose main
 // branch runs in a hidden runtime of the family, fork-run, which runsc runs.
 func hiddenRuntimeFixture(t *testing.T) (b *runtimeBackend, family, run selector) {

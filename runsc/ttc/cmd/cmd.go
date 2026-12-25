@@ -14053,6 +14053,89 @@ func (b *runtimeBackend) claimUnplacedForRemoval(familyID, branchID, physicalCon
 	}
 }
 
+// familyRecordless reports whether nothing records the family with ID
+// familyID, which the cluster's placements name: neither a record of its own
+// nor one of a runtime of it. A shared root's NFS clients may see a record
+// only a while after the authority names it (see loadDistributedFamily), so a
+// record not seen is none only once authorityVisibleRecordWait has passed
+// since the family's placements last changed, and is looked for until then.
+func (b *runtimeBackend) familyRecordless(familyID string) (bool, error) {
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return false, err
+	}
+	store := b.containerStore()
+	for listed := false; ; {
+		if _, err := os.Lstat(filepath.Join(store.Root, "containers", familyID)); !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+		records, err := placements.ListFamily(familyID)
+		if err != nil {
+			return false, err
+		}
+		var changed time.Time
+		for _, record := range records {
+			if record.UpdatedAt.After(changed) {
+				changed = record.UpdatedAt
+			}
+		}
+		wait := time.Until(changed.Add(authorityVisibleRecordWait))
+		// The runtimes' records are listed, which reads the shared root's
+		// containers whole, once before the wait and once after it.
+		if !listed || wait <= 0 {
+			if containers, err := familyContainersForPlacement(store, familyID); err != nil || len(containers) != 0 {
+				return false, err
+			}
+			if wait <= 0 {
+				return true, nil
+			}
+			listed = true
+		}
+		time.Sleep(min(wait, 250*time.Millisecond))
+	}
+}
+
+// removeBranchOfRecordlessFamily removes the placement of branchID, a branch
+// of the family with ID familyID, if nothing records the family (see
+// familyRecordless), and reports whether nothing does. The family's
+// placements are then all that is left of it, as a removal of the family that
+// failed after it deleted the family's record, or whose daemon was killed
+// there, leaves them: ps -a listed the family on, and a removal of it, which
+// resolved it no further than its placements, failed 30 s on, "loading
+// authority-visible container ...: container ... does not exist", or, forced,
+// removed nothing and said nothing. A branch that another node holds is that
+// node's to remove, and one placed running, or migrating, is not removed so.
+func (b *runtimeBackend) removeBranchOfRecordlessFamily(familyID, branchID string) (bool, error) {
+	if b.nodeID == "" {
+		return false, nil
+	}
+	if recordless, err := b.familyRecordless(familyID); err != nil || !recordless {
+		return false, err
+	}
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return true, err
+	}
+	record, err := placements.Lookup(familyID, branchID)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, noSuchBranchError{branch: branchID}
+	} else if err != nil {
+		return true, err
+	}
+	target := selector{container: familyID, branch: branchID}
+	if record.FamilyName != "" {
+		target.container = record.FamilyName
+	}
+	switch {
+	case record.OwnerNode != "" && record.OwnerNode != b.nodeID:
+		return true, &remoteBranchOwnershipError{target: target, owner: record.OwnerNode}
+	case record.State == cluster.PlacementRunning || record.State == cluster.PlacementPaused || record.State == cluster.PlacementMigrating:
+		return true, fmt.Errorf("branch %s is placed %s, but its family has no record", target, record.State)
+	}
+	log.Infof("Removing the placement of %s, a branch of a family that has no record", target)
+	return true, b.removeLogicalBranchPlacement(familyID, branchID)
+}
+
 // distributedFamilyHasPeerPlacement reports whether a physical runtime's
 // final branch is only locally final, while another logical branch in the same
 // family still exists elsewhere in the cluster. Physical containers are an
@@ -22377,6 +22460,13 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 		return err
 	} else if waited {
 		if logicalInfo, err = b.resolveContainer(requested.container); err != nil {
+			return err
+		}
+	}
+	// A family resolved from its placements alone may be one that nothing
+	// records any more (see removeBranchOfRecordlessFamily).
+	if len(logicalInfo.Branches) == 0 && logicalInfo.DistributedFamilyID != "" {
+		if recordless, err := b.removeBranchOfRecordlessFamily(logicalFamily, requested.branch); recordless || err != nil {
 			return err
 		}
 	}

@@ -707,6 +707,11 @@ func placementFamilyIn(records []cluster.PlacementRecord, identifier string) (st
 	return "", &ttcbundle.NotFoundError{Identifier: identifier}
 }
 
+// authorityVisibleRecordWait is how long a record that the cluster's
+// placements name may take to be seen on a shared root's NFS client: see
+// loadDistributedFamily.
+var authorityVisibleRecordWait = distributedArtifactVisibilityTimeout
+
 // loadDistributedFamily uses the authority's display identity to bypass transient NFS
 // directory-cache lag after a remote create. Placement is already committed
 // before a distributed branch is routable, so its exact family ID is the
@@ -725,7 +730,7 @@ func loadDistributedFamily(store ttcbundle.Store, placements cluster.PlacementCa
 	// required to expose the corresponding directory to every client. Common
 	// NFS attribute/negative-cache intervals are tens of seconds, so use the
 	// same bounded visibility window as shared snapshot artifacts.
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(authorityVisibleRecordWait)
 	for wait := 1; ; wait++ {
 		info, exactErr := store.LoadRuntimeContainer(familyID)
 		if exactErr == nil {
@@ -4110,6 +4115,16 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 			info, err = loadDistributedFamilyIdentity(store, s.clusterPlacements, name)
 		} else {
 			info, err = loadDistributedFamily(store, s.clusterPlacements, name)
+			// A family whose placements outlived its record past the window
+			// in which the record may yet be seen is removed from them, all
+			// that is left of it (see removeBranchOfRecordlessFamily): a
+			// forced removal of it succeeded, saying nothing, and removed
+			// nothing.
+			if request.Args[0] == "rm" && errors.Is(err, os.ErrNotExist) {
+				if identity, identityErr := loadDistributedFamilyIdentity(store, s.clusterPlacements, name); identityErr == nil {
+					info, err = identity, nil
+				}
+			}
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			missing = append(missing, err)
@@ -8207,6 +8222,25 @@ func (b *runtimeBackend) releaseStaleClaims() (bool, error) {
 			physicalBranch = record.BranchID
 		}
 		info, err := store.LoadContainer(physical)
+		if errors.Is(err, os.ErrNotExist) {
+			// A claim of a branch of a family that nothing records, as a
+			// removal that failed after it deleted the family's record left
+			// one, can make nothing run, and goes, as reconciliation removes
+			// a placement of the node's whose branch it does not know. Kept,
+			// the drain refused it, "branch wf14@x remains transiently
+			// materializing on drained node", and the node could not stop.
+			if recordless, recordErr := b.familyRecordless(record.FamilyID); recordErr == nil && recordless {
+				if err := placements.Remove(record.FamilyID, record.BranchID, record.Generation); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return released, fmt.Errorf("removing the claim of %s@%s, a branch of a family that has no record: %w", record.FamilyID, record.BranchID, err)
+				}
+				released = true
+				if err := b.retireTransactionsForRemovedPlacement(record); err != nil {
+					return released, err
+				}
+				log.Infof("Removed the claim of %s@%s, a branch of a family that has no record", record.FamilyID, record.BranchID)
+			}
+			continue
+		}
 		if err != nil {
 			continue
 		}
