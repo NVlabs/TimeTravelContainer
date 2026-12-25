@@ -5141,8 +5141,12 @@ func TestChildTargetTaken(t *testing.T) {
 // branches the removal took after it planned them, which a node refused it as
 // branches that do not exist, or its routing found gone: it failed in their
 // names. One all of whose branches went so is refused as a family that does
-// not exist, or, forced, removed silently, as when the removal came first.
+// not exist, or, forced, removed silently, as when the removal came first. A
+// stop or a dehydration skips a remote fork that the removal canceled as the
+// command ran on it, destroying the fork's runtime under it.
 func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
+	const forkID = "fork-0123456789abcdef0123456789abcdef"
+	forkGone := "ttc: releasing stopped execution state for web@b1: container \"" + forkID + "\" does not exist\n"
 	for _, test := range []struct {
 		name string
 		args []string
@@ -5155,11 +5159,21 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 		// moved has a listing of the family's placements, as the routing of
 		// a command of several of its branches reads them, place b1 on
 		// node-b: a stop of b1 and main is stopped a branch at a time.
-		moved  bool
-		sent   []string
-		status int
-		stdout string
-		stderr string
+		moved bool
+		// fork has b1 a remote fork, whose transaction the command racing
+		// this one leaves in this state, as it destroys the fork's runtime
+		// under this one, which fails: canceled, the removal's cancel of the
+		// fork. b1's placement stays.
+		fork cluster.TransactionState
+		// fails has the node's removal fail, having removed its branches.
+		fails bool
+		// admitted has the removal take b1 as the command, admitted, runs on
+		// it, which fails in the node's words.
+		admitted bool
+		sent     []string
+		status   int
+		stdout   string
+		stderr   string
 	}{
 		{name: "stop", args: []string{"stop", "-t", "1", "web"}, sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
 		{name: "dehydration", args: []string{"dehydrate", "web"}, sent: []string{"dehydrate web@b1", "dehydrate web@main"}, stdout: "web\n"},
@@ -5189,6 +5203,21 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 		{name: "removal, every branch but a corrupted one", args: []string{"rm", "web"}, all: true, corrupted: true, sent: []string{
 			"_remove-corrupted-branch family@b2", "rm web@main web@b1", "_reclaim-removed-family-local family family", "_remove-family-record family",
 		}, stdout: "web\n"},
+		{name: "stop, a remote fork canceled under it", args: []string{"stop", "-t", "1", "web"}, fork: cluster.TransactionCanceled,
+			sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
+		{name: "dehydration, a remote fork canceled under it", args: []string{"dehydrate", "web"}, fork: cluster.TransactionCanceled,
+			sent: []string{"dehydrate web@b1", "dehydrate web@main"}, stdout: "web\n"},
+		{name: "stop of a remote fork canceled under it", args: []string{"stop", "web@b1"}, fork: cluster.TransactionCanceled,
+			sent: []string{"stop web@b1"}, status: 1, stderr: "ttc: branch web@b1 does not exist\n"},
+		// A fork's stop that fails otherwise fails the command.
+		{name: "stop, a remote fork failing", args: []string{"stop", "-t", "1", "web"}, fork: cluster.TransactionPublished,
+			sent: []string{"stop -t 1 web@b1 web@main"}, status: 1, stderr: forkGone},
+		{name: "stop, a branch removed as it ran", args: []string{"stop", "-t", "1", "web"}, admitted: true,
+			sent: []string{"stop -t 1 web@b1 web@main", "stop -t 1 web@main"}, stdout: "web\n"},
+		// A removal's children remove placements themselves: one that fails,
+		// having removed its branches, fails the command.
+		{name: "removal failing, its branches removed", args: []string{"rm", "-f", "web"}, fails: true,
+			sent: []string{"rm -f web@main web@b1"}, status: 1, stderr: "ttc: reconciling snapshot providers: boom\n"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -5207,11 +5236,26 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			transactions := &memoryTransactionCatalog{records: map[string]cluster.Transaction{}}
 			for _, branch := range []string{"main", "b1"} {
-				if _, err := placements.Create(cluster.PlacementRecord{
+				record := cluster.PlacementRecord{
 					FamilyID: "family", FamilyName: "web", BranchID: branch, PhysicalContainer: "family", PhysicalBranch: branch,
 					OwnerNode: "node-a", OwnerIncarnation: "boot-node-a", State: cluster.PlacementRunning,
-				}, time.Now()); err != nil {
+				}
+				if branch == "b1" && test.fork != "" {
+					// A published remote fork names no operation in its
+					// placement, but the runtime of its own, which its
+					// transaction names.
+					record.PhysicalContainer = forkID
+					transactions.records[forkID] = cluster.Transaction{
+						Identity: cluster.ForkIdentity{
+							TransactionID: forkID, SourceNodeID: "node-a", TargetNodeID: "node-a", SourceContainer: "other", SourceBranch: "main",
+							TargetContainer: "family", TargetBranch: "b1", TargetVisibleBranch: "b1",
+						},
+						State: cluster.TransactionPublished, Revision: 1,
+					}
+				}
+				if _, err := placements.Create(record, time.Now()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -5270,21 +5314,41 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 					unclaimed = append(unclaimed, strings.Join(request.Args, " "))
 					unclaimedMu.Unlock()
 				}
-				if len(targets) != 0 && !raced {
+				if len(targets) != 0 && !raced && !test.fails && !test.admitted {
 					raced = true
-					if test.all {
-						unplace("main")
+					if test.fork != "" {
+						transactions.mu.Lock()
+						tx := transactions.records[forkID]
+						tx.State = test.fork
+						transactions.records[forkID] = tx
+						transactions.mu.Unlock()
+					} else {
+						if test.all {
+							unplace("main")
+						}
+						unplace("b1")
 					}
-					unplace("b1")
 				}
 				for _, target := range targets {
 					if _, err := placements.Lookup("family", branches[target]); errors.Is(err, os.ErrNotExist) {
 						return nodeDaemonFailure{status: 1, stderr: "ttcd: branch " + target + " does not exist\n"}, true
 					}
+					if test.fork != "" && branches[target] == "b1" {
+						// The command, admitted, finds the fork's runtime
+						// gone.
+						return nodeDaemonFailure{status: 1, stderr: forkGone}, true
+					}
+					if test.admitted && branches[target] == "b1" {
+						unplace("b1")
+						return nodeDaemonFailure{status: 1, stderr: "ttc: coordinating explicit stop of web@b1: branch web@b1 does not exist\n"}, true
+					}
 				}
 				if request.Args[0] == "rm" {
 					for _, target := range targets {
 						unplace(branches[target])
+					}
+					if test.fails {
+						return nodeDaemonFailure{status: 1, stderr: "ttc: reconciling snapshot providers: boom\n"}, true
 					}
 				}
 				if request.Args[0] == "_remove-corrupted-branch" {
@@ -5294,7 +5358,7 @@ func TestFamilyMutationSkipsTheBranchesARemovalTook(t *testing.T) {
 			})
 			server := &daemonServer{
 				dataRoot: root, socket: daemon.socket, clusterPlacements: placements,
-				clusterStore:     &memoryTransactionCatalog{records: map[string]cluster.Transaction{}},
+				clusterStore:     transactions,
 				clusterDirectory: directory, clusterCapabilities: &node.Capabilities,
 			}
 			if test.moved {

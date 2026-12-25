@@ -4315,6 +4315,8 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 		gone    error
 	}
 	childTargets := make(map[string]*operandChildren)
+	// childBranches has, by target, the branch that such a child names.
+	childBranches := make(map[string]familyBranch)
 	childrenOf := func(operand string, gone error) *operandChildren {
 		if childTargets[operand] == nil {
 			childTargets[operand] = &operandChildren{gone: gone}
@@ -4379,6 +4381,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				}
 				children = append(children, child{node: node, args: append(append([]string(nil), mutation.prefix...), target)})
 				own.targets = append(own.targets, target)
+				childBranches[target] = familyBranch{family: info.ID, branch: selected.branch}
 			}
 			followUps, err := afterRemoval(info.ID, selected.branch)
 			if err != nil {
@@ -4471,6 +4474,7 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 				target := familyName + "@" + placement.BranchID
 				children = append(children, child{node: node, args: append(append([]string(nil), branchPrefix...), target)})
 				own.targets = append(own.targets, target)
+				childBranches[target] = familyBranch{family: info.ID, branch: placement.BranchID}
 			}
 			followUps, err := afterRemoval(info.ID, placement.BranchID)
 			if err != nil {
@@ -4546,14 +4550,18 @@ func (s *daemonServer) executeFamilyMutationPass(request daemonRequest, journal 
 
 	type childOutcome = distributedChildOutcome
 	// taken has the targets of children that a removal took after the pass
-	// planned them (see childTargetTaken). Their children go again without
-	// them, as the pass would have planned them after the removal.
+	// planned them (see childTargetTaken), or, but for a removal's, as they
+	// ran (see childTargetRemoved). Their children go again without them, as
+	// the pass would have planned them after the removal.
 	var takenMu sync.Mutex
 	taken := make(map[string]bool)
 	run := func(i int, node string, args []string) (int, string, error) {
 		for {
 			status, stderr, err := s.executeDistributedChild(request, i, node, args)
 			target, rest := childTargetTaken(args, status, stderr, err)
+			if target == "" && (status != 0 || err != nil) && request.Args[0] != "rm" {
+				target, rest = s.childTargetRemoved(args, childBranches)
+			}
 			if target == "" {
 				return status, stderr, err
 			}
@@ -4768,6 +4776,65 @@ func childTargetTaken(args []string, status int, stderr string, err error) (stri
 		return args[i], slices.Concat(args[:i:i], args[i+1:])
 	}
 	return "", nil
+}
+
+// familyBranch is a branch of a family, by their IDs.
+type familyBranch struct {
+	family string
+	branch string
+}
+
+// childTargetRemoved returns the target of args, a child command of a
+// family's stop or dehydration that names its targets last and failed, that a
+// removal took as the child ran, and args without it, or nil if it named no
+// other; branches has the branch of each target. A node runs a family's
+// commands one at a time, as a standalone daemon does, but a removal cancels
+// the family's remote forks through the control planes of the forks' nodes,
+// which destroy a fork's runtime under a command running on it, and the
+// removal takes the fork's placement after. A stop of a family that its
+// removal raced failed so, in the words of the stop of its remote fork,
+// `releasing stopped execution state for wf2@x: container "fork-..." does
+// not exist`, or `coordinating explicit stop of wf14@x: branch wf14@x does
+// not exist`, in 16 of 41 cases of a probe. The branch is gone either way.
+// Such a command changes no placement, and, run again, does nothing more to
+// a branch it stopped or dehydrated: it goes again without the branch, as
+// the pass would have planned it after the removal. A removal's children
+// remove placements themselves, and are not taken so.
+func (s *daemonServer) childTargetRemoved(args []string, branches map[string]familyBranch) (string, []string) {
+	first := len(args)
+	for first > 1 && strings.Contains(args[first-1], "@") {
+		first--
+	}
+	for i := first; i < len(args); i++ {
+		branch, ok := branches[args[i]]
+		if !ok || !s.branchRemovedUnder(branch) {
+			continue
+		}
+		if first == len(args)-1 {
+			return args[i], nil
+		}
+		return args[i], slices.Concat(args[:i:i], args[i+1:])
+	}
+	return "", nil
+}
+
+// branchRemovedUnder reports whether a removal took branch: its placement is
+// gone, or is a remote fork's whose transaction the removal canceled (see
+// cancelDistributedForkTargets). A published fork names no operation in the
+// placement it makes, which names the runtime of the fork's own that runs
+// the branch, and the transaction names that runtime (see
+// transactionOwnsCurrentPlacement): looked for by the placement's operations,
+// which only a migration names, the fork's transaction was never found.
+func (s *daemonServer) branchRemovedUnder(branch familyBranch) bool {
+	record, err := s.clusterPlacements.Lookup(branch.family, branch.branch)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	if err != nil || record == nil || s.clusterStore == nil || record.PhysicalContainer == "" || record.PhysicalContainer == record.FamilyID {
+		return false
+	}
+	tx, err := s.clusterStore.Load(record.PhysicalContainer)
+	return err == nil && tx.State == cluster.TransactionCanceled && canceledForkOwnsPlacement(*tx, *record, record.OwnerNode)
 }
 
 // executeDistributedChild runs args, the ordinal-th child command of a
