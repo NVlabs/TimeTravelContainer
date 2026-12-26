@@ -17862,7 +17862,7 @@ func (b *runtimeBackend) pause(target selector) error {
 		if b.removedSince(target, resolved, info) {
 			return &removedClaimError{branch: target.String()}
 		}
-		return err
+		return b.takeBackUnrecorded(resolved, "resume", err)
 	}
 	return nil
 }
@@ -17888,9 +17888,29 @@ func (b *runtimeBackend) resume(target selector) error {
 		if b.removedSince(target, resolved, info) {
 			return &removedClaimError{branch: target.String()}
 		}
-		return err
+		return b.takeBackUnrecorded(resolved, "pause", err)
 	}
 	return nil
+}
+
+// takeBackUnrecorded has the runtime undo, by verb, the pause or the resume of
+// target whose record could not be written, as on a full disk, and returns
+// err: the record decides, as it does once ttcd restarts (see
+// reconcileRuntimeBranchesWithRecords). An unrecorded pause left the Sentry
+// pausing a branch its record ran: exec refused it in the Sentry's words,
+// "branch "main" is paused, not running", until ttcd restarted. An unrecorded
+// resume left the Sentry running a branch its record paused: ps listed it as
+// running, exec refused it as paused, and a resume as running, after a
+// restart too. A change the runtime does not undo is left to a standalone
+// daemon's reconciliation, which it asks for.
+func (b *runtimeBackend) takeBackUnrecorded(target selector, verb string, err error) error {
+	if _, undoErr := b.command("timetravel", target.container, verb, target.branch); undoErr != nil {
+		if b.nodeID == "" {
+			b.requestReconciliation()
+		}
+		return fmt.Errorf("%w; the runtime did not %s %s again: %v", err, verb, target.branch, undoErr)
+	}
+	return err
 }
 
 func (b *runtimeBackend) setQuarantine(target selector, enabled bool) error {

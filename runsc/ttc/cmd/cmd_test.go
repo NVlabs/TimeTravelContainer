@@ -11409,7 +11409,8 @@ func TestRemoveNewFamilyRemovesItsAnonymousVolumes(t *testing.T) {
 // It reclaims no filesystem branch a record names, nor an empty one, which
 // would be every branch's, and passes over a runtime it cannot list. It
 // resumes a branch the Sentry has paused that its record runs, as a commit
-// left one, but a branch being made.
+// left one, and pauses one the Sentry runs that its record has paused, as an
+// unrecorded resume left one, but a branch being made.
 func TestReconcileRuntimeBranchesWithRecords(t *testing.T) {
 	fixture := func(t *testing.T) (*runtimeBackend, string, string) {
 		dir := t.TempDir()
@@ -11441,12 +11442,12 @@ timetravel)
 		if [ -e "$0.settled" ]; then
 			rising='"State":"running","InitPID":1'
 		fi
-		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"},{"ID":"held","FilesystemBranch":"b-held","State":"paused","InitPID":1},{"ID":"napping","FilesystemBranch":"b-nap","State":"paused"},{"ID":"mkp","FilesystemBranch":"b-mkp","State":"paused"},{"ID":"live","FilesystemBranch":"b-live","State":"running"},{"ID":"risen","FilesystemBranch":"b-risen","State":"running","InitPID":1},{"ID":"woken","FilesystemBranch":"b-woken","State":"paused","InitPID":1},{"ID":"asleep","FilesystemBranch":"b-asleep","State":"dehydrated"},{"ID":"shell","FilesystemBranch":"b-shell","State":"running","InitState":"not-started"},{"ID":"rising","FilesystemBranch":"b-rising",%s}]\n' "$rising"
+		printf '[{"ID":"m0","FilesystemBranch":"main","State":"running"},{"ID":"dup","FilesystemBranch":"main","State":"running"},{"ID":"new","FilesystemBranch":"b-old","State":"running"},{"ID":"f4","FilesystemBranch":"b-f4","State":"running"},{"ID":"checkpoint-abc","FilesystemBranch":"b-ck","State":"paused"},{"ID":"nofs","State":"running"},{"ID":"mk","FilesystemBranch":"b-mk","State":"running"},{"ID":"held","FilesystemBranch":"b-held","State":"paused","InitPID":1},{"ID":"dozing","FilesystemBranch":"b-doze","State":"running"},{"ID":"mkd","FilesystemBranch":"b-mkd","State":"running"},{"ID":"napping","FilesystemBranch":"b-nap","State":"paused"},{"ID":"mkp","FilesystemBranch":"b-mkp","State":"paused"},{"ID":"live","FilesystemBranch":"b-live","State":"running"},{"ID":"risen","FilesystemBranch":"b-risen","State":"running","InitPID":1},{"ID":"woken","FilesystemBranch":"b-woken","State":"paused","InitPID":1},{"ID":"asleep","FilesystemBranch":"b-asleep","State":"dehydrated"},{"ID":"shell","FilesystemBranch":"b-shell","State":"running","InitState":"not-started"},{"ID":"rising","FilesystemBranch":"b-rising",%s}]\n' "$rising"
 		;;
 	page-load-status)
 		printf '{"done":true}\n'
 		;;
-	rename|destroy-reclaim|resume)
+	rename|destroy-reclaim|resume|pause)
 		echo "$4 $5 $6 $7" >> "$0.log"
 		;;
 	*)
@@ -11504,6 +11505,10 @@ esac
 				{ID: "old", FilesystemBranch: "b-old", State: "running"},
 				{ID: "gone", FilesystemBranch: "b-gone", State: "exited"},
 				{ID: "held", FilesystemBranch: "b-held", State: "running"},
+				// The Sentry runs these, as a resume ttcd did not record left
+				// dozing.
+				{ID: "dozing", FilesystemBranch: "b-doze", State: "paused"},
+				{ID: "mkd", FilesystemBranch: "b-mkd", State: "paused"},
 				{ID: "napping", FilesystemBranch: "b-nap", State: "paused"},
 				{ID: "mkp", FilesystemBranch: "b-mkp", State: "running"},
 				{ID: "live", FilesystemBranch: "b-live", State: "running"},
@@ -11577,7 +11582,7 @@ esac
 		}
 		var operations familyOperations
 		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
-		t.Cleanup(b.beginMaking("web", "mk", "mkp"))
+		t.Cleanup(b.beginMaking("web", "mk", "mkp", "mkd"))
 		return b, runsc, containerDir
 	}
 	actions := func(runsc string) []string {
@@ -11615,7 +11620,7 @@ esac
 		if complete {
 			t.Error("reconciliation is complete while rising rehydrates")
 		}
-		want := strings.Fields("web resume held web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
+		want := strings.Fields("web pause dozing web resume held web rename m0 main web destroy-reclaim dup web rename new old web destroy-reclaim f4 web destroy-reclaim checkpoint-abc web destroy-reclaim nofs")
 		if got := actions(runsc); !slices.Equal(got, want) {
 			t.Errorf("runtime actions %q, want %q", got, want)
 		}
@@ -11630,7 +11635,7 @@ esac
 				t.Errorf("filesystem branch %s exists=%v, want %v", branch, got, want)
 			}
 		}
-		for branch, want := range map[string]string{"web@held": "running", "web@napping": "paused", "web@risen": "running", "web@woken": "paused", "web@asleep": "dehydrated", "web@shell": "dehydrated", "web@rising": "dehydrated", "cold@main": "dehydrated", "cold@b2": "running"} {
+		for branch, want := range map[string]string{"web@held": "running", "web@dozing": "paused", "web@mkd": "paused", "web@napping": "paused", "web@risen": "running", "web@woken": "paused", "web@asleep": "dehydrated", "web@shell": "dehydrated", "web@rising": "dehydrated", "cold@main": "dehydrated", "cold@b2": "running"} {
 			container, id, _ := strings.Cut(branch, "@")
 			if got := recorded(t, b, container, id); got.State != want {
 				t.Errorf("%s recorded %s, want %s", branch, got.State, want)
@@ -16689,5 +16694,121 @@ func TestDaemonReconcilesAgainOnRequest(t *testing.T) {
 	}
 	if !s.reconciledRoots(backend) {
 		t.Fatal("a reconciliation asked for did not complete")
+	}
+}
+
+// A pause or a resume changes the branch in the Sentry before ttcd records
+// it. One whose record cannot be written, as on a full disk, is taken back,
+// and fails: the record decides. One the runtime does not take back has a
+// standalone daemon reconcile again, which pauses or resumes the branch as
+// its record does.
+func TestUnrecordedPauseOrResumeIsTakenBack(t *testing.T) {
+	for _, test := range []struct {
+		name, verb, branch, undo, recorded, nodeID string
+		stuck                                      bool
+		requests                                   int
+	}{
+		{name: "pause", verb: "pause", branch: "main", undo: "resume", recorded: "running"},
+		{name: "resume", verb: "resume", branch: "f1", undo: "pause", recorded: "paused"},
+		{name: "pause not taken back", verb: "pause", branch: "main", undo: "resume", recorded: "running", stuck: true, requests: 1},
+		{name: "resume not taken back on a cluster node", verb: "resume", branch: "f1", undo: "pause", recorded: "paused", nodeID: "n1", stuck: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			runsc := filepath.Join(dir, "runsc")
+			dataRoot := filepath.Join(dir, "data")
+			containerDir := filepath.Join(dataRoot, "containers", "web")
+			t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+			script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+case "$3 $5" in
+"list "*)
+	printf '[{"id":"web","pid":%%s,"status":"running"}]\n' "$PPID"
+	;;
+"state "*)
+	printf '{"id":"web","pid":%%s,"status":"running"}\n' "$PPID"
+	;;
+"timetravel branches")
+	printf '[{"ID":"main","FilesystemBranch":"main","State":"running","InitPID":1},{"ID":"f1","FilesystemBranch":"b-f1","State":"paused","InitPID":1}]\n'
+	;;
+"timetravel pause"|"timetravel resume")
+	echo "$5 $6" >> "$0.log"
+	# The record's disk is full once the Sentry has changed the branch.
+	chmod 0500 '%s'
+	if [ -f "$0.stuck" ] && [ "$(wc -l < "$0.log")" -gt 1 ]; then
+		echo "the branch is stuck" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`, containerDir)
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if test.stuck {
+				if err := os.WriteFile(runsc+".stuck", nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+				ID: "web", Name: "web", BundleDir: bundleDir, State: "running", Branches: []ttcbundle.BranchInfo{
+					{ID: "main", FilesystemBranch: "main", State: "running"},
+					{ID: "f1", FilesystemBranch: "b-f1", State: "paused"},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var operations familyOperations
+			requests := 0
+			b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, nodeID: test.nodeID, operations: &operations, reconcileAgain: func() { requests++ }}
+			target := selector{container: "web", branch: test.branch}
+			var err error
+			if test.verb == "pause" {
+				err = b.pause(target)
+			} else {
+				err = b.resume(target)
+			}
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("a %s whose record could not be written: %v, want it refused recording", test.verb, err)
+			}
+			if notTakenBack := strings.Contains(err.Error(), "did not "+test.undo+" "+test.branch+" again"); notTakenBack != test.stuck {
+				t.Errorf("a %s the runtime took back reads %q", test.verb, err)
+			}
+			actions, err := os.ReadFile(runsc + ".log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(actions), test.verb+" "+test.branch+"\n"+test.undo+" "+test.branch+"\n"; got != want {
+				t.Errorf("runtime actions %q, want %q", got, want)
+			}
+			if requests != test.requests {
+				t.Errorf("reconciliation asked for %d times, want %d", requests, test.requests)
+			}
+			info, err := b.containerStore().LoadContainer("web")
+			if err != nil {
+				t.Fatal(err)
+			}
+			recorded, err := persistentBranchInfo(info, test.branch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if recorded.State != test.recorded {
+				t.Errorf("%s recorded %s, want %s", test.branch, recorded.State, test.recorded)
+			}
+		})
 	}
 }

@@ -395,9 +395,11 @@ func clusterPlacesRunningHere(state *cluster.AuthorityState, nodeID, container, 
 // filesystem branch, which a rename keeps and a fork makes anew. A branch no
 // record names is destroyed, and its filesystems and artifacts reclaimed, as a
 // fork that fails to record its branches does. A branch the Sentry has paused
-// that its record runs is resumed. A branch the Sentry runs that its record has
-// dehydrated is the exception, recorded as it runs: see
-// completeInterruptedRehydration. A branch a command here is making is its
+// that its record runs is resumed, and one it runs that its record has paused
+// is paused: a resume that ttcd did not record left one that ps listed as
+// running, that exec refused as paused, and a resume as running. A branch the
+// Sentry runs that its record has dehydrated is the exception, recorded as it
+// runs: see completeInterruptedRehydration. A branch a command here is making is its
 // own, and so is a family a long operation works on. A cluster node's runtimes
 // are cleanupNonOwnedRuntimeBranches', and their paused branches
 // reconcileClusterPausedBranches'. It reports false while a long operation
@@ -453,6 +455,11 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() (bool, error) {
 			if branch.State == "paused" && normalizeLifecycleState(recorded.State) == "running" {
 				if _, err := b.command("timetravel", info.ID, "resume", branch.ID); err != nil {
 					result = errors.Join(result, fmt.Errorf("resuming %s@%s, which its record runs: %w", info.Name, branch.ID, err))
+				}
+			}
+			if branch.State == "running" && normalizeLifecycleState(recorded.State) == "paused" {
+				if _, err := b.command("timetravel", info.ID, "pause", branch.ID); err != nil {
+					result = errors.Join(result, fmt.Errorf("pausing %s@%s, which its record pauses: %w", info.Name, branch.ID, err))
 				}
 			}
 			if normalizeLifecycleState(recorded.State) != "dehydrated" {
