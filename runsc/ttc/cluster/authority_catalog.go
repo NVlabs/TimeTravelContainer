@@ -92,7 +92,9 @@ func (c *AuthorityCatalog) propose(ctx context.Context, requestID string, kind A
 	deadline := time.Now().Add(15 * time.Second)
 	result, err := c.node.Propose(ctx, requestID, kind, payload)
 	forwarded := false
-	for err != nil && time.Now().Before(deadline) {
+	// A command the authority's log refused did not happen, and asked again
+	// it is refused again until its filesystem has room.
+	for err != nil && !errors.Is(err, ErrAuthorityLogRefused) && time.Now().Before(deadline) {
 		var redirect *AuthorityNotHolderError
 		if !errors.As(err, &redirect) {
 			// A new holder may not have opened its control endpoint yet. The

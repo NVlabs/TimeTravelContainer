@@ -5,11 +5,17 @@ package cluster
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // createPlacements has holder create count placements of family.
@@ -327,5 +333,238 @@ func TestAuthorityStateInARaftLogIsRefused(t *testing.T) {
 	}
 	if err := shared.PrepareEpoch(1, 2); !errors.Is(err, errOldAuthorityFormat) {
 		t.Fatalf("preparing from a Raft epoch = %v, want errOldAuthorityFormat", err)
+	}
+}
+
+// refusingWrites makes the log's writes fail as a full filesystem refuses
+// them, once it took what room it had: each writes the first half of its
+// records, and fails with ENOSPC. It counts them in writes, and undoes itself
+// when the test ends.
+func refusingWrites(t *testing.T, writes *atomic.Int32) {
+	t.Helper()
+	write := writeAuthorityRecords
+	t.Cleanup(func() { writeAuthorityRecords = write })
+	writeAuthorityRecords = func(segment *os.File, records []byte, offset int64) error {
+		writes.Add(1)
+		if _, err := segment.WriteAt(records[:len(records)/2], offset); err != nil {
+			return err
+		}
+		return &os.PathError{Op: "write", Path: segment.Name(), Err: syscall.ENOSPC}
+	}
+}
+
+// placementsOf counts the placements of family in state.
+func placementsOf(state *AuthorityState, family string) int {
+	count := 0
+	for _, record := range state.Placements {
+		if record.FamilyID == family {
+			count++
+		}
+	}
+	return count
+}
+
+// A full filesystem refused a batch of commands partway through its write,
+// and the holder, which no longer knew what its log held, gave up the
+// authority: every sandbox of its node stopped until its daemon, restarted,
+// could hold it again, and for good if it could not, as on the filesystem
+// still full. The holder cuts the log back to where the batch began: the
+// batch fails, the node holds the authority still, and the log holds what
+// it held before.
+func TestARefusedAppendKeepsTheAuthorityAndTheLog(t *testing.T) {
+	holder := newTestHolder(t)
+	registerReadyNode(t, holder.node, "node-a", "incarnation-a")
+	createPlacements(t, holder.node, "family", 2)
+	dir := holder.shared.EpochDir(1)
+	segment := lastSegment(t, dir)
+	before, err := os.Stat(segment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	refusingWrites(t, &writes)
+	_, err = holder.node.Propose(context.Background(), "create-refused", AuthorityPlacementCreate, AuthorityPlacementPayload{Record: PlacementRecord{
+		FamilyID: "refused", BranchID: "main", PhysicalContainer: "refused", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementRunning,
+	}})
+	// The refusal names the segment, which was made under another name.
+	if !errors.Is(err, ErrAuthorityLogRefused) || !errors.Is(err, syscall.ENOSPC) || !strings.Contains(err.Error(), segment+":") {
+		t.Fatalf("a command the full filesystem refused: %v, want the log's refusal for want of room in %s", err, segment)
+	}
+	if after, err := os.Stat(segment); err != nil || after.Size() != before.Size() {
+		t.Fatalf("the log is %d bytes after the refused command, %v, want %d", after.Size(), err, before.Size())
+	}
+	writeAuthorityRecords = func(segment *os.File, records []byte, offset int64) error {
+		_, err := segment.WriteAt(records, offset)
+		return err
+	}
+	// The node holds the authority still.
+	createPlacements(t, holder.node, "other", 1)
+	state, err := holder.node.AppliedState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placementsOf(state, "family") != 2 || placementsOf(state, "other") != 1 || placementsOf(state, "refused") != 0 {
+		t.Fatalf("placements %+v, want those of family and other, and none of the refused command", state.Placements)
+	}
+	if err := holder.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replayed, _, _, err := loadAuthorityState(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.Revision != state.Revision || placementsOf(replayed, "other") != 1 || placementsOf(replayed, "refused") != 0 {
+		t.Fatalf("the log replayed revision %d, placements %+v; want revision %d, with other's and none of the refused command", replayed.Revision, replayed.Placements, state.Revision)
+	}
+}
+
+// A command the authority's log refused did not happen, and is refused again
+// until the filesystem has room: it is not proposed again for 15 s, as a
+// command is whose holder may be changing.
+func TestACommandTheLogRefusedIsNotProposedAgain(t *testing.T) {
+	holder := newTestHolder(t)
+	registerReadyNode(t, holder.node, "node-a", "incarnation-a")
+	catalog, err := NewAuthorityCatalog(holder.node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	refusingWrites(t, &writes)
+	_, err = catalog.Create(PlacementRecord{
+		FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementMaterializing,
+	}, time.Now())
+	if !errors.Is(err, ErrAuthorityLogRefused) {
+		t.Fatalf("a placement the full filesystem refused: %v, want the log's refusal", err)
+	}
+	if n := writes.Load(); n != 1 {
+		t.Fatalf("the refused command was written %d times, want once", n)
+	}
+}
+
+// A node that does not hold the authority hears of the holder's refusal as
+// one, and does not ask again either.
+func TestAPeerHearsOfALogRefusal(t *testing.T) {
+	holder := newTestHolder(t)
+	registerReadyNode(t, holder.node, "node-a", "incarnation-a")
+	store, err := OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := &ControlPlane{
+		AuthToken: testClusterToken, Store: store, MaxTransactions: 1, Now: time.Now,
+		Authority: &AuthorityService{Node: holder.node, Capabilities: testCapabilities("node-a"), ClusterID: "cluster"},
+	}
+	server := httptest.NewServer(control)
+	defer server.Close()
+	client, err := NewPlainClient(server.URL, "node-b", testClusterToken, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(AuthorityPlacementPayload{Record: PlacementRecord{
+		FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementRunning,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	refusingWrites(t, &writes)
+	_, err = client.ProposeAuthority(context.Background(), AuthorityProposal{RequestID: "r-refused", Kind: AuthorityPlacementCreate, Payload: payload})
+	if !errors.Is(err, ErrAuthorityLogRefused) || !strings.Contains(err.Error(), "no space left on device") {
+		t.Fatalf("a proposal the holder's full filesystem refused: %v, want the log's refusal for want of room", err)
+	}
+}
+
+// A segment reserves its room as it begins, where the filesystem keeps
+// reservations, so that its commands, those renewing the nodes' leases among
+// them, take no more room of a filesystem that fills.
+func TestAuthorityLogSegmentsReserveTheirRoom(t *testing.T) {
+	probe, err := os.Create(filepath.Join(t.TempDir(), "probe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if err := reserveSpace(probe, 1<<20); err != nil {
+		t.Skipf("the test's filesystem keeps no reservations: %v", err)
+	}
+	holder := newTestHolder(t)
+	registerReadyNode(t, holder.node, "node-a", "incarnation-a")
+	segment := lastSegment(t, holder.shared.EpochDir(1))
+	info, err := os.Stat(segment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocated := info.Sys().(*syscall.Stat_t).Blocks * 512
+	if info.Size() >= authoritySegmentReserve || allocated < authoritySegmentReserve {
+		t.Fatalf("the segment holds %d bytes in %d allocated, want fewer, in at least %d", info.Size(), allocated, authoritySegmentReserve)
+	}
+	// Its holder stopped, an epoch's log is only read: it gives its room up.
+	if err := holder.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closed, err := os.Stat(segment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.Size() != info.Size() || closed.Sys().(*syscall.Stat_t).Blocks*512 >= authoritySegmentReserve {
+		t.Fatalf("the closed segment holds %d bytes in %d allocated, want %d in less than %d", closed.Size(), closed.Sys().(*syscall.Stat_t).Blocks*512, info.Size(), authoritySegmentReserve)
+	}
+}
+
+// A segment begun as a full filesystem refused its header was left empty
+// among the segments, and once another came after it, the log could not be
+// read. One that cannot reserve its room on a full filesystem does not begin:
+// the log goes on in the current segment, and nothing is left of the one
+// that did not begin.
+func TestAFullFilesystemKeepsTheLogInItsSegment(t *testing.T) {
+	records := authoritySegmentRecords
+	authoritySegmentRecords = 4
+	reserve := reserveSegmentSpace
+	defer func() { authoritySegmentRecords, reserveSegmentSpace = records, reserve }()
+	var full atomic.Bool
+	reserveSegmentSpace = func(file *os.File, size int64) error {
+		if full.Load() {
+			return &os.PathError{Op: "fallocate", Path: file.Name(), Err: syscall.ENOSPC}
+		}
+		return reserve(file, size)
+	}
+	holder := newTestHolder(t)
+	dir := holder.shared.EpochDir(1)
+	full.Store(true)
+	registerReadyNode(t, holder.node, "node-a", "incarnation-a")
+	createPlacements(t, holder.node, "family", 6)
+	// A compaction begins its segment before the command after the one that
+	// filled the log, and then removes the segments before it: the first is
+	// there alone only if none began.
+	if segments, err := authoritySegments(dir); err != nil || len(segments) != 1 || segments[0].first != 1 {
+		t.Fatalf("segments %+v, %v, on a full filesystem, want the first alone", segments, err)
+	}
+	full.Store(false)
+	createPlacements(t, holder.node, "other", 1)
+	want, err := holder.node.AppliedState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing waits for the compactions under way.
+	if err := holder.node.Close(); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".tmp") {
+			t.Errorf("%s is left of a segment that did not begin", entry.Name())
+		}
+	}
+	state, _, _, err := loadAuthorityState(dir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.Revision != want.Revision || placementsOf(state, "family") != 6 || placementsOf(state, "other") != 1 {
+		t.Fatalf("the log replayed revision %d with placements %+v, want revision %d, 6 of family and 1 of other", state.Revision, state.Placements, want.Revision)
 	}
 }

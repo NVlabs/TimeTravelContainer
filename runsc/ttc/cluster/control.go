@@ -617,7 +617,12 @@ func (a *AuthorityService) serveHTTP(w http.ResponseWriter, r *http.Request, pee
 			if notHolder(err) {
 				return
 			}
-			writeControlError(w, http.StatusServiceUnavailable, err.Error())
+			status := http.StatusServiceUnavailable
+			if errors.Is(err, ErrAuthorityLogRefused) {
+				// The command did not happen: the proposer does not ask again.
+				status = http.StatusInsufficientStorage
+			}
+			writeControlError(w, status, err.Error())
 			return
 		}
 		writeControlJSON(w, http.StatusOK, result)
@@ -2296,6 +2301,20 @@ func (c *Client) ProxyPort(ctx context.Context, family, branch string, port uint
 	return err
 }
 
+// peerLogRefusal is ErrAuthorityLogRefused as the authority's holder
+// reported it.
+type peerLogRefusal struct {
+	message string
+}
+
+func (e *peerLogRefusal) Error() string {
+	return "cluster peer: " + e.message
+}
+
+func (e *peerLogRefusal) Is(target error) bool {
+	return target == ErrAuthorityLogRefused
+}
+
 // ProposeAuthority forwards a deterministic mutation envelope to the
 // authority's holder, which supplies the command timestamp.
 func (c *Client) ProposeAuthority(ctx context.Context, proposal AuthorityProposal) (AuthorityResult, error) {
@@ -2530,6 +2549,9 @@ func (c *Client) callWithLimit(ctx context.Context, method, path string, request
 			return &AuthorityNotHolderError{
 				HolderID: remote.HolderID, ControlURL: remote.HolderControlURL, ControlServerName: remote.HolderServerName,
 			}
+		}
+		if resp.StatusCode == http.StatusInsufficientStorage {
+			return &peerLogRefusal{message: remote.Error}
 		}
 		return fmt.Errorf("cluster peer: %s", remote.Error)
 	}

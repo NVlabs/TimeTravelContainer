@@ -558,6 +558,14 @@ func (e *authorityEngine) commit(batch []*authorityRequest) {
 		commands[i] = request.data
 	}
 	if _, err := e.log.append(commands); err != nil {
+		if errors.Is(err, ErrAuthorityLogRefused) {
+			// The log holds what it held before the batch, which failed, and
+			// the node holds the authority still. Losing it over a full
+			// filesystem stopped every sandbox of the node until its daemon,
+			// restarted, could hold it again, and for good if it could not.
+			e.fail(batch, err)
+			return
+		}
 		// What the log holds now is unknown: stop holding the authority.
 		err = fmt.Errorf("%w: writing its log: %v", ErrAuthorityLost, err)
 		e.lose(err)
@@ -585,12 +593,15 @@ func (e *authorityEngine) commit(batch []*authorityRequest) {
 // writing it does not. A compaction that fails leaves the log whole, to be
 // compacted once the next segment fills.
 func (e *authorityEngine) compact() {
-	snapshot, err := e.fsm.snapshot()
-	if err != nil {
+	index := e.log.next - 1
+	// A segment that cannot begin, as on a full filesystem, leaves the log in
+	// the current one, with nothing to compact yet: the state is encoded only
+	// once one began.
+	if err := e.log.startSegment(); err != nil {
 		return
 	}
-	index := e.log.next - 1
-	if err := e.log.startSegment(); err != nil {
+	snapshot, err := e.fsm.snapshot()
+	if err != nil {
 		return
 	}
 	e.compacting.Store(true)

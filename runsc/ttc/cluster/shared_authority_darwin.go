@@ -6,10 +6,17 @@
 package cluster
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/unix"
 )
+
+// reserveSpace would allocate file's blocks up to size without changing its
+// size; Darwin's filesystems keep no such reservation for TTC.
+func reserveSpace(*os.File, int64) error {
+	return errors.ErrUnsupported
+}
 
 // openShared opens path uncached, with F_NOCACHE, Darwin's direct I/O, or
 // cached where the filesystem does not allow it.
