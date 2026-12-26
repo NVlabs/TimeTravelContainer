@@ -5600,18 +5600,22 @@ func (b *runtimeBackend) migrate(target selector, targetNode string) error {
 		ExecSessions: remoteExecSessions(session.ExecSessions), ExecConsoleLogs: execConsoleLogs,
 		GraphSnapshot: persistentBranch.SnapshotID, GraphRootObjects: append([]string(nil), persistentBranch.MemoryRootObjects...),
 	}
-	tx, err = peer.Prepare(ctx, requestID, tx.Revision, descriptor)
+	// A step that fails leaves tx the last revision this node knows, at which
+	// abort cancels the target if it cannot read the target's.
+	prepared, err := peer.Prepare(ctx, requestID, tx.Revision, descriptor)
 	if err != nil {
 		return abort(fmt.Errorf("preparing sparse migration target: %w", err))
 	}
-	tx, err = publishRemoteTarget(ctx, peer, requestID, tx.Revision, state == "paused")
+	tx = prepared
+	publishedTx, err := publishRemoteTarget(ctx, peer, requestID, tx.Revision, state == "paused")
 	if err != nil {
 		status, statusErr := peer.Status(ctx, requestID)
 		if statusErr != nil || (status.State != cluster.TransactionPublished && status.State != cluster.TransactionDraining && status.State != cluster.TransactionIndependent) {
 			return abort(fmt.Errorf("publishing sparse migration target: %w", err))
 		}
-		tx = status
+		publishedTx = status
 	}
+	tx = publishedTx
 	if b.distributedSource == nil || b.distributedSource.authority == nil {
 		return abort(errors.New("migration authority is unavailable"))
 	}

@@ -3443,15 +3443,19 @@ func (b *runtimeBackend) forkRemote(source selector, targetNode, targetDestinati
 		FilesystemRoots:  filesystemRoots, FilesystemBytes: filesystemBytes, InternalMounts: internalMounts,
 		ExecSessions: remoteExecSessions(session.ExecSessions), ExecConsoleLogs: execConsoleLogs,
 	}
-	tx, err = peer.Prepare(ctx, transactionID, tx.Revision, descriptor)
+	// A step that fails leaves tx the last revision this node knows, at which
+	// the cleanup above cancels the target if it cannot read the target's.
+	prepared, err := peer.Prepare(ctx, transactionID, tx.Revision, descriptor)
 	if err != nil {
 		return selector{}, fmt.Errorf("restoring target node %s: %w", targetNode, err)
 	}
+	tx = prepared
 	ft.mark("target-prepare")
-	tx, err = publishRemoteTarget(ctx, peer, transactionID, tx.Revision, paused)
+	published, err := publishRemoteTarget(ctx, peer, transactionID, tx.Revision, paused)
 	if err != nil {
 		return selector{}, fmt.Errorf("publishing target node %s: %w", targetNode, err)
 	}
+	tx = published
 	ft.mark("target-publish")
 	committed = true
 	monitorBackend := b.forBackground()
@@ -3737,18 +3741,22 @@ func (b *runtimeBackend) forkRemoteDehydrated(source, logicalSource selector, so
 		DurableDehydration: true, FilesystemRoots: filesystemRoots, FilesystemBytes: filesystemBytes, InternalMounts: internalMounts,
 		ExecSessions: remoteExecSessions(capture.ExecSessions), ExecConsoleLogs: execConsoleLogs,
 	}
-	tx, err = peer.Prepare(ctx, transactionID, tx.Revision, descriptor)
+	// A step that fails leaves tx the last revision this node knows, at which
+	// the cleanup above cancels the target if it cannot read the target's.
+	prepared, err := peer.Prepare(ctx, transactionID, tx.Revision, descriptor)
 	if err != nil {
 		return selector{}, fmt.Errorf("restoring dehydrated target node %s: %w", targetNode, err)
 	}
-	tx, err = publishRemoteTarget(ctx, peer, transactionID, tx.Revision, paused)
+	tx = prepared
+	published, err := publishRemoteTarget(ctx, peer, transactionID, tx.Revision, paused)
 	if err != nil {
 		status, statusErr := peer.Status(ctx, transactionID)
 		if statusErr != nil || (status.State != cluster.TransactionPublished && status.State != cluster.TransactionIndependent) {
 			return selector{}, fmt.Errorf("publishing dehydrated target node %s: %w", targetNode, err)
 		}
-		tx = status
+		published = status
 	}
+	tx = published
 	committed = true
 	relayOwned = false
 	go b.completeDehydratedFilesystemTransfer(peer, transactionID, tx.Revision, sourceInfo.ID, childFilesystemBranch, relay)
@@ -4247,17 +4255,26 @@ func (b *runtimeBackend) forkRemoteMany(source selector, targetNode string, targ
 			ExecSessions: remoteExecSessions(session.ExecSessions), ExecConsoleLogs: execConsoleLogs,
 		}
 	}
+	// A step that fails leaves a child's tx the last revision this node knows,
+	// at which the cleanup above cancels the target if it cannot read the
+	// target's.
 	prepareChild := func(i int) error {
 		child := &children[i]
-		var err error
-		child.tx, err = peer.Prepare(ctx, child.transaction, child.tx.Revision, descriptors[i])
-		return err
+		prepared, err := peer.Prepare(ctx, child.transaction, child.tx.Revision, descriptors[i])
+		if err != nil {
+			return err
+		}
+		child.tx = prepared
+		return nil
 	}
 	publishChild := func(i int) error {
 		child := &children[i]
-		var err error
-		child.tx, err = publishRemoteTarget(ctx, peer, child.transaction, child.tx.Revision, paused)
-		return err
+		published, err := publishRemoteTarget(ctx, peer, child.transaction, child.tx.Revision, paused)
+		if err != nil {
+			return err
+		}
+		child.tx = published
+		return nil
 	}
 	// Establish one authoritative physical Sentry before reserving the other
 	// siblings. Their reservations then resolve through the first placement and
