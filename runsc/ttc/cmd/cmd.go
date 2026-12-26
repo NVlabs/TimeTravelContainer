@@ -8394,6 +8394,11 @@ type runtimeBackend struct {
 	// completion paths use it to avoid recursively acquiring the non-reentrant
 	// family lifecycle lock.
 	lifecycleLockHeld bool
+	// lifecycleAlone is whether the daemon request holds the lifecycle lock
+	// alone, as one that took it exclusively does, rather than shared beside
+	// other requests' commands: only such a request reconciles its roots
+	// again, as requestReconciliation asks (see daemonServer.reconcile).
+	lifecycleAlone bool
 	// explicitInitStops counts the explicit stops in progress, which
 	// distinguish the internal waits performed by stop and restart from a
 	// user-facing `ttc wait`. The foreground lifecycle operation owns

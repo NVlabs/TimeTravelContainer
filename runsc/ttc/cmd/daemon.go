@@ -8833,6 +8833,7 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		rawUnlock = func() {}
 	}
 	backend.lifecycleLockHeld = holdsLifecycleLock
+	backend.lifecycleAlone = holdsLifecycleLock && !shared
 	backend.mutating = daemonCommandNeedsMutationLock(request.Args)
 	backend.commandName = daemonCommandName(request.Args)
 	hold := &lifecycleHold{acquire: lockLifecycle, release: rawUnlock}
@@ -9122,12 +9123,12 @@ func (s *daemonServer) runListing(dataRoot string, args []string, backend *runti
 			// The request's hold has not taken this lock: see
 			// repairUnderLock.
 			restore := backend.repairUnderLock()
-			backend.inventoryReadOnly, backend.inventoryRepairWanted, backend.lifecycleLockHeld = false, false, true
+			backend.inventoryReadOnly, backend.inventoryRepairWanted, backend.lifecycleLockHeld, backend.lifecycleAlone = false, false, true, true
 			s.reconcile(backend)
 			stdout.Reset()
 			stderr.Reset()
 			status = runCommand(args, &stdout, &stderr, backend)
-			backend.lifecycleLockHeld = false
+			backend.lifecycleLockHeld, backend.lifecycleAlone = false, false
 			restore()
 			unlock()
 		}
@@ -9744,6 +9745,20 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
 	if s.reconciledLocked(key) {
+		return
+	}
+	// A pass asked for again, once one has completed, is made only for a
+	// request that holds the lifecycle lock alone. One that holds it shared,
+	// or not at all, runs beside other requests' commands, on other families
+	// or on other branches of its own, and the pass took what one of them was
+	// in the middle of for what an interrupted command left: a branch a fork
+	// had made in the Sentry and not yet recorded, destroyed; a branch a pause
+	// had paused in the Sentry and not yet recorded, resumed. The request
+	// goes on without it: the next one takes the lock alone, as every request
+	// does while its roots are to be reconciled (requestFamilies), and makes
+	// the pass. A daemon's first pass is made for any request, as it was:
+	// until one completes, no request holds the lock shared.
+	if _, completed := s.reconciled[key]; completed && !backend.lifecycleAlone {
 		return
 	}
 	// A request to reconcile again from here on asks for another pass.

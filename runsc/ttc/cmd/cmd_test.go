@@ -16658,7 +16658,8 @@ func TestUnrecordedClusterRehydrationLeavesReconciliation(t *testing.T) {
 }
 
 // A request to reconcile again has the daemon reconcile its roots again
-// before its next request, as once it starts.
+// before its next request that holds the lifecycle lock alone, as once it
+// starts.
 func TestDaemonReconcilesAgainOnRequest(t *testing.T) {
 	runsc, dataRoot := unrecordedRehydrationFixture(t)
 	s := &daemonServer{reconciled: make(map[string]uint64)}
@@ -16688,6 +16689,16 @@ func TestDaemonReconcilesAgainOnRequest(t *testing.T) {
 	if s.reconciledRoots(backend) {
 		t.Fatal("roots asked to reconcile again are reconciled")
 	}
+	// A request that holds the lifecycle lock shared, beside other
+	// requests' commands, leaves the pass to one that holds it alone.
+	s.reconcile(backend)
+	if got := passes(); got != listed {
+		t.Fatalf("a request not holding the lifecycle lock alone reconciled again: %d listings, want %d", got, listed)
+	}
+	if s.reconciledRoots(backend) {
+		t.Fatal("roots asked to reconcile again are reconciled without a pass")
+	}
+	backend.lifecycleAlone = true
 	s.reconcile(backend)
 	if got := passes(); got <= listed {
 		t.Fatal("roots asked to reconcile again were not")
