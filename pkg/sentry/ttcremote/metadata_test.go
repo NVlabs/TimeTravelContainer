@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -146,5 +147,130 @@ func TestSessionMetadataRefusesInvalidHugeBindings(t *testing.T) {
 	copy(encoded[len(encoded)-sessionMetadataDigest:], digest[:])
 	if _, err := UnmarshalSessionMetadata(encoded, limits); err == nil {
 		t.Error("a binding with unknown flags was decoded")
+	}
+}
+
+// stableMetadataFixture is a session envelope of each kind of field, whose
+// encoding TestSessionMetadataEncodingIsStable pins.
+func stableMetadataFixture() *SessionMetadata {
+	var allocator, versionAllocator pgalloc.LogicalAllocatorID
+	for i := range allocator {
+		allocator[i] = byte(i + 1)
+		versionAllocator[i] = byte(0xf0 - i)
+	}
+	m := &SessionMetadata{
+		FamilyID:          "family-1",
+		SourceBranchID:    "main",
+		TargetBranchID:    "worker-b",
+		KernelMetadata:    []byte("kernel state"),
+		AllocatorMetadata: []byte("allocator"),
+		LoadRanges: []pgalloc.RemoteLoadRange{
+			{Target: memmap.FileRange{Start: 0x1000, End: 0x9000}, StreamOffset: 0},
+			{Target: memmap.FileRange{Start: 0x20000, End: 0x24000}, StreamOffset: 0x8000},
+		},
+	}
+	for i := uint64(0); i < 3; i++ {
+		page := pgalloc.LogicalPageID{Allocator: allocator, Sequence: 7 + i}
+		chunk, slot := page.Chunk()
+		m.MemoryBindings = append(m.MemoryBindings, pgalloc.CapturedPageBinding{
+			OldOffset: 0x2000 + i*0x1000, StreamOffset: i * 0x1000, References: 1 + i, Page: page,
+			Version: pgalloc.PageVersionID{Allocator: versionAllocator, Sequence: 9 + i}, Chunk: chunk, Slot: slot,
+		})
+	}
+	hugePage := pgalloc.LogicalPageID{Allocator: allocator, Sequence: 512}
+	hugeChunk, hugeSlot := hugePage.Chunk()
+	m.MemoryBindings = append(m.MemoryBindings, pgalloc.CapturedPageBinding{
+		OldOffset: 0x400000, StreamOffset: 0x3000, References: 1, Page: hugePage,
+		Version: pgalloc.PageVersionID{Allocator: versionAllocator, Sequence: 1024}, Chunk: hugeChunk, Slot: hugeSlot, Huge: true,
+	})
+	return m
+}
+
+// A session envelope is a wire format: its peers may be of other builds.
+func TestSessionMetadataEncodingIsStable(t *testing.T) {
+	const want = "a4233bc04e8b6585df9922c0e3d5ecf8b2c128cd5d1f440a68c964d6992f5f1e"
+	encoded, err := stableMetadataFixture().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(encoded)); got != want {
+		t.Fatalf("the envelope's SHA-256 is %s, want %s", got, want)
+	}
+	got, err := UnmarshalSessionMetadata(encoded, SessionMetadataLimitsFor(uint64(len(encoded))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := stableMetadataFixture(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
+// An envelope whose strings run past its body, or that has none, is refused.
+func TestSessionMetadataRefusesTruncatedStrings(t *testing.T) {
+	seal := func(encoded []byte) []byte {
+		digest := sha256.Sum256(encoded[:len(encoded)-sessionMetadataDigest])
+		copy(encoded[len(encoded)-sessionMetadataDigest:], digest[:])
+		return encoded
+	}
+	encoded, err := (&SessionMetadata{FamilyID: "family-1"}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := append([]byte(nil), encoded...)
+	binary.BigEndian.PutUint16(long[sessionMetadataHeader:], 0xffff)
+	empty := make([]byte, sessionMetadataHeader+sessionMetadataDigest)
+	copy(empty, encoded[:sessionMetadataHeader])
+	binary.BigEndian.PutUint64(empty[20:28], 0)
+	for name, envelope := range map[string][]byte{"long string": seal(long), "no strings": seal(empty)} {
+		if _, err := UnmarshalSessionMetadata(envelope, SessionMetadataLimitsFor(uint64(len(envelope)))); err == nil {
+			t.Errorf("%s: decoded", name)
+		}
+	}
+}
+
+// largeSessionMetadata is the envelope of a family of pages base pages, as a
+// distributed fork's capture binds them.
+func largeSessionMetadata(pages int) *SessionMetadata {
+	var allocator pgalloc.LogicalAllocatorID
+	allocator[0] = 1
+	m := &SessionMetadata{
+		FamilyID: "family-1", SourceBranchID: "main", TargetBranchID: "worker-b",
+		KernelMetadata: make([]byte, 160<<10),
+		LoadRanges:     []pgalloc.RemoteLoadRange{{Target: memmap.FileRange{Start: 0, End: uint64(pages) * 4096}}},
+		MemoryBindings: make([]pgalloc.CapturedPageBinding, pages),
+	}
+	for i := range m.MemoryBindings {
+		page := pgalloc.LogicalPageID{Allocator: allocator, Sequence: uint64(i)}
+		chunk, slot := page.Chunk()
+		m.MemoryBindings[i] = pgalloc.CapturedPageBinding{
+			OldOffset: uint64(i) * 4096, StreamOffset: uint64(i) * 4096, References: 1, Page: page,
+			Version: pgalloc.PageVersionID{Allocator: allocator, Sequence: uint64(i)}, Chunk: chunk, Slot: slot,
+		}
+	}
+	return m
+}
+
+// The envelope of a family of 2 GiB of base pages.
+func BenchmarkSessionMetadataMarshal(b *testing.B) {
+	m := largeSessionMetadata(1 << 19)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := m.MarshalBinary(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkSessionMetadataUnmarshal(b *testing.B) {
+	encoded, err := largeSessionMetadata(1 << 19).MarshalBinary()
+	if err != nil {
+		b.Fatal(err)
+	}
+	limits := SessionMetadataLimitsFor(uint64(len(encoded)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := UnmarshalSessionMetadata(encoded, limits); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

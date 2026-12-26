@@ -80,59 +80,61 @@ func (m *SessionMetadata) MarshalBinary() ([]byte, error) {
 	if uint64(len(m.KernelMetadata)) > uint64(^uint32(0)) || uint64(len(m.AllocatorMetadata)) > uint64(^uint32(0)) || uint64(len(m.LoadRanges)) > uint64(^uint32(0)) || uint64(len(m.MemoryBindings)) > uint64(^uint32(0)) {
 		return nil, errors.New("distributed metadata field exceeds protocol limit")
 	}
-	var body bytes.Buffer
+	// The body is encoded in place: an envelope binds each page of the
+	// family, 80 bytes for each 4 KiB, which encoding each field with its
+	// own call made the bulk of a capture's time with its source paused.
+	bodyLen := len(m.KernelMetadata) + len(m.AllocatorMetadata) +
+		len(m.LoadRanges)*sessionLoadRangeBytes + len(m.MemoryBindings)*sessionBindingBytes
 	for _, value := range strings {
-		if err := binary.Write(&body, binary.BigEndian, uint16(len(value))); err != nil {
-			return nil, err
-		}
-		body.WriteString(value)
+		bodyLen += 2 + len(value)
 	}
-	body.Write(m.KernelMetadata)
-	body.Write(m.AllocatorMetadata)
+	encoded := make([]byte, sessionMetadataHeader+bodyLen+sessionMetadataDigest)
+	body := encoded[sessionMetadataHeader : sessionMetadataHeader+bodyLen]
+	off := 0
+	for _, value := range strings {
+		binary.BigEndian.PutUint16(body[off:], uint16(len(value)))
+		off += 2
+		off += copy(body[off:], value)
+	}
+	off += copy(body[off:], m.KernelMetadata)
+	off += copy(body[off:], m.AllocatorMetadata)
 	for _, load := range m.LoadRanges {
 		if !load.Target.WellFormed() || load.Target.Length() == 0 {
 			return nil, fmt.Errorf("invalid remote load range %+v", load)
 		}
-		for _, value := range []uint64{load.Target.Start, load.Target.End, load.StreamOffset} {
-			if err := binary.Write(&body, binary.BigEndian, value); err != nil {
-				return nil, err
-			}
-		}
+		encodedLoad := body[off : off+sessionLoadRangeBytes]
+		binary.BigEndian.PutUint64(encodedLoad[0:], load.Target.Start)
+		binary.BigEndian.PutUint64(encodedLoad[8:], load.Target.End)
+		binary.BigEndian.PutUint64(encodedLoad[16:], load.StreamOffset)
+		off += sessionLoadRangeBytes
 	}
-	for _, binding := range m.MemoryBindings {
+	for i := range m.MemoryBindings {
+		binding := &m.MemoryBindings[i]
 		if binding.ResourceID.Ok() || binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
-			return nil, fmt.Errorf("invalid distributed memory binding %+v", binding)
+			return nil, fmt.Errorf("invalid distributed memory binding %+v", *binding)
 		}
-		for _, value := range []uint64{binding.OldOffset, binding.StreamOffset, binding.References} {
-			if err := binary.Write(&body, binary.BigEndian, value); err != nil {
-				return nil, err
-			}
-		}
-		body.Write(binding.Page.Allocator[:])
-		if err := binary.Write(&body, binary.BigEndian, binding.Page.Sequence); err != nil {
-			return nil, err
-		}
-		body.Write(binding.Version.Allocator[:])
-		if err := binary.Write(&body, binary.BigEndian, binding.Version.Sequence); err != nil {
-			return nil, err
-		}
+		encodedBinding := body[off : off+sessionBindingBytes]
+		binary.BigEndian.PutUint64(encodedBinding[0:], binding.OldOffset)
+		binary.BigEndian.PutUint64(encodedBinding[8:], binding.StreamOffset)
+		binary.BigEndian.PutUint64(encodedBinding[16:], binding.References)
+		copy(encodedBinding[24:40], binding.Page.Allocator[:])
+		binary.BigEndian.PutUint64(encodedBinding[40:], binding.Page.Sequence)
+		copy(encodedBinding[48:64], binding.Version.Allocator[:])
+		binary.BigEndian.PutUint64(encodedBinding[64:], binding.Version.Sequence)
 		var flags uint64
 		if binding.Huge {
 			flags |= sessionBindingHuge
 		}
-		if err := binary.Write(&body, binary.BigEndian, flags); err != nil {
-			return nil, err
-		}
+		binary.BigEndian.PutUint64(encodedBinding[72:], flags)
+		off += sessionBindingBytes
 	}
-	encoded := make([]byte, sessionMetadataHeader+body.Len()+sessionMetadataDigest)
 	copy(encoded[:4], sessionMetadataMagic[:])
 	binary.BigEndian.PutUint16(encoded[4:6], sessionMetadataVersion)
 	binary.BigEndian.PutUint32(encoded[8:12], uint32(len(m.KernelMetadata)))
 	binary.BigEndian.PutUint32(encoded[12:16], uint32(len(m.AllocatorMetadata)))
 	binary.BigEndian.PutUint32(encoded[16:20], uint32(len(m.LoadRanges)))
-	binary.BigEndian.PutUint64(encoded[20:28], uint64(body.Len()))
+	binary.BigEndian.PutUint64(encoded[20:28], uint64(bodyLen))
 	binary.BigEndian.PutUint32(encoded[28:32], uint32(len(m.MemoryBindings)))
-	copy(encoded[sessionMetadataHeader:], body.Bytes())
 	digest := sha256.Sum256(encoded[:len(encoded)-sessionMetadataDigest])
 	copy(encoded[len(encoded)-sessionMetadataDigest:], digest[:])
 	return encoded, nil
@@ -162,15 +164,19 @@ func UnmarshalSessionMetadata(encoded []byte, limits SessionMetadataLimits) (*Se
 	if !bytes.Equal(want[:], encoded[len(encoded)-sessionMetadataDigest:]) {
 		return nil, errors.New("distributed metadata digest mismatch")
 	}
-	r := bytes.NewReader(encoded[sessionMetadataHeader : len(encoded)-sessionMetadataDigest])
+	// The body is decoded in place, as MarshalBinary encodes it.
+	body := encoded[sessionMetadataHeader : len(encoded)-sessionMetadataDigest]
 	readString := func() (string, error) {
-		var length uint16
-		if err := binary.Read(r, binary.BigEndian, &length); err != nil {
-			return "", err
+		if len(body) < 2 {
+			return "", io.ErrUnexpectedEOF
 		}
-		value := make([]byte, length)
-		_, err := io.ReadFull(r, value)
-		return string(value), err
+		length := int(binary.BigEndian.Uint16(body))
+		if len(body) < 2+length {
+			return "", io.ErrUnexpectedEOF
+		}
+		value := string(body[2 : 2+length])
+		body = body[2+length:]
+		return value, nil
 	}
 	m := &SessionMetadata{}
 	var err error
@@ -183,26 +189,25 @@ func UnmarshalSessionMetadata(encoded []byte, limits SessionMetadataLimits) (*Se
 	if m.TargetBranchID, err = readString(); err != nil {
 		return nil, err
 	}
-	if kernelLen+allocatorLen+uint64(rangeCount)*sessionLoadRangeBytes+uint64(bindingCount)*sessionBindingBytes != uint64(r.Len()) {
+	// The rest of the body is fixed-size fields, which this bounds.
+	if kernelLen+allocatorLen+uint64(rangeCount)*sessionLoadRangeBytes+uint64(bindingCount)*sessionBindingBytes != uint64(len(body)) {
 		return nil, errors.New("distributed metadata payload layout is inconsistent")
 	}
-	m.KernelMetadata = make([]byte, kernelLen)
-	m.AllocatorMetadata = make([]byte, allocatorLen)
-	if _, err := io.ReadFull(r, m.KernelMetadata); err != nil {
-		return nil, err
-	}
-	if _, err := io.ReadFull(r, m.AllocatorMetadata); err != nil {
-		return nil, err
-	}
+	m.KernelMetadata = append([]byte{}, body[:kernelLen]...)
+	body = body[kernelLen:]
+	m.AllocatorMetadata = append([]byte{}, body[:allocatorLen]...)
+	body = body[allocatorLen:]
 	m.LoadRanges = make([]pgalloc.RemoteLoadRange, rangeCount)
 	for i := range m.LoadRanges {
-		var start, end, offset uint64
-		for _, value := range []*uint64{&start, &end, &offset} {
-			if err := binary.Read(r, binary.BigEndian, value); err != nil {
-				return nil, err
-			}
+		encodedLoad := body[:sessionLoadRangeBytes]
+		body = body[sessionLoadRangeBytes:]
+		m.LoadRanges[i] = pgalloc.RemoteLoadRange{
+			Target: memmap.FileRange{
+				Start: binary.BigEndian.Uint64(encodedLoad[0:]),
+				End:   binary.BigEndian.Uint64(encodedLoad[8:]),
+			},
+			StreamOffset: binary.BigEndian.Uint64(encodedLoad[16:]),
 		}
-		m.LoadRanges[i] = pgalloc.RemoteLoadRange{Target: memmap.FileRange{Start: start, End: end}, StreamOffset: offset}
 		if !m.LoadRanges[i].Target.WellFormed() || m.LoadRanges[i].Target.Length() == 0 {
 			return nil, errors.New("distributed metadata contains invalid load range")
 		}
@@ -210,27 +215,16 @@ func UnmarshalSessionMetadata(encoded []byte, limits SessionMetadataLimits) (*Se
 	m.MemoryBindings = make([]pgalloc.CapturedPageBinding, bindingCount)
 	for i := range m.MemoryBindings {
 		binding := &m.MemoryBindings[i]
-		for _, value := range []*uint64{&binding.OldOffset, &binding.StreamOffset, &binding.References} {
-			if err := binary.Read(r, binary.BigEndian, value); err != nil {
-				return nil, err
-			}
-		}
-		if _, err := io.ReadFull(r, binding.Page.Allocator[:]); err != nil {
-			return nil, err
-		}
-		if err := binary.Read(r, binary.BigEndian, &binding.Page.Sequence); err != nil {
-			return nil, err
-		}
-		if _, err := io.ReadFull(r, binding.Version.Allocator[:]); err != nil {
-			return nil, err
-		}
-		if err := binary.Read(r, binary.BigEndian, &binding.Version.Sequence); err != nil {
-			return nil, err
-		}
-		var flags uint64
-		if err := binary.Read(r, binary.BigEndian, &flags); err != nil {
-			return nil, err
-		}
+		encodedBinding := body[:sessionBindingBytes]
+		body = body[sessionBindingBytes:]
+		binding.OldOffset = binary.BigEndian.Uint64(encodedBinding[0:])
+		binding.StreamOffset = binary.BigEndian.Uint64(encodedBinding[8:])
+		binding.References = binary.BigEndian.Uint64(encodedBinding[16:])
+		copy(binding.Page.Allocator[:], encodedBinding[24:40])
+		binding.Page.Sequence = binary.BigEndian.Uint64(encodedBinding[40:])
+		copy(binding.Version.Allocator[:], encodedBinding[48:64])
+		binding.Version.Sequence = binary.BigEndian.Uint64(encodedBinding[64:])
+		flags := binary.BigEndian.Uint64(encodedBinding[72:])
 		binding.Huge = flags&sessionBindingHuge != 0
 		if binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) ||
 			flags&^sessionBindingHuge != 0 || (binding.Huge && !pgalloc.ValidHugePageBinding(binding)) {
