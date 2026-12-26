@@ -1508,6 +1508,15 @@ func (c *ControlPlane) prepare(w http.ResponseWriter, r *http.Request, id, peer 
 				writeControlError(w, http.StatusInternalServerError, fmt.Sprintf("target restore failed: %v; recording failure: %v", err, advanceErr))
 				return
 			}
+			// The target reclaims what the preparation made, its runtime
+			// among it, as the preparation fails: a source whose daemon
+			// ended during the preparation never cancels the fork, and the
+			// half-made branch would keep the node from retiring. A cancel
+			// from the source finds nothing left to reclaim.
+			if cancelErr := c.TargetRuntime.Cancel(context.WithoutCancel(r.Context()), failed); cancelErr != nil {
+				writeControlError(w, http.StatusConflict, fmt.Sprintf("target restore failed: %s; reclaiming the target: %v", failed.Failure, cancelErr))
+				return
+			}
 			writeControlError(w, http.StatusConflict, "target restore failed: "+failed.Failure)
 			return
 		}

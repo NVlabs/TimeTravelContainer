@@ -938,6 +938,16 @@ func TestCancelFailedPreparationReclaimsTargetWithoutRewritingFailure(t *testing
 	if err != nil || failed.State != TransactionFailed || failed.Failure == "" {
 		t.Fatalf("failed transaction=%+v err=%v", failed, err)
 	}
+	// The target reclaimed what the preparation made as it failed, without
+	// its source's cancel, which a source whose daemon ended never sends.
+	canceled := func() int {
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		return runtime.canceled
+	}
+	if got := canceled(); got != 1 {
+		t.Fatalf("target cleanup calls after the failed preparation=%d, want 1", got)
+	}
 	cleaned, err := client.Cancel(context.Background(), failed.Identity.TransactionID, failed.Revision)
 	if err != nil {
 		t.Fatal(err)
@@ -945,10 +955,55 @@ func TestCancelFailedPreparationReclaimsTargetWithoutRewritingFailure(t *testing
 	if cleaned.State != TransactionFailed || cleaned.Failure != failed.Failure || cleaned.Revision != failed.Revision {
 		t.Fatalf("cleanup rewrote failed transaction: before=%+v after=%+v", failed, cleaned)
 	}
+	if got := canceled(); got != 2 {
+		t.Fatalf("target cleanup calls after the source's cancel=%d, want 2", got)
+	}
+}
+
+// A target that cannot reclaim what its failed preparation made says so, and
+// its source's cancel reclaims it.
+func TestFailedPreparationNamesAFailedReclaim(t *testing.T) {
+	store, err := OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime := &testTargetRuntime{prepareErr: context.DeadlineExceeded, cancelErr: errors.New("runtime is busy")}
+	control := &ControlPlane{
+		AuthToken: testClusterToken, Capabilities: testCapabilities("target"), Store: store, MaxTransactions: 1,
+		Now: time.Now, TargetRuntime: runtime,
+	}
+	server := httptest.NewServer(control)
+	defer server.Close()
+	client, err := NewPlainClient(server.URL, "source", testClusterToken, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := client.Reserve(context.Background(), ReserveRequest{SourceCapabilities: testCapabilities("source"), Identity: testForkIdentity(), Family: testRemoteFamilyDescriptor()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := RemoteSessionDescriptor{
+		Address: "10.0.0.1:12345", SnapshotToken: strings.Repeat("ab", 16),
+		MetadataBytes: 1 << 20, StreamBytes: 8 << 20, MaxTransferBytes: 64 << 10,
+	}
+	_, err = client.Prepare(context.Background(), tx.Identity.TransactionID, tx.Revision, session)
+	if err == nil || !strings.Contains(err.Error(), "target restore failed: context deadline exceeded; reclaiming the target: runtime is busy") {
+		t.Fatalf("Prepare err=%v, want the failed reclaim named", err)
+	}
+	failed, err := client.Status(context.Background(), tx.Identity.TransactionID)
+	if err != nil || failed.State != TransactionFailed {
+		t.Fatalf("failed transaction=%+v err=%v", failed, err)
+	}
+	runtime.mu.Lock()
+	runtime.cancelErr = nil
+	runtime.mu.Unlock()
+	if _, err := client.Cancel(context.Background(), failed.Identity.TransactionID, failed.Revision); err != nil {
+		t.Fatal(err)
+	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
-	if runtime.canceled != 1 {
-		t.Fatalf("target cleanup calls=%d, want 1", runtime.canceled)
+	if runtime.canceled != 2 {
+		t.Fatalf("target cleanup calls=%d, want 2", runtime.canceled)
 	}
 }
 
