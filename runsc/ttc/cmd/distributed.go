@@ -3171,6 +3171,60 @@ func distributedRootfsDigest(info ttcbundle.ContainerInfo, sourceBranch, reposit
 
 const targetPlacementTemporarilyUnavailable = "transaction target is not accepting placement"
 
+// remoteForkCancelRetry is how long a source first waits to ask again a
+// target that did not take the cancel of a remote fork that failed; each
+// wait doubles, up to a minute, for remoteForkCancelWait in all.
+var (
+	remoteForkCancelRetry = time.Second
+	remoteForkCancelWait  = time.Hour
+)
+
+// cancelFailedRemoteFork cancels on its target the remote fork transactionID,
+// which failed, at the revision that the target reports, or else at revision.
+// A target that does not take the cancel is asked again in the background,
+// until it takes it or ended reports that the fork has ended: nothing else
+// cancels the fork, whose target keeps what it reserved for it. A node cut
+// off from its cluster's authority fences, and starts its daemon again, which
+// keeps the node's incarnation, and with it the fork's transaction, if the
+// node is back before its execution lease runs out.
+func cancelFailedRemoteFork(peer *cluster.Client, transactionID string, revision uint64, ended func(string) bool) {
+	if cancelRemoteFork(peer, transactionID, revision) == nil {
+		return
+	}
+	delay, deadline := remoteForkCancelRetry, time.Now().Add(remoteForkCancelWait)
+	go func() {
+		for time.Now().Before(deadline) {
+			time.Sleep(delay)
+			delay = min(2*delay, time.Minute)
+			if ended(transactionID) || cancelRemoteFork(peer, transactionID, revision) == nil {
+				return
+			}
+		}
+	}()
+}
+
+// cancelRemoteFork cancels on its target the remote fork transactionID, at
+// the revision that the target reports, or else at revision.
+func cancelRemoteFork(peer *cluster.Client, transactionID string, revision uint64) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if status, err := peer.Status(ctx, transactionID); err == nil {
+		revision = status.Revision
+	}
+	_, err := peer.Cancel(ctx, transactionID, revision)
+	return err
+}
+
+// remoteForkEnded reports whether the remote fork transactionID has ended,
+// canceled or gone, as the cluster's authority has it.
+func (b *runtimeBackend) remoteForkEnded(transactionID string) bool {
+	if b.distributedSource == nil || b.distributedSource.transactions == nil {
+		return false
+	}
+	tx, err := b.distributedSource.transactions.Load(transactionID)
+	return errors.Is(err, os.ErrNotExist) || (err == nil && tx.State == cluster.TransactionCanceled)
+}
+
 // reserveRemoteTarget hides the short authority gap after a takeover.
 // A ready target cannot accept a new transaction until it has renewed its
 // execution lease in the new epoch, even though the request reaching
@@ -3339,14 +3393,7 @@ func (b *runtimeBackend) forkRemote(source selector, targetNode, targetDestinati
 			return
 		}
 		relay.Close()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		status, statusErr := peer.Status(cleanupCtx, transactionID)
-		if statusErr == nil {
-			_, _ = peer.Cancel(cleanupCtx, transactionID, status.Revision)
-		} else if tx != nil {
-			_, _ = peer.Cancel(cleanupCtx, transactionID, tx.Revision)
-		}
+		cancelFailedRemoteFork(peer, transactionID, tx.Revision, b.remoteForkEnded)
 		if captured {
 			_, _ = b.command("timetravel", source.container, "distributed-cancel", transactionID)
 		}
@@ -3589,14 +3636,7 @@ func (b *runtimeBackend) forkRemoteDehydrated(source, logicalSource selector, so
 		if committed {
 			return
 		}
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cleanupCancel()
-		status, statusErr := peer.Status(cleanupCtx, transactionID)
-		if statusErr == nil {
-			_, _ = peer.Cancel(cleanupCtx, transactionID, status.Revision)
-		} else {
-			_, _ = peer.Cancel(cleanupCtx, transactionID, tx.Revision)
-		}
+		cancelFailedRemoteFork(peer, transactionID, tx.Revision, b.remoteForkEnded)
 	}()
 
 	imageDir := existingMemoryBranchDir(b.activeDataRoot(), sourceInfo.ID, "dehydrated", sourceBranch)
@@ -4098,13 +4138,11 @@ func (b *runtimeBackend) forkRemoteMany(source selector, targetNode string, targ
 			if child.transaction == "" {
 				continue
 			}
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			if status, statusErr := peer.Status(cleanupCtx, child.transaction); statusErr == nil {
-				_, _ = peer.Cancel(cleanupCtx, child.transaction, status.Revision)
-			} else if child.tx != nil {
-				_, _ = peer.Cancel(cleanupCtx, child.transaction, child.tx.Revision)
+			var revision uint64
+			if child.tx != nil {
+				revision = child.tx.Revision
 			}
-			cleanupCancel()
+			cancelFailedRemoteFork(peer, child.transaction, revision, b.remoteForkEnded)
 			if child.captured {
 				_, _ = b.command("timetravel", source.container, "distributed-cancel", child.transaction)
 			}

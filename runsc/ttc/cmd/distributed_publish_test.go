@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1420,6 +1421,164 @@ func TestActivateRemoteMigrationRetriesAdvancedIndependentRevision(t *testing.T)
 	}
 	if !tx.Activated || tx.Revision != 9 || activates.Load() != 2 {
 		t.Fatalf("activation result=(activated=%t, revision=%d, attempts=%d), want (true, 9, 2)", tx.Activated, tx.Revision, activates.Load())
+	}
+}
+
+// cancelTarget is a remote fork's target that refuses the first refusals of
+// its fork's cancels, as a target that fenced and restarts does, and takes the
+// cancel after them.
+type cancelTarget struct {
+	refusals int32
+	cancels  atomic.Int32
+	mu       sync.Mutex
+	taken    []uint64
+}
+
+func (c *cancelTarget) serve(transactionID string) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		tx := cluster.Transaction{State: cluster.TransactionTargetRestoring, Revision: 9}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/forks/"+transactionID:
+			if c.cancels.Load() < c.refusals {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "ttcd: waiting for the cluster"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(tx)
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/forks/"+transactionID+"/cancel":
+			var request cluster.CancelRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if c.cancels.Add(1) <= c.refusals {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "ttcd: waiting for the cluster"})
+				return
+			}
+			c.mu.Lock()
+			c.taken = append(c.taken, request.Revision)
+			c.mu.Unlock()
+			tx.State = cluster.TransactionCanceled
+			tx.Revision++
+			_ = json.NewEncoder(w).Encode(tx)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+}
+
+func (c *cancelTarget) takenRevisions() []uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.taken)
+}
+
+// A remote fork that failed while its target could not answer was left
+// reserved there: the target kept its image, and a removal of the family
+// waited 30 s for the fork to settle.
+func TestFailedRemoteForkCancelIsAskedAgainUntilTaken(t *testing.T) {
+	defer func(retry time.Duration) { remoteForkCancelRetry = retry }(remoteForkCancelRetry)
+	remoteForkCancelRetry = time.Millisecond
+	const transactionID = "fork-cancel-retry"
+	for _, tc := range []struct {
+		name     string
+		refusals int32
+		endedAt  int32
+		cancels  int32
+		taken    []uint64
+		checked  bool
+	}{
+		{name: "taken at once", refusals: 0, cancels: 1, taken: []uint64{9}},
+		{name: "taken once the target answers", refusals: 3, cancels: 4, taken: []uint64{9}, checked: true},
+		{name: "ended meanwhile", refusals: 1 << 20, endedAt: 3, cancels: 3, checked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &cancelTarget{refusals: tc.refusals}
+			server := target.serve(transactionID)
+			defer server.Close()
+			peer, err := cluster.NewPlainClient(server.URL, "source", "test-cluster-token", time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var checks atomic.Int32
+			done := make(chan struct{})
+			cancelFailedRemoteFork(peer, transactionID, 4, func(id string) bool {
+				if id != transactionID {
+					t.Errorf("ended asked about %q, want %q", id, transactionID)
+				}
+				if checks.Add(1) == tc.endedAt {
+					close(done)
+					return true
+				}
+				return false
+			})
+			deadline := time.Now().Add(10 * time.Second)
+			for len(target.takenRevisions()) < len(tc.taken) && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if tc.endedAt != 0 {
+				select {
+				case <-done:
+				case <-time.After(time.Until(deadline)):
+					t.Fatalf("ended was asked %d times, want %d", checks.Load(), tc.endedAt)
+				}
+			}
+			// The retries have stopped: none comes after the cancel is taken
+			// or the fork has ended.
+			time.Sleep(100 * time.Millisecond)
+			if got := target.cancels.Load(); got != tc.cancels {
+				t.Errorf("target was asked to cancel %d times, want %d", got, tc.cancels)
+			}
+			if got := target.takenRevisions(); !slices.Equal(got, tc.taken) {
+				t.Errorf("target took cancels at revisions %v, want %v", got, tc.taken)
+			}
+			if got := checks.Load() != 0; got != tc.checked {
+				t.Errorf("ended checked=%t, want %t", got, tc.checked)
+			}
+		})
+	}
+}
+
+// A failed fork's cancel is asked again until the fork is canceled or gone;
+// a target still reclaims what it made for a fork that failed when asked.
+func TestRemoteForkEndedOnceCanceledOrGone(t *testing.T) {
+	if (&runtimeBackend{}).remoteForkEnded("fork-unknown") {
+		t.Fatal("a node without a cluster reports a fork ended")
+	}
+	transactions, err := cluster.OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := &runtimeBackend{distributedSource: &distributedSourceRuntime{transactions: transactions}}
+	now := time.Now()
+	digest := "sha256:" + strings.Repeat("1", 64)
+	id := func(n int) string { return fmt.Sprintf("fork-0123456789abcdef0123456789abcd%02d", n) }
+	for n, state := range []cluster.TransactionState{cluster.TransactionTargetReserved, cluster.TransactionCanceled, cluster.TransactionFailed} {
+		if err := transactions.Create(&cluster.Transaction{
+			Identity: cluster.ForkIdentity{
+				TransactionID: id(n), SourceNodeID: "node-a", TargetNodeID: "node-b",
+				SourceContainer: "family", SourceBranch: "main", TargetContainer: "family",
+				TargetBranch: id(n), TargetVisibleBranch: "fork",
+				ImageDigest: digest, RootfsDigest: digest, RepositoryID: "repository",
+			},
+			State: cluster.TransactionPreparing, Revision: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		failure := ""
+		if state == cluster.TransactionFailed {
+			failure = "target node expired"
+		}
+		if _, err := transactions.Advance(id(n), 1, state, failure, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n, want := range []bool{false, true, false, true} {
+		if got := backend.remoteForkEnded(id(n)); got != want {
+			t.Errorf("fork %d ended=%t, want %t", n, got, want)
+		}
 	}
 }
 
