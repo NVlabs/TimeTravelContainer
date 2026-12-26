@@ -16507,3 +16507,187 @@ func TestWithBranchStateLeavesTheRecordItCopies(t *testing.T) {
 		t.Errorf("withBranchState changed the record it copied: %+v", branch)
 	}
 }
+
+// unrecordedRehydrationFixture is a standalone family, web, whose branch main
+// its record has dehydrated, its capture held by the Sentry, which runs f1 as
+// well. The fake runsc records a rehydration by creating runsc+".rehydrated"
+// and every command in runsc+".log"; with runsc+".full", a rehydration makes
+// the family's directory read-only, as a full disk keeps ttcd from recording
+// what the Sentry did.
+func unrecordedRehydrationFixture(t *testing.T) (runsc, dataRoot string) {
+	t.Helper()
+	dir := t.TempDir()
+	runsc = filepath.Join(dir, "runsc")
+	dataRoot = filepath.Join(dir, "data")
+	containerDir := filepath.Join(dataRoot, "containers", "web")
+	t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+echo "$3 $5" >> "$0.log"
+case "$3" in
+list)
+	printf '[{"id":"web","pid":%%s,"status":"running"}]\n' "$PPID"
+	;;
+state)
+	printf '{"id":"web","pid":%%s,"status":"running"}\n' "$PPID"
+	;;
+timetravel)
+	case "$5" in
+	branches)
+		state=dehydrated
+		[ -f "$0.rehydrated" ] && state=running
+		printf '[{"ID":"main","FilesystemBranch":"main","State":"%%s","InitPID":1},{"ID":"f1","FilesystemBranch":"b-f1","State":"running","InitPID":1}]\n' "$state"
+		;;
+	unquarantine|page-load-status)
+		;;
+	rehydrate)
+		[ "$6" = "main" ] || exit 2
+		touch "$0.rehydrated"
+		if [ -f "$0.full" ]; then
+			chmod 0500 '%s'
+		fi
+		;;
+	*)
+		echo "unexpected timetravel command: $*" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`, containerDir)
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", BundleDir: bundleDir, State: "running", Branches: []ttcbundle.BranchInfo{
+			{ID: "main", FilesystemBranch: "main", State: "dehydrated", StorageState: ttcbundle.StorageResident},
+			{ID: "f1", FilesystemBranch: "b-f1", State: "running"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return runsc, dataRoot
+}
+
+// A rehydration from the capture its Sentry held runs the branch before ttcd
+// records it. One that then fails to record it, as on a full disk, has the
+// daemon reconcile again, which records the branch as the Sentry runs it.
+func TestUnrecordedRehydrationIsReconciled(t *testing.T) {
+	runsc, dataRoot := unrecordedRehydrationFixture(t)
+	if err := os.WriteFile(runsc+".full", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var operations familyOperations
+	requests := 0
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations, reconcileAgain: func() { requests++ }}
+	if err := b.rehydrate(selector{container: "web", branch: "main"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("a rehydration whose record could not be written: %v, want it refused recording", err)
+	}
+	if _, err := os.Stat(runsc + ".rehydrated"); err != nil {
+		t.Fatalf("the Sentry did not rehydrate main: %v", err)
+	}
+	if requests != 1 {
+		t.Fatalf("an unrecorded rehydration asked for reconciliation %d times, want once", requests)
+	}
+	recordedState := func() string {
+		t.Helper()
+		info, err := b.containerStore().LoadContainer("web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return branch.State
+	}
+	if got := recordedState(); got != "dehydrated" {
+		t.Fatalf("main recorded %s, want dehydrated while the disk is full", got)
+	}
+	// The disk is freed.
+	if err := os.Chmod(filepath.Join(dataRoot, "containers", "web"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := b.reconcileRuntimeBranchesWithRecords(); err != nil || !complete {
+		t.Fatalf("reconcileRuntimeBranchesWithRecords: complete %v, error %v", complete, err)
+	}
+	if got := recordedState(); got != "running" {
+		t.Fatalf("main recorded %s once reconciled, want running", got)
+	}
+}
+
+// A cluster node's reconciliation does not record a branch its Sentry
+// rehydrated, and a rehydration that failed to record one does not ask for
+// it.
+func TestUnrecordedClusterRehydrationLeavesReconciliation(t *testing.T) {
+	runsc, dataRoot := unrecordedRehydrationFixture(t)
+	if err := os.WriteFile(runsc+".full", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var operations familyOperations
+	requests := 0
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, nodeID: "node-a", operations: &operations, reconcileAgain: func() { requests++ }}
+	if err := b.rehydrate(selector{container: "web", branch: "main"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("a rehydration whose record could not be written: %v, want it refused recording", err)
+	}
+	if _, err := os.Stat(runsc + ".rehydrated"); err != nil {
+		t.Fatalf("the Sentry did not rehydrate main: %v", err)
+	}
+	if requests != 0 {
+		t.Fatalf("a cluster node's unrecorded rehydration asked for reconciliation %d times, want none", requests)
+	}
+}
+
+// A request to reconcile again has the daemon reconcile its roots again
+// before its next request, as once it starts.
+func TestDaemonReconcilesAgainOnRequest(t *testing.T) {
+	runsc, dataRoot := unrecordedRehydrationFixture(t)
+	s := &daemonServer{reconciled: make(map[string]uint64)}
+	backend := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot}
+	s.configureVolumeBackend(backend)
+	passes := func() int {
+		t.Helper()
+		data, err := os.ReadFile(runsc + ".log")
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return strings.Count("\n"+string(data), "\nlist ")
+	}
+	s.reconcile(backend)
+	if !s.reconciledRoots(backend) {
+		t.Fatal("a reconciliation of the roots did not complete")
+	}
+	listed := passes()
+	if listed == 0 {
+		t.Fatal("a reconciliation listed no runtimes")
+	}
+	s.reconcile(backend)
+	if got := passes(); got != listed {
+		t.Fatalf("reconciled roots were reconciled again: %d listings, want %d", got, listed)
+	}
+	backend.requestReconciliation()
+	if s.reconciledRoots(backend) {
+		t.Fatal("roots asked to reconcile again are reconciled")
+	}
+	s.reconcile(backend)
+	if got := passes(); got <= listed {
+		t.Fatal("roots asked to reconcile again were not")
+	}
+	if !s.reconciledRoots(backend) {
+		t.Fatal("a reconciliation asked for did not complete")
+	}
+}

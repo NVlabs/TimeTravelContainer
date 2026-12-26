@@ -8428,6 +8428,9 @@ type runtimeBackend struct {
 	// lifecycle lock; see withoutLifecycleLock.
 	operations       *familyOperations
 	suspendLifecycle func(*familyOperation) (func(), error)
+	// reconcileAgain, in a daemon, has the daemon reconcile its roots again
+	// before its next request: see requestReconciliation.
+	reconcileAgain func()
 	// lifecycleHold is the request's hold on the lifecycle lock, which it
 	// gives up while it waits for another request's long operation.
 	lifecycleHold *lifecycleHold
@@ -21551,6 +21554,21 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 	if err != nil || b.dataRoot == "" {
 		return err
 	}
+	// The Sentry runs the branch now, from the capture it consumed, and its
+	// record does not yet. A failure to record it, as on a full disk, left
+	// the branch running under a record that had it dehydrated until the
+	// daemon restarted: ps listed it as running, exec refused it as
+	// dehydrated, and a fork failed to read its capture. A standalone
+	// daemon's reconciliation records such a branch as it runs (see
+	// completeInterruptedRehydration), and runs again before its next
+	// request. A cluster node's does not (see
+	// reconcileRuntimeBranchesWithRecords): it would only repeat, while the
+	// node serves, the repairs it makes of what a killed daemon left.
+	defer func() {
+		if retErr != nil && b.nodeID == "" {
+			b.requestReconciliation()
+		}
+	}()
 	families, err := b.listRuntimeFamiliesOf(target.container)
 	if err != nil {
 		return err
@@ -21588,6 +21606,17 @@ func (b *runtimeBackend) rehydrate(target selector) (retErr error) {
 		}
 	}
 	return fmt.Errorf("rehydrated branch %s disappeared from runtime state", target)
+}
+
+// requestReconciliation has the daemon, if b is a daemon's, reconcile its
+// roots again before its next request, as it does once it starts. A command
+// that changed a runtime and then failed to record it, as a full disk makes
+// one fail, asks for it: the reconciliation completes or undoes what the
+// command left, as it does what a killed daemon left, once it can.
+func (b *runtimeBackend) requestReconciliation() {
+	if b.reconcileAgain != nil {
+		b.reconcileAgain()
+	}
 }
 
 // releaseConsumedStandaloneMemoryBacking drops a rehydrated branch's control

@@ -383,7 +383,13 @@ type daemonServer struct {
 	retired    bool
 
 	reconcileMu sync.Mutex
-	reconciled  map[string]bool
+	// reconciled holds, for each root, one more than reconcileRequests read
+	// as a complete reconciliation of the root began: a request since then
+	// leaves the root to be reconciled again.
+	reconciled map[string]uint64
+	// reconcileRequests counts the requests that the daemon reconcile its
+	// roots again: see runtimeBackend.requestReconciliation.
+	reconcileRequests atomic.Uint64
 
 	// operations records the families long operations are working on
 	// without the lifecycle lock.
@@ -3128,6 +3134,7 @@ func (s *daemonServer) configureVolumeBackend(backend *runtimeBackend) {
 	backend.nvproxy = s.nvproxy
 	backend.lockLifecycle = func() func() { return s.lockDataRoot(backend.dataRoot) }
 	backend.operations = &s.operations
+	backend.reconcileAgain = func() { s.reconcileRequests.Add(1) }
 }
 
 // configureCommandBackend installs every daemon-owned service needed by a
@@ -7267,7 +7274,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 		snapshotGraph:         snapshotGraph,
 		snapshotData:          snapshotData,
 		stderr:                stderr,
-		reconciled:            make(map[string]bool),
+		reconciled:            make(map[string]uint64),
 		mutationLocks:         make(map[string]*sync.RWMutex),
 	}
 	server.portIngress = newPortIngressManager(server)
@@ -9411,7 +9418,15 @@ func (s *daemonServer) reconciledRoots(backend *runtimeBackend) bool {
 	}
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
-	return s.reconciled[backend.dataRoot+"\x00"+backend.root]
+	return s.reconciledLocked(backend.dataRoot + "\x00" + backend.root)
+}
+
+// reconciledLocked reports whether a complete reconciliation of the root key
+// names began after the last request to reconcile again.
+//
+// Preconditions: s.reconcileMu is locked.
+func (s *daemonServer) reconciledLocked(key string) bool {
+	return s.reconciled[key] == s.reconcileRequests.Load()+1
 }
 
 func (s *daemonServer) maybeCompactDaemonMutations(dataRoot string) {
@@ -9728,9 +9743,11 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	key := backend.dataRoot + "\x00" + backend.root
 	s.reconcileMu.Lock()
 	defer s.reconcileMu.Unlock()
-	if s.reconciled[key] {
+	if s.reconciledLocked(key) {
 		return
 	}
+	// A request to reconcile again from here on asks for another pass.
+	requests := s.reconcileRequests.Load()
 	defer backend.repairUnderLock()()
 	// A family a long operation is working on is left to it, and so are the
 	// node-wide repairs, which could take a runtime it is building, or an
@@ -9852,7 +9869,7 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 		}
 	}
 	if quarantineReconciled {
-		s.reconciled[key] = true
+		s.reconciled[key] = requests + 1
 	}
 }
 
