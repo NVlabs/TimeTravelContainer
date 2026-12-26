@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1579,6 +1580,138 @@ func TestRemoteForkEndedOnceCanceledOrGone(t *testing.T) {
 		if got := backend.remoteForkEnded(id(n)); got != want {
 			t.Errorf("fork %d ended=%t, want %t", n, got, want)
 		}
+	}
+}
+
+// A remote fork from a node whose daemon ended before the fork published is
+// canceled as the node's next daemon starts, in the source's runtime and at
+// the fork's target. Forks from other nodes, migrations, which their recovery
+// settles, and forks that ended are left alone.
+func TestInterruptedRemoteForksAreCanceledAtStart(t *testing.T) {
+	transactions, err := cluster.OpenStore(filepath.Join(t.TempDir(), "transactions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	digest := "sha256:" + strings.Repeat("1", 64)
+	id := func(n int) string { return fmt.Sprintf("fork-0123456789abcdef0123456789abcd%02d", n) }
+	steps := []cluster.TransactionState{cluster.TransactionTargetReserved, cluster.TransactionSourceCaptured,
+		cluster.TransactionTargetRestoring, cluster.TransactionTargetPaused}
+	fork := func(n int, source string, state cluster.TransactionState, migration bool, physical string) {
+		identity := cluster.ForkIdentity{
+			TransactionID: id(n), SourceNodeID: source, TargetNodeID: "node-b",
+			SourceContainer: "family", SourceBranch: "main", TargetContainer: "family",
+			TargetBranch: id(n), TargetVisibleBranch: "fork", Migration: migration,
+			ImageDigest: digest, RootfsDigest: digest, RepositoryID: "repository",
+		}
+		if migration {
+			identity.TargetVisibleBranch = "main"
+		}
+		tx := &cluster.Transaction{Identity: identity, State: cluster.TransactionPreparing, Revision: 1, CreatedAt: now, UpdatedAt: now}
+		if physical != "" {
+			tx.SourcePhysicalContainer, tx.SourcePhysicalBranch = physical, "main"
+		}
+		if err := transactions.Create(tx); err != nil {
+			t.Fatal(err)
+		}
+		path := []cluster.TransactionState{state}
+		if i := slices.Index(steps, state); i >= 0 {
+			path = steps[:i+1]
+		} else if state == cluster.TransactionPreparing {
+			path = nil
+		}
+		for i, next := range path {
+			if _, err := transactions.Advance(id(n), uint64(i+1), next, "", now); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fork(1, "node-a", cluster.TransactionTargetReserved, false, "runtime-1")
+	fork(2, "node-a", cluster.TransactionTargetPaused, false, "")
+	fork(3, "node-a", cluster.TransactionPreparing, false, "")
+	fork(4, "node-c", cluster.TransactionTargetReserved, false, "")
+	fork(5, "node-a", cluster.TransactionTargetReserved, true, "")
+	fork(6, "node-a", cluster.TransactionCanceled, false, "")
+
+	var mu sync.Mutex
+	canceled := make(map[string]uint64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		transactionID, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/forks/"), "/")
+		tx := cluster.Transaction{State: cluster.TransactionTargetRestoring, Revision: 9}
+		switch {
+		case r.Method == http.MethodGet && action == "":
+			_ = json.NewEncoder(w).Encode(tx)
+		case r.Method == http.MethodPost && action == "cancel":
+			var request cluster.CancelRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			canceled[transactionID] = request.Revision
+			mu.Unlock()
+			tx.State, tx.Revision = cluster.TransactionCanceled, 10
+			_ = json.NewEncoder(w).Encode(tx)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	commands := filepath.Join(t.TempDir(), "commands")
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\nshift 2\necho \"$*\" >> "+commands+"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	source := &distributedSourceRuntime{
+		capabilities: cluster.Capabilities{NodeID: "node-a"},
+		peers:        map[string]*cluster.Client{"node-b": {BaseURL: server.URL, HTTP: server.Client()}},
+		transactions: transactions,
+	}
+	backend := &runtimeBackend{
+		dataRoot: t.TempDir(), root: t.TempDir(), runsc: runsc, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: source,
+	}
+	runtime := &daemonClusterRuntime{
+		controlPlane: &cluster.ControlPlane{Store: transactions, Capabilities: cluster.Capabilities{NodeID: "node-a"}},
+		source:       source,
+	}
+	resumeDistributedForkMonitors(&daemonTargetRuntime{nodeID: "node-a", backend: backend}, backend, runtime)
+
+	wantCanceled := map[string]uint64{id(1): 9, id(2): 9, id(3): 9}
+	wantCommands := []string{
+		"timetravel family distributed-cancel " + id(2),
+		"timetravel family distributed-cancel " + id(3),
+		"timetravel runtime-1 distributed-cancel " + id(1),
+	}
+	read := func() (map[string]uint64, []string) {
+		mu.Lock()
+		gotCanceled := maps.Clone(canceled)
+		mu.Unlock()
+		var gotCommands []string
+		if data, _ := os.ReadFile(commands); len(data) != 0 {
+			gotCommands = strings.Split(strings.TrimSpace(string(data)), "\n")
+		}
+		slices.Sort(gotCommands)
+		return gotCanceled, gotCommands
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		gotCanceled, gotCommands := read()
+		if len(gotCanceled) >= len(wantCanceled) && len(gotCommands) >= len(wantCommands) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after 10 s: target cancels %v, runtime commands %q", gotCanceled, gotCommands)
+		}
+	}
+	// Nothing else follows.
+	time.Sleep(200 * time.Millisecond)
+	gotCanceled, gotCommands := read()
+	if !maps.Equal(gotCanceled, wantCanceled) {
+		t.Errorf("target cancels %v, want %v", gotCanceled, wantCanceled)
+	}
+	if !slices.Equal(gotCommands, wantCommands) {
+		t.Errorf("runtime commands %q, want %q", gotCommands, wantCommands)
 	}
 }
 

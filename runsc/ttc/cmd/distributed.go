@@ -4740,6 +4740,20 @@ func resumeDistributedForkMonitors(targetRuntime *daemonTargetRuntime, backend *
 				targetRuntime.monitorDependency(tx.Identity.TransactionID, info.ID)
 			}
 		}
+		if tx.Identity.SourceNodeID == localNode && remoteForkUnderWay(tx) {
+			// An earlier daemon of this node began the fork and ended before
+			// the fork published. Only that daemon would have gone on with it,
+			// and no command reaches this one before this pass: the fork was
+			// under way for good, its target reserved and this node its
+			// source. A removal of its family waited a minute for it, and the
+			// node could not retire.
+			peer, err := runtime.source.peer(tx.Identity.TargetNodeID, false)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ttcd: canceling remote fork %s, which an earlier daemon of the node left under way, at its target: %v\n", tx.Identity.TransactionID, err)
+			}
+			go backend.forBackground().abandonInterruptedRemoteFork(peer, tx)
+			continue
+		}
 		if tx.Identity.SourceNodeID != localNode || !tx.SourceNeeded ||
 			(tx.State != cluster.TransactionPublished && tx.State != cluster.TransactionDraining) {
 			continue
@@ -4795,6 +4809,20 @@ func resumeDistributedForkMonitors(targetRuntime *daemonTargetRuntime, backend *
 			})
 		}
 	}
+}
+
+// abandonInterruptedRemoteFork ends tx, a remote fork from this node that an
+// earlier daemon of the node began and ended before the fork published: the
+// fork's target, asked until it takes the cancel, reclaims what it made of it,
+// and the source's runtime then releases what it captured for the fork, as
+// the fork's own cleanup does them. peer is the target, nil if this node
+// cannot reach it.
+func (b *runtimeBackend) abandonInterruptedRemoteFork(peer *cluster.Client, tx cluster.Transaction) {
+	if peer != nil {
+		cancelFailedRemoteFork(peer, tx.Identity.TransactionID, tx.Revision, b.remoteForkEnded)
+	}
+	container, _ := migrationSourceRuntime(tx)
+	_, _ = b.command("timetravel", container, "distributed-cancel", tx.Identity.TransactionID)
 }
 
 func recoverTargetActivation(targetRuntime *daemonTargetRuntime, control *cluster.ControlPlane, tx *cluster.Transaction) {
