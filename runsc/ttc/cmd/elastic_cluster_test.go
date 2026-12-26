@@ -3964,6 +3964,30 @@ func TestClaimUnplacedDistributedPhysicalBranch(t *testing.T) {
 	}
 }
 
+// An aborted migration whose source was restored, and whose target its
+// node did not answer, said so with "restoring sparse migration source:
+// <nil>". Its error names only what of the abort failed.
+func TestSparseMigrationAbortErrorNamesOnlyWhatFailed(t *testing.T) {
+	cause := errors.New("preparing sparse migration target: deadline exceeded")
+	for _, test := range []struct {
+		restore, step error
+		want          string
+	}{
+		{step: errors.New("connection refused"), want: "preparing sparse migration target: deadline exceeded; canceling sparse migration target: connection refused"},
+		{restore: errors.New("resume failed"), step: errors.New("connection refused"), want: "preparing sparse migration target: deadline exceeded; restoring sparse migration source: resume failed; canceling sparse migration target: connection refused"},
+		{restore: errors.New("resume failed"), want: "preparing sparse migration target: deadline exceeded; restoring sparse migration source: resume failed"},
+		{want: "preparing sparse migration target: deadline exceeded"},
+	} {
+		err := sparseMigrationAbortError(cause, test.restore, "canceling sparse migration target", test.step)
+		if err.Error() != test.want {
+			t.Errorf("sparseMigrationAbortError(%v, %v) = %q, want %q", test.restore, test.step, err, test.want)
+		}
+		if !errors.Is(err, cause) {
+			t.Errorf("sparseMigrationAbortError(%v, %v) = %q, which does not wrap its cause", test.restore, test.step, err)
+		}
+	}
+}
+
 // A fork to another node or a migration of a branch of a family with GPUs is
 // refused before its source is captured. Neither carries the GPUs: a fork
 // went on to fail after the capture, the request that prepares its target

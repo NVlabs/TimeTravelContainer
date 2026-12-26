@@ -5299,6 +5299,20 @@ func (b *runtimeBackend) runtimeBranches(containerID string) ([]runscBranchInfo,
 // paused, and publication atomically transfers the logical branch. The target
 // may execute immediately using live network page pulls; a background sparse
 // handoff removes that dependency before the source runtime is reclaimed.
+// sparseMigrationAbortError is cause, which aborted a migration, with what
+// of the abort failed: restoring the migration's source, if restoreErr is
+// not nil, and the abort's step, if stepErr is not nil.
+func sparseMigrationAbortError(cause, restoreErr error, step string, stepErr error) error {
+	err := cause
+	if restoreErr != nil {
+		err = fmt.Errorf("%w; restoring sparse migration source: %v", err, restoreErr)
+	}
+	if stepErr != nil {
+		err = fmt.Errorf("%w; %s: %v", err, step, stepErr)
+	}
+	return err
+}
+
 func (b *runtimeBackend) migrate(target selector, targetNode string) error {
 	if b.distributedSource == nil || b.distributedSource.directory == nil || b.nodeID == "" {
 		return errors.New("elastic migration requires dynamic cluster discovery")
@@ -5500,13 +5514,13 @@ func (b *runtimeBackend) migrate(target selector, targetNode string) error {
 			// retry this exact transaction; publishing a stable source placement
 			// while an unpublished target runtime survived would allow the next
 			// attempt to collide with it.
-			return fmt.Errorf("%w; restoring sparse migration source: %v; canceling sparse migration target: %v", cause, restoreErr, cancelErr)
+			return sparseMigrationAbortError(cause, restoreErr, "canceling sparse migration target", cancelErr)
 		}
 		if _, abortErr := placements.AbortMigration(logicalFamily, logicalTarget.branch, requestID, time.Now()); abortErr != nil {
-			return fmt.Errorf("%w; restoring sparse migration source: %v; aborting placement: %v", cause, restoreErr, abortErr)
+			return sparseMigrationAbortError(cause, restoreErr, "aborting placement", abortErr)
 		}
 		if restoreErr != nil {
-			return fmt.Errorf("%w; restoring sparse migration source: %v", cause, restoreErr)
+			return sparseMigrationAbortError(cause, restoreErr, "", nil)
 		}
 		if transferRetained {
 			if releaseErr := b.releaseDistributedGraphReferences(graphTransferReferenceOperation(requestID)); releaseErr != nil {
