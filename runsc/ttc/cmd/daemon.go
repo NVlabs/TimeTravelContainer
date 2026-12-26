@@ -1959,6 +1959,9 @@ func (r *daemonTargetRuntime) Drain(_ context.Context, tx *cluster.Transaction) 
 		action = "distributed-filesystem-drain"
 	}
 	_, err = r.backend.command("timetravel", info.ID, action, branch.ID)
+	if remoteForkSourceLost(err) {
+		r.backend.loseRemoteFork(info, branch, err)
+	}
 	return err
 }
 
@@ -2404,7 +2407,11 @@ func (r *daemonTargetRuntime) MarkIndependent(ctx context.Context, tx *cluster.T
 		return errors.New("distributed filesystem drain is still in progress")
 	}
 	if filesystemStatus.Error != "" {
-		return fmt.Errorf("distributed filesystem drain failed: %s", filesystemStatus.Error)
+		err := fmt.Errorf("distributed filesystem drain failed: %s", filesystemStatus.Error)
+		if remoteForkSourceLost(err) {
+			r.backend.loseRemoteFork(info, branch, err)
+		}
+		return err
 	}
 	return r.backend.containerStore().UpdateDistributedForkDependencies(tx.Identity.TargetContainer, tx.Identity.TransactionID, 0, 0)
 }
@@ -2579,7 +2586,7 @@ func (r *daemonTargetRuntime) monitorDependency(transactionID, containerID strin
 							(branch.DependentMemoryBytes != 0 || branch.DependentFilesystemBytes != 0) {
 							reason := "unrecoverable volatile-state loss: source node disappeared before memory and filesystem dependencies became durable"
 							_, _ = r.store.Advance(transactionID, tx.Revision, cluster.TransactionFailed, reason, time.Now())
-							r.corruptDependentTarget(info.ID, branch.ID, reason)
+							r.backend.corruptRemoteForkBranch(info, branch, tx, reason)
 							return
 						}
 					}
@@ -2733,14 +2740,67 @@ func decodeRuntimeStateStatus(encoded []byte) (string, error) {
 	return state.Status, nil
 }
 
-func (r *daemonTargetRuntime) corruptDependentTarget(family, branch, reason string) {
-	if state, err := r.backend.runtimeBranchLifecycle(family, branch); err == nil && state == "running" {
-		_, _ = r.backend.command("timetravel", family, "pause", branch)
+// corruptRemoteForkBranch marks corrupted branch, of info, the target of the
+// remote fork tx, which lost what it was to read from the fork's source, and
+// pauses the branch if it runs: only rm removes it then. The authority knows
+// the branch by the fork's family and the name the fork gave it there, not by
+// info, the fork's runtime on this node.
+func (b *runtimeBackend) corruptRemoteForkBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, tx *cluster.Transaction, reason string) {
+	if state, err := b.runtimeBranchLifecycle(info.ID, branch.ID); err == nil && state == "running" {
+		_, _ = b.command("timetravel", info.ID, "pause", branch.ID)
 	}
-	if r.authority != nil {
-		_, _ = r.authority.MarkBranchCorrupted(family, branch, reason)
+	if b.distributedSource != nil && b.distributedSource.authority != nil {
+		_, _ = b.distributedSource.authority.MarkBranchCorrupted(logicalFamilyID(info), tx.Identity.VisibleTargetBranch(), reason)
 	}
-	_ = r.backend.containerStore().UpdateBranchState(family, branch, "corrupted")
+	_ = b.containerStore().UpdateBranchState(info.ID, branch.ID, "corrupted")
+}
+
+// remoteForkSourceLost reports whether err is a remote fork's target's
+// finding that what the fork had yet to read from its source is lost: the
+// target's reader of the source's files keeps the first failure it meets
+// (ttcvolume's remoteObjectClient), and nothing attaches another source to
+// the fork's import. The source's daemon serves the files from the fork's
+// page relay, and one that ends takes the relay with it.
+func remoteForkSourceLost(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "remote filesystem source became unavailable")
+}
+
+// loseRemoteFork ends the remote fork whose target is branch, of info, which
+// lost what it had yet to read from the fork's source (remoteForkSourceLost),
+// as the loss of the source's node does (see monitorDependency): it fails the
+// fork's transaction, whose source then releases what it captured for the
+// fork, and marks the branch corrupted, which only rm removes. Nothing made
+// the fork independent then: one whose source's daemon was killed after it
+// published drained for good, every stop and removal of its family, which
+// settle it first, failed, "draining distributed target ... failed
+// permanently", and an exit of its init was never recorded. A migration is
+// left as it is.
+func (b *runtimeBackend) loseRemoteFork(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, cause error) {
+	transactionID := transactionIDForBranch(info, branch)
+	store, err := b.transactionCatalog()
+	if transactionID == "" || err != nil {
+		return
+	}
+	tx, err := store.Load(transactionID)
+	if err != nil || tx.Identity.Migration {
+		return
+	}
+	reason := "unrecoverable volatile-state loss: " + cause.Error()
+	for !tx.Terminal() {
+		failed, advanceErr := store.Advance(transactionID, tx.Revision, cluster.TransactionFailed, reason, time.Now())
+		if advanceErr == nil {
+			tx = failed
+			break
+		}
+		current, loadErr := store.Load(transactionID)
+		if loadErr != nil || current.Revision == tx.Revision {
+			return
+		}
+		tx = current
+	}
+	if tx.State == cluster.TransactionFailed {
+		b.corruptRemoteForkBranch(info, branch, tx, reason)
+	}
 }
 
 type daemonFrameWriter struct {

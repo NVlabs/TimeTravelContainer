@@ -21142,6 +21142,11 @@ func (b *runtimeBackend) ensureDistributedTargetMemoryIndependent(info ttcbundle
 	// failed for good, "connecting to control server ...: connection
 	// refused", the branch never recorded exited, nor its runtime released.
 	if err := b.drainDistributedTarget(info, branch); err != nil {
+		if remoteForkSourceLost(err) {
+			// What the fork had yet to read is lost; see loseRemoteFork.
+			b.loseRemoteFork(info, branch, err)
+			return err
+		}
 		// A Sentry closes its control server some time before it exits.
 		if !b.waitRuntimeGone(info.ID, 5*time.Second) {
 			return err

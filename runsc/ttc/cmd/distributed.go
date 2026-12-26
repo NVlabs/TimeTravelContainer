@@ -4708,8 +4708,14 @@ func resumeDistributedForkMonitors(targetRuntime *daemonTargetRuntime, backend *
 		fmt.Fprintf(os.Stderr, "ttcd: %v\n", err)
 	}
 	localNode := runtime.controlPlane.Capabilities.NodeID
+	var ended []cluster.Transaction
 	for i := range transactions {
 		tx := transactions[i]
+		if tx.Identity.SourceNodeID == localNode && !tx.Identity.Migration &&
+			(tx.State == cluster.TransactionFailed || tx.State == cluster.TransactionCanceled) {
+			ended = append(ended, tx)
+			continue
+		}
 		// Independent is normally terminal, but older or interrupted activation
 		// recording can leave an authorized target independent yet unactivated.
 		// Roll that safe paused state forward before applying the terminal fast
@@ -4808,6 +4814,24 @@ func resumeDistributedForkMonitors(targetRuntime *daemonTargetRuntime, backend *
 					tx.Identity.SourceBranch, tx.Identity.TransactionID, nil)
 			})
 		}
+	}
+	if len(ended) != 0 {
+		go backend.forBackground().releaseEndedRemoteForks(ended)
+	}
+}
+
+// releaseEndedRemoteForks has the source runtimes of ended, remote forks
+// from this node that failed or were canceled, release what they captured
+// for them. A fork can end while no daemon of its source's node runs: its
+// target fails one that lost the files it read from the source's page relay,
+// which went with the source's daemon (see loseRemoteFork). Only that daemon
+// released the capture, and a capture keeps its runtime too, which serves
+// remote forks for as long as one is open. A runtime releases a fork it no
+// longer holds as one it has released already, at once.
+func (b *runtimeBackend) releaseEndedRemoteForks(ended []cluster.Transaction) {
+	for _, tx := range ended {
+		container, _ := migrationSourceRuntime(tx)
+		_, _ = b.command("timetravel", container, distributedSourceTerminalCommand(&tx), tx.Identity.TransactionID)
 	}
 }
 

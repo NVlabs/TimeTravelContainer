@@ -822,6 +822,206 @@ func TestEndedUnpublishedForkTargetsAreReclaimed(t *testing.T) {
 	}
 }
 
+// A remote fork's target that finds lost what the fork had yet to read from
+// its source, its reader of the source's files failed for good, fails the fork
+// and marks its branch corrupted, as the loss of the source's node does: a
+// fork whose source's daemon was killed after the fork published drained for
+// good, every stop and removal of its family failing, "draining distributed
+// target ... failed permanently". So it does whether a drain found the loss,
+// the independence the source asks of the fork, or a stop or the exit of the
+// fork's init. A drain that failed otherwise, as on a full disk, leaves the
+// fork as it is, to be drained again.
+func TestRemoteForkThatLostItsSourceIsCorrupted(t *testing.T) {
+	const (
+		fork = "fork-0123456789abcdef0123456789abcdef"
+		lost = "loading deferred TTC object 0000000000000001-07-0000000000000112: remote filesystem source became unavailable: EOF"
+		full = "writing deferred TTC object 0000000000000001-07-0000000000000112: no space left on device"
+	)
+	for _, test := range []struct {
+		name    string
+		failure string
+		// memory is whether the fork still reads memory from its source,
+		// which a drain loads with its files.
+		memory bool
+		entry  func(*daemonTargetRuntime, *cluster.Transaction) error
+	}{
+		{"drain", lost, true, func(r *daemonTargetRuntime, tx *cluster.Transaction) error {
+			return r.Drain(context.Background(), tx)
+		}},
+		{"independence", lost, false, func(r *daemonTargetRuntime, tx *cluster.Transaction) error {
+			return r.MarkIndependent(context.Background(), tx)
+		}},
+		{"stop", lost, false, func(r *daemonTargetRuntime, tx *cluster.Transaction) error {
+			info, branch, _, err := r.backend.containerStore().DistributedForkTargetBranch("web", fork)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.backend.ensureDistributedTargetMemoryIndependent(info, branch)
+		}},
+		{"full disk", full, false, func(r *daemonTargetRuntime, tx *cluster.Transaction) error {
+			return r.MarkIndependent(context.Background(), tx)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			shared := cluster.NewSharedCluster(t.TempDir())
+			heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-b", Incarnation: "boot-node-b", Role: cluster.RoleCompute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(heartbeat.Stop)
+			self := cluster.AuthorityRecord{NodeID: "node-b", Incarnation: "boot-node-b", Role: cluster.RoleCompute, ControlURL: "http://node-b:7443", Epoch: 1}
+			if won, err := shared.ClaimEpoch(self); err != nil || !won {
+				t.Fatalf("claiming epoch 1: %t, %v", won, err)
+			}
+			if err := shared.WriteAuthority(self); err != nil {
+				t.Fatal(err)
+			}
+			if err := shared.PrepareEpoch(0, 1); err != nil {
+				t.Fatal(err)
+			}
+			holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+			authorityNode := cluster.NewAuthorityNode("node-b", 0, shared.ReadAuthority)
+			if err := authorityNode.Hold(cluster.AuthorityOptions{NodeID: "node-b", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = authorityNode.Close() })
+			authority, err := cluster.NewAuthorityCatalog(authorityNode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			incarnations := make(map[string]string)
+			for _, id := range []string{"node-a", "node-b"} {
+				record, err := authority.Register(testElasticCapacityRecord(id, 0, 1<<60), time.Now(), time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				incarnations[id] = record.Incarnation
+			}
+			// web@main runs on node-a, and its remote fork copy runs on
+			// node-b, published.
+			if _, err := authority.Placements().Create(cluster.PlacementRecord{
+				FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+				OwnerNode: "node-a", OwnerIncarnation: incarnations["node-a"], State: cluster.PlacementRunning,
+			}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			digest := "sha256:" + strings.Repeat("1", 64)
+			now := time.Now()
+			transactions := authority.Transactions()
+			if err := transactions.Create(&cluster.Transaction{
+				Identity: cluster.ForkIdentity{
+					TransactionID: fork, SourceNodeID: "node-a", TargetNodeID: "node-b",
+					SourceContainer: "web", SourceBranch: "main", TargetContainer: "web", TargetBranch: fork, TargetVisibleBranch: "copy",
+					ImageDigest: digest, RootfsDigest: digest, RepositoryID: "repository",
+				},
+				State: cluster.TransactionPreparing, Revision: 1, CreatedAt: now, UpdatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := transactions.Advance(fork, 1, cluster.TransactionTargetReserved, "", time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tx, err = transactions.BindSession(fork, tx.Revision, "sha256:"+strings.Repeat("a", 64), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			for _, next := range []cluster.TransactionState{cluster.TransactionTargetRestoring, cluster.TransactionTargetPaused} {
+				if tx, err = transactions.Advance(fork, tx.Revision, next, "", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tx, err = transactions.(cluster.AtomicTargetPublisher).PublishTarget(fork, tx.Revision, false, "web", "copy", fork, "copy", incarnations["node-b"]); err != nil {
+				t.Fatal(err)
+			}
+
+			root := t.TempDir()
+			containerDir := filepath.Join(root, "containers", fork)
+			var memory uint64
+			if test.memory {
+				memory = 1 << 20
+			}
+			info := ttcbundle.ContainerInfo{
+				ID: fork, Name: fork, NodeID: "node-b", DistributedFamilyID: "web", DistributedForkTransactionID: fork,
+				DistributedPhysicalRuntime: true, BundleDir: filepath.Join(containerDir, "bundle"),
+				Branches: []ttcbundle.BranchInfo{{
+					ID: "copy", NodeID: "node-b", State: "running", StorageState: "local", SourceNode: "node-a",
+					DistributedForkTransactionID: fork, DependentMemoryBytes: memory, DependentFilesystemBytes: 4096,
+				}},
+			}
+			if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+				t.Fatal(err)
+			}
+			// The fork's runtime runs it, and its drains fail so.
+			commands := filepath.Join(t.TempDir(), "commands")
+			runsc := filepath.Join(t.TempDir(), "runsc")
+			script := "#!/bin/sh\nshift 2\necho \"$*\" >> " + commands + "\ncase \"$1 $3\" in\n" +
+				"'timetravel branches') echo '[{\"ID\":\"copy\",\"State\":\"running\"}]' ;;\n" +
+				"'timetravel distributed-drain') echo '" + test.failure + "' >&2; exit 1 ;;\n" +
+				"'timetravel distributed-filesystem-drain-status') echo '{\"done\":true,\"error\":\"" + test.failure + "\"}' ;;\n" +
+				"esac\n"
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			backend := &runtimeBackend{
+				dataRoot: root, root: t.TempDir(), runsc: runsc, nodeID: "node-b",
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				distributedSource: &distributedSourceRuntime{authority: authority, transactions: transactions, incarnation: incarnations["node-b"]},
+			}
+			r := &daemonTargetRuntime{
+				backend: backend, nodeID: "node-b", incarnation: incarnations["node-b"],
+				store: transactions, authority: authority,
+			}
+
+			err = test.entry(r, tx)
+			wantLost := test.failure == lost
+			if err == nil || !strings.Contains(err.Error(), test.failure[strings.LastIndex(test.failure, ": ")+2:]) {
+				t.Fatalf("the drain of the fork: %v, want its failure", err)
+			}
+			current, err := transactions.Load(fork)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failed := current.State == cluster.TransactionFailed && strings.Contains(current.Failure, "unrecoverable volatile-state loss") && strings.Contains(current.Failure, "remote filesystem source became unavailable"); failed != wantLost {
+				t.Errorf("the fork is %s (%q), want failed=%t", current.State, current.Failure, wantLost)
+			}
+			if !wantLost && current.State != cluster.TransactionPublished {
+				t.Errorf("the fork is %s, want published", current.State)
+			}
+			branch, err := authority.Branch("web", "copy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branch.Corrupted != wantLost {
+				t.Errorf("the authority has the fork's branch corrupted=%t, want %t", branch.Corrupted, wantLost)
+			}
+			local, err := backend.containerStore().LoadRuntimeContainer(fork)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantState := "running"
+			if wantLost {
+				wantState = "corrupted"
+			}
+			if got := local.Branches[0].State; got != wantState {
+				t.Errorf("the fork's branch is %q on its node, want %q", got, wantState)
+			}
+			data, _ := os.ReadFile(commands)
+			if paused := strings.Contains(string(data), "timetravel "+fork+" pause copy"); paused != wantLost {
+				t.Errorf("the fork's runtime paused it=%t, want %t; runtime commands:\n%s", paused, wantLost, data)
+			}
+		})
+	}
+}
+
 // A cancel of a remote fork removes the runtime made for the fork whole when
 // the runtime holds the fork's branch alone, and with it another fork's
 // import into the runtime: that fork's publication found its target gone. The

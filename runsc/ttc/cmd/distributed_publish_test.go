@@ -1585,8 +1585,12 @@ func TestRemoteForkEndedOnceCanceledOrGone(t *testing.T) {
 
 // A remote fork from a node whose daemon ended before the fork published is
 // canceled as the node's next daemon starts, in the source's runtime and at
-// the fork's target. Forks from other nodes, migrations, which their recovery
-// settles, and forks that ended are left alone.
+// the fork's target. A fork from the node that ended, failed or canceled, is
+// released in the source's runtime: its target fails one that lost what it
+// read from the source's page relay while no daemon of the node ran, and the
+// capture for it, which only the daemon released, kept the source's runtime.
+// Forks from other nodes, and migrations, which their recovery settles, are
+// left alone.
 func TestInterruptedRemoteForksAreCanceledAtStart(t *testing.T) {
 	transactions, err := cluster.OpenStore(filepath.Join(t.TempDir(), "transactions"))
 	if err != nil {
@@ -1621,7 +1625,11 @@ func TestInterruptedRemoteForksAreCanceledAtStart(t *testing.T) {
 			path = nil
 		}
 		for i, next := range path {
-			if _, err := transactions.Advance(id(n), uint64(i+1), next, "", now); err != nil {
+			failure := ""
+			if next == cluster.TransactionFailed {
+				failure = "the fork failed"
+			}
+			if _, err := transactions.Advance(id(n), uint64(i+1), next, failure, now); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1632,6 +1640,9 @@ func TestInterruptedRemoteForksAreCanceledAtStart(t *testing.T) {
 	fork(4, "node-c", cluster.TransactionTargetReserved, false, "")
 	fork(5, "node-a", cluster.TransactionTargetReserved, true, "")
 	fork(6, "node-a", cluster.TransactionCanceled, false, "")
+	fork(7, "node-a", cluster.TransactionFailed, false, "runtime-7")
+	fork(8, "node-a", cluster.TransactionFailed, true, "")
+	fork(9, "node-c", cluster.TransactionFailed, false, "")
 
 	var mu sync.Mutex
 	canceled := make(map[string]uint64)
@@ -1682,7 +1693,9 @@ func TestInterruptedRemoteForksAreCanceledAtStart(t *testing.T) {
 	wantCommands := []string{
 		"timetravel family distributed-cancel " + id(2),
 		"timetravel family distributed-cancel " + id(3),
+		"timetravel family distributed-cancel " + id(6),
 		"timetravel runtime-1 distributed-cancel " + id(1),
+		"timetravel runtime-7 distributed-cancel " + id(7),
 	}
 	read := func() (map[string]uint64, []string) {
 		mu.Lock()
