@@ -2279,6 +2279,47 @@ func (r *daemonTargetRuntime) Cancel(_ context.Context, tx *cluster.Transaction)
 	return nil
 }
 
+// reclaimEndedForkTargets reclaims what the node made as the target of each
+// remote fork of transactions that ended, failed or canceled, before it
+// published the fork: the cancel that reclaims it never came, as for a fork
+// whose source's daemon ended before it canceled the fork, or whose authority
+// failed it with its source's lease, or did not finish, as for a cancel during
+// which the node's daemon ended. Left, the fork's half-made branch would keep
+// the node from retiring. A published fork that failed keeps its branch,
+// corrupted, for its owner to see; a migration's target is its recovery's.
+func (r *daemonTargetRuntime) reclaimEndedForkTargets(transactions []cluster.Transaction) error {
+	var result error
+	for i := range transactions {
+		tx := transactions[i]
+		if !endedForkTo(tx, r.nodeID) {
+			continue
+		}
+		info, _, _, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
+		if err != nil || !unpublishedForkTarget(info, tx.Identity.TransactionID) {
+			continue
+		}
+		if err := r.Cancel(context.Background(), &tx); err != nil {
+			result = errors.Join(result, fmt.Errorf("reclaiming the target of ended remote fork %s: %w", tx.Identity.TransactionID, err))
+		}
+	}
+	return result
+}
+
+// endedForkTo reports whether tx is a remote fork to nodeID, not a migration,
+// that ended, failed or canceled.
+func endedForkTo(tx cluster.Transaction, nodeID string) bool {
+	return tx.Identity.TargetNodeID == nodeID && !tx.Identity.Migration &&
+		(tx.State == cluster.TransactionFailed || tx.State == cluster.TransactionCanceled)
+}
+
+// unpublishedForkTarget reports whether info, a remote fork's target, holds
+// the fork transactionID unpublished: in a runtime of its own, hidden until
+// the fork publishes, or as an import into its family's runtime still pending.
+func unpublishedForkTarget(info ttcbundle.ContainerInfo, transactionID string) bool {
+	_, pending := info.DistributedForkImports[transactionID]
+	return info.DistributedForkHidden || pending
+}
+
 func (r *daemonTargetRuntime) MarkIndependent(ctx context.Context, tx *cluster.Transaction) error {
 	if r == nil || r.backend == nil || tx == nil {
 		return nil
@@ -7573,6 +7614,15 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 			store: clusterRuntime.controlPlane.Store, authority: clusterRuntime.catalog, done: clusterDone,
 		}
 		clusterRuntime.controlPlane.TargetRuntime = targetRuntime
+		if clusterRuntime.source != nil {
+			clusterRuntime.source.reclaimEndedTargets = func() error {
+				transactions, err := clusterRuntime.controlPlane.Store.List()
+				if err != nil {
+					return fmt.Errorf("reading the remote forks to the node: %w", err)
+				}
+				return targetRuntime.reclaimEndedForkTargets(transactions)
+			}
+		}
 		clusterRuntime.controlPlane.CommandProxy = daemonClusterProxy{socket: socket}
 		clusterRuntime.controlPlane.PortProxy = daemonPortProxy{backend: targetBackend}
 		clusterRuntime.controlPlane.RenewExecution = func(context.Context) error {

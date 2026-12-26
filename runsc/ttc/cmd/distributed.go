@@ -317,6 +317,10 @@ type distributedSourceRuntime struct {
 	// parkedKnown is set once parked also has the containers whose backings
 	// an earlier daemon parked.
 	parkedKnown bool
+	// reclaimEndedTargets reclaims what the node made as the target of
+	// remote forks that ended unpublished; see
+	// daemonTargetRuntime.reclaimEndedForkTargets.
+	reclaimEndedTargets func() error
 }
 
 // noteParked records that this daemon parked a runtime memory backing of the
@@ -656,6 +660,15 @@ func (r *distributedSourceRuntime) scheduleHandoffAfter(delay time.Duration, fn 
 // still own transaction-scoped graph roots or a source page relay. Scheduling
 // increments the counters before starting a goroutine, so observing a stable
 // zero cannot miss a goroutine that has been created but has not run yet.
+// reclaimEndedForkTargets reclaims what the node made as the target of remote
+// forks that ended unpublished, if the node is one that forks go to.
+func (r *distributedSourceRuntime) reclaimEndedForkTargets() error {
+	if r == nil || r.reclaimEndedTargets == nil {
+		return nil
+	}
+	return r.reclaimEndedTargets()
+}
+
 func (r *distributedSourceRuntime) waitForBackgroundTasks(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -4690,6 +4703,9 @@ func resumeDistributedForkMonitors(targetRuntime *daemonTargetRuntime, backend *
 	transactions, err := runtime.controlPlane.Store.List()
 	if err != nil {
 		return
+	}
+	if err := targetRuntime.reclaimEndedForkTargets(transactions); err != nil {
+		fmt.Fprintf(os.Stderr, "ttcd: %v\n", err)
 	}
 	localNode := runtime.controlPlane.Capabilities.NodeID
 	for i := range transactions {

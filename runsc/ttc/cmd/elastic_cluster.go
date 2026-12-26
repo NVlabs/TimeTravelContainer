@@ -8106,6 +8106,9 @@ func (b *runtimeBackend) finalizeNodeRetirement(ctx context.Context) error {
 	if err := b.distributedSource.waitForBackgroundTasks(ctx); err != nil {
 		return fmt.Errorf("waiting for distributed source cleanup: %w", err)
 	}
+	if err := b.distributedSource.reclaimEndedForkTargets(); err != nil {
+		return err
+	}
 	if err := b.publishRemainingVolatileOrigins(); err != nil {
 		return fmt.Errorf("publishing retiring node snapshot origins: %w", err)
 	}

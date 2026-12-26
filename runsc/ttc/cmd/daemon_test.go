@@ -750,6 +750,78 @@ func TestCancelOfATargetWithoutRuntime(t *testing.T) {
 	}
 }
 
+// The node reclaims what it made as the target of each remote fork to it that
+// ended, failed or canceled, unpublished, whose cancel never came: a fork
+// whose source's daemon ended during it left its target's runtime and record,
+// and its half-made branch kept the node from retiring. A published fork that
+// failed keeps its branch, corrupted; a fork under way keeps what it has; a
+// migration's target is its recovery's; and a fork to another node, whose
+// record the node sees in the shared root, is that node's.
+func TestEndedUnpublishedForkTargetsAreReclaimed(t *testing.T) {
+	root := t.TempDir()
+	id := func(n int) string { return fmt.Sprintf("fork-0123456789abcdef0123456789abcd%02d", n) }
+	for n, hidden := range map[int]bool{1: true, 2: true, 3: false, 4: true, 5: true, 6: true} {
+		containerDir := filepath.Join(root, "containers", id(n))
+		info := ttcbundle.ContainerInfo{
+			ID: id(n), Name: id(n), DistributedFamilyID: "family", DistributedForkTransactionID: id(n),
+			DistributedForkHidden: hidden, BundleDir: filepath.Join(containerDir, "bundle"),
+			Branches: []ttcbundle.BranchInfo{{ID: "main", State: "created", DistributedForkTransactionID: id(n)}},
+		}
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	script := "#!/bin/sh\nshift 2\ncase \"$1\" in\n" +
+		"list) echo '[]' ;;\n" +
+		"timetravel) echo '[]' ;;\n" +
+		"delete) echo 'loading container: no such file or directory' >&2; exit 128 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	r := &daemonTargetRuntime{nodeID: "node-b", backend: &runtimeBackend{
+		dataRoot: root, root: t.TempDir(), runsc: runsc, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+	}}
+	fork := func(n int, target string, state cluster.TransactionState, migration bool) cluster.Transaction {
+		return cluster.Transaction{
+			Identity: cluster.ForkIdentity{TransactionID: id(n), TargetContainer: "family", TargetNodeID: target, Migration: migration},
+			State:    state,
+		}
+	}
+	err := r.reclaimEndedForkTargets([]cluster.Transaction{
+		fork(1, "node-b", cluster.TransactionFailed, false),
+		fork(2, "node-b", cluster.TransactionCanceled, false),
+		fork(3, "node-b", cluster.TransactionFailed, false),
+		fork(4, "node-b", cluster.TransactionTargetRestoring, false),
+		fork(5, "node-b", cluster.TransactionFailed, true),
+		fork(6, "node-a", cluster.TransactionFailed, false),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, kept := range map[int]bool{1: false, 2: false, 3: true, 4: true, 5: true, 6: true} {
+		_, _, _, err := r.backend.containerStore().DistributedForkTargetBranch("family", id(n))
+		if got := err == nil; got != kept {
+			t.Errorf("fork %d's target kept=%t, want %t (%v)", n, got, kept, err)
+		}
+	}
+	// An import into the family's runtime is unpublished while pending.
+	imports := map[string]ttcbundle.DistributedForkImport{id(7): {}}
+	if !unpublishedForkTarget(ttcbundle.ContainerInfo{DistributedForkImports: imports}, id(7)) {
+		t.Error("a pending import is not unpublished")
+	}
+	if unpublishedForkTarget(ttcbundle.ContainerInfo{DistributedForkImports: imports}, id(8)) {
+		t.Error("another fork's pending import makes a published target unpublished")
+	}
+}
+
 // A cancel of a remote fork removes the runtime made for the fork whole when
 // the runtime holds the fork's branch alone, and with it another fork's
 // import into the runtime: that fork's publication found its target gone. The
