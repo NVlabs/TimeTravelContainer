@@ -9,6 +9,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -202,6 +204,99 @@ func TestSessionMetadataEncodingIsStable(t *testing.T) {
 	}
 	if want := stableMetadataFixture(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+}
+
+// partsMetadataFixture is an envelope of bindings enough for several
+// parts of its encoding, their fields varied: base pages of several
+// chunks and versions, and 2 MiB pages among them.
+func partsMetadataFixture() *SessionMetadata {
+	m := stableMetadataFixture()
+	m.MemoryBindings = nil
+	var allocator, versionAllocator pgalloc.LogicalAllocatorID
+	for i := range allocator {
+		allocator[i] = byte(3*i + 1)
+		versionAllocator[i] = byte(0x80 ^ i)
+	}
+	stream := uint64(0)
+	for i := uint64(0); i < 50021; i++ {
+		page := pgalloc.LogicalPageID{Allocator: allocator, Sequence: i*7 + i%5}
+		version := pgalloc.PageVersionID{Allocator: versionAllocator, Sequence: i*11 + i%3}
+		huge := i%997 == 0
+		if huge {
+			page.Sequence = i * 512
+			version.Sequence = i * 1024
+		}
+		chunk, slot := page.Chunk()
+		binding := pgalloc.CapturedPageBinding{
+			OldOffset: i*0x1000 + (i%7)<<32, StreamOffset: stream, References: 1 + i%4, Page: page,
+			Version: version, Chunk: chunk, Slot: slot, Huge: huge,
+		}
+		if huge {
+			binding.OldOffset = i * 0x200000
+		}
+		stream += binding.Length()
+		m.MemoryBindings = append(m.MemoryBindings, binding)
+	}
+	return m
+}
+
+// An envelope encoded and decoded in parts is the one encoded whole.
+func TestSessionMetadataEncodingIsStableInParts(t *testing.T) {
+	const want = "c6a1aa1afd4af54ab584af459af1fc937f2f129cf4cc4e368f32c45c72f03f51"
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	encoded, err := partsMetadataFixture().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(encoded)); got != want {
+		t.Fatalf("the envelope's SHA-256 is %s, want %s", got, want)
+	}
+	got, err := UnmarshalSessionMetadata(encoded, SessionMetadataLimitsFor(uint64(len(encoded))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := partsMetadataFixture(); !reflect.DeepEqual(got, want) {
+		t.Fatal("decoded bindings differ from those encoded")
+	}
+}
+
+// Of an envelope's invalid bindings, encoding names the first, whatever
+// part it is in; decoding refuses one in any part, and an envelope that
+// does not match its digest is refused for that first.
+func TestSessionMetadataRefusesInvalidBindingsInAnyPart(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	for _, invalid := range [][]int{{50020}, {30000, 50020}, {1, 50020}} {
+		m := partsMetadataFixture()
+		for _, i := range invalid {
+			m.MemoryBindings[i].References = 0
+		}
+		_, err := m.MarshalBinary()
+		if want := fmt.Sprintf("StreamOffset:%d ", m.MemoryBindings[invalid[0]].StreamOffset); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("encoding bindings %v invalid: %v, want the error of binding %d", invalid, err, invalid[0])
+		}
+	}
+	encoded, err := partsMetadataFixture().MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := func(encoded []byte) []byte {
+		digest := sha256.Sum256(encoded[:len(encoded)-sessionMetadataDigest])
+		copy(encoded[len(encoded)-sessionMetadataDigest:], digest[:])
+		return encoded
+	}
+	bindings := len(encoded) - sessionMetadataDigest - 50021*sessionBindingBytes
+	for _, i := range []int{0, 20000, 50020} {
+		// Binding i's references are zero.
+		invalid := append([]byte(nil), encoded...)
+		binary.BigEndian.PutUint64(invalid[bindings+i*sessionBindingBytes+16:], 0)
+		limits := SessionMetadataLimitsFor(uint64(len(invalid)))
+		if _, err := UnmarshalSessionMetadata(invalid, limits); err == nil || !strings.Contains(err.Error(), "digest mismatch") {
+			t.Errorf("binding %d invalid, digest stale: %v, want a digest mismatch", i, err)
+		}
+		if _, err := UnmarshalSessionMetadata(seal(invalid), limits); err == nil || !strings.Contains(err.Error(), "invalid memory binding") {
+			t.Errorf("binding %d invalid, digest sealed: %v, want an invalid binding", i, err)
+		}
 	}
 }
 

@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
+	"sync"
 
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -24,6 +26,9 @@ const (
 	sessionMetadataDigest  = sha256.Size
 	sessionLoadRangeBytes  = 24
 	sessionBindingBytes    = 80
+	// sessionBindingsPart is the fewest bindings that encoding or decoding
+	// an envelope gives a goroutine of their own.
+	sessionBindingsPart = 1 << 14
 )
 
 // sessionBindingHuge marks, in a binding's flags, the binding of a 2 MiB page;
@@ -108,25 +113,8 @@ func (m *SessionMetadata) MarshalBinary() ([]byte, error) {
 		binary.BigEndian.PutUint64(encodedLoad[16:], load.StreamOffset)
 		off += sessionLoadRangeBytes
 	}
-	for i := range m.MemoryBindings {
-		binding := &m.MemoryBindings[i]
-		if binding.ResourceID.Ok() || binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
-			return nil, fmt.Errorf("invalid distributed memory binding %+v", *binding)
-		}
-		encodedBinding := body[off : off+sessionBindingBytes]
-		binary.BigEndian.PutUint64(encodedBinding[0:], binding.OldOffset)
-		binary.BigEndian.PutUint64(encodedBinding[8:], binding.StreamOffset)
-		binary.BigEndian.PutUint64(encodedBinding[16:], binding.References)
-		copy(encodedBinding[24:40], binding.Page.Allocator[:])
-		binary.BigEndian.PutUint64(encodedBinding[40:], binding.Page.Sequence)
-		copy(encodedBinding[48:64], binding.Version.Allocator[:])
-		binary.BigEndian.PutUint64(encodedBinding[64:], binding.Version.Sequence)
-		var flags uint64
-		if binding.Huge {
-			flags |= sessionBindingHuge
-		}
-		binary.BigEndian.PutUint64(encodedBinding[72:], flags)
-		off += sessionBindingBytes
+	if err := encodeSessionBindings(body[off:], m.MemoryBindings); err != nil {
+		return nil, err
 	}
 	copy(encoded[:4], sessionMetadataMagic[:])
 	binary.BigEndian.PutUint16(encoded[4:6], sessionMetadataVersion)
@@ -160,12 +148,26 @@ func UnmarshalSessionMetadata(encoded []byte, limits SessionMetadataLimits) (*Se
 		bodyLen != uint64(len(encoded)-sessionMetadataHeader-sessionMetadataDigest) {
 		return nil, errors.New("distributed metadata fields exceed configured limits or size is inconsistent")
 	}
-	want := sha256.Sum256(encoded[:len(encoded)-sessionMetadataDigest])
-	if !bytes.Equal(want[:], encoded[len(encoded)-sessionMetadataDigest:]) {
+	// The digest is taken while the body is decoded: a body that does not
+	// match it is refused for that, whatever else is wrong with it.
+	digested := make(chan bool, 1)
+	go func() {
+		want := sha256.Sum256(encoded[:len(encoded)-sessionMetadataDigest])
+		digested <- bytes.Equal(want[:], encoded[len(encoded)-sessionMetadataDigest:])
+	}()
+	m, err := decodeSessionBody(encoded[sessionMetadataHeader:len(encoded)-sessionMetadataDigest], kernelLen, allocatorLen, rangeCount, bindingCount)
+	if !<-digested {
 		return nil, errors.New("distributed metadata digest mismatch")
 	}
-	// The body is decoded in place, as MarshalBinary encodes it.
-	body := encoded[sessionMetadataHeader : len(encoded)-sessionMetadataDigest]
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// decodeSessionBody decodes an envelope's body, as MarshalBinary encodes it,
+// in place.
+func decodeSessionBody(body []byte, kernelLen, allocatorLen uint64, rangeCount, bindingCount uint32) (*SessionMetadata, error) {
 	readString := func() (string, error) {
 		if len(body) < 2 {
 			return "", io.ErrUnexpectedEOF
@@ -213,24 +215,88 @@ func UnmarshalSessionMetadata(encoded []byte, limits SessionMetadataLimits) (*Se
 		}
 	}
 	m.MemoryBindings = make([]pgalloc.CapturedPageBinding, bindingCount)
-	for i := range m.MemoryBindings {
-		binding := &m.MemoryBindings[i]
-		encodedBinding := body[:sessionBindingBytes]
-		body = body[sessionBindingBytes:]
-		binding.OldOffset = binary.BigEndian.Uint64(encodedBinding[0:])
-		binding.StreamOffset = binary.BigEndian.Uint64(encodedBinding[8:])
-		binding.References = binary.BigEndian.Uint64(encodedBinding[16:])
-		copy(binding.Page.Allocator[:], encodedBinding[24:40])
-		binding.Page.Sequence = binary.BigEndian.Uint64(encodedBinding[40:])
-		copy(binding.Version.Allocator[:], encodedBinding[48:64])
-		binding.Version.Sequence = binary.BigEndian.Uint64(encodedBinding[64:])
-		flags := binary.BigEndian.Uint64(encodedBinding[72:])
-		binding.Huge = flags&sessionBindingHuge != 0
-		if binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) ||
-			flags&^sessionBindingHuge != 0 || (binding.Huge && !pgalloc.ValidHugePageBinding(binding)) {
-			return nil, errors.New("distributed metadata contains invalid memory binding")
-		}
-		binding.Chunk, binding.Slot = binding.Page.Chunk()
+	if err := decodeSessionBindings(m.MemoryBindings, body); err != nil {
+		return nil, err
 	}
 	return m, nil
+}
+
+// encodeSessionBindings encodes bindings into encoded, sessionBindingBytes
+// for each, in parts in parallel: an envelope binds each page of a family.
+// Of the invalid bindings, it names the first.
+func encodeSessionBindings(encoded []byte, bindings []pgalloc.CapturedPageBinding) error {
+	return inParts(len(bindings), func(start, end int) error {
+		for i := start; i < end; i++ {
+			binding := &bindings[i]
+			if binding.ResourceID.Ok() || binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) {
+				return fmt.Errorf("invalid distributed memory binding %+v", *binding)
+			}
+			encodedBinding := encoded[i*sessionBindingBytes : (i+1)*sessionBindingBytes]
+			binary.BigEndian.PutUint64(encodedBinding[0:], binding.OldOffset)
+			binary.BigEndian.PutUint64(encodedBinding[8:], binding.StreamOffset)
+			binary.BigEndian.PutUint64(encodedBinding[16:], binding.References)
+			copy(encodedBinding[24:40], binding.Page.Allocator[:])
+			binary.BigEndian.PutUint64(encodedBinding[40:], binding.Page.Sequence)
+			copy(encodedBinding[48:64], binding.Version.Allocator[:])
+			binary.BigEndian.PutUint64(encodedBinding[64:], binding.Version.Sequence)
+			var flags uint64
+			if binding.Huge {
+				flags |= sessionBindingHuge
+			}
+			binary.BigEndian.PutUint64(encodedBinding[72:], flags)
+		}
+		return nil
+	})
+}
+
+// decodeSessionBindings decodes bindings from encoded, sessionBindingBytes
+// for each, in parts in parallel.
+func decodeSessionBindings(bindings []pgalloc.CapturedPageBinding, encoded []byte) error {
+	return inParts(len(bindings), func(start, end int) error {
+		for i := start; i < end; i++ {
+			binding := &bindings[i]
+			encodedBinding := encoded[i*sessionBindingBytes : (i+1)*sessionBindingBytes]
+			binding.OldOffset = binary.BigEndian.Uint64(encodedBinding[0:])
+			binding.StreamOffset = binary.BigEndian.Uint64(encodedBinding[8:])
+			binding.References = binary.BigEndian.Uint64(encodedBinding[16:])
+			copy(binding.Page.Allocator[:], encodedBinding[24:40])
+			binding.Page.Sequence = binary.BigEndian.Uint64(encodedBinding[40:])
+			copy(binding.Version.Allocator[:], encodedBinding[48:64])
+			binding.Version.Sequence = binary.BigEndian.Uint64(encodedBinding[64:])
+			flags := binary.BigEndian.Uint64(encodedBinding[72:])
+			binding.Huge = flags&sessionBindingHuge != 0
+			if binding.References == 0 || binding.Page.Allocator == (pgalloc.LogicalAllocatorID{}) || binding.Version.Allocator == (pgalloc.LogicalAllocatorID{}) ||
+				flags&^sessionBindingHuge != 0 || (binding.Huge && !pgalloc.ValidHugePageBinding(binding)) {
+				return errors.New("distributed metadata contains invalid memory binding")
+			}
+			binding.Chunk, binding.Slot = binding.Page.Chunk()
+		}
+		return nil
+	})
+}
+
+// inParts calls do for each part of n items, [start, end), concurrently:
+// at most GOMAXPROCS parts, of sessionBindingsPart items or more. It
+// returns the error of the first part that fails.
+func inParts(n int, do func(start, end int) error) error {
+	parts := min(runtime.GOMAXPROCS(0), (n+sessionBindingsPart-1)/sessionBindingsPart)
+	if parts <= 1 {
+		return do(0, n)
+	}
+	errs := make([]error, parts)
+	var wg sync.WaitGroup
+	for part := range parts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[part] = do(n*part/parts, n*(part+1)/parts)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
