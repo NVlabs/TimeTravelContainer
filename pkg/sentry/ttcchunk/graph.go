@@ -1335,8 +1335,10 @@ type objectFetcher struct {
 }
 
 // objectFetchInstalls is how many fetched objects an objectFetcher installs,
-// and holds the bytes of, at once.
-const objectFetchInstalls = 4
+// and holds the bytes of, at once: enough that a reader that reads objects one
+// after another, as fast as the relay serves them, seldom waits for an install
+// to end, as an install's syncs take the time of many fetches.
+const objectFetchInstalls = 16
 
 // objectFetch is one fetch of an object, which its readers share.
 type objectFetch struct {
