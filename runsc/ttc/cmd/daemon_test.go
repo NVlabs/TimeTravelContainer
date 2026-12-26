@@ -1022,6 +1022,104 @@ func TestRemoteForkThatLostItsSourceIsCorrupted(t *testing.T) {
 	}
 }
 
+// The removal of a family's record removes the records of the family's
+// physical runtimes left, once the family has no placement, whether or not
+// its own record is still there: the removal of its final branch, which its
+// record hosted, removes that record, and the record of a remote fork of the
+// family whose corrupted branch was removed before stayed for good. The
+// records of another family's runtimes stay, and so do the family's while it
+// has a placement.
+func TestFamilyRecordRemovalRemovesPhysicalRecordsLeft(t *testing.T) {
+	const (
+		fork  = "fork-0123456789abcdef0123456789abcdef"
+		other = "fork-1123456789abcdef0123456789abcdef"
+	)
+	for _, test := range []struct {
+		name string
+		// record is whether the family's own record is still there.
+		record bool
+		// placed is whether the family still has a placement.
+		placed bool
+	}{
+		{"record removed", false, false},
+		{"record left", true, false},
+		{"record removed, family placed", false, true},
+		{"record left, family placed", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			write := func(info ttcbundle.ContainerInfo) {
+				t.Helper()
+				containerDir := filepath.Join(root, "containers", info.ID)
+				info.BundleDir = filepath.Join(containerDir, "bundle")
+				if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+					t.Fatal(err)
+				}
+			}
+			digest := "sha256:" + strings.Repeat("1", 64)
+			physical := func(id, family string) ttcbundle.ContainerInfo {
+				return ttcbundle.ContainerInfo{
+					ID: id, Name: id, NodeID: "node-b", DistributedFamilyID: family, DistributedForkTransactionID: id,
+					DistributedPhysicalRuntime: true, Digest: digest, Platform: "linux/amd64",
+					Branches: []ttcbundle.BranchInfo{{ID: "copy", NodeID: "node-b", State: "corrupted", StorageState: "local"}},
+				}
+			}
+			write(physical(fork, "web"))
+			write(physical(other, "db"))
+			if test.record {
+				write(ttcbundle.ContainerInfo{
+					ID: "web", Name: "web", Digest: digest, Platform: "linux/amd64",
+					Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "exited", StorageState: "local"}},
+				})
+			}
+			placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.placed {
+				if _, err := placements.Create(cluster.PlacementRecord{
+					FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+					OwnerNode: "node-a", OwnerIncarnation: "boot-a", State: cluster.PlacementRunning,
+				}, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			backend := &runtimeBackend{
+				dataRoot: root, root: t.TempDir(), nodeID: "node-a",
+				stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				distributedSource: &distributedSourceRuntime{placements: placements},
+			}
+
+			err = backend.removeDistributedFamilyRecord("web", false)
+			if refused := err != nil; refused != (test.record && test.placed) {
+				t.Fatalf("removing the family's record: %v", err)
+			}
+			if err != nil && !strings.Contains(err.Error(), `cannot remove family record "web" while branch "main" still has placement state running`) {
+				t.Errorf("removing the family's record: %v, want it refused for its placement", err)
+			}
+			for _, want := range []struct {
+				id   string
+				left bool
+			}{
+				{"web", test.record && test.placed},
+				{fork, test.placed},
+				{other, true},
+			} {
+				_, statErr := os.Stat(filepath.Join(root, "containers", want.id))
+				if left := statErr == nil; left != want.left {
+					t.Errorf("record %s left=%t, want %t (%v)", want.id, left, want.left, statErr)
+				}
+			}
+		})
+	}
+}
+
 // A cancel of a remote fork removes the runtime made for the fork whole when
 // the runtime holds the fork's branch alone, and with it another fork's
 // import into the runtime: that fork's publication found its target gone. The

@@ -14303,13 +14303,31 @@ func (b *runtimeBackend) removeCorruptedBranch(target selector) error {
 
 // removeDistributedFamilyRecord deletes the canonical, non-executing family
 // record after every authority placement has been removed through its exact
-// physical branch. A family whose canonical container hosted the final branch
-// is already absent, making this operation naturally idempotent.
+// physical branch, and the records of the family's physical runtimes left. A
+// family whose canonical container hosted the final branch is already absent,
+// and only the records of its physical runtimes go, making this operation
+// naturally idempotent.
 func (b *runtimeBackend) removeDistributedFamilyRecord(containerID string, volumes bool) error {
 	store := b.containerStore()
 	info, err := store.LoadRuntimeContainer(containerID)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		// The removal of the family's final branch, which the canonical
+		// record hosted, removed that record, and left those of the family's
+		// physical runtimes, such as that of a remote fork whose corrupted
+		// branch rm removed (see removeCorruptedBranch): they go here. A
+		// family that still has placements keeps them.
+		if b.nodeID == "" {
+			return nil
+		}
+		placements, err := b.placementCatalog()
+		if err != nil {
+			return err
+		}
+		records, err := placements.ListFamily(containerID)
+		if err != nil || len(records) != 0 {
+			return err
+		}
+		return removeInertPhysicalRecords(store, containerID)
 	}
 	if err != nil {
 		return err
@@ -14329,20 +14347,8 @@ func (b *runtimeBackend) removeDistributedFamilyRecord(containerID string, volum
 		if len(records) != 0 {
 			return fmt.Errorf("cannot remove family record %q while branch %q still has placement state %s", info.Name, records[0].BranchID, records[0].State)
 		}
-		containers, err := familyContainersForPlacement(store, info.ID)
-		if err != nil {
+		if err := removeInertPhysicalRecords(store, info.ID); err != nil {
 			return err
-		}
-		for _, candidate := range containers {
-			if candidate.ID != info.ID {
-				// With no remaining authority placement, this is an inert physical
-				// catalog left by a completed migration, canceled fork, or lost
-				// runtime. Per-node cleanup has already fenced and removed any
-				// corresponding local shell; prune the shared identity now.
-				if err := store.RemoveContainer(candidate.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("removing stale physical runtime record %q: %w", candidate.ID, err)
-				}
-			}
 		}
 	}
 	if err := store.RemoveContainer(info.ID); err != nil {
@@ -14355,6 +14361,27 @@ func (b *runtimeBackend) removeDistributedFamilyRecord(containerID string, volum
 	}
 	if _, err := store.PruneImageRoots(context.Background()); err != nil {
 		return fmt.Errorf("pruning unreferenced image roots: %w", err)
+	}
+	return nil
+}
+
+// removeInertPhysicalRecords removes the records of the physical runtimes of
+// the logical family familyID, which has no placement left.
+func removeInertPhysicalRecords(store ttcbundle.Store, familyID string) error {
+	containers, err := familyContainersForPlacement(store, familyID)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range containers {
+		if candidate.ID != familyID {
+			// With no remaining authority placement, this is an inert physical
+			// catalog left by a completed migration, canceled fork, or lost
+			// runtime. Per-node cleanup has already fenced and removed any
+			// corresponding local shell; prune the shared identity now.
+			if err := store.RemoveContainer(candidate.ID); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("removing stale physical runtime record %q: %w", candidate.ID, err)
+			}
+		}
 	}
 	return nil
 }
