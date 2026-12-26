@@ -269,7 +269,7 @@ func runCopy(args []string, stdout, stderr io.Writer, backend backend) error {
 		}()
 		extractErr := extractCopyArchive(reader, destination, opts.archive, os.Geteuid(), os.Getegid(), false)
 		_ = reader.CloseWithError(extractErr)
-		return errors.Join(extractErr, <-producer)
+		return copyFailure(extractErr, <-producer)
 	}
 
 	input := copyBackend.copyInput()
@@ -287,7 +287,7 @@ func runCopy(args []string, stdout, stderr io.Writer, backend backend) error {
 		}()
 		importErr := copyBackend.importContainerPath(destinationEndpoint.target, destinationEndpoint.path, opts.archive, false, reader)
 		_ = reader.CloseWithError(importErr)
-		err := errors.Join(importErr, <-producer)
+		err := copyFailure(<-producer, importErr)
 		warnUncopiedSockets(stderr, sockets)
 		return err
 	}
@@ -295,6 +295,21 @@ func runCopy(args []string, stdout, stderr io.Writer, backend backend) error {
 		return errors.New("cp from '-' requires standard input")
 	}
 	return copyBackend.importContainerPath(destinationEndpoint.target, destinationEndpoint.path, opts.archive, rawArchive, input)
+}
+
+// copyFailure is the failure of a copy between this process and a copy
+// helper, whose sides of the pipe between them ended with local and helper.
+// Each side's failure ends the other's: the helper's closes the pipe with its
+// error, which local's next read or write returns and its failure wraps, and
+// local's closes the pipe, which ends a helper with SIGPIPE or a truncated
+// archive. The copy's failure is the side's that came first; the other's only
+// said it again, or gave its exit status. A helper says what failed itself
+// on standard error.
+func copyFailure(local, helper error) error {
+	if helper == nil || (local != nil && !errors.Is(local, helper)) {
+		return local
+	}
+	return helper
 }
 
 func (b *runtimeBackend) copyInput() io.Reader {

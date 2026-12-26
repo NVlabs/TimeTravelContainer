@@ -954,6 +954,106 @@ func TestRunCopyStreamsBothDirections(t *testing.T) {
 	})
 }
 
+// helperCopyBackend copies through a helper that fails as a container's
+// does. One that exports writes exportData and then fails with exportErr, or
+// dies of SIGPIPE once nothing reads it. One that imports reads importRead
+// bytes and fails with importErr, if it has one, or else reads the archive
+// to its end, and fails if it ends early. A failure of a helper's never
+// wraps this process's: the helper is a process of its own.
+type helperCopyBackend struct {
+	*fakeBackend
+	exportData []byte
+	exportErr  error
+	importRead int64
+	importErr  error
+}
+
+var (
+	errCopyHelperSIGPIPE   = errors.New("container copy helper exited with status 141")
+	errCopyHelperTruncated = errors.New("container copy helper exited with status 1")
+)
+
+func (b *helperCopyBackend) exportContainerPath(_ selector, _ string, _, _ bool, output io.Writer) error {
+	if _, err := output.Write(b.exportData); err != nil {
+		return errCopyHelperSIGPIPE
+	}
+	return b.exportErr
+}
+
+func (b *helperCopyBackend) importContainerPath(_ selector, _ string, _, _ bool, input io.Reader) error {
+	if b.importErr != nil {
+		_, _ = io.CopyN(io.Discard, input, b.importRead)
+		return b.importErr
+	}
+	if _, err := io.Copy(io.Discard, input); err != nil {
+		return errCopyHelperTruncated
+	}
+	return nil
+}
+
+// A copy whose helper failed said so twice, "container copy helper exited
+// with status 2" and then that again, or "archiving ...: container copy
+// helper exited with status 2", as the pipe passed the helper's failure on
+// to this process's side, which failed with it too. A copy whose side here
+// failed, as on a full disk, said so and "container copy helper exited with
+// status 141", as the helper died of SIGPIPE once nothing read it, or "...
+// status 1", as the archive it read ended early. A copy says the failure that
+// came first, once.
+func TestACopySaysTheFailureThatCameFirstOnce(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes whatever the modes say")
+	}
+	dir := t.TempDir()
+	// A file of 1 MiB, more than a pipe holds at once.
+	source := filepath.Join(dir, "source")
+	if err := os.WriteFile(source, bytes.Repeat([]byte("x"), 1<<20), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var archive bytes.Buffer
+	if err := copyhelper.WriteArchive(source, false, true, &archive); err != nil {
+		t.Fatal(err)
+	}
+	readOnly := filepath.Join(dir, "read-only")
+	if err := os.Mkdir(readOnly, 0500); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(dir, "unreadable")
+	if err := os.Mkdir(unreadable, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unreadable, "secret"), []byte("secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	helperFailed := errors.New("container copy helper exited with status 2")
+	for _, test := range []struct {
+		name    string
+		args    []string
+		backend *helperCopyBackend
+		// want is the failure's text, if the helper's, and errHere says
+		// it is this side's, which denied a file's permission.
+		want    string
+		errHere bool
+	}{
+		{"the helper's export", []string{"demo@main:/source", filepath.Join(dir, "out")}, &helperCopyBackend{exportData: archive.Bytes()[:4096], exportErr: helperFailed}, helperFailed.Error(), false},
+		{"the extraction here", []string{"demo@main:/source", filepath.Join(readOnly, "out")}, &helperCopyBackend{exportData: archive.Bytes()}, "", true},
+		{"the helper's import", []string{source, "demo@main:/destination"}, &helperCopyBackend{importRead: 4096, importErr: helperFailed}, helperFailed.Error(), false},
+		{"the archive here", []string{unreadable, "demo@main:/destination"}, &helperCopyBackend{}, "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.backend.fakeBackend = &fakeBackend{}
+			err := runCopy(test.args, io.Discard, io.Discard, test.backend)
+			switch {
+			case err == nil:
+				t.Fatal("the copy succeeded")
+			case test.errHere && (!errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "exited with status")):
+				t.Errorf("the copy failed with %q, want only this side's denied permission", err)
+			case !test.errHere && err.Error() != test.want:
+				t.Errorf("the copy failed with %q, want %q", err, test.want)
+			}
+		})
+	}
+}
+
 // A copy from the host leaves a socket out, which a tar stream cannot hold,
 // and warns of it, as docker cp does, and copies the rest, whether this
 // daemon unpacks the archive or routes it to the node of the container: it
