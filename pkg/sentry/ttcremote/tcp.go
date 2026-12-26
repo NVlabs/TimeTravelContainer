@@ -27,6 +27,9 @@ const (
 	tcpProtocolVersion = 1
 	tcpHeaderSize      = 44
 	maxProtocolError   = 4096
+	// metadataPullsAhead is the number of metadata pulls that a fetch has
+	// in flight.
+	metadataPullsAhead = 4
 )
 
 var tcpMagic = [4]byte{'T', 'T', 'C', 'P'}
@@ -521,25 +524,86 @@ func FetchTCPMetadataConn(ctx context.Context, conn net.Conn, token SnapshotToke
 		return nil, fmt.Errorf("invalid remote metadata size %d", hello.length)
 	}
 	metadata := make([]byte, hello.length)
-	for offset, requestID := uint64(0), uint32(2); offset < uint64(len(metadata)); requestID++ {
-		length := min(maxChunk, uint64(len(metadata))-offset)
-		if err := writeTCPMessage(conn, tcpHeader{
-			type_: tcpMetadataPull, token: token, requestID: requestID,
-			offset: offset, length: uint32(length),
-		}, nil); err != nil {
+	// A server answers a stream's requests in order, so the pulls go out
+	// ahead of their answers, which keeps it sending while each answer is
+	// read, straight into its place.
+	chunks := (uint64(len(metadata)) + maxChunk - 1) / maxChunk
+	sent := uint64(0)
+	var sendErr error
+	for received := uint64(0); received < chunks; received++ {
+		for sendErr == nil && sent < chunks && sent < received+metadataPullsAhead {
+			offset := sent * maxChunk
+			if sendErr = writeTCPMessage(conn, tcpHeader{
+				type_: tcpMetadataPull, token: token, requestID: uint32(2 + sent),
+				offset: offset, length: uint32(min(maxChunk, uint64(len(metadata))-offset)),
+			}, nil); sendErr == nil {
+				sent++
+			}
+		}
+		// A server that refuses a pull answers it and closes its stream,
+		// which can fail the pulls written after it: the answers to those
+		// sent are read first, as one of them may say why.
+		if received == sent {
+			return nil, sendErr
+		}
+		offset := received * maxChunk
+		chunk := metadata[offset:min(offset+maxChunk, uint64(len(metadata)))]
+		if err := readTCPMetadataData(conn, token, uint32(2+received), offset, chunk, maxChunk); err != nil {
 			return nil, err
 		}
-		response, chunk, err := readTCPResponse(conn, token, requestID, maxChunk)
-		if err != nil {
-			return nil, err
-		}
-		if response.type_ != tcpMetadataData || response.offset != offset || uint64(response.length) != length {
-			return nil, errors.New("mismatched TCP metadata response")
-		}
-		copy(metadata[offset:], chunk)
-		offset += length
 	}
 	return metadata, nil
+}
+
+// readTCPMetadataData reads into dst the answer to the metadata pull of
+// len(dst) bytes at offset. An answer of another kind may carry at most
+// maxPayload bytes.
+func readTCPMetadataData(r io.Reader, token SnapshotToken, requestID uint32, offset uint64, dst []byte, maxPayload uint64) error {
+	header, err := readTCPHeader(r)
+	if err != nil {
+		return err
+	}
+	if header.token != token || header.requestID != requestID {
+		return errors.New("TCP page response identity does not match request")
+	}
+	if header.type_ != tcpMetadataData || header.offset != offset || uint64(header.length) != uint64(len(dst)) {
+		if uint64(header.length) > maxPayload {
+			return fmt.Errorf("TCP page response length %d exceeds limit %d", header.length, maxPayload)
+		}
+		if header.type_ == tcpError {
+			payload := make([]byte, header.length)
+			if _, err := io.ReadFull(r, payload); err != nil {
+				return err
+			}
+			if crc32.ChecksumIEEE(payload) != header.checksum {
+				return errors.New("TCP page response checksum mismatch")
+			}
+			return fmt.Errorf("remote metadata pull: %s", payload)
+		}
+		return errors.New("mismatched TCP metadata response")
+	}
+	summed := checksumReader{r: r}
+	if _, err := io.ReadFull(&summed, dst); err != nil {
+		return err
+	}
+	if summed.sum != header.checksum {
+		return errors.New("TCP page response checksum mismatch")
+	}
+	return nil
+}
+
+// checksumReader sums what it reads as crc32.ChecksumIEEE does, while the
+// bytes it reads are still in cache.
+type checksumReader struct {
+	r   io.Reader
+	sum uint32
+}
+
+// Read implements io.Reader.Read.
+func (c *checksumReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.sum = crc32.Update(c.sum, crc32.IEEETable, p[:n])
+	return n, err
 }
 
 func (s *TCPPageServer) writeError(conn io.Writer, request tcpHeader, err error) {

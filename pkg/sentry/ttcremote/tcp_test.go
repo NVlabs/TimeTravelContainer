@@ -9,11 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -78,7 +81,7 @@ func (c *dropFirstControlConn) Write(data []byte) (int, error) {
 	return c.Conn.Write(data)
 }
 
-func newTCPTestMemoryFile(t *testing.T, pages uint64) (*pgalloc.MemoryFile, memmap.FileRange, []byte) {
+func newTCPTestMemoryFile(t testing.TB, pages uint64) (*pgalloc.MemoryFile, memmap.FileRange, []byte) {
 	t.Helper()
 	file, err := os.CreateTemp("", "ttc-tcp-pages-")
 	if err != nil {
@@ -389,6 +392,247 @@ func TestTCPMetadataHandshakeAndChunkStream(t *testing.T) {
 	server.Close()
 	if err := <-serveDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// serveTestMetadata serves metadata to one fetch over a loopback stream,
+// answering each pull with what answer returns for it, and reading ahead
+// of its answers the pulls the fetch has in flight, at most ahead of them.
+// It returns the stream's address and the server's result.
+func serveTestMetadata(t *testing.T, token SnapshotToken, metadata []byte, ahead int, answer func(pull tcpHeader, payload []byte) (tcpHeader, []byte)) (string, <-chan error) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	served := make(chan error, 1)
+	go func() {
+		served <- func() error {
+			conn, err := listener.Accept()
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				return err
+			}
+			hello, err := readTCPHeader(conn)
+			if err != nil {
+				return fmt.Errorf("reading hello: %w", err)
+			}
+			if err := writeTCPMessage(conn, tcpHeader{
+				type_: tcpHelloOK, token: token, requestID: hello.requestID, length: uint32(len(metadata)),
+			}, nil); err != nil {
+				return err
+			}
+			var pending []tcpHeader
+			for pulled := uint64(0); ; {
+				for len(pending) < ahead && pulled < uint64(len(metadata)) {
+					pull, err := readTCPHeader(conn)
+					if err != nil {
+						return fmt.Errorf("reading the pull at %d with %d answers pending: %w", pulled, len(pending), err)
+					}
+					pending = append(pending, pull)
+					pulled = pull.offset + uint64(pull.length)
+				}
+				if len(pending) == 0 {
+					return nil
+				}
+				pull := pending[0]
+				pending = pending[1:]
+				header, payload := answer(pull, metadata[pull.offset:pull.offset+uint64(pull.length)])
+				if err := writeTCPMessage(conn, header, payload); err != nil {
+					return err
+				}
+				if header.type_ != tcpMetadataData {
+					return nil
+				}
+			}
+		}()
+	}()
+	return listener.Addr().String(), served
+}
+
+func testMetadataAnswer(token SnapshotToken) func(pull tcpHeader, payload []byte) (tcpHeader, []byte) {
+	return func(pull tcpHeader, payload []byte) (tcpHeader, []byte) {
+		return tcpHeader{
+			type_: tcpMetadataData, token: token, requestID: pull.requestID,
+			offset: pull.offset, length: pull.length, checksum: crc32.ChecksumIEEE(payload),
+		}, payload
+	}
+}
+
+// A metadata fetch keeps metadataPullsAhead pulls in flight, so a server
+// that reads them all before it answers the first serves it, and it reads
+// each answer into its place, a last short one too.
+func TestFetchTCPMetadataPullsAhead(t *testing.T) {
+	token := testSnapshotToken()
+	const chunk = 4 << 10
+	for _, size := range []int{1, chunk, 3*chunk + 5, 11*chunk + 123} {
+		metadata := make([]byte, size)
+		for i := range metadata {
+			metadata[i] = byte(i*31 + size)
+		}
+		ahead := min(metadataPullsAhead, (size+chunk-1)/chunk)
+		address, served := serveTestMetadata(t, token, metadata, ahead, testMetadataAnswer(token))
+		got, err := FetchTCPMetadata(context.Background(), address, token, chunk, 1<<20, 2*time.Second)
+		if err != nil {
+			t.Fatalf("fetching %d bytes from a server that reads %d pulls ahead: %v (server: %v)", size, ahead, err, <-served)
+		}
+		if !bytes.Equal(got, metadata) {
+			t.Fatalf("fetched %d bytes differ", size)
+		}
+		if err := <-served; err != nil {
+			t.Fatalf("serving %d bytes: %v", size, err)
+		}
+	}
+}
+
+// A metadata fetch fails on an answer that is not the data it pulled, and
+// says why: the server's error, or what is wrong with the answer.
+func TestFetchTCPMetadataRefusesOtherAnswers(t *testing.T) {
+	token := testSnapshotToken()
+	const chunk = 4 << 10
+	metadata := make([]byte, 6*chunk)
+	for i := range metadata {
+		metadata[i] = byte(i * 7)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(header *tcpHeader, payload []byte) []byte
+		want   string
+	}{
+		{"error", func(header *tcpHeader, payload []byte) []byte {
+			message := []byte("no such range")
+			header.type_, header.length, header.checksum = tcpError, uint32(len(message)), crc32.ChecksumIEEE(message)
+			return message
+		}, "remote metadata pull: no such range"},
+		{"oversized error", func(header *tcpHeader, payload []byte) []byte {
+			message := make([]byte, chunk+1)
+			header.type_, header.length, header.checksum = tcpError, uint32(len(message)), crc32.ChecksumIEEE(message)
+			return message
+		}, "exceeds limit"},
+		{"other request", func(header *tcpHeader, payload []byte) []byte {
+			header.requestID++
+			return payload
+		}, "identity does not match"},
+		{"other offset", func(header *tcpHeader, payload []byte) []byte {
+			header.offset += chunk
+			return payload
+		}, "mismatched TCP metadata response"},
+		{"short", func(header *tcpHeader, payload []byte) []byte {
+			header.length--
+			header.checksum = crc32.ChecksumIEEE(payload[:header.length])
+			return payload[:header.length]
+		}, "mismatched TCP metadata response"},
+		{"page data", func(header *tcpHeader, payload []byte) []byte {
+			header.type_ = tcpData
+			return payload
+		}, "mismatched TCP metadata response"},
+		{"corrupt", func(header *tcpHeader, payload []byte) []byte {
+			corrupt := append([]byte(nil), payload...)
+			corrupt[len(corrupt)-1] ^= 1
+			return corrupt
+		}, "checksum mismatch"},
+	} {
+		// The third pull's answer is changed: those before it are read.
+		answer := func(pull tcpHeader, payload []byte) (tcpHeader, []byte) {
+			header, payload := testMetadataAnswer(token)(pull, payload)
+			if pull.offset == 2*chunk {
+				payload = tc.change(&header, payload)
+			}
+			return header, payload
+		}
+		address, served := serveTestMetadata(t, token, metadata, 1, answer)
+		_, err := FetchTCPMetadata(context.Background(), address, token, chunk, 1<<20, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s answer: fetch error %v, want %q", tc.name, err, tc.want)
+		}
+		<-served
+	}
+}
+
+// failingWritesConn fails its writes after the first allowed, as a stream
+// that its peer reset fails them.
+type failingWritesConn struct {
+	net.Conn
+	allowed int
+}
+
+// Write implements net.Conn.Write.
+func (c *failingWritesConn) Write(p []byte) (int, error) {
+	if c.allowed == 0 {
+		return 0, errors.New("stream reset")
+	}
+	c.allowed--
+	return c.Conn.Write(p)
+}
+
+// A server that refuses a pull answers it and closes its stream, which may
+// fail the pulls sent after it before their fetch reads the refusal: the
+// fetch reports the refusal, and the failed pull only if the answers to the
+// pulls sent before it do not say why.
+func TestFetchTCPMetadataReportsRefusalBeforeReset(t *testing.T) {
+	token := testSnapshotToken()
+	const chunk = 4 << 10
+	metadata := make([]byte, 8*chunk)
+	for i := range metadata {
+		metadata[i] = byte(i * 13)
+	}
+	for _, tc := range []struct {
+		name   string
+		refuse bool
+		want   string
+	}{
+		{"refused", true, "remote metadata pull: no such range"},
+		{"reset", false, "stream reset"},
+	} {
+		answer := func(pull tcpHeader, payload []byte) (tcpHeader, []byte) {
+			if tc.refuse && pull.offset == chunk {
+				message := []byte("no such range")
+				return tcpHeader{
+					type_: tcpError, token: token, requestID: pull.requestID, offset: pull.offset,
+					length: uint32(len(message)), checksum: crc32.ChecksumIEEE(message),
+				}, message
+			}
+			return testMetadataAnswer(token)(pull, payload)
+		}
+		address, served := serveTestMetadata(t, token, metadata, 1, answer)
+		conn, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The hello and the first metadataPullsAhead pulls are written;
+		// the pull sent once the first answer is read fails.
+		_, err = FetchTCPMetadataConn(context.Background(), &failingWritesConn{Conn: conn, allowed: 1 + metadataPullsAhead}, token, chunk, 1<<20, 2*time.Second)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s stream: fetch error %v, want %q", tc.name, err, tc.want)
+		}
+		conn.Close()
+		<-served
+	}
+}
+
+// checksumReader sums what it reads however its reads are split.
+func TestChecksumReaderSumsPartialReads(t *testing.T) {
+	data := make([]byte, 3000)
+	for i := range data {
+		data[i] = byte(i*17 + 3)
+	}
+	for name, split := range map[string]func(io.Reader) io.Reader{
+		"whole":    func(r io.Reader) io.Reader { return r },
+		"one byte": iotest.OneByteReader,
+		"half":     iotest.HalfReader,
+	} {
+		summed := checksumReader{r: split(bytes.NewReader(data))}
+		got := make([]byte, len(data))
+		if _, err := io.ReadFull(&summed, got); err != nil {
+			t.Fatal(err)
+		}
+		if summed.sum != crc32.ChecksumIEEE(data) {
+			t.Errorf("%s reads summed %#x, want %#x", name, summed.sum, crc32.ChecksumIEEE(data))
+		}
 	}
 }
 
@@ -1302,5 +1546,83 @@ func TestTCPPushSkipsRangeOwnedByConcurrentPull(t *testing.T) {
 	receiver.Close()
 	if err := <-receiverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// donatedTCPTestPair connects to listener and returns both ends as donated
+// descriptors, the way ttcd hands a fork's streams to the two Sentries.
+func donatedTCPTestPair(tb testing.TB, listener net.Listener) (client, server net.Conn) {
+	tb.Helper()
+	dialed, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	accepted, err := listener.Accept()
+	if err != nil {
+		dialed.Close()
+		tb.Fatal(err)
+	}
+	donate := func(conn net.Conn) net.Conn {
+		file, err := conn.(*net.TCPConn).File()
+		conn.Close()
+		if err != nil {
+			tb.Fatal(err)
+		}
+		defer file.Close()
+		donated, err := NewDonatedTCPConn(file)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		return donated
+	}
+	return donate(dialed), donate(accepted)
+}
+
+// BenchmarkFetchTCPMetadataConn fetches an envelope the size of a 2 GiB
+// fork's over loopback, each end on a donated descriptor.
+func BenchmarkFetchTCPMetadataConn(b *testing.B) {
+	mf, fr, _ := newTCPTestMemoryFile(b, 1)
+	snapshot, err := pgalloc.NewRemoteSnapshot([]pgalloc.RemoteSnapshotRegion{{ID: 1, File: mf, Range: fr}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	token := testSnapshotToken()
+	server, err := NewTCPPageSession(token, snapshot, 2<<20)
+	if err != nil {
+		b.Fatal(err)
+	}
+	metadata := make([]byte, 42<<20)
+	for i := range metadata {
+		metadata[i] = byte(i*37 + 5)
+	}
+	if err := server.SetMetadata(metadata); err != nil {
+		b.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer listener.Close()
+	b.SetBytes(int64(len(metadata)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		client, accepted := donatedTCPTestPair(b, listener)
+		served := make(chan error, 1)
+		go func() { served <- server.ServeStream(accepted) }()
+		b.StartTimer()
+		got, err := FetchTCPMetadataConn(context.Background(), client, token, 2<<20, uint64(len(metadata)), 30*time.Second)
+		b.StopTimer()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !bytes.Equal(got, metadata) {
+			b.Fatal("fetched metadata differs")
+		}
+		client.Close()
+		if err := <-served; err != nil {
+			b.Fatal(err)
+		}
+		b.StartTimer()
 	}
 }
