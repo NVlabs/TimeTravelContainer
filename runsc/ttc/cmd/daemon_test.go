@@ -1875,6 +1875,45 @@ func TestADaemonWaitingToJoinItsClusterAnswersWhy(t *testing.T) {
 	}
 }
 
+// A daemon that restarts after a fence, or for its cluster's new authority,
+// closed its socket as it stopped serving: through its shutdown, which can
+// wait on the cluster (15 s in encl5.sh), its clients were told that ttcd
+// was not running, and to start it. It answers why at once, until it ends.
+func TestARestartingDaemonAnswersWhyAtOnce(t *testing.T) {
+	answer := clusterWaitAnswer
+	t.Cleanup(func() { clusterWaitAnswer = answer })
+	clusterWaitAnswer = time.Hour
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	restarting := &clusterJoinAnswer{socket: socket}
+	restarting.answerNow(errors.New("the node's execution lease ran out, and ttcd restarts"), true)
+	defer restarting.stop()
+	var stderr bytes.Buffer
+	if running, status, err := pingRunningDaemon(socket, &stderr); !running || status != 1 || err != nil {
+		t.Fatalf("pingRunningDaemon = %t, %d, %v, %q; want a refusal", running, status, err, stderr.String())
+	}
+	if want := "ttcd: waiting for the cluster, with this node's sandboxes stopped: the node's execution lease ran out, and ttcd restarts\n"; stderr.String() != want {
+		t.Fatalf("the restarting daemon answered %q, want %q", stderr.String(), want)
+	}
+	restarting.answerNow(errors.New("the cluster's authority changed hands, and ttcd restarts"), true)
+	stderr.Reset()
+	if _, _, err := pingRunningDaemon(socket, &stderr); err != nil || !strings.HasSuffix(stderr.String(), ": the cluster's authority changed hands, and ttcd restarts\n") {
+		t.Fatalf("pingRunningDaemon = %v, %q; want the latest reason", err, stderr.String())
+	}
+	restarting.stop()
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the restart left its socket: %v", err)
+	}
+	// An authority that changed hands has the shutdown stop the sandboxes,
+	// after the daemon stops serving: the answer does not say they stopped.
+	changed := &clusterJoinAnswer{socket: socket}
+	changed.answerNow(errors.New("the cluster's authority changed hands, and ttcd restarts"), false)
+	defer changed.stop()
+	stderr.Reset()
+	if _, _, err := pingRunningDaemon(socket, &stderr); err != nil || stderr.String() != "ttcd: waiting for the cluster: the cluster's authority changed hands, and ttcd restarts\n" {
+		t.Fatalf("pingRunningDaemon = %v, %q; want the restart without stopped sandboxes", err, stderr.String())
+	}
+}
+
 // ttcd killed while it held a mutating command left it unanswered, and was
 // gone when the command went again: the failure said only that ttcd was not
 // running. The command may have run, so the failure names its request.

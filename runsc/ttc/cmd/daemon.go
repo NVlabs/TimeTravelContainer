@@ -7273,6 +7273,12 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 	// once no branch runs. Each daemon that isolated its sandboxes left one
 	// mounted, and its namespace with it.
 	defer specutils.UnmountNullNetNS(root)
+	// A daemon that restarts for its cluster answers why from when it stops
+	// serving until it ends: its shutdown can wait on the cluster that it
+	// restarts to wait for. The answer outlasts the cluster's shutdown,
+	// deferred after it.
+	restarting := &clusterJoinAnswer{socket: socket, access: access}
+	defer restarting.stop()
 	if err := secureDaemonSocket(socket, access); err != nil {
 		return fmt.Errorf("securing daemon socket: %w", err)
 	}
@@ -7769,6 +7775,14 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 		conn, err := listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
+				// A fence stopped the node's sandboxes; an authority that
+				// changed hands has the shutdown stop them. A control holder
+				// that lost the authority ends.
+				if selfFenced.Load() {
+					restarting.answerNow(errors.New("the node's execution lease ran out, and ttcd restarts"), true)
+				} else if authorityChanged.Load() != nil && clusterRuntime.self.Role != cluster.RoleControl {
+					restarting.answerNow(errors.New("the cluster's authority changed hands, and ttcd restarts"), false)
+				}
 				if clusterServer != nil {
 					select {
 					case clusterServeErr := <-clusterErr:
@@ -8201,7 +8215,9 @@ func (r *clusterWaitResponder) stop() {
 // would refuse. Once the node has waited for clusterWaitAnswer, it listens
 // on the daemon's socket with a clusterWaitResponder, until the daemon's own
 // server listens there. A join its authority does not answer takes 30 s to
-// fail, so the wait is timed from its first reason, not its failures.
+// fail, so the wait is timed from its first reason, not its failures. A
+// daemon that restarts for its cluster answers with one too, at once, from
+// when it stops serving until it ends.
 type clusterJoinAnswer struct {
 	socket string
 	access daemonAccess
@@ -8231,6 +8247,22 @@ func (a *clusterJoinAnswer) waiting(reason error) {
 	}
 }
 
+// answerNow has the daemon answer at once that its node waits, for reason,
+// with its sandboxes stopped if fenced.
+func (a *clusterJoinAnswer) answerNow(reason error, fenced bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return
+	}
+	a.reason = reason
+	if a.responder != nil {
+		a.responder.waiting(reason)
+		return
+	}
+	a.answerLocked(fenced)
+}
+
 // answer has the daemon answer that its node waits.
 func (a *clusterJoinAnswer) answer() {
 	a.mu.Lock()
@@ -8238,8 +8270,14 @@ func (a *clusterJoinAnswer) answer() {
 	if a.stopped || a.responder != nil {
 		return
 	}
-	// The daemon holds its local root (lockDaemonLocalRoot): a socket there
-	// is an earlier daemon's.
+	a.answerLocked(true)
+}
+
+// answerLocked listens on the daemon's socket, and answers that the node
+// waits, with its sandboxes stopped if fenced. a.mu is held.
+func (a *clusterJoinAnswer) answerLocked(fenced bool) {
+	// The daemon holds its local root (lockDaemonLocalRoot): no other daemon
+	// serves a socket there.
 	if err := os.Remove(a.socket); err != nil && !os.IsNotExist(err) {
 		return
 	}
@@ -8252,7 +8290,7 @@ func (a *clusterJoinAnswer) answer() {
 		return
 	}
 	a.listener = listener
-	a.responder = &clusterWaitResponder{listener: listener, access: a.access, fenced: true}
+	a.responder = &clusterWaitResponder{listener: listener, access: a.access, fenced: fenced}
 	a.responder.waiting(a.reason)
 }
 
