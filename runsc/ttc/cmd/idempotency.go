@@ -4,6 +4,7 @@
 package cmd
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -96,6 +97,20 @@ func validateDaemonMutationRecord(record daemonMutationRecord) error {
 		return fmt.Errorf("invalid daemon mutation state %q", record.State)
 	}
 	return validateDaemonRequestID(record.RequestID)
+}
+
+// writeDurableJSONIfChanged is writeDurableJSON, but leaves a file that holds
+// what it would write as it is: unchanged, it takes no room, as on a full
+// filesystem.
+func writeDurableJSONIfChanged(path string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	if recorded, err := os.ReadFile(path); err == nil && bytes.Equal(recorded, append(data, '\n')) {
+		return nil
+	}
+	return writeDurableJSON(path, value)
 }
 
 func writeDurableJSON(path string, value any) error {

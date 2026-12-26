@@ -4361,6 +4361,44 @@ func TestImmutableClusterConfigWaivesCPUIDFaulting(t *testing.T) {
 	}
 }
 
+func TestAnUnchangedClusterPolicyIsNotWrittenAgain(t *testing.T) {
+	root := t.TempDir()
+	options := defaultDaemonClusterOptions()
+	if _, err := applyImmutableClusterConfig(root, &options); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, ".ttc-cluster-config.json")
+	base := immutableClusterConfigFromOptions(options)
+	policy := clusterRuntimePolicy(base)
+	if err := persistClusterRuntimePolicy(root, base, policy); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A start that finds the policy recorded writes nothing, as on a full
+	// shared root, where writing it failed.
+	if err := persistClusterRuntimePolicy(root, base, policy); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.Stat(path); err != nil || !os.SameFile(before, after) {
+		t.Fatalf("the unchanged policy was written again: %v", err)
+	}
+	policy.MaxTransactions++
+	if err := persistClusterRuntimePolicy(root, base, policy); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded daemonImmutableClusterConfig
+	if err := json.Unmarshal(data, &recorded); err != nil || recorded.MaxTransactions != policy.MaxTransactions {
+		t.Fatalf("the changed policy recorded %d transactions, want %d: %v", recorded.MaxTransactions, policy.MaxTransactions, err)
+	}
+}
+
 func TestImmutableClusterConfigCreatedAndAdopted(t *testing.T) {
 	root := t.TempDir()
 	bootstrap := defaultDaemonClusterOptions()

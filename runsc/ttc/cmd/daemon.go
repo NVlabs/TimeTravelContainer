@@ -6202,7 +6202,10 @@ func persistClusterRuntimePolicy(sharedRoot string, base daemonImmutableClusterC
 	base.LeaseDuration = policy.LeaseDuration
 	base.MaxTransactions = policy.MaxTransactions
 	base.AutoRebalance = policy.AutoRebalance
-	return writeDurableJSON(filepath.Join(sharedRoot, ".ttc-cluster-config.json"), base)
+	// Every start recorded the policy again, and so failed on a full shared
+	// root, even to a daemon that restarted there for the authority, which
+	// then left its node's sandboxes stopped.
+	return writeDurableJSONIfChanged(filepath.Join(sharedRoot, ".ttc-cluster-config.json"), base)
 }
 
 func reconcileClusterRuntimePolicy(node *cluster.AuthorityNode, sharedRoot string, base daemonImmutableClusterConfig, pending *daemonImmutableClusterConfig) (cluster.ClusterRuntimePolicy, error) {
