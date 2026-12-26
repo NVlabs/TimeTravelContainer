@@ -115,13 +115,14 @@ func TestGraphChunkReaderRelaysMissingObject(t *testing.T) {
 	if !bytes.Equal(got, want[:len(got)]) {
 		t.Fatal("relayed graph chunk bytes differ")
 	}
+	// Closing the reader waits for the chunk's install.
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if file, err := data.Open(object, int64(len(want))); err != nil {
 		t.Fatalf("relayed graph chunk was not installed: %v", err)
 	} else {
 		file.Close()
-	}
-	if err := reader.Close(); err != nil {
-		t.Fatal(err)
 	}
 	if err := <-done; err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)

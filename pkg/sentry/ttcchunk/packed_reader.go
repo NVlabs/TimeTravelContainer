@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"sort"
 	"sync"
@@ -134,7 +133,7 @@ func NewGraphPackedManifestReader(data *ttcsnapshot.LocalDataStore, remote *ttcs
 	return &GraphPackedManifestReader{data: data, remote: remote, runs: slices.Clip(joined), ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
 }
 
-func (r *GraphPackedManifestReader) openObject(id ttcsnapshot.ObjectID) (*os.File, error) {
+func (r *GraphPackedManifestReader) openObject(id ttcsnapshot.ObjectID) (objectContents, error) {
 	return r.fetcher.open(id, int64(pgalloc.SparseChunkBytes))
 }
 
@@ -152,19 +151,19 @@ func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error
 	if closed {
 		return 0, errors.New("graph packed manifest reader is closed")
 	}
-	// file is open on object, the object of the last run read, until a run
-	// of another object is read or the read ends.
+	// contents are open on object, the object of the last run read, until a
+	// run of another object is read or the read ends.
 	var (
-		file   *os.File
-		object ttcsnapshot.ObjectID
+		contents objectContents
+		object   ttcsnapshot.ObjectID
+		open     bool
 	)
-	closeFile := func() error {
-		if file == nil {
+	closeObject := func() error {
+		if !open {
 			return nil
 		}
-		err := file.Close()
-		file = nil
-		return err
+		open = false
+		return contents.Close()
 	}
 	written := 0
 	// The run of the next byte to read, or the first after it.
@@ -172,31 +171,31 @@ func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error
 	for ; written < len(dst); i++ {
 		absolute := uint64(offset) + uint64(written)
 		if i == len(r.runs) || absolute < r.runs[i].stream {
-			if err := closeFile(); err != nil {
+			if err := closeObject(); err != nil {
 				return written, err
 			}
 			return written, io.EOF
 		}
 		run := &r.runs[i]
 		n := int(min(uint64(len(dst)-written), run.end()-absolute))
-		if file == nil || object != run.object {
-			if err := closeFile(); err != nil {
+		if !open || object != run.object {
+			if err := closeObject(); err != nil {
 				return written, err
 			}
 			var err error
-			if file, err = r.openObject(run.object); err != nil {
+			if contents, err = r.openObject(run.object); err != nil {
 				return written, err
 			}
-			object = run.object
+			object, open = run.object, true
 		}
 		readOffset := int64(run.page)*hostarch.PageSize + int64(absolute-run.stream)
-		read, readErr := file.ReadAt(dst[written:written+n], readOffset)
+		read, readErr := contents.ReadAt(dst[written:written+n], readOffset)
 		written += read
 		if readErr != nil {
-			return written, errors.Join(readErr, closeFile())
+			return written, errors.Join(readErr, closeObject())
 		}
 	}
-	return written, closeFile()
+	return written, closeObject()
 }
 
 // Close releases the relay and donated local data store.
@@ -207,6 +206,8 @@ func (r *GraphPackedManifestReader) Close() error {
 		return nil
 	}
 	r.closed = true
+	// The installs of fetched objects write to data.
+	r.fetcher.close()
 	var remoteErr, dataErr error
 	if r.remote != nil {
 		remoteErr = r.remote.Close()

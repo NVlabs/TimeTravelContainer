@@ -22,6 +22,7 @@ go_library(
     deps = [
         "//pkg/hostarch",
         "//pkg/hostthread",
+        "//pkg/log",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
@@ -39,6 +40,7 @@ go_test(
         "graph_test.go",
         "huge_test.go",
         "manifest_test.go",
+        "fetch_test.go",
         "packed_reader_test.go",
     ],
     library = ":ttcchunk",

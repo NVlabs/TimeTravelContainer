@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostthread"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
@@ -1312,69 +1313,155 @@ type GraphChunkReader struct {
 }
 
 // objectFetcher opens immutable objects from data, first fetching those it
-// lacks from remote and installing them. Readers of one object share one
-// fetch of it, and different objects are fetched at once, so that each
-// install's sync overlaps the others' rather than waiting for them: a
-// rehydration on another node that fetched its chunks one at a time spent
-// 28 s on 1,500 of them.
+// lacks from remote. Readers of one object share one fetch of it, and read
+// the bytes fetched while the fetcher installs them in data, where later
+// readers find them: an install syncs the object and its name, which takes
+// longer than the fetch. Different objects are fetched at once, and up to
+// objectFetchInstalls of them installed at once, so that each install's syncs
+// overlap the others' rather than waiting for them.
 type objectFetcher struct {
 	data   *ttcsnapshot.LocalDataStore
 	remote *ttcsnapshot.ObjectRelayClient
 
-	mu       sync.Mutex
-	fetching map[ttcsnapshot.ObjectID]chan struct{}
+	mu sync.Mutex
+	// fetching holds the fetches under way, and those being installed.
+	fetching map[ttcsnapshot.ObjectID]*objectFetch
+	// installs counts the fetches under way and their installs. Each fetch
+	// holds a slot of slots from before it fetches until its install ends.
+	installs sync.WaitGroup
+	slots    chan struct{}
+	// closed is set by close, after which no fetch starts.
+	closed bool
 }
 
-func (f *objectFetcher) open(id ttcsnapshot.ObjectID, length int64) (*os.File, error) {
+// objectFetchInstalls is how many fetched objects an objectFetcher installs,
+// and holds the bytes of, at once.
+const objectFetchInstalls = 4
+
+// objectFetch is one fetch of an object, which its readers share.
+type objectFetch struct {
+	// done is closed once the fetch ends, with data the object's contents or
+	// err why it failed.
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+// objectContents is an object open for reading: its file in the store, or the
+// bytes fetched of it.
+type objectContents struct {
+	file *os.File
+	data []byte
+}
+
+// ReadAt implements io.ReaderAt.ReadAt.
+func (c objectContents) ReadAt(dst []byte, off int64) (int, error) {
+	if c.file != nil {
+		return c.file.ReadAt(dst, off)
+	}
+	if off < 0 {
+		return 0, errors.New("negative TTC graph object offset")
+	}
+	if off >= int64(len(c.data)) {
+		return 0, io.EOF
+	}
+	n := copy(dst, c.data[off:])
+	if n < len(dst) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// Close closes c's file, if it has one.
+func (c objectContents) Close() error {
+	if c.file == nil {
+		return nil
+	}
+	return c.file.Close()
+}
+
+// fetchedObjectInstallLog logs the installs of fetched objects that fail.
+var fetchedObjectInstallLog = log.BasicRateLimitedLogger(time.Minute)
+
+func (f *objectFetcher) open(id ttcsnapshot.ObjectID, length int64) (objectContents, error) {
 	for {
 		file, err := f.data.Open(id, length)
 		if err == nil || f.remote == nil || !errors.Is(err, fs.ErrNotExist) {
-			return file, err
+			return objectContents{file: file}, err
 		}
 		f.mu.Lock()
-		if done, ok := f.fetching[id]; ok {
+		if fetch, ok := f.fetching[id]; ok {
 			f.mu.Unlock()
-			<-done
-			continue
+			<-fetch.done
+			if fetch.err != nil {
+				// Its reader returned the error; try again.
+				continue
+			}
+			return objectContents{data: fetch.data}, nil
+		}
+		if f.closed {
+			f.mu.Unlock()
+			return objectContents{}, errors.New("TTC graph object fetcher is closed")
 		}
 		if f.fetching == nil {
-			f.fetching = make(map[ttcsnapshot.ObjectID]chan struct{})
+			f.fetching = make(map[ttcsnapshot.ObjectID]*objectFetch)
+			f.slots = make(chan struct{}, objectFetchInstalls)
 		}
-		done := make(chan struct{})
-		f.fetching[id] = done
+		fetch := &objectFetch{done: make(chan struct{})}
+		f.fetching[id] = fetch
+		f.installs.Add(1)
 		f.mu.Unlock()
-		file, err = f.fetch(id, length)
-		f.mu.Lock()
-		delete(f.fetching, id)
-		f.mu.Unlock()
-		close(done)
-		return file, err
+		return f.fetch(id, length, fetch)
 	}
 }
 
-// fetch fetches, installs and opens one object.
-func (f *objectFetcher) fetch(id ttcsnapshot.ObjectID, length int64) (*os.File, error) {
-	data, err := f.remote.Fetch(id, uint64(length))
-	if err != nil {
-		return nil, err
+// fetch fetches object id, of length bytes, as fetch, and starts its install.
+func (f *objectFetcher) fetch(id ttcsnapshot.ObjectID, length int64, fetch *objectFetch) (objectContents, error) {
+	f.slots <- struct{}{}
+	fetch.data, fetch.err = f.remote.Fetch(id, uint64(length))
+	if fetch.err != nil {
+		f.mu.Lock()
+		delete(f.fetching, id)
+		f.mu.Unlock()
+		close(fetch.done)
+		<-f.slots
+		f.installs.Done()
+		return objectContents{}, fetch.err
 	}
+	close(fetch.done)
+	go f.install(id, fetch)
+	return objectContents{data: fetch.data}, nil
+}
+
+// install installs object id, which fetch fetched, and then ends fetch: the
+// object's later readers open it from data, or fetch it again if the install
+// failed.
+func (f *objectFetcher) install(id ttcsnapshot.ObjectID, fetch *objectFetch) {
 	// The node's daemon sweeps the store of the objects its graph does not
-	// hold, as it does not hold this one. Install and open it under the
-	// store's fence, so that a sweep takes neither the temporary file it is
-	// written to nor the object before it is open: once one had, loading the
-	// page failed, "materializing sparse dehydrated VDSO parameter page: I/O
-	// error". A sweep may take it after; a reader that finds it gone fetches
-	// it again.
-	var file *os.File
-	err = f.data.WithGraphMutation(func() error {
-		if err := f.data.Install(id, bytes.NewReader(data), length); err != nil {
-			return err
-		}
-		var openErr error
-		file, openErr = f.data.Open(id, length)
-		return openErr
+	// hold, as it does not hold this one. Install it under the store's fence,
+	// so that a sweep does not take the temporary file it is written to. A
+	// sweep may take the object after; a reader that finds it gone fetches it
+	// again.
+	err := f.data.WithGraphMutation(func() error {
+		return f.data.Install(id, bytes.NewReader(fetch.data), int64(len(fetch.data)))
 	})
-	return file, err
+	if err != nil {
+		fetchedObjectInstallLog.Warningf("Installing fetched TTC graph object %s: %v", id, err)
+	}
+	f.mu.Lock()
+	delete(f.fetching, id)
+	f.mu.Unlock()
+	<-f.slots
+	f.installs.Done()
+}
+
+// close refuses later fetches and waits for the fetches and installs under
+// way to end.
+func (f *objectFetcher) close() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	f.installs.Wait()
 }
 
 // NewGraphChunkReader constructs a demand reader without materializing a
@@ -1424,6 +1511,8 @@ func (r *GraphChunkReader) Close() error {
 		return nil
 	}
 	r.closed = true
+	// The installs of fetched chunks write to data.
+	r.fetcher.close()
 	var remoteErr error
 	if r.remote != nil {
 		remoteErr = r.remote.Close()
@@ -1434,7 +1523,7 @@ func (r *GraphChunkReader) Close() error {
 	return remoteErr
 }
 
-func (r *GraphChunkReader) openChunk(id ttcsnapshot.ObjectID) (*os.File, error) {
+func (r *GraphChunkReader) openChunk(id ttcsnapshot.ObjectID) (objectContents, error) {
 	return r.fetcher.open(id, int64(pgalloc.SparseChunkBytes))
 }
 
@@ -1464,18 +1553,22 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 	for len(dst) != 0 && uint64(off) < total {
 		index := int(uint64(off) / pgalloc.SparseChunkBytes)
 		within := uint64(off) % pgalloc.SparseChunkBytes
-		file, err := r.openChunk(r.chunks[index])
+		contents, err := r.openChunk(r.chunks[index])
 		if err != nil {
 			return written, err
 		}
-		data := make([]byte, pgalloc.SparseChunkBytes)
-		_, readErr := io.ReadFull(file, data)
-		closeErr := file.Close()
-		if readErr != nil {
-			return written, readErr
-		}
-		if closeErr != nil {
-			return written, closeErr
+		// The chunk: the bytes fetched of it, or those of its file.
+		data := contents.data
+		if data == nil {
+			data = make([]byte, pgalloc.SparseChunkBytes)
+			_, readErr := io.ReadFull(contents.file, data)
+			closeErr := contents.file.Close()
+			if readErr != nil {
+				return written, readErr
+			}
+			if closeErr != nil {
+				return written, closeErr
+			}
 		}
 		var n int
 		switch view := r.views[index]; {

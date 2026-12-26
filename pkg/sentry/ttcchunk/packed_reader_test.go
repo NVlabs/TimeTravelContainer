@@ -42,6 +42,9 @@ type packedReaderFixture struct {
 	reader  *GraphPackedManifestReader
 	data    *ttcsnapshot.LocalDataStore
 	objects []ttcsnapshot.ObjectID
+	// manifest and loads are the reader's.
+	manifest Manifest
+	loads    []pgalloc.RemoteLoadRange
 	// stream holds the contents of each page of the stream, by offset.
 	stream map[uint64][]byte
 }
@@ -102,6 +105,7 @@ func newPackedReader(tb testing.TB, objects int, runs []packedRun, loads []packe
 			}
 		}
 	}
+	f.manifest, f.loads = manifest, remoteLoads
 	if f.reader, err = NewGraphPackedManifestReader(data, nil, manifest, remoteLoads, false); err != nil {
 		return nil, err
 	}
