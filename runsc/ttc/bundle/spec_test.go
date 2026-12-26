@@ -3755,6 +3755,54 @@ func TestFirstContainerRemovalMakesNoDirectory(t *testing.T) {
 	}
 }
 
+// A node's removal of a container's node-local state moves the state, under a
+// name of its own, into the directory that SweepRemovedActiveContainerState
+// made at the daemon's start, and makes nothing: a directory it made to move
+// the state into, on a full disk, failed the removal and left the state
+// behind. The sweep deletes what removals left, and keeps the directory.
+func TestNodeLocalRemovalMakesNoDirectory(t *testing.T) {
+	store := Store{Root: t.TempDir(), ActiveRoot: t.TempDir()}
+	removed := filepath.Join(store.ActiveRoot, removedActiveContainerDir)
+	if err := store.SweepRemovedActiveContainerState(); err != nil {
+		t.Fatalf("SweepRemovedActiveContainerState: %v", err)
+	}
+	if entries, err := os.ReadDir(removed); err != nil || len(entries) != 0 {
+		t.Fatalf("removed node-local state at the start=%v, err=%v", entries, err)
+	}
+	state := store.activeContainerDir("demo")
+	if err := os.MkdirAll(filepath.Join(state, "rootfs-upper"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var deleted []string
+	store.removeAllPath = func(path string) error {
+		deleted = append(deleted, path)
+		return nil
+	}
+	if err := store.RemoveActiveContainerState("demo"); err != nil {
+		t.Fatalf("RemoveActiveContainerState: %v", err)
+	}
+	if len(deleted) != 1 || filepath.Dir(deleted[0]) != removed || !strings.HasPrefix(filepath.Base(deleted[0]), "demo.") {
+		t.Fatalf("deleted %q, want one path in %s", deleted, removed)
+	}
+	// The state itself was moved, not into a directory made for it.
+	if _, err := os.Stat(filepath.Join(deleted[0], "rootfs-upper")); err != nil {
+		t.Errorf("the moved state: %v", err)
+	}
+	if _, err := os.Lstat(state); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the removed state in the active namespace: %v", err)
+	}
+	if err := store.RemoveActiveContainerState("demo"); err != nil || len(deleted) != 1 {
+		t.Errorf("removing no state: err=%v, deleted %q", err, deleted)
+	}
+	store.removeAllPath = nil
+	if err := store.SweepRemovedActiveContainerState(); err != nil {
+		t.Fatalf("SweepRemovedActiveContainerState: %v", err)
+	}
+	if entries, err := os.ReadDir(removed); err != nil || len(entries) != 0 {
+		t.Errorf("removed node-local state after the sweep=%v, err=%v", entries, err)
+	}
+}
+
 // A daemon killed while it made a container left the container's directory,
 // in containers/ marked as being made or in the staging area, for good: no
 // command lists or removes a container without a record, and recovery takes

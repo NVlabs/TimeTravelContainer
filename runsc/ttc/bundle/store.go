@@ -6989,6 +6989,14 @@ func (s Store) removeActiveContainer(id string) {
 // RemoveActiveContainerState removes the node-local state of the container
 // with this ID. The state leaves the active namespace first, in one rename,
 // and is deleted after.
+//
+// The rename, under a name of its own in the directory that
+// SweepRemovedActiveContainerState makes at the daemon's start, makes nothing
+// that the disk must find room for: the state holds the family's
+// repositories, and goes on a full disk, which removing families is how a user
+// frees. Made a directory to rename the state into, each removal on a full
+// disk failed, "removing node-local state of container ...: no space left on
+// device", and left the state behind.
 func (s Store) RemoveActiveContainerState(id string) error {
 	if err := validateObjectName("container", id); err != nil {
 		return err
@@ -6997,12 +7005,14 @@ func (s Store) RemoveActiveContainerState(id string) error {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return fmt.Errorf("creating the directory of removed node-local state: %w", err)
 	}
-	tombstone, err := os.MkdirTemp(root, id+".")
+	suffix, err := randomObjectID("removed node-local state", 8)
 	if err != nil {
 		return fmt.Errorf("removing node-local state of container %q: %w", id, err)
 	}
-	if err := s.rename(s.activeContainerDir(id), filepath.Join(tombstone, "state")); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		_ = os.Remove(tombstone)
+	tombstone := filepath.Join(root, id+"."+suffix)
+	if err := s.rename(s.activeContainerDir(id), tombstone); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("removing node-local state of container %q: %w", id, err)
 	}
 	if backgroundRemovals.enabled.Load() && s.removeAllPath == nil {
@@ -7044,13 +7054,27 @@ func WaitForBackgroundRemovals() {
 }
 
 // SweepRemovedActiveContainerState deletes the node-local state that
-// removals moved away but had not deleted when their daemon stopped. It must
-// not run while a removal may.
+// removals moved away but had not deleted when their daemon stopped. It keeps
+// the directory they moved it into, making it if there is none, for the
+// removals to come: see RemoveActiveContainerState. It must not run while a
+// removal may.
 func (s Store) SweepRemovedActiveContainerState() error {
 	if s.activeRoot() == s.Root {
 		return nil
 	}
-	return s.removeAll(filepath.Join(s.activeRoot(), removedActiveContainerDir))
+	root := filepath.Join(s.activeRoot(), removedActiveContainerDir)
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return fmt.Errorf("creating the directory of removed node-local state: %w", err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return fmt.Errorf("listing removed node-local state: %w", err)
+	}
+	var result error
+	for _, entry := range entries {
+		result = errors.Join(result, s.removeAll(filepath.Join(root, entry.Name())))
+	}
+	return result
 }
 
 // stageContainerRemoval atomically removes one container from the active
