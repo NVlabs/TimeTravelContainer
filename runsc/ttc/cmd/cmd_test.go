@@ -12621,6 +12621,7 @@ func (b *offlineNodeBackend) prepareStop(selector) error { return errNodeOffline
 func (b *offlineNodeBackend) pause(selector) error       { return errNodeOffline }
 func (b *offlineNodeBackend) resume(selector) error      { return errNodeOffline }
 func (b *offlineNodeBackend) dehydrate(selector) error   { return errNodeOffline }
+func (b *offlineNodeBackend) rehydrate(selector) error   { return errNodeOffline }
 
 // A command of an unavailable branch is tried, as it was while the branch was
 // listed running or paused: its node's absence refuses it, and says why,
@@ -12633,6 +12634,34 @@ func TestCommandsTryAnUnavailableBranch(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		if status := runCommand(args, &stdout, &stderr, b); status == 0 || !strings.Contains(stderr.String(), "is offline") {
 			t.Errorf("%v: status=%d stderr=%q, want its node's refusal", args, status, stderr.String())
+		}
+	}
+}
+
+// A pause, resume, dehydration or rehydration that failed said "updating
+// web@main: ...", whichever it was. Each names its operation, as a commit
+// does.
+func TestLifecycleFailuresNameTheirOperation(t *testing.T) {
+	for _, test := range []struct {
+		args  []string
+		state string
+		want  string
+	}{
+		{[]string{"pause", "web"}, "running", "pausing"},
+		{[]string{"pause", "web@main"}, "running", "pausing"},
+		{[]string{"resume", "web"}, "paused", "resuming"},
+		{[]string{"resume", "web@main"}, "paused", "resuming"},
+		{[]string{"dehydrate", "web"}, "running", "dehydrating"},
+		{[]string{"dehydrate", "web@main"}, "paused", "dehydrating"},
+		{[]string{"rehydrate", "web@main"}, "dehydrated", "rehydrating"},
+	} {
+		b := &offlineNodeBackend{&fakeBackend{inspectInfo: InspectInfo{TTC: TTCInspectInfo{Branches: []InspectBranch{
+			{Metadata: Branch{ID: "main", State: test.state}},
+		}}}}}
+		var stdout, stderr bytes.Buffer
+		want := "ttc: " + test.want + " web@main: " + errNodeOffline.Error()
+		if status := runCommand(test.args, &stdout, &stderr, b); status == 0 || !strings.Contains(stderr.String(), want) {
+			t.Errorf("%v: status=%d stderr=%q, want %q", test.args, status, stderr.String(), want)
 		}
 	}
 }

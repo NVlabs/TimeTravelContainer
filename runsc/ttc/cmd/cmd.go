@@ -6165,6 +6165,10 @@ func runPauseResume(args []string, stdout, stderr io.Writer, backend backend, pa
 		}
 		return errors.New("usage: ttc resume TARGET [TARGET...]")
 	}
+	operation := "resuming"
+	if pause {
+		operation = "pausing"
+	}
 	return eachTarget(args, stderr, func(arg string) error {
 		if !strings.Contains(arg, "@") {
 			// A family pauses its running branches and resumes its paused
@@ -6186,7 +6190,7 @@ func runPauseResume(args []string, stdout, stderr io.Writer, backend backend, pa
 					continue
 				}
 				if err != nil {
-					return fmt.Errorf("updating %s: %w", target.selector, err)
+					return fmt.Errorf("%s %s: %w", operation, target.selector, err)
 				}
 			}
 			fmt.Fprintln(stdout, arg)
@@ -6202,7 +6206,7 @@ func runPauseResume(args []string, stdout, stderr io.Writer, backend backend, pa
 			err = backend.resume(target)
 		}
 		if err != nil {
-			return fmt.Errorf("updating %s: %w", target, err)
+			return fmt.Errorf("%s %s: %w", operation, target, err)
 		}
 		fmt.Fprintln(stdout, target)
 		return nil
@@ -6260,6 +6264,10 @@ func runDehydrateRehydrate(args []string, stdout io.Writer, backend backend, deh
 	if !ok {
 		return errors.New("this backend does not support dehydration")
 	}
+	operation := "rehydrating"
+	if dehydrate {
+		operation = "dehydrating"
+	}
 	for _, value := range args {
 		targets, err := branchOperationTargets(value, backend, dehydrate)
 		if err != nil {
@@ -6282,7 +6290,7 @@ func runDehydrateRehydrate(args []string, stdout io.Writer, backend backend, deh
 				err = db.rehydrate(target.selector)
 			}
 			if err != nil {
-				return fmt.Errorf("updating %s: %w", target.selector, err)
+				return fmt.Errorf("%s %s: %w", operation, target.selector, err)
 			}
 		}
 		fmt.Fprintln(stdout, value)
