@@ -24,6 +24,13 @@ var objectRelayMagic = [8]byte{'T', 'T', 'C', 'G', 'O', 'B', 'J', '1'}
 // ObjectRelayToken fences one donated resolver stream to its restore request.
 type ObjectRelayToken [16]byte
 
+// objectSender is an object's reader that sends up to n of its bytes to a
+// connection itself, as io.CopyN would: a shared pack's object sends them
+// from its pack files.
+type objectSender interface {
+	sendObject(conn io.Writer, n int64) (int64, error)
+}
+
 // ServeObjectRelay exposes an exact allowlist of immutable objects. It sends
 // raw object bytes and declared lengths: object identity and generation
 // fencing provide protocol correctness, not a runtime content checksum.
@@ -70,7 +77,12 @@ func ServeObjectRelay(conn io.ReadWriteCloser, token ObjectRelayToken, source Ob
 			reader.Close()
 			return err
 		}
-		_, copyErr := io.CopyN(conn, reader, int64(length))
+		var copyErr error
+		if sender, ok := reader.(objectSender); ok {
+			_, copyErr = sender.sendObject(conn, int64(length))
+		} else {
+			_, copyErr = io.CopyN(conn, reader, int64(length))
+		}
 		closeErr := reader.Close()
 		if copyErr != nil || closeErr != nil {
 			return errors.Join(copyErr, closeErr)

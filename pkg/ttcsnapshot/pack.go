@@ -1060,13 +1060,76 @@ func (store *SharedPackStore) validateManifest(manifest *SnapshotManifest) error
 }
 
 type extentReadCloser struct {
-	reader io.Reader
-	files  []*os.File
-	lease  *os.File
+	reader  io.Reader
+	files   []*os.File
+	extents []PackExtent
+	lease   *os.File
+	// read is set once the object's bytes are read or sent: sendObject
+	// sends from the extents' start only.
+	read bool
 }
 
 func (reader *extentReadCloser) Read(destination []byte) (int, error) {
+	reader.read = true
 	return reader.reader.Read(destination)
+}
+
+// sendfile is syscall.Sendfile, which tests replace.
+var sendfile = syscall.Sendfile
+
+// sendObject sends up to n of the object's bytes to conn, as io.CopyN does.
+// To a socket, it sends each extent from its pack file with sendfile(2), so
+// that the bytes do not pass through this process; where sendfile does not
+// serve the pack's filesystem or conn, it copies them. It consumes the
+// reader.
+func (reader *extentReadCloser) sendObject(conn io.Writer, n int64) (int64, error) {
+	connection, ok := conn.(syscall.Conn)
+	if !ok || reader.read {
+		return io.CopyN(conn, reader, n)
+	}
+	raw, err := connection.SyscallConn()
+	if err != nil {
+		return io.CopyN(conn, reader, n)
+	}
+	var sent int64
+	for index, file := range reader.files {
+		offset := reader.extents[index].Offset
+		remaining := min(reader.extents[index].Length, n-sent)
+		for remaining > 0 {
+			var count int
+			var sendErr error
+			if err := raw.Write(func(fd uintptr) bool {
+				count, sendErr = sendfile(int(fd), int(file.Fd()), &offset, int(remaining))
+				return sendErr != syscall.EAGAIN
+			}); err != nil {
+				return sent, err
+			}
+			if sendErr == syscall.EINTR {
+				continue
+			}
+			if sent == 0 && (sendErr == syscall.EINVAL || sendErr == syscall.ENOSYS || sendErr == syscall.EOPNOTSUPP) {
+				// Nothing is sent yet: copy the object instead.
+				return io.CopyN(conn, reader, n)
+			}
+			if !reader.read {
+				reader.read = true
+				reader.reader = io.MultiReader()
+			}
+			if sendErr != nil {
+				return sent, sendErr
+			}
+			if count <= 0 {
+				// The pack file ends before the extent.
+				return sent, io.EOF
+			}
+			sent += int64(count)
+			remaining -= int64(count)
+		}
+	}
+	if sent < n {
+		return sent, io.EOF
+	}
+	return sent, nil
 }
 
 func (reader *extentReadCloser) Close() error {
@@ -1164,7 +1227,7 @@ func (store *SharedPackStore) Fetch(ctx context.Context, id ObjectID) (io.ReadCl
 		files = append(files, file)
 		readers = append(readers, io.NewSectionReader(file, extent.Offset, extent.Length))
 	}
-	return &extentReadCloser{reader: io.MultiReader(readers...), files: files, lease: lease}, packed.Object.BulkLength, nil
+	return &extentReadCloser{reader: io.MultiReader(readers...), files: files, extents: packed.Extents, lease: lease}, packed.Object.BulkLength, nil
 }
 
 // PackCompactionStats describes one physical representation rewrite. Object
