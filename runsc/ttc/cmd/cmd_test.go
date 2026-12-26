@@ -17056,3 +17056,168 @@ esac
 		t.Errorf("branches once reconciled: %v, want main", got)
 	}
 }
+
+// A launch records the start of its branch before the request gives its lock
+// up: a detached run's, as it did, and a standalone daemon's attached run's,
+// which exec and every other command refused as created, or as exited, for as
+// long as it ran. A cluster node records an attached run's start once its
+// client detaches (see TestRecordLaunchState). A start whose record cannot be
+// written, as on a full disk, is taken back: its runtime is deleted, and its
+// record is as it was.
+func TestLaunchRecordsItsStart(t *testing.T) {
+	target := selector{container: "demo", branch: defaultBranchID}
+	stateOf := func(t *testing.T, b *runtimeBackend) ttcbundle.BranchInfo {
+		t.Helper()
+		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, defaultBranchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return branch
+	}
+	for _, test := range []struct {
+		name   string
+		nodeID string
+		detach bool
+		want   string
+	}{
+		{"standalone attached", "", false, "running"},
+		{"standalone detached", "", true, "running"},
+		{"cluster attached", "n1", false, "exited"},
+		{"cluster detached", "n1", true, "running"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b, _ := failedStartFixture(t, "", nil)
+			b.nodeID = test.nodeID
+			info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.recordLaunchedStart(info, target, test.detach); err != nil {
+				t.Fatal(err)
+			}
+			branch := stateOf(t, b)
+			if branch.State != test.want {
+				t.Errorf("recorded %q, want %q", branch.State, test.want)
+			}
+			if test.want == "running" && branch.NodeID != test.nodeID {
+				t.Errorf("recorded node %q, want %q", branch.NodeID, test.nodeID)
+			}
+		})
+	}
+	t.Run("unrecorded", func(t *testing.T) {
+		b, _ := failedStartFixture(t, "", nil)
+		if err := os.WriteFile(b.runsc, []byte("#!/bin/sh\necho \"$*\" >> \"$0.log\"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		containerDir := filepath.Join(b.dataRoot, "containers", "demo")
+		if err := os.Chmod(containerDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+		if err := b.recordLaunchedStart(info, target, true); err == nil || !strings.Contains(err.Error(), "recording the start of demo@main") {
+			t.Errorf("a start whose record cannot be written: %v, want it to fail recording the start", err)
+		}
+		if err := os.Chmod(containerDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		log, err := os.ReadFile(b.runsc + ".log")
+		if err != nil || !strings.Contains(string(log), "delete --force demo") {
+			t.Errorf("runtime commands %q, %v; want the runtime deleted", log, err)
+		}
+		if branch := stateOf(t, b); branch.State != "exited" {
+			t.Errorf("recorded %q, want the branch exited still", branch.State)
+		}
+	})
+}
+
+// recordLaunchState records an attached run's exit, and on a cluster node the
+// start of an attached run whose client detached from it; every other start
+// launch recorded, and it does not record it again. An exit whose record
+// cannot be written has a standalone daemon reconcile again, which records it
+// from the branch's wait status; a cluster node asks for nothing.
+func TestRecordLaunchState(t *testing.T) {
+	target := selector{container: "demo", branch: defaultBranchID}
+	stateOf := func(t *testing.T, b *runtimeBackend) ttcbundle.BranchInfo {
+		t.Helper()
+		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+		if err != nil {
+			t.Fatal(err)
+		}
+		branch, err := persistentBranchInfo(info, defaultBranchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return branch
+	}
+	for _, test := range []struct {
+		name             string
+		nodeID           string
+		launchedDetached bool
+		want             string
+	}{
+		{"standalone attached", "", false, "exited"},
+		{"standalone detached", "", true, "exited"},
+		{"cluster attached", "n1", false, "running"},
+		{"cluster detached", "n1", true, "exited"},
+	} {
+		t.Run("running "+test.name, func(t *testing.T) {
+			// The fixture's record has the branch exited: a start recorded
+			// here runs it.
+			b, _ := failedStartFixture(t, "", nil)
+			b.nodeID = test.nodeID
+			b.recordLaunchState(target, test.launchedDetached, true, 0)
+			if branch := stateOf(t, b); branch.State != test.want {
+				t.Errorf("recorded %q, want %q", branch.State, test.want)
+			}
+		})
+	}
+	running := func(info *ttcbundle.ContainerInfo) {
+		info.State, info.ExitStatus = "running", nil
+		info.Branches[0].State, info.Branches[0].ExitStatus = "running", nil
+	}
+	for _, nodeID := range []string{"", "n1"} {
+		t.Run("exit on node "+nodeID, func(t *testing.T) {
+			b, _ := failedStartFixture(t, "", running)
+			b.nodeID = nodeID
+			requests := 0
+			b.reconcileAgain = func() { requests++ }
+			b.recordLaunchState(target, false, false, 7)
+			if branch := stateOf(t, b); branch.State != "exited" || branch.ExitStatus == nil || *branch.ExitStatus != 7 {
+				t.Errorf("recorded %q with status %v, want exited with 7", branch.State, branch.ExitStatus)
+			}
+			if requests != 0 {
+				t.Errorf("a recorded exit asked for reconciliation %d times", requests)
+			}
+			b, _ = failedStartFixture(t, "", running)
+			b.nodeID = nodeID
+			b.reconcileAgain = func() { requests++ }
+			containerDir := filepath.Join(b.dataRoot, "containers", "demo")
+			if err := os.Chmod(containerDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+			b.recordLaunchState(target, false, false, 7)
+			want := 0
+			if nodeID == "" {
+				want = 1
+			}
+			if requests != want {
+				t.Errorf("an unrecorded exit asked for reconciliation %d times, want %d", requests, want)
+			}
+			if err := os.Chmod(containerDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if branch := stateOf(t, b); branch.State != "running" {
+				t.Errorf("recorded %q, want running, its exit unrecorded", branch.State)
+			}
+		})
+	}
+}

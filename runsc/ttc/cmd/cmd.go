@@ -10460,7 +10460,7 @@ func (b *runtimeBackend) run(request runRequest) (containerRunResult, error) {
 	// normal branch lifecycle; deleting the reservation on a later bookkeeping
 	// failure would strand an existing runtime outside the cluster catalog.
 	placementActive = true
-	b.recordLaunchState(target, running, status)
+	b.recordLaunchState(target, request.detach, running, status)
 	if running {
 		if err := b.activateNewContainerPlacement(reservation); err != nil {
 			// A materializing record is authoritative and recovery can still find
@@ -10787,7 +10787,7 @@ func (b *runtimeBackend) start(target selector, detach, interactive bool) (_ int
 	status, running, err := b.launch(info, target, bundleDir, detach, ttcbundle.AttachedStreams{Stdin: interactive, Stdout: true, Stderr: true})
 	defer b.relockAfterAttach(target)()
 	if err == nil {
-		b.recordLaunchState(target, running, status)
+		b.recordLaunchState(target, detach, running, status)
 	}
 	if info.AutoRemove {
 		return b.applyAutoRemove(target, running, status, err)
@@ -11300,7 +11300,7 @@ func (b *runtimeBackend) finishPreservedPeerStart(info ttcbundle.ContainerInfo, 
 		return 1, err
 	}
 	status := waitStatusExitCode(waitStatus)
-	b.recordLaunchState(target, false, status)
+	b.recordLaunchState(target, false, false, status)
 	if info.AutoRemove {
 		return b.applyAutoRemove(target, false, status, nil)
 	}
@@ -12971,15 +12971,62 @@ func waitStatusExitCode(status uint32) int {
 	return 1
 }
 
-func (b *runtimeBackend) recordLaunchState(target selector, detach bool, status int) {
+// recordLaunchedStart records the start of target, a branch of info that
+// launch has run, before the request gives its lock up (see
+// signalLifecycleReady): that of a run launched detached, as it was, and that
+// of an attached run of a standalone daemon, which was recorded only once its
+// process ended. For as long as such a run ran, its branch was "created", or
+// a started family's "exited", and exec, stop and every other command refused
+// it, as Docker's do not. A cluster node records an attached run's start as
+// it did, once its client detaches (see recordLaunchState). A start whose
+// record cannot be written, as on a full disk, is taken back, as one whose
+// ports cannot be published is: recorded with a warning alone, it ran a
+// branch that ps listed as running, that exec refused as exited and a start
+// found running, until a restart of ttcd ended it.
+func (b *runtimeBackend) recordLaunchedStart(info ttcbundle.ContainerInfo, target selector, detach bool) error {
+	if !detach && b.nodeID != "" {
+		return nil
+	}
 	store := ttcbundle.Store{Root: b.dataRoot}
-	if detach && status == 0 {
+	err := store.RecordBranchStart(info.ID, target.branch, b.nodeID)
+	if err == nil {
+		return nil
+	}
+	err = fmt.Errorf("recording the start of %s: %w", target, err)
+	if portErr := b.stopPublishedPortsForBranch(info, target.branch); portErr != nil {
+		err = fmt.Errorf("%w (stopping its published ports also failed: %v)", err, portErr)
+	}
+	if _, cleanupErr := b.command("delete", "--force", info.ID); cleanupErr != nil {
+		return fmt.Errorf("%w (runtime cleanup also failed: %v)", err, cleanupErr)
+	}
+	return err
+}
+
+// recordLaunchState records how target, a branch that a launch ran attached,
+// ended, once its process exited, or, on a cluster node, its start, once its
+// client detached from it while it ran: launch records every other start
+// itself (see recordLaunchedStart). launchedDetached is whether the launch
+// was detached, and running whether the branch runs on.
+func (b *runtimeBackend) recordLaunchState(target selector, launchedDetached, running bool, status int) {
+	store := ttcbundle.Store{Root: b.dataRoot}
+	if running {
+		if launchedDetached || b.nodeID == "" {
+			return
+		}
 		if err := store.RecordBranchStart(target.container, target.branch, b.nodeID); err != nil && b.stderr != nil {
 			fmt.Fprintf(b.stderr, "ttc: warning: recording start state for %s: %v\n", target, err)
 		}
-	} else {
-		if err := store.StopBranch(target.container, target.branch, status); err != nil && b.stderr != nil {
+		return
+	}
+	if err := store.StopBranch(target.container, target.branch, status); err != nil {
+		if b.stderr != nil {
 			fmt.Fprintf(b.stderr, "ttc: warning: recording exit state for %s: %v\n", target, err)
+		}
+		// The branch's wait status stays, from which a standalone daemon's
+		// reconciliation records the exit, as it does a stop's (see
+		// recordWaitState).
+		if b.nodeID == "" {
+			b.requestReconciliation()
 		}
 	}
 }
@@ -15150,6 +15197,9 @@ func (b *runtimeBackend) launch(info ttcbundle.ContainerInfo, target selector, b
 			return 1, false, fmt.Errorf("publishing ports: %w (runtime cleanup also failed: %v)", err, cleanupErr)
 		}
 		return 1, false, fmt.Errorf("publishing ports: %w", err)
+	}
+	if err := b.recordLaunchedStart(info, target, detach); err != nil {
+		return 1, false, err
 	}
 	b.signalLifecycleReady()
 	if detach {
