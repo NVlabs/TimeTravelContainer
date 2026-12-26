@@ -560,6 +560,94 @@ func TestSandboxFamilyDistributedForkCaptureMany(t *testing.T) {
 	}
 }
 
+// A distributed fork's source runs on as soon as its capture has captured
+// it: the capture holds the pages it took, and the fork's sessions are made
+// from the capture alone, so the source is not kept paused while its
+// metadata is encoded. A migration's source stays paused unless its capture
+// fails, which resumes it.
+func TestSandboxFamilyDistributedForkCaptureResumesItsSourceFirst(t *testing.T) {
+	parent, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	parent.PipeMount().IncRef()
+	parent.SetHostMount(parent.PipeMount())
+	parent.Pause()
+	if err := parent.StartPaused(); err != nil {
+		t.Fatalf("StartPaused: %v", err)
+	}
+	parent.Unpause()
+	defer func() {
+		parent.Pause()
+		parent.Release()
+	}()
+
+	family := NewSandboxFamily(parent, SandboxFamilyOptions{LiveForkEligible: true})
+	capture := func(id string, leavePaused bool) (*DistributedForkSessionInfo, error) {
+		return family.CaptureDistributedFork(&DistributedForkCaptureArgs{
+			SessionID: id, FamilyID: "family-1", TargetBranchID: "remote-" + id,
+			ListenAddress: "127.0.0.1:0", MaxTransferBytes: 64 << 10, LeaveSourcePaused: leavePaused,
+		})
+	}
+	var pausedWhileMade []bool
+	family.testOnlyDistributedCaptureHook = func() {
+		pausedWhileMade = append(pausedWhileMade, parent.IsPaused())
+	}
+	if _, err := capture("tx-fork", false); err != nil {
+		t.Fatalf("capture of a fork: %v", err)
+	}
+	if len(pausedWhileMade) != 1 || pausedWhileMade[0] {
+		t.Fatalf("source paused while the fork's sessions were made: %v", pausedWhileMade)
+	}
+	if parent.IsPaused() || branchStateForTest(family.List(), DefaultBranchID) != BranchRunning {
+		t.Fatalf("source not running after a fork's capture: paused=%t branches=%+v", parent.IsPaused(), family.List())
+	}
+	if err := family.CancelDistributedForkSession("tx-fork"); err != nil {
+		t.Fatal(err)
+	}
+
+	pausedWhileMade = nil
+	if _, err := capture("tx-migration", true); err != nil {
+		t.Fatalf("capture of a migration: %v", err)
+	}
+	if len(pausedWhileMade) != 1 || !pausedWhileMade[0] {
+		t.Fatalf("migration's source ran while its sessions were made: %v", pausedWhileMade)
+	}
+	if !parent.IsPaused() || branchStateForTest(family.List(), DefaultBranchID) != BranchPaused {
+		t.Fatalf("migration capture did not retain a paused source: branches=%+v", family.List())
+	}
+	if err := family.CancelDistributedForkSession("tx-migration"); err != nil {
+		t.Fatal(err)
+	}
+	if err := family.Resume(DefaultBranchID); err != nil {
+		t.Fatalf("resume migration source: %v", err)
+	}
+
+	// A migration whose capture fails once it has captured its source
+	// resumes it, as a fork's does.
+	pausedWhileMade = nil
+	var late string
+	family.testOnlyDistributedCaptureHook = func() {
+		pausedWhileMade = append(pausedWhileMade, parent.IsPaused())
+		if err := family.CancelDistributedForkSession(late); err != nil {
+			t.Errorf("canceling a session under capture: %v", err)
+		}
+	}
+	for _, leavePaused := range []bool{false, true} {
+		late = fmt.Sprintf("tx-late-%t", leavePaused)
+		if _, err := capture(late, leavePaused); err == nil || !strings.Contains(err.Error(), "canceled while it was captured") {
+			t.Fatalf("capture (leave paused %t) canceled while it went on: %v, want it refused", leavePaused, err)
+		}
+		if parent.IsPaused() || branchStateForTest(family.List(), DefaultBranchID) != BranchRunning {
+			t.Fatalf("source not running after a refused capture (leave paused %t): paused=%t branches=%+v", leavePaused, parent.IsPaused(), family.List())
+		}
+	}
+	if len(pausedWhileMade) != 2 || pausedWhileMade[0] || !pausedWhileMade[1] {
+		t.Fatalf("sources paused while refused captures made their sessions: %v, want [false true]", pausedWhileMade)
+	}
+	family.testOnlyDistributedCaptureHook = nil
+}
+
 // A distributed fork session canceled before it existed is never registered:
 // a daemon that starts again cancels the forks its predecessor left under
 // way, whose captures the Sentry may still be making, and a session that

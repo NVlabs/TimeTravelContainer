@@ -1069,10 +1069,12 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 	}
 	f.mu.Unlock()
 	sort.Slice(execSessions, func(i, j int) bool { return execSessions[i].ID < execSessions[j].ID })
+	resumed := false
 	resume := func() error {
-		if sourceWasPaused {
+		if sourceWasPaused || resumed {
 			return nil
 		}
+		resumed = true
 		source.k.Unpause()
 		return control.PostResume(source.k, nil)
 	}
@@ -1117,6 +1119,14 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 		_ = capture.Close()
 		_ = rollbackFilesystem()
 	}()
+	// The capture holds the pages it took, so the source runs on while its
+	// sessions are made: their metadata is encoded from the capture alone.
+	// A source to be left paused stays paused, unless this capture fails.
+	if !leaveSourcePaused {
+		if err := resume(); err != nil {
+			return nil, fmt.Errorf("resuming source branch %q: %w", sourceID, err)
+		}
+	}
 	snapshots := capture.Snapshots
 	if capture.Snapshot != nil {
 		snapshots = []*pgalloc.RemoteSnapshot{capture.Snapshot}
@@ -1238,17 +1248,6 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 				_ = server.Close()
 			}
 		}()
-	}
-	if !leaveSourcePaused {
-		if err := resume(); err != nil {
-			f.mu.Lock()
-			for _, child := range children {
-				delete(f.distributedSessions, child.SessionID)
-			}
-			f.stateChanged.Broadcast()
-			f.mu.Unlock()
-			return nil, fmt.Errorf("resuming source branch %q: %w", sourceID, err)
-		}
 	}
 	f.mu.Lock()
 	source.state = kernelBranchState(source.k)
