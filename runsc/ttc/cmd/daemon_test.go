@@ -1810,6 +1810,71 @@ func TestARegistrationThatKeepsFailingSaysWhy(t *testing.T) {
 	}
 }
 
+// A node whose sandboxes a fence stopped waits to join its cluster's
+// authority before its daemon listens, for as long as the cluster is away:
+// its clients were told that ttcd was not running, and to start it, which
+// the daemon running refused. Once it has waited for clusterWaitAnswer, it
+// answers them why, over an earlier daemon's socket, and leaves no socket
+// for its own server to find.
+func TestADaemonWaitingToJoinItsClusterAnswersWhy(t *testing.T) {
+	answer := clusterWaitAnswer
+	t.Cleanup(func() { clusterWaitAnswer = answer })
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	stale, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.(*net.UnixListener).SetUnlinkOnClose(false)
+	stale.Close()
+	// A wait shorter than clusterWaitAnswer answers no one.
+	clusterWaitAnswer = time.Hour
+	brief := &clusterJoinAnswer{socket: socket}
+	brief.waiting(errors.New("joining the cluster authority, which has not answered yet"))
+	time.Sleep(100 * time.Millisecond)
+	if running, _, err := pingRunningDaemon(socket, io.Discard); running || err != nil {
+		t.Fatalf("a brief wait answered: %t, %v", running, err)
+	}
+	brief.stop()
+	clusterWaitAnswer = 0
+	joining := &clusterJoinAnswer{socket: socket}
+	joining.waiting(errors.New("joining the cluster authority, which has not answered yet"))
+	defer joining.stop()
+	var stderr bytes.Buffer
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		stderr.Reset()
+		running, status, err := pingRunningDaemon(socket, &stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if running {
+			if status != 1 {
+				t.Fatalf("the waiting daemon answered status %d, %q", status, stderr.String())
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the waiting daemon never answered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if want := "ttcd: waiting for the cluster, with this node's sandboxes stopped: joining the cluster authority, which has not answered yet\n"; stderr.String() != want {
+		t.Fatalf("the waiting daemon answered %q, want %q", stderr.String(), want)
+	}
+	joining.waiting(errors.New("joining the cluster authority, node n1: context deadline exceeded"))
+	stderr.Reset()
+	if _, status, err := pingRunningDaemon(socket, &stderr); status != 1 || err != nil || !strings.HasSuffix(stderr.String(), ": joining the cluster authority, node n1: context deadline exceeded\n") {
+		t.Fatalf("pingRunningDaemon = %d, %v, %q; want the latest reason", status, err, stderr.String())
+	}
+	joining.stop()
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the wait left its socket: %v", err)
+	}
+	joining.waiting(errors.New("joining the cluster authority, node n1: connection refused"))
+	if running, _, err := pingRunningDaemon(socket, io.Discard); running || err != nil {
+		t.Fatalf("pingRunningDaemon after the wait = %t, %v; want no daemon", running, err)
+	}
+}
+
 // ttcd killed while it held a mutating command left it unanswered, and was
 // gone when the command went again: the failure said only that ttcd was not
 // running. The command may have run, so the failure names its request.
@@ -4180,7 +4245,7 @@ type readerFunc func([]byte) (int, error)
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 func TestPrepareDaemonClusterRejectsPartialConfiguration(t *testing.T) {
-	_, err := prepareDaemonCluster(daemonClusterOptions{Configured: true, Listen: "127.0.0.1:0", MaxTransactions: 1}, t.TempDir(), t.TempDir(), "systrap", io.Discard)
+	_, err := prepareDaemonCluster(daemonClusterOptions{Configured: true, Listen: "127.0.0.1:0", MaxTransactions: 1}, t.TempDir(), t.TempDir(), "systrap", io.Discard, nil)
 	if err == nil || !strings.Contains(err.Error(), "requires") {
 		t.Fatalf("partial cluster configuration error=%v", err)
 	}

@@ -4795,7 +4795,9 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	if _, _, err := store.PruneSharedImagePacks(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "ttcd: warning: pruning shared image packs: %v\n", err)
 	}
-	clusterRuntime, err := prepareDaemonCluster(clusterOpts, daemonDataRoot, roots.local, runtimePlatform, stderr)
+	joining := &clusterJoinAnswer{socket: socket, access: access}
+	clusterRuntime, err := prepareDaemonCluster(clusterOpts, daemonDataRoot, roots.local, runtimePlatform, stderr, joining.waiting)
+	joining.stop()
 	if err != nil {
 		fmt.Fprintf(stderr, "ttcd: configuring cluster peer service: %v\n", err)
 		return 1
@@ -5614,7 +5616,11 @@ func consumeDaemonClusterOption(args []string, opts *daemonClusterOptions) (int,
 	return 0, nil
 }
 
-func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtimePlatform string, stderr io.Writer) (*daemonClusterRuntime, error) {
+// prepareDaemonCluster joins the cluster opts configures, or does nothing
+// for a standalone daemon. A node whose Sentries a fence stopped waits to
+// join for as long as the cluster is away, and tells waiting, if set, as it
+// begins and at each failure, why.
+func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtimePlatform string, stderr io.Writer, waiting func(error)) (*daemonClusterRuntime, error) {
 	if !opts.Configured {
 		return nil, nil
 	}
@@ -5817,6 +5823,9 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 	// A node whose Sentries a fence stopped keeps trying, however long the
 	// cluster is away; see registerClusterNodeWithRetry.
 	wait := holdsFencedRuntimes(localRoot)
+	if wait && waiting != nil {
+		waiting(errors.New("joining the cluster authority, which has not answered yet"))
+	}
 	giveUp := time.Now().Add(2 * cluster.AuthorityTakeover)
 	recoveryChecked := false
 	for report := time.Now().Add(clusterWaitReport); ; {
@@ -5888,6 +5897,9 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 		if !time.Now().Before(report) {
 			fmt.Fprintf(stderr, "ttcd: waiting for the cluster authority, node %s: %v\n", authority.NodeID, joinErr)
 			report = time.Now().Add(clusterWaitReport)
+		}
+		if wait && waiting != nil {
+			waiting(fmt.Errorf("joining the cluster authority, node %s: %w", authority.NodeID, joinErr))
 		}
 		// Decide again: the holder may have ended.
 		time.Sleep(time.Second)
@@ -8180,6 +8192,83 @@ func (r *clusterWaitResponder) stop() {
 	_ = listener.SetDeadline(time.Now())
 	<-done
 	_ = listener.SetDeadline(time.Time{})
+}
+
+// clusterJoinAnswer answers a daemon's clients while its node, whose
+// sandboxes a fence stopped, waits to join its cluster's authority. The
+// daemon listens only once it has joined: its clients would otherwise be
+// told that it was not running, and to start it, which the daemon running
+// would refuse. Once the node has waited for clusterWaitAnswer, it listens
+// on the daemon's socket with a clusterWaitResponder, until the daemon's own
+// server listens there. A join its authority does not answer takes 30 s to
+// fail, so the wait is timed from its first reason, not its failures.
+type clusterJoinAnswer struct {
+	socket string
+	access daemonAccess
+
+	mu        sync.Mutex
+	reason    error
+	timer     *time.Timer
+	stopped   bool
+	responder *clusterWaitResponder
+	listener  net.Listener
+}
+
+// waiting tells the answer why the node waits to join its cluster, which
+// the daemon answers once the node has waited for clusterWaitAnswer since
+// the first.
+func (a *clusterJoinAnswer) waiting(reason error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped {
+		return
+	}
+	a.reason = reason
+	if a.responder != nil {
+		a.responder.waiting(reason)
+	} else if a.timer == nil {
+		a.timer = time.AfterFunc(clusterWaitAnswer, a.answer)
+	}
+}
+
+// answer has the daemon answer that its node waits.
+func (a *clusterJoinAnswer) answer() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopped || a.responder != nil {
+		return
+	}
+	// The daemon holds its local root (lockDaemonLocalRoot): a socket there
+	// is an earlier daemon's.
+	if err := os.Remove(a.socket); err != nil && !os.IsNotExist(err) {
+		return
+	}
+	listener, err := net.Listen("unix", a.socket)
+	if err != nil {
+		return
+	}
+	if err := secureDaemonSocket(a.socket, a.access); err != nil {
+		_ = listener.Close()
+		return
+	}
+	a.listener = listener
+	a.responder = &clusterWaitResponder{listener: listener, access: a.access, fenced: true}
+	a.responder.waiting(a.reason)
+}
+
+// stop ends the answers, and removes the socket, for the daemon's own
+// server to make.
+func (a *clusterJoinAnswer) stop() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.stopped = true
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	if a.responder != nil {
+		a.responder.stop()
+		_ = a.listener.Close()
+	}
 }
 
 // retireDaemonNode removes the record of the node nodeID, whose
