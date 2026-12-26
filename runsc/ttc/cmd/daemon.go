@@ -2288,8 +2288,9 @@ func (r *daemonTargetRuntime) Cancel(_ context.Context, tx *cluster.Transaction)
 // whose source's daemon ended before it canceled the fork, or whose authority
 // failed it with its source's lease, or did not finish, as for a cancel during
 // which the node's daemon ended. Left, the fork's half-made branch would keep
-// the node from retiring. A published fork that failed keeps its branch,
-// corrupted, for its owner to see; a migration's target is its recovery's.
+// the node from retiring. A migration's target is its recovery's. A published
+// fork that failed keeps its branch, for its owner to see and remove, and the
+// branch's runtime unless the branch is corrupted (see lostForkTarget).
 func (r *daemonTargetRuntime) reclaimEndedForkTargets(transactions []cluster.Transaction) error {
 	var result error
 	for i := range transactions {
@@ -2297,8 +2298,8 @@ func (r *daemonTargetRuntime) reclaimEndedForkTargets(transactions []cluster.Tra
 		if !endedForkTo(tx, r.nodeID) {
 			continue
 		}
-		info, _, _, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
-		if err != nil || !unpublishedForkTarget(info, tx.Identity.TransactionID) {
+		info, branch, _, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
+		if err != nil || (!unpublishedForkTarget(info, tx.Identity.TransactionID) && !r.lostForkTarget(tx, info, branch, transactions)) {
 			continue
 		}
 		if err := r.Cancel(context.Background(), &tx); err != nil {
@@ -2306,6 +2307,34 @@ func (r *daemonTargetRuntime) reclaimEndedForkTargets(transactions []cluster.Tra
 		}
 	}
 	return result
+}
+
+// lostForkTarget reports whether branch of info is that of tx, a published
+// remote fork that failed, whose branch the authority holds corrupted, or no
+// longer holds, and which no transaction from the node still reads from.
+// Nothing may use the branch's runtime then. Only rm is let through to a
+// corrupted branch, which removes it from the authority alone, its runtime
+// taken for one already fenced (see removeCorruptedBranch): left, the runtime
+// kept what it held, paused, until the family's removal, and its record
+// stayed. The node's heartbeat fences a runtime whose branch was corrupted
+// since the one before, but takes a branch removed by then for one that a
+// removal destroyed (see executionRevocationsRequireImmediateFence).
+func (r *daemonTargetRuntime) lostForkTarget(tx cluster.Transaction, info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, transactions []cluster.Transaction) bool {
+	if tx.State != cluster.TransactionFailed || r.authority == nil {
+		return false
+	}
+	visible := tx.Identity.VisibleTargetBranch()
+	authority, err := r.authority.Branch(tx.Identity.TargetContainer, visible)
+	if (err == nil && !authority.Corrupted) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+		return false
+	}
+	for _, other := range transactions {
+		if other.Identity.SourceNodeID == r.nodeID && transactionNeedsSourceSettlement(other) &&
+			(transactionSourcedFrom(other, info.ID, branch.ID) || transactionSourcedFrom(other, tx.Identity.TargetContainer, visible)) {
+			return false
+		}
+	}
+	return true
 }
 
 // endedForkTo reports whether tx is a remote fork to nodeID, not a migration,
@@ -2563,6 +2592,11 @@ func (r *daemonTargetRuntime) monitorDependency(transactionID, containerID strin
 			}
 			tx, err := r.monitorTransaction(transactionID)
 			if err != nil || tx.State == cluster.TransactionCanceled || tx.State == cluster.TransactionFailed {
+				if err == nil && tx.State == cluster.TransactionFailed {
+					// As the authority fails a fork whose source's node it
+					// lost, and marks the fork's branch corrupted.
+					r.backend.reclaimLostForks()
+				}
 				return
 			}
 			if tx.State == cluster.TransactionIndependent {
@@ -2742,9 +2776,10 @@ func decodeRuntimeStateStatus(encoded []byte) (string, error) {
 
 // corruptRemoteForkBranch marks corrupted branch, of info, the target of the
 // remote fork tx, which lost what it was to read from the fork's source, and
-// pauses the branch if it runs: only rm removes it then. The authority knows
-// the branch by the fork's family and the name the fork gave it there, not by
-// info, the fork's runtime on this node.
+// pauses the branch if it runs: only rm removes it then, from the authority
+// alone. The authority knows the branch by the fork's family and the name the
+// fork gave it there, not by info, the fork's runtime on this node, which the
+// node then reclaims (see lostForkTarget).
 func (b *runtimeBackend) corruptRemoteForkBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, tx *cluster.Transaction, reason string) {
 	if state, err := b.runtimeBranchLifecycle(info.ID, branch.ID); err == nil && state == "running" {
 		_, _ = b.command("timetravel", info.ID, "pause", branch.ID)
@@ -2753,6 +2788,20 @@ func (b *runtimeBackend) corruptRemoteForkBranch(info ttcbundle.ContainerInfo, b
 		_, _ = b.distributedSource.authority.MarkBranchCorrupted(logicalFamilyID(info), tx.Identity.VisibleTargetBranch(), reason)
 	}
 	_ = b.containerStore().UpdateBranchState(info.ID, branch.ID, "corrupted")
+	b.reclaimLostForks()
+}
+
+// reclaimLostForks has the node reclaim the runtimes of the published forks
+// to it that it lost (see lostForkTarget), apart from the caller, which may
+// hold a fork's family, as a cancel of the fork does.
+func (b *runtimeBackend) reclaimLostForks() {
+	if source := b.distributedSource; source != nil {
+		go func() {
+			if err := source.reclaimEndedForkTargets(); err != nil {
+				fmt.Fprintf(os.Stderr, "ttcd: warning: %v\n", err)
+			}
+		}()
+	}
 }
 
 // remoteForkSourceLost reports whether err is a remote fork's target's
