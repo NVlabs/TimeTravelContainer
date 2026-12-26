@@ -34,6 +34,12 @@ type DistributedForkCaptureOptions struct {
 	ChildBranchIDs                 []string
 	AllowSharedFilesystemResources bool
 	FilesystemOrigins              vfs.LiveForkFilesystemOrigins
+	// SparseSnapshots has the capture pin each child's pages once more, in
+	// a SparseSnapshot of its own, for a caller that publishes a durable
+	// branch image of them instead of sending them. A remote fork sends
+	// them and leaves it unset: a snapshot costs the copy-on-write notices
+	// of its source while it is held, and a pass over its pages to close.
+	SparseSnapshots bool
 }
 
 // DistributedForkCapture is the source-side product of a distributed fork.
@@ -54,7 +60,8 @@ type DistributedForkCapture struct {
 	Snapshot       *pgalloc.RemoteSnapshot
 	Snapshots      []*pgalloc.RemoteSnapshot
 	// SparseSnapshot independently pins exactly MemoryBindings for callers that
-	// publish a durable branch image instead of transferring the live stream.
+	// publish a durable branch image instead of transferring the live stream,
+	// if they ask for it (see DistributedForkCaptureOptions.SparseSnapshots).
 	SparseSnapshot  *pgalloc.RemoteSnapshot
 	SparseSnapshots []*pgalloc.RemoteSnapshot
 	// HandoffSnapshot mirrors the branch-scoped TCP stream exactly. It is a
@@ -231,9 +238,10 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 			streamOffset += region.Range.Length()
 		}
 		// Keep independent reservations for the live stream, direct sparse
-		// publication, and asynchronous shared-filesystem handoff. All three are
-		// branch-scoped: allocator-wide snapshots can race sibling destruction and
-		// retain pages that the restored state graph can never reference.
+		// publication if asked for, and asynchronous shared-filesystem handoff.
+		// All are branch-scoped: allocator-wide snapshots can race sibling
+		// destruction and retain pages that the restored state graph can never
+		// reference.
 		snapshots, err := pgalloc.NewRemoteSnapshots(layout.Regions, len(childBranchIDs))
 		if err != nil {
 			return err
@@ -246,9 +254,11 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 				}
 			}
 		}()
-		sparseSnapshots, err := pgalloc.NewRemoteSnapshots(layout.Regions, len(childBranchIDs))
-		if err != nil {
-			return err
+		var sparseSnapshots []*pgalloc.RemoteSnapshot
+		if opts.SparseSnapshots {
+			if sparseSnapshots, err = pgalloc.NewRemoteSnapshots(layout.Regions, len(childBranchIDs)); err != nil {
+				return err
+			}
 		}
 		keepSparseSnapshots := false
 		defer func() {
@@ -276,6 +286,9 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 		// owned snapshot group so page pins also retain their data source.
 		pageLoads := k.distributedForkMemorySources()
 		for _, group := range [][]*pgalloc.RemoteSnapshot{snapshots, sparseSnapshots, handoffSnapshots} {
+			if len(group) == 0 {
+				continue
+			}
 			if err := group[0].RetainPageLoads(pageLoads); err != nil {
 				return fmt.Errorf("retaining distributed-fork upstream page sources: %w", err)
 			}
@@ -306,7 +319,9 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 		}
 		if len(snapshots) == 1 {
 			capture.Snapshot = snapshots[0]
-			capture.SparseSnapshot = sparseSnapshots[0]
+			if len(sparseSnapshots) != 0 {
+				capture.SparseSnapshot = sparseSnapshots[0]
+			}
 			capture.HandoffSnapshot = handoffSnapshots[0]
 		} else {
 			capture.Snapshots = snapshots

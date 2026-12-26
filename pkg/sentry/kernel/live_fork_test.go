@@ -553,6 +553,10 @@ func TestDistributedForkRepeatedImportSharesMemoryFile(t *testing.T) {
 	if len(capture.MemoryBindings) == 0 || len(capture.AllocatorMetadata) != 0 {
 		t.Errorf("the capture has %d bindings and %d bytes of allocator metadata, want bindings only", len(capture.MemoryBindings), len(capture.AllocatorMetadata))
 	}
+	// Nor does it pin the pages for a durable image unless asked to.
+	if capture.SparseSnapshot != nil || capture.SparseSnapshots != nil {
+		t.Errorf("the capture pinned sparse snapshots unasked: singular=%p siblings=%d", capture.SparseSnapshot, len(capture.SparseSnapshots))
+	}
 	targetMF := newRemoteKernelMemoryFile(t)
 	children := make([]*kernel.Kernel, 0, 2)
 	for i, id := range []string{"remote-one", "remote-two"} {
@@ -625,7 +629,8 @@ func TestPortableDistributedForkCaptureManySharesPages(t *testing.T) {
 		t.Fatal("orphan allocation has no logical page ID")
 	}
 	capture, err := parent.CaptureDistributedFork(parent.SupervisorContext(), kernel.DistributedForkCaptureOptions{
-		ChildBranchIDs: []string{"remote-a", "remote-b"},
+		ChildBranchIDs:  []string{"remote-a", "remote-b"},
+		SparseSnapshots: true,
 	})
 	if err != nil {
 		t.Fatalf("CaptureDistributedFork: %v", err)
