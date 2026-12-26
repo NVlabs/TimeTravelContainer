@@ -4,6 +4,7 @@
 package pgalloc
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -35,89 +36,135 @@ func (f *MemoryFile) InstallRemoteBindings(bindings []CapturedPageBinding, kind 
 	if !f.HugepagesEnabled() {
 		bindings = BasePageBindings(bindings)
 	}
-	orderedBindings := append([]CapturedPageBinding(nil), bindings...)
-	sort.Slice(orderedBindings, func(i, j int) bool { return orderedBindings[i].StreamOffset < orderedBindings[j].StreamOffset })
-	byChunk := make(map[chunkInstance][]CapturedPageBinding)
-	current := make(map[LogicalChunkID]chunkInstance)
-	used := make(map[chunkInstance][4]uint64)
+	// A capture puts its bindings in stream order (see
+	// CapturedMemoryLayout.ChunkOrdered), so they are copied to be sorted
+	// only if they are not. They are only read.
+	orderedBindings := bindings
+	if !streamOrdered(bindings) {
+		orderedBindings = append([]CapturedPageBinding(nil), bindings...)
+		sort.Slice(orderedBindings, func(i, j int) bool { return orderedBindings[i].StreamOffset < orderedBindings[j].StreamOffset })
+	}
+	// The units, in the order of their first pages, as
+	// CapturedMemoryLayout.ChunkOrdered numbers them: a 2 MiB page alone;
+	// base pages by logical chunk, in a further instance of the chunk from a
+	// page whose slot the current one holds. unit[i] is the index in chunks
+	// of the unit of orderedBindings[i], and held[u] the slots that unit u
+	// holds.
 	var chunks []chunkInstance
-	// As CapturedMemoryLayout.ChunkOrdered numbers them.
+	var held [][4]uint64
+	unit := make([]int, len(orderedBindings))
+	current := make(map[LogicalChunkID]int)
+	// A chunk's pages mostly come together, so the current unit of the last
+	// base page's chunk is looked up only for a page of another chunk.
+	var lastChunk LogicalChunkID
+	lastUnit := -1
 	hugeInstance := uint32(1 << 31)
-	for _, binding := range orderedBindings {
+	for i := range orderedBindings {
+		binding := &orderedBindings[i]
 		chunk, slot := binding.Page.Chunk()
 		if binding.ResourceID.Ok() || binding.Chunk != chunk || binding.Slot != slot || binding.References == 0 ||
-			(binding.Huge && !ValidHugePageBinding(&binding)) {
-			return nil, nil, nil, fmt.Errorf("invalid live sparse binding %+v", binding)
+			(binding.Huge && !ValidHugePageBinding(binding)) {
+			return nil, nil, nil, fmt.Errorf("invalid live sparse binding %+v", *binding)
 		}
 		if binding.Huge {
-			key := chunkInstance{id: chunk, instance: hugeInstance}
+			chunks = append(chunks, chunkInstance{id: chunk, instance: hugeInstance})
+			held = append(held, [4]uint64{})
 			hugeInstance++
-			chunks = append(chunks, key)
-			byChunk[key] = []CapturedPageBinding{binding}
+			unit[i] = len(chunks) - 1
 			continue
 		}
-		key, ok := current[chunk]
-		if !ok {
-			key = chunkInstance{id: chunk}
-			current[chunk] = key
-			chunks = append(chunks, key)
+		u := lastUnit
+		if u < 0 || chunk != lastChunk {
+			var ok bool
+			if u, ok = current[chunk]; !ok {
+				chunks = append(chunks, chunkInstance{id: chunk})
+				held = append(held, [4]uint64{})
+				u = len(chunks) - 1
+				current[chunk] = u
+			}
 		}
-		bitmap := used[key]
-		if bitmap[slot/64]&(uint64(1)<<(slot%64)) != 0 {
-			key.instance++
-			current[chunk] = key
-			chunks = append(chunks, key)
-			bitmap = used[key]
+		if held[u][slot/64]&(uint64(1)<<(slot%64)) != 0 {
+			chunks = append(chunks, chunkInstance{id: chunk, instance: chunks[u].instance + 1})
+			held = append(held, [4]uint64{})
+			u = len(chunks) - 1
+			current[chunk] = u
 		}
-		bitmap[slot/64] |= uint64(1) << (slot % 64)
-		used[key] = bitmap
-		byChunk[key] = append(byChunk[key], binding)
+		held[u][slot/64] |= uint64(1) << (slot % 64)
+		unit[i] = u
+		lastChunk, lastUnit = chunk, u
 	}
+	// The pages of unit u are orderedBindings[members[starts[u]:starts[u+1]]],
+	// in stream order.
+	starts := make([]int, len(chunks)+1)
+	for _, u := range unit {
+		starts[u+1]++
+	}
+	for u := range chunks {
+		starts[u+1] += starts[u]
+	}
+	members := make([]int, len(orderedBindings))
+	fill := append([]int(nil), starts[:len(chunks)]...)
+	for i, u := range unit {
+		members[fill[u]] = i
+		fill[u]++
+	}
+	bySlot := func(a, b int) int { return cmp.Compare(orderedBindings[a].Slot, orderedBindings[b].Slot) }
 	installs := make([]SparseChunkInstall, 0, len(chunks))
-	objectBindings := make(map[SparseChunkObjectID][]CapturedPageBinding, len(chunks))
-	for _, key := range chunks {
+	objectBindings := make(map[SparseChunkObjectID][]int, len(chunks))
+	hash := sha256.New()
+	// What hash reads of a unit, written once.
+	var identity []byte
+	for u, key := range chunks {
 		chunk := key.id
-		pages := byChunk[key]
-		if binding := pages[0]; binding.Huge {
-			hash := sha256.New()
-			hash.Write([]byte("ttc-live-2mib-page-version-v1\x00"))
-			var encoded [8]byte
-			hash.Write(binding.Page.Allocator[:])
-			binary.BigEndian.PutUint64(encoded[:], binding.Page.Sequence)
-			hash.Write(encoded[:])
-			hash.Write(binding.Version.Allocator[:])
-			binary.BigEndian.PutUint64(encoded[:], binding.Version.Sequence)
-			hash.Write(encoded[:])
+		pages := members[starts[u]:starts[u+1]]
+		hash.Reset()
+		if binding := &orderedBindings[pages[0]]; binding.Huge {
+			identity = append(identity[:0], "ttc-live-2mib-page-version-v1\x00"...)
+			identity = append(identity, binding.Page.Allocator[:]...)
+			identity = binary.BigEndian.AppendUint64(identity, binding.Page.Sequence)
+			identity = append(identity, binding.Version.Allocator[:]...)
+			identity = binary.BigEndian.AppendUint64(identity, binding.Version.Sequence)
+			hash.Write(identity)
 			install := SparseChunkInstall{Kind: kind, MemCgID: memCgID, Huge: true, Runs: []SparseChunkRun{{
 				Position: 0, Pages: uint16(pagesPerHugePage()), Page: binding.Page, Version: binding.Version,
 			}}}
-			copy(install.Object[:], hash.Sum(nil))
+			hash.Sum(install.Object[:0])
 			installs = append(installs, install)
 			objectBindings[install.Object] = pages
 			continue
 		}
-		sort.Slice(pages, func(i, j int) bool { return pages[i].Slot < pages[j].Slot })
-		hash := sha256.New()
-		hash.Write([]byte("ttc-live-page-versions-v1\x00"))
-		hash.Write(chunk.Allocator[:])
-		var encoded [8]byte
-		binary.BigEndian.PutUint64(encoded[:], chunk.Sequence)
-		hash.Write(encoded[:])
+		if !slices.IsSortedFunc(pages, bySlot) {
+			slices.SortFunc(pages, bySlot)
+		}
+		identity = append(identity[:0], "ttc-live-page-versions-v1\x00"...)
+		identity = append(identity, chunk.Allocator[:]...)
+		identity = binary.BigEndian.AppendUint64(identity, chunk.Sequence)
 		install := SparseChunkInstall{Kind: kind, MemCgID: memCgID}
-		for i, binding := range pages {
-			if i != 0 && pages[i-1].Slot == binding.Slot {
+		for i, index := range pages {
+			binding := &orderedBindings[index]
+			if i != 0 && orderedBindings[pages[i-1]].Slot == binding.Slot {
 				return nil, nil, nil, fmt.Errorf("live sparse chunk repeats slot %d", binding.Slot)
 			}
-			hash.Write([]byte{binding.Slot})
-			hash.Write(binding.Page.Allocator[:])
-			binary.BigEndian.PutUint64(encoded[:], binding.Page.Sequence)
-			hash.Write(encoded[:])
-			hash.Write(binding.Version.Allocator[:])
-			binary.BigEndian.PutUint64(encoded[:], binding.Version.Sequence)
-			hash.Write(encoded[:])
-			install.Runs = append(install.Runs, SparseChunkRun{Position: binding.Slot, Pages: 1, Page: binding.Page, Version: binding.Version})
+			identity = append(identity, binding.Slot)
+			identity = append(identity, binding.Page.Allocator[:]...)
+			identity = binary.BigEndian.AppendUint64(identity, binding.Page.Sequence)
+			identity = append(identity, binding.Version.Allocator[:]...)
+			identity = binary.BigEndian.AppendUint64(identity, binding.Version.Sequence)
+			// A page whose identities continue the last run's extends it, as
+			// InstallSparseChunks would (see normalizeSparseChunkRuns). Only
+			// a valid run is extended, and the page then is valid too, so
+			// InstallSparseChunks reports an invalid page as a run alone.
+			page := SparseChunkRun{Position: binding.Slot, Pages: 1, Page: binding.Page, Version: binding.Version}
+			if n := len(install.Runs); n != 0 {
+				if last := &install.Runs[n-1]; uint16(last.Position)+last.Pages == uint16(page.Position) && last.valid() && last.aligns(page) {
+					last.Pages++
+					continue
+				}
+			}
+			install.Runs = append(install.Runs, page)
 		}
-		copy(install.Object[:], hash.Sum(nil))
+		hash.Write(identity)
+		hash.Sum(install.Object[:0])
 		installs = append(installs, install)
 		objectBindings[install.Object] = pages
 	}
@@ -133,7 +180,17 @@ func (f *MemoryFile) InstallRemoteBindings(bindings []CapturedPageBinding, kind 
 	}()
 	relocation := NewSparseRelocation()
 	newRanges := transaction.NewRanges()
+	// A load for each page of a new unit.
+	loadCount := 0
+	for _, install := range installs {
+		if _, isNew := newRanges[install.Object]; isNew {
+			loadCount += len(objectBindings[install.Object])
+		}
+	}
 	var loads []RemoteLoadRange
+	if loadCount != 0 {
+		loads = make([]RemoteLoadRange, 0, loadCount)
+	}
 	for i, install := range installs {
 		key := chunks[i]
 		chunkLoad := &logicalChunkLoad{id: key.id, instance: key.instance}
@@ -142,17 +199,39 @@ func (f *MemoryFile) InstallRemoteBindings(bindings []CapturedPageBinding, kind 
 			return nil, nil, nil, fmt.Errorf("installed live chunk %x has no resident range", install.Object)
 		}
 		_, isNew := newRanges[install.Object]
-		for _, binding := range objectBindings[install.Object] {
+		pages := objectBindings[install.Object]
+		if isNew {
+			chunkLoad.ranges = make([]RemoteLoadRange, 0, len(pages))
+		}
+		// Pages next to each other in both the source's MemoryFile and the
+		// unit relocate together.
+		for start := 0; start < len(pages); {
+			first := &orderedBindings[pages[start]]
 			// A 2 MiB page's slot is 0.
-			target := resident.Start + uint64(binding.Slot)*hostarch.PageSize
-			if err := relocation.AddRange(binding.ResourceID, memmap.FileRange{Start: binding.OldOffset, End: binding.OldOffset + binding.Length()}, target); err != nil {
+			target := resident.Start + uint64(first.Slot)*hostarch.PageSize
+			old := memmap.FileRange{Start: first.OldOffset, End: first.OldOffset + first.Length()}
+			end := start + 1
+			for ; end < len(pages); end++ {
+				next := &orderedBindings[pages[end]]
+				if next.ResourceID != first.ResourceID || next.OldOffset != old.End ||
+					resident.Start+uint64(next.Slot)*hostarch.PageSize != target+old.Length() {
+					break
+				}
+				old.End += next.Length()
+			}
+			if err := relocation.AddRange(first.ResourceID, old, target); err != nil {
 				return nil, nil, nil, err
 			}
 			if isNew {
-				load := RemoteLoadRange{Target: memmap.FileRange{Start: target, End: target + binding.Length()}, StreamOffset: binding.StreamOffset, logicalChunk: chunkLoad}
-				loads = append(loads, load)
-				chunkLoad.ranges = append(chunkLoad.ranges, load)
+				for _, index := range pages[start:end] {
+					binding := &orderedBindings[index]
+					target := resident.Start + uint64(binding.Slot)*hostarch.PageSize
+					load := RemoteLoadRange{Target: memmap.FileRange{Start: target, End: target + binding.Length()}, StreamOffset: binding.StreamOffset, logicalChunk: chunkLoad}
+					loads = append(loads, load)
+					chunkLoad.ranges = append(chunkLoad.ranges, load)
+				}
 			}
+			start = end
 		}
 	}
 	loads = orderAndCoalesceRemoteLoads(loads)
@@ -160,12 +239,29 @@ func (f *MemoryFile) InstallRemoteBindings(bindings []CapturedPageBinding, kind 
 	return transaction, relocation, loads, nil
 }
 
+// streamOrdered reports whether the stream offsets of bindings increase.
+func streamOrdered(bindings []CapturedPageBinding) bool {
+	for i := 1; i < len(bindings); i++ {
+		if bindings[i].StreamOffset <= bindings[i-1].StreamOffset {
+			return false
+		}
+	}
+	return true
+}
+
 func orderAndCoalesceRemoteLoads(loads []RemoteLoadRange) []RemoteLoadRange {
 	// The async reader consumes one contiguous packed-stream interval and may
 	// scatter it into discontiguous destination ranges. Existing resident
 	// chunks make destination allocation order unrelated to stream order, so
 	// sorting by Target would split or interleave atomic logical chunks.
-	sort.Slice(loads, func(i, j int) bool { return loads[i].StreamOffset < loads[j].StreamOffset })
+	// The loads mostly come in stream order already.
+	ordered := true
+	for i := 1; i < len(loads) && ordered; i++ {
+		ordered = loads[i-1].StreamOffset < loads[i].StreamOffset
+	}
+	if !ordered {
+		sort.Slice(loads, func(i, j int) bool { return loads[i].StreamOffset < loads[j].StreamOffset })
+	}
 	coalesced := loads[:0]
 	for _, load := range loads {
 		if len(coalesced) != 0 {

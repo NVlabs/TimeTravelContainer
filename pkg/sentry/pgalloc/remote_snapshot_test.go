@@ -57,7 +57,7 @@ func newRemoteTestMemoryFile(t *testing.T, pages uint64) (*MemoryFile, memmap.Fi
 	return mf, fr
 }
 
-func newEmptyRemoteTestMemoryFile(t *testing.T) *MemoryFile {
+func newEmptyRemoteTestMemoryFile(t testing.TB) *MemoryFile {
 	t.Helper()
 	file, err := os.CreateTemp("", "ttc-remote-target-")
 	if err != nil {

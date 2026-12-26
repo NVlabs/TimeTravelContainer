@@ -7,8 +7,14 @@ package pgalloc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
+	"math/rand"
+	"reflect"
 	"slices"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -209,6 +215,27 @@ func TestInstallRemoteBindingsReusesPageVersionChunk(t *testing.T) {
 	}
 }
 
+// The bindings a target installs for the fork of a family of 2 GiB of base
+// pages written once, in the order its source's capture puts them.
+func BenchmarkInstallRemoteBindings(b *testing.B) {
+	layout, err := sequentialCapturedLayout(newLogicalPageTestMemoryFile(), 1<<19).ChunkOrdered()
+	if err != nil {
+		b.Fatal(err)
+	}
+	mf := newEmptyRemoteTestMemoryFile(b)
+	defer mf.Destroy()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		installation, _, _, err := mf.InstallRemoteBindings(layout.Bindings, usage.Anonymous, 0)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := installation.Abort(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestRemoteLoadsPreservePackedStreamOrder(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	firstChunk := &logicalChunkLoad{}
@@ -237,6 +264,24 @@ func TestRemoteLoadsPreservePackedStreamOrder(t *testing.T) {
 	}
 	if got[0].logicalChunk != firstChunk || got[1].logicalChunk != secondChunk || got[2].logicalChunk != thirdChunk {
 		t.Fatalf("logical chunk grouping was not preserved: %+v", got)
+	}
+}
+
+// Loads in stream order but for their last two are put in stream order.
+func TestRemoteLoadsOrderedToTheirEnd(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	chunk := &logicalChunkLoad{}
+	var loads []RemoteLoadRange
+	for i := uint64(0); i < 6; i++ {
+		// A page apart in the MemoryFile, so as not to coalesce.
+		loads = append(loads, RemoteLoadRange{Target: memmap.FileRange{Start: 2 * i * page, End: (2*i + 1) * page}, StreamOffset: i * page, logicalChunk: chunk})
+	}
+	loads[4], loads[5] = loads[5], loads[4]
+	got := orderAndCoalesceRemoteLoads(loads)
+	for i, load := range got {
+		if load.StreamOffset != uint64(i)*page {
+			t.Fatalf("loads %+v are not in stream order", got)
+		}
 	}
 }
 
@@ -1198,5 +1243,452 @@ func TestInstallSparseChunksLeaves2MiBUnitsUncommitted(t *testing.T) {
 	fourth := memmap.FileRange{Start: unit.Start + 3*hostarch.PageSize, End: unit.Start + 4*hostarch.PageSize}
 	if !pagesHold(t, mf, fourth, 7) {
 		t.Error("a write through the view did not reach the unit")
+	}
+}
+
+// referenceInstallRemoteBindings is InstallRemoteBindings as it was before it
+// read its bindings in place, which TestInstallRemoteBindingsMatchesReference
+// holds it to.
+func referenceInstallRemoteBindings(f *MemoryFile, bindings []CapturedPageBinding, kind usage.MemoryKind, memCgID uint32) (*SparseChunkInstallation, *SparseRelocation, []RemoteLoadRange, error) {
+	type chunkInstance struct {
+		id       LogicalChunkID
+		instance uint32
+	}
+	if !f.HugepagesEnabled() {
+		bindings = BasePageBindings(bindings)
+	}
+	orderedBindings := append([]CapturedPageBinding(nil), bindings...)
+	sort.Slice(orderedBindings, func(i, j int) bool { return orderedBindings[i].StreamOffset < orderedBindings[j].StreamOffset })
+	byChunk := make(map[chunkInstance][]CapturedPageBinding)
+	current := make(map[LogicalChunkID]chunkInstance)
+	used := make(map[chunkInstance][4]uint64)
+	var chunks []chunkInstance
+	// As CapturedMemoryLayout.ChunkOrdered numbers them.
+	hugeInstance := uint32(1 << 31)
+	for _, binding := range orderedBindings {
+		chunk, slot := binding.Page.Chunk()
+		if binding.ResourceID.Ok() || binding.Chunk != chunk || binding.Slot != slot || binding.References == 0 ||
+			(binding.Huge && !ValidHugePageBinding(&binding)) {
+			return nil, nil, nil, fmt.Errorf("invalid live sparse binding %+v", binding)
+		}
+		if binding.Huge {
+			key := chunkInstance{id: chunk, instance: hugeInstance}
+			hugeInstance++
+			chunks = append(chunks, key)
+			byChunk[key] = []CapturedPageBinding{binding}
+			continue
+		}
+		key, ok := current[chunk]
+		if !ok {
+			key = chunkInstance{id: chunk}
+			current[chunk] = key
+			chunks = append(chunks, key)
+		}
+		bitmap := used[key]
+		if bitmap[slot/64]&(uint64(1)<<(slot%64)) != 0 {
+			key.instance++
+			current[chunk] = key
+			chunks = append(chunks, key)
+			bitmap = used[key]
+		}
+		bitmap[slot/64] |= uint64(1) << (slot % 64)
+		used[key] = bitmap
+		byChunk[key] = append(byChunk[key], binding)
+	}
+	installs := make([]SparseChunkInstall, 0, len(chunks))
+	objectBindings := make(map[SparseChunkObjectID][]CapturedPageBinding, len(chunks))
+	for _, key := range chunks {
+		chunk := key.id
+		pages := byChunk[key]
+		if binding := pages[0]; binding.Huge {
+			hash := sha256.New()
+			hash.Write([]byte("ttc-live-2mib-page-version-v1\x00"))
+			var encoded [8]byte
+			hash.Write(binding.Page.Allocator[:])
+			binary.BigEndian.PutUint64(encoded[:], binding.Page.Sequence)
+			hash.Write(encoded[:])
+			hash.Write(binding.Version.Allocator[:])
+			binary.BigEndian.PutUint64(encoded[:], binding.Version.Sequence)
+			hash.Write(encoded[:])
+			install := SparseChunkInstall{Kind: kind, MemCgID: memCgID, Huge: true, Runs: []SparseChunkRun{{
+				Position: 0, Pages: uint16(pagesPerHugePage()), Page: binding.Page, Version: binding.Version,
+			}}}
+			copy(install.Object[:], hash.Sum(nil))
+			installs = append(installs, install)
+			objectBindings[install.Object] = pages
+			continue
+		}
+		sort.Slice(pages, func(i, j int) bool { return pages[i].Slot < pages[j].Slot })
+		hash := sha256.New()
+		hash.Write([]byte("ttc-live-page-versions-v1\x00"))
+		hash.Write(chunk.Allocator[:])
+		var encoded [8]byte
+		binary.BigEndian.PutUint64(encoded[:], chunk.Sequence)
+		hash.Write(encoded[:])
+		install := SparseChunkInstall{Kind: kind, MemCgID: memCgID}
+		for i, binding := range pages {
+			if i != 0 && pages[i-1].Slot == binding.Slot {
+				return nil, nil, nil, fmt.Errorf("live sparse chunk repeats slot %d", binding.Slot)
+			}
+			hash.Write([]byte{binding.Slot})
+			hash.Write(binding.Page.Allocator[:])
+			binary.BigEndian.PutUint64(encoded[:], binding.Page.Sequence)
+			hash.Write(encoded[:])
+			hash.Write(binding.Version.Allocator[:])
+			binary.BigEndian.PutUint64(encoded[:], binding.Version.Sequence)
+			hash.Write(encoded[:])
+			install.Runs = append(install.Runs, SparseChunkRun{Position: binding.Slot, Pages: 1, Page: binding.Page, Version: binding.Version})
+		}
+		copy(install.Object[:], hash.Sum(nil))
+		installs = append(installs, install)
+		objectBindings[install.Object] = pages
+	}
+	transaction, err := f.InstallSparseChunks(installs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = transaction.Abort()
+		}
+	}()
+	relocation := NewSparseRelocation()
+	newRanges := transaction.NewRanges()
+	var loads []RemoteLoadRange
+	for i, install := range installs {
+		key := chunks[i]
+		chunkLoad := &logicalChunkLoad{id: key.id, instance: key.instance}
+		resident, ok := f.SparseChunkRange(install.Object)
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("installed live chunk %x has no resident range", install.Object)
+		}
+		_, isNew := newRanges[install.Object]
+		for _, binding := range objectBindings[install.Object] {
+			// A 2 MiB page's slot is 0.
+			target := resident.Start + uint64(binding.Slot)*hostarch.PageSize
+			if err := relocation.AddRange(binding.ResourceID, memmap.FileRange{Start: binding.OldOffset, End: binding.OldOffset + binding.Length()}, target); err != nil {
+				return nil, nil, nil, err
+			}
+			if isNew {
+				load := RemoteLoadRange{Target: memmap.FileRange{Start: target, End: target + binding.Length()}, StreamOffset: binding.StreamOffset, logicalChunk: chunkLoad}
+				loads = append(loads, load)
+				chunkLoad.ranges = append(chunkLoad.ranges, load)
+			}
+		}
+	}
+	loads = orderAndCoalesceRemoteLoads(loads)
+	committed = true
+	return transaction, relocation, loads, nil
+}
+
+// An invalid page is a run of its own, which InstallSparseChunks reports,
+// even after one whose identities it continues.
+func TestInstallRemoteBindingsReportsInvalidPagesAlone(t *testing.T) {
+	var allocator LogicalAllocatorID
+	allocator[0] = 3
+	var bindings []CapturedPageBinding
+	for i := 0; i < 3; i++ {
+		page := LogicalPageID{Allocator: allocator, Sequence: uint64(i)}
+		chunk, slot := page.Chunk()
+		bindings = append(bindings, CapturedPageBinding{
+			OldOffset: uint64(i) * hostarch.PageSize, StreamOffset: uint64(i) * hostarch.PageSize, References: 1,
+			Page: page, Version: PageVersionID{Sequence: uint64(i)}, Chunk: chunk, Slot: slot,
+		})
+	}
+	want, got := newEmptyRemoteTestMemoryFile(t), newEmptyRemoteTestMemoryFile(t)
+	defer want.Destroy()
+	defer got.Destroy()
+	_, _, _, wantErr := referenceInstallRemoteBindings(want, bindings, usage.Anonymous, 0)
+	if _, _, _, err := got.InstallRemoteBindings(bindings, usage.Anonymous, 0); wantErr == nil || err == nil || err.Error() != wantErr.Error() {
+		t.Fatalf("InstallRemoteBindings returned %v, want %v", err, wantErr)
+	}
+}
+
+// remoteInstallForm is what an install of remote bindings makes, in a form
+// to compare whatever offsets its MemoryFile gave its units: its new units,
+// where each page relocates to, and its loads, each with its logical
+// chunk's.
+type remoteInstallForm struct {
+	NewUnits map[SparseChunkObjectID]uint64
+	// Runs are the identities of each unit of the install.
+	Runs        map[SparseChunkObjectID][]SparseChunkRun
+	Relocations map[checkpoint.ResourceID]map[uint64]remoteUnitOffset
+	Loads       []remoteLoadForm
+}
+
+// remoteUnitOffset is an offset of a MemoryFile as the unit that holds it
+// and the offset in that unit.
+type remoteUnitOffset struct {
+	Object SparseChunkObjectID
+	Offset uint64
+}
+
+type remoteLoadForm struct {
+	Target       remoteUnitOffset
+	Length       uint64
+	StreamOffset uint64
+	Chunk        LogicalChunkID
+	Instance     uint32
+	Ranges       []remoteChunkRangeForm
+}
+
+type remoteChunkRangeForm struct {
+	Target       remoteUnitOffset
+	Length       uint64
+	StreamOffset uint64
+	// Own is true if the range names the logical chunk it is a range of.
+	Own bool
+}
+
+func formOfRemoteInstall(f *MemoryFile, resident map[SparseChunkObjectID]bool, installation *SparseChunkInstallation, relocation *SparseRelocation, loads []RemoteLoadRange) remoteInstallForm {
+	type unit struct {
+		fr     memmap.FileRange
+		object SparseChunkObjectID
+	}
+	var units []unit
+	form := remoteInstallForm{NewUnits: make(map[SparseChunkObjectID]uint64), Relocations: make(map[checkpoint.ResourceID]map[uint64]remoteUnitOffset)}
+	for object, fr := range installation.NewRanges() {
+		form.NewUnits[object] = fr.Length()
+		units = append(units, unit{fr, object})
+	}
+	for object := range resident {
+		if fr, ok := f.SparseChunkRange(object); ok {
+			if _, ok := form.NewUnits[object]; !ok {
+				units = append(units, unit{fr, object})
+			}
+		}
+	}
+	sort.Slice(units, func(i, j int) bool { return units[i].fr.Start < units[j].fr.Start })
+	form.Runs = make(map[SparseChunkObjectID][]SparseChunkRun)
+	f.mu.Lock()
+	for _, u := range units {
+		form.Runs[u.object] = slices.Clone(f.sparseChunks[u.object].Runs)
+	}
+	f.mu.Unlock()
+	at := func(offset uint64) remoteUnitOffset {
+		i := sort.Search(len(units), func(i int) bool { return units[i].fr.End > offset })
+		if i == len(units) || units[i].fr.Start > offset {
+			return remoteUnitOffset{Offset: offset}
+		}
+		return remoteUnitOffset{Object: units[i].object, Offset: offset - units[i].fr.Start}
+	}
+	for resource, set := range relocation.resources {
+		pages := make(map[uint64]remoteUnitOffset)
+		for seg := set.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+			for old := seg.Start(); old < seg.End(); old += hostarch.PageSize {
+				pages[old] = at(seg.Value() + (old - seg.Start()))
+			}
+		}
+		form.Relocations[resource] = pages
+	}
+	for _, load := range loads {
+		entry := remoteLoadForm{Target: at(load.Target.Start), Length: load.Target.Length(), StreamOffset: load.StreamOffset}
+		if chunk := load.logicalChunk; chunk != nil {
+			entry.Chunk, entry.Instance = chunk.id, chunk.instance
+			for _, r := range chunk.ranges {
+				entry.Ranges = append(entry.Ranges, remoteChunkRangeForm{Target: at(r.Target.Start), Length: r.Target.Length(), StreamOffset: r.StreamOffset, Own: r.logicalChunk == chunk})
+			}
+		}
+		form.Loads = append(form.Loads, entry)
+	}
+	return form
+}
+
+// placementFree is err's message without the offsets of the target's
+// MemoryFile that one of a conflicting relocation names.
+func placementFree(err error) string {
+	message := err.Error()
+	if i := strings.Index(message, " -> "); i >= 0 && strings.HasPrefix(message, "conflicting sparse page relocation") {
+		return message[:i]
+	}
+	return message
+}
+
+// randomRemoteBindings returns the bindings that a capture sends of up to
+// 600 pages of few chunks, in versions of their slots, half of which follow
+// their pages', a sixteenth of them 2 MiB pages, at offsets of their
+// source's MemoryFile mostly in their logical order: in stream order, as a
+// source orders them.
+func randomRemoteBindings(t *testing.T, rng *rand.Rand, source *MemoryFile, allocators [2]LogicalAllocatorID) []CapturedPageBinding {
+	type pageVersion struct {
+		page    LogicalPageID
+		version PageVersionID
+	}
+	seen := make(map[pageVersion]bool)
+	var bindings []CapturedPageBinding
+	for i, n := 0, 1+rng.Intn(600); i < n; i++ {
+		pageID := LogicalPageID{Allocator: allocators[rng.Intn(2)], Sequence: uint64(rng.Intn(4 * logicalPagesPerChunk))}
+		version := PageVersionID{Allocator: allocators[rng.Intn(2)], Sequence: uint64(rng.Intn(1 << 12))}
+		if rng.Intn(2) == 0 {
+			// A version that follows its page's, as pages written in turn
+			// take them.
+			version = PageVersionID{Allocator: allocators[0], Sequence: pageID.Sequence + 3*pagesPerHugePage()}
+		}
+		huge := rng.Intn(16) == 0
+		if huge {
+			pageID.Sequence &^= pagesPerHugePage() - 1
+			version.Sequence &^= pagesPerHugePage() - 1
+		}
+		if seen[pageVersion{pageID, version}] {
+			continue
+		}
+		seen[pageVersion{pageID, version}] = true
+		chunk, slot := pageID.Chunk()
+		bindings = append(bindings, CapturedPageBinding{
+			References: 1 + uint64(rng.Intn(3)), Page: pageID, Version: version, Chunk: chunk, Slot: slot, Huge: huge,
+		})
+	}
+	sort.Slice(bindings, func(i, j int) bool {
+		left, right := &bindings[i], &bindings[j]
+		if c := bytes.Compare(left.Page.Allocator[:], right.Page.Allocator[:]); c != 0 {
+			return c < 0
+		}
+		if left.Page.Sequence != right.Page.Sequence {
+			return left.Page.Sequence < right.Page.Sequence
+		}
+		if c := bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:]); c != 0 {
+			return c < 0
+		}
+		return left.Version.Sequence < right.Version.Sequence
+	})
+	var offset uint64
+	for i := range bindings {
+		if rng.Intn(10) == 0 {
+			offset += uint64(rng.Intn(8)) * hostarch.PageSize
+		}
+		if bindings[i].Huge {
+			offset = (offset + hugepage - 1) &^ (hugepage - 1)
+		}
+		bindings[i].OldOffset = offset
+		offset += bindings[i].Length()
+	}
+	layout := CapturedMemoryLayout{
+		Regions:  []RemoteSnapshotRegion{{ID: 1, File: source, Range: memmap.FileRange{Start: 0, End: 1 << 40}}},
+		Bindings: bindings,
+	}
+	ordered, err := layout.ChunkOrdered()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ordered.Bindings
+}
+
+// InstallRemoteBindings installs, relocates and loads as it did before it
+// read its bindings in place: on random bindings, in stream order and not,
+// in a stream in chunk order and not, some of them malformed, and again once
+// installed, with or without a few versions changed; into a MemoryFile with
+// huge pages and one without.
+func TestInstallRemoteBindingsMatchesReference(t *testing.T) {
+	for _, huge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("huge=%t", huge), func(t *testing.T) {
+			var want, got *MemoryFile
+			if huge {
+				want, got = newHugeRemoteTestMemoryFile(t), newHugeRemoteTestMemoryFile(t)
+			} else {
+				want, got = newEmptyRemoteTestMemoryFile(t), newEmptyRemoteTestMemoryFile(t)
+			}
+			defer want.Destroy()
+			defer got.Destroy()
+			source := newLogicalPageTestMemoryFile()
+			var allocators [2]LogicalAllocatorID
+			allocators[0][0], allocators[1][0] = 1, 2
+			rng := rand.New(rand.NewSource(1))
+			const iterations = 160
+			var previous []CapturedPageBinding
+			failures, reuses := 0, 0
+			// The units the installs committed.
+			resident := make(map[SparseChunkObjectID]bool)
+			for iteration := 0; iteration < iterations; iteration++ {
+				var bindings []CapturedPageBinding
+				if previous != nil && rng.Intn(3) == 0 {
+					// Installed bindings again, which reuse their units
+					// unless a version changed.
+					reuses++
+					bindings = append([]CapturedPageBinding(nil), previous...)
+					for k := rng.Intn(3); k > 0; k-- {
+						b := &bindings[rng.Intn(len(bindings))]
+						if b.Huge {
+							b.Version.Sequence += pagesPerHugePage()
+						} else {
+							b.Version.Sequence++
+						}
+					}
+				} else {
+					bindings = randomRemoteBindings(t, rng, source, allocators)
+				}
+				switch iteration % 5 {
+				case 1:
+					rng.Shuffle(len(bindings), func(i, j int) { bindings[i], bindings[j] = bindings[j], bindings[i] })
+				case 4:
+					// A stream not in chunk order.
+					rng.Shuffle(len(bindings), func(i, j int) { bindings[i], bindings[j] = bindings[j], bindings[i] })
+					var offset uint64
+					for i := range bindings {
+						bindings[i].StreamOffset = offset
+						offset += bindings[i].Length()
+					}
+				case 2:
+					for i := range bindings {
+						if rng.Intn(2) == 0 {
+							bindings[i].ResourceID.ContainerName = "c"
+						}
+					}
+				case 3:
+					// A page bound twice, a stream offset given twice, or a
+					// binding without references.
+					i, j := rng.Intn(len(bindings)), rng.Intn(len(bindings))
+					switch rng.Intn(3) {
+					case 0:
+						bindings[j].OldOffset = bindings[i].OldOffset
+					case 1:
+						bindings[j].StreamOffset = bindings[i].StreamOffset
+					case 2:
+						bindings[j].References = 0
+					}
+				}
+				wantInstallation, wantRelocation, wantLoads, wantErr := referenceInstallRemoteBindings(want, bindings, usage.Anonymous, 0)
+				gotInstallation, gotRelocation, gotLoads, err := got.InstallRemoteBindings(bindings, usage.Anonymous, 0)
+				if wantErr != nil {
+					failures++
+					if err == nil || placementFree(err) != placementFree(wantErr) {
+						t.Fatalf("iteration %d: InstallRemoteBindings returned %v, want %v", iteration, err, wantErr)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("iteration %d: %v", iteration, err)
+				}
+				if (gotLoads == nil) != (wantLoads == nil) {
+					t.Fatalf("iteration %d: loads %v, want %v", iteration, gotLoads, wantLoads)
+				}
+				wantForm := formOfRemoteInstall(want, resident, wantInstallation, wantRelocation, wantLoads)
+				if gotForm := formOfRemoteInstall(got, resident, gotInstallation, gotRelocation, gotLoads); !reflect.DeepEqual(gotForm, wantForm) {
+					t.Fatalf("iteration %d: InstallRemoteBindings differs from the reference:\n got %+v\nwant %+v", iteration, gotForm, wantForm)
+				}
+				if rng.Intn(2) == 0 {
+					if err := wantInstallation.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					if err := gotInstallation.Commit(); err != nil {
+						t.Fatal(err)
+					}
+					for object := range wantForm.NewUnits {
+						resident[object] = true
+					}
+					previous = bindings
+				} else {
+					if err := wantInstallation.Abort(); err != nil {
+						t.Fatal(err)
+					}
+					if err := gotInstallation.Abort(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if failures == 0 || failures == iterations || reuses == 0 {
+				t.Fatalf("%d of %d installs failed and %d reused", failures, iterations, reuses)
+			}
+		})
 	}
 }
