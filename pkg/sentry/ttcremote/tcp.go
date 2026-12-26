@@ -246,7 +246,9 @@ func (s *TCPPageServer) SnapshotStats() pgalloc.RemoteSnapshotStats {
 func (s *TCPPageServer) StreamBytes() uint64 { return s.snapshot.StreamBytes() }
 
 // SetMetadata configures the immutable Kernel metadata stream advertised by
-// the session. It must be called before Serve.
+// the session. It must be called before Serve. The session keeps metadata,
+// which its caller must not change after: an envelope binds each page of
+// its family (42 MB for 2 GiB), too much to copy while a fork waits.
 func (s *TCPPageServer) SetMetadata(metadata []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -256,7 +258,7 @@ func (s *TCPPageServer) SetMetadata(metadata []byte) error {
 	if uint64(len(metadata)) > uint64(^uint32(0)) {
 		return errors.New("TCP page metadata exceeds 4 GiB protocol limit")
 	}
-	s.metadata = append([]byte(nil), metadata...)
+	s.metadata = metadata
 	return nil
 }
 

@@ -379,6 +379,9 @@ func TestTCPMetadataHandshakeAndChunkStream(t *testing.T) {
 	if err := server.SetMetadata(metadata); err != nil {
 		t.Fatal(err)
 	}
+	if &server.metadata[0] != &metadata[0] {
+		t.Fatal("the session serves a copy of its metadata")
+	}
 	got, err := FetchTCPMetadata(context.Background(), server.Addr().String(), token, 64<<10, 1<<20, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
