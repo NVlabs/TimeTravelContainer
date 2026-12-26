@@ -186,5 +186,8 @@ go_test(
     size = "small",
     srcs = ["console_follower_test.go"],
     library = ":cmd",
-    deps = ["//runsc/ttc/console"],
+    deps = [
+        "//runsc/boot",
+        "//runsc/ttc/console",
+    ],
 )

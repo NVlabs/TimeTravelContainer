@@ -5,9 +5,12 @@ package console
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"syscall"
 	"testing"
 )
 
@@ -152,6 +155,96 @@ func TestRotatingWriterPersistsEvictionStats(t *testing.T) {
 	}
 	if stats.EvictedGenerations != 2 || stats.EvictedBytes <= int64(encoded.Len()) {
 		t.Fatalf("reopened stats=%+v, want cumulative eviction", stats)
+	}
+}
+
+// A write that the disk cuts short, as RLIMIT_FSIZE cuts one here, leaves the
+// log as it was: part of a frame would garble the frames written after it.
+func TestRotatingWriterTakesBackAShortWrite(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cuts a write short with Linux's RLIMIT_FSIZE")
+	}
+	path := filepath.Join(t.TempDir(), "console.log")
+	w, err := NewRotatingWriter(path, 0)
+	if err != nil {
+		t.Fatalf("NewRotatingWriter: %v", err)
+	}
+	defer w.Close()
+	if err := WriteFrame(w, StreamStdout, []byte("first")); err != nil {
+		t.Fatalf("WriteFrame(first): %v", err)
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	cut := limit
+	cut.Cur = HeaderSize + 5 + 4
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &cut); err != nil {
+		t.Fatal(err)
+	}
+	err = WriteFrame(w, StreamStdout, []byte("second"))
+	if restoreErr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	if err == nil {
+		t.Fatal("a write past RLIMIT_FSIZE succeeded")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != HeaderSize+5 {
+		t.Errorf("the log is %d bytes after the cut write, want %d", info.Size(), HeaderSize+5)
+	}
+	if err := WriteFrame(w, StreamStdout, []byte("third")); err != nil {
+		t.Fatalf("WriteFrame(third): %v", err)
+	}
+	if got, want := readFrameStrings(t, path), []string{"first", "third"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("frames=%q, want %q", got, want)
+	}
+}
+
+// A rotation that fails once it has closed the active generation, as one
+// can on a full disk, is made again at the next write.
+func TestRotatingWriterRotatesAgainAfterAFailedRotation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root renames in a directory whose mode forbids it")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "console.log")
+	w, err := NewRotatingWriter(path, 28)
+	if err != nil {
+		t.Fatalf("NewRotatingWriter: %v", err)
+	}
+	for _, value := range []string{"first", "second"} {
+		if err := WriteFrame(w, StreamStdout, []byte(value)); err != nil {
+			t.Fatalf("WriteFrame(%q): %v", value, err)
+		}
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	err = WriteFrame(w, StreamStdout, []byte("third"))
+	if chmodErr := os.Chmod(dir, 0700); chmodErr != nil {
+		t.Fatal(chmodErr)
+	}
+	if err == nil {
+		t.Fatal("a rotation in a directory it may not write succeeded")
+	}
+	if err := WriteFrame(w, StreamStdout, []byte("fourth")); err != nil {
+		t.Fatalf("WriteFrame after the failed rotation: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := w.Write([]byte("closed")); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("Write after Close: %v, want %v", err, os.ErrClosed)
+	}
+	if got, want := readFrameStrings(t, path+RotatedSuffix), []string{"first", "second"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("rotated frames=%q, want %q", got, want)
+	}
+	if got, want := readFrameStrings(t, path), []string{"fourth"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("current frames=%q, want %q", got, want)
 	}
 }
 

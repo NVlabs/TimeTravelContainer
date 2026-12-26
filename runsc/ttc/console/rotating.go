@@ -64,6 +64,9 @@ type RotatingWriter struct {
 	size      int64
 	statsPath string
 	stats     RetentionStats
+	// closed is set by Close. Without it, a nil file is a rotation that
+	// failed once it had closed the active generation.
+	closed bool
 }
 
 // NewRotatingWriter opens path for append. maxBytes <= 0 disables rotation.
@@ -125,10 +128,19 @@ func NewRotatingWriterWithStats(path string, maxBytes int64, maxFiles int, stats
 	return w, nil
 }
 
-// Write implements io.Writer.
+// Write implements io.Writer. A write that fails leaves the log as it was: one
+// cut short, as a full disk cuts it, is taken back, as part of a frame would
+// garble every frame after it. A rotation that failed, as one also can on a
+// full disk, is made again at the next write, which opens the active
+// generation again if the rotation had closed it.
 func (w *RotatingWriter) Write(data []byte) (int, error) {
-	if w.file == nil {
+	if w.closed {
 		return 0, os.ErrClosed
+	}
+	if w.file == nil {
+		if err := w.reopen(); err != nil {
+			return 0, err
+		}
 	}
 	if w.maxBytes > 0 && w.size > 0 && w.size+int64(len(data)) > w.maxBytes {
 		if err := w.rotate(); err != nil {
@@ -136,12 +148,32 @@ func (w *RotatingWriter) Write(data []byte) (int, error) {
 		}
 	}
 	n, err := w.file.Write(data)
+	if err != nil && n > 0 && w.file.Truncate(w.size) == nil {
+		n = 0
+	}
 	w.size += int64(n)
 	return n, err
 }
 
+// reopen opens the active generation again, after a rotation that failed once
+// it had closed it.
+func (w *RotatingWriter) reopen() error {
+	file, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return fmt.Errorf("opening rotating console log again: %w", err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return fmt.Errorf("stating rotating console log: %w", err)
+	}
+	w.file, w.size = file, info.Size()
+	return nil
+}
+
 // Close closes the active generation.
 func (w *RotatingWriter) Close() error {
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

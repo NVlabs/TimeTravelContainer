@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -45,13 +47,37 @@ type familyFollower struct {
 	exited   chan struct{}
 }
 
+// consoleLogHeld bounds the output a console's follower holds while the
+// console's log refuses it, as a full disk refuses writes: past it, the oldest
+// output is dropped, as Docker's logging drops what its driver cannot write.
+const consoleLogHeld = 1 << 20
+
+// consoleLogRetry is how often a follower writes again what a console's log
+// refused while the console is quiet, and the console's end at its exit.
+const consoleLogRetry = 250 * time.Millisecond
+
+// consoleLog is a followed console's log.
+type consoleLog interface {
+	io.Writer
+	Close() error
+}
+
 // followedConsole is one console being followed, keyed by its lock's path.
 type followedConsole struct {
 	follow ttcconsole.Follow
 	lock   *os.File
 	output *os.File
-	log    *ttcconsole.RotatingWriter
+	log    consoleLog
 	done   chan struct{}
+	// stopped is set by stopCopy, for a copy that waits for the log to take
+	// the console's end rather than reads the pipe.
+	stopped atomic.Bool
+}
+
+// stopCopy ends the copy of the console: the pipe's close ends a read of it.
+func (console *followedConsole) stopCopy() {
+	console.stopped.Store(true)
+	_ = console.output.Close()
 }
 
 // runFamilyConsoleFollower serves the consoles of the family whose Sentry is
@@ -270,11 +296,12 @@ func copyFollowedConsole(console *followedConsole) {
 // open opens the console's log, and the pipe the Sentry pushes it through,
 // whose end for the Sentry it returns.
 func (console *followedConsole) open() (*os.File, error) {
-	var err error
 	request := &console.follow
-	if console.log, err = ttcconsole.NewRotatingWriterWithStats(request.Log, request.LogMaxBytes, request.LogMaxFiles, request.RetentionStats); err != nil {
+	log, err := ttcconsole.NewRotatingWriterWithStats(request.Log, request.LogMaxBytes, request.LogMaxFiles, request.RetentionStats)
+	if err != nil {
 		return nil, err
 	}
+	console.log = log
 	// pipe(2) and close-on-exec under ForkLock, as os.Pipe does where there
 	// is no pipe2(2): a concurrent exec must not inherit either end.
 	var fds [2]int
@@ -313,23 +340,37 @@ func (console *followedConsole) close() {
 }
 
 // copyPushedConsole copies a pushed console's frames to its log and records
-// its wait status, until the Sentry ends the push or it is stopped.
+// its wait status, until the Sentry ends the push or it is stopped. A log that
+// refuses frames, as one does on a full disk, does not end the copy: they are
+// held, up to consoleLogHeld, and written once it takes them again, and the
+// console's end waits for them, so that its readers see all its output and
+// its exit, as Docker's attached clients do.
 func copyPushedConsole(console *followedConsole) error {
-	reader := bufio.NewReaderSize(console.output, 64<<10)
+	queue := &consoleLogQueue{
+		log:       console.log,
+		errorPath: console.follow.Error,
+		output:    console.output,
+		reader:    bufio.NewReaderSize(console.output, 64<<10),
+	}
 	eof := map[byte]bool{}
 	oomKilled := false
 	for {
 		header := make([]byte, ttcconsole.HeaderSize)
-		if _, err := io.ReadFull(reader, header); err != nil {
+		if err := queue.read(header); err != nil {
 			if errors.Is(err, io.EOF) {
 				// The Sentry is gone without having ended the push: end the
 				// log's streams, as the process has.
 				for _, stream := range []byte{ttcconsole.StreamStdout, ttcconsole.StreamStderr} {
 					if !eof[stream] {
-						if err := ttcconsole.WriteFrame(console.log, stream, nil); err != nil {
+						var frame bytes.Buffer
+						if err := ttcconsole.WriteFrame(&frame, stream, nil); err != nil {
 							return err
 						}
+						queue.write(frame.Bytes(), 0, true)
 					}
+				}
+				if err := console.finish(queue, nil); err != nil {
+					return err
 				}
 				return errors.New("the Sentry stopped pushing the console before its process ended")
 			}
@@ -341,7 +382,7 @@ func copyPushedConsole(console *followedConsole) error {
 		}
 		frame := make([]byte, ttcconsole.HeaderSize+size)
 		copy(frame, header)
-		if _, err := io.ReadFull(reader, frame[ttcconsole.HeaderSize:]); err != nil {
+		if err := queue.read(frame[ttcconsole.HeaderSize:]); err != nil {
 			return fmt.Errorf("reading pushed console frame: %w", err)
 		}
 		switch stream := header[0]; stream {
@@ -355,8 +396,11 @@ func copyPushedConsole(console *followedConsole) error {
 			if oomKilled {
 				status |= ttcconsole.OOMKilledStatus
 			}
-			return ttcconsole.WriteWaitStatus(console.follow.WaitStatus, status)
+			return console.finish(queue, func() error {
+				return ttcconsole.WriteWaitStatus(console.follow.WaitStatus, status)
+			})
 		case boot.ConsolePushError:
+			queue.flush()
 			return errors.New(string(frame[ttcconsole.HeaderSize:]))
 		default:
 			decoded, _, complete, err := ttcconsole.DecodeFrame(frame)
@@ -366,15 +410,140 @@ func copyPushedConsole(console *followedConsole) error {
 			if !complete {
 				return errors.New("incomplete pushed console frame")
 			}
-			// One write keeps the frame in one log generation.
-			if _, err := console.log.Write(frame); err != nil {
-				return fmt.Errorf("writing console log: %w", err)
-			}
+			queue.write(frame, len(decoded.Data), decoded.EOF)
 			if decoded.EOF {
 				eof[stream] = true
 			}
 		}
 	}
+}
+
+// finish writes the frames queue holds and then, unless last is nil, calls
+// last, trying again every consoleLogRetry while either fails, until the copy
+// is stopped: the console's readers wait for its end, and ttcd for its wait
+// status, which tells a branch's exit from its loss.
+func (console *followedConsole) finish(queue *consoleLogQueue, last func() error) error {
+	for {
+		err := queue.refused
+		if queue.flush() {
+			if last == nil {
+				return nil
+			}
+			if err = last(); err == nil {
+				return nil
+			}
+		}
+		if console.stopped.Load() {
+			if err == nil {
+				err = queue.refused
+			}
+			return fmt.Errorf("stopped before the console's log took its end: %v", err)
+		}
+		time.Sleep(consoleLogRetry)
+	}
+}
+
+// consoleLogQueue writes a console's frames to its log, in order, holding
+// those the log refuses until it takes them.
+type consoleLogQueue struct {
+	log       io.Writer
+	errorPath string
+	output    *os.File
+	reader    *bufio.Reader
+	held      []heldConsoleFrame
+	heldBytes int
+	// refused is why the log first refused a frame since it last took all,
+	// and dropped how much output was dropped since then.
+	refused error
+	dropped int
+	// deadline is whether a read of output has a deadline.
+	deadline bool
+}
+
+// heldConsoleFrame is a frame a console's log refused: of output bytes of
+// output, or the end of its stream.
+type heldConsoleFrame struct {
+	frame  []byte
+	output int
+	eof    bool
+}
+
+// write writes frame, whose output is output bytes long or which ends its
+// stream, after the frames held, or holds it.
+func (q *consoleLogQueue) write(frame []byte, output int, eof bool) {
+	if q.flush() {
+		_, err := q.log.Write(frame)
+		if err == nil {
+			return
+		}
+		q.refused = err
+	}
+	q.held = append(q.held, heldConsoleFrame{frame: frame, output: output, eof: eof})
+	q.heldBytes += len(frame)
+	if q.heldBytes <= consoleLogHeld {
+		return
+	}
+	// The oldest output goes first. The newest frame stays, and so do ends
+	// of streams: one dropped would never end for the stream's readers.
+	kept := q.held[:0]
+	for i, held := range q.held {
+		if q.heldBytes > consoleLogHeld && !held.eof && i != len(q.held)-1 {
+			q.heldBytes -= len(held.frame)
+			q.dropped += held.output
+			continue
+		}
+		kept = append(kept, held)
+	}
+	for i := len(kept); i < len(q.held); i++ {
+		q.held[i] = heldConsoleFrame{}
+	}
+	q.held = kept
+}
+
+// flush writes the frames held, in order, until the log refuses one, and
+// reports whether it took them all. Output dropped while it refused them is
+// recorded with the console's diagnostics once it takes them.
+func (q *consoleLogQueue) flush() bool {
+	for len(q.held) != 0 {
+		if _, err := q.log.Write(q.held[0].frame); err != nil {
+			if q.refused == nil {
+				q.refused = err
+			}
+			return false
+		}
+		q.heldBytes -= len(q.held[0].frame)
+		q.held[0] = heldConsoleFrame{}
+		q.held = q.held[1:]
+	}
+	if q.refused != nil && q.dropped != 0 {
+		recordFollowError(q.errorPath, fmt.Errorf("dropped %d bytes of output that its log refused: %w", q.dropped, q.refused))
+	}
+	q.refused, q.dropped = nil, 0
+	return true
+}
+
+// read fills buf from the pushed console. While frames are held, it writes
+// them again whenever the push has been quiet for consoleLogRetry.
+func (q *consoleLogQueue) read(buf []byte) error {
+	for n := 0; n < len(buf); {
+		if len(q.held) != 0 {
+			q.deadline = q.output.SetReadDeadline(time.Now().Add(consoleLogRetry)) == nil
+		} else if q.deadline {
+			q.deadline = q.output.SetReadDeadline(time.Time{}) != nil
+		}
+		m, err := q.reader.Read(buf[n:])
+		n += m
+		switch {
+		case err == nil:
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			q.flush()
+		case errors.Is(err, io.EOF) && n != 0:
+			return io.ErrUnexpectedEOF
+		default:
+			return err
+		}
+	}
+	return nil
 }
 
 // recordFollowError appends why following a console failed to its error file.
@@ -403,7 +572,7 @@ func (f *familyFollower) stop(key string) {
 	f.mu.Unlock()
 	for _, console := range consoles {
 		// Closing the pipe ends the copy, and the Sentry's next write.
-		_ = console.output.Close()
+		console.stopCopy()
 		<-console.done
 	}
 }
