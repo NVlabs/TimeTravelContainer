@@ -350,6 +350,15 @@ type Store struct {
 	state      graphState
 	poisoned   error
 	journalEnd int64
+	// rollbackPoison is the store's poison while what poisoned it is a
+	// record that it failed to append and then failed to take back, as a
+	// disk that is full can refuse both. The journal may hold any of the
+	// record past its end, as it may after a writer crashed appending: a
+	// reload that holds graph.lock exclusively finds out, as reopening the
+	// store would, and the store's next operation reloads so and goes on
+	// (see recoverLocked). Any other poison, such as a sync that failed,
+	// still needs a reopen.
+	rollbackPoison error
 	// sizedJournal is whether the generation's journal ends at its file's
 	// end, as one of sizedJournalFormatVersion does, rather than at the zero
 	// word after its records.
@@ -639,7 +648,8 @@ func (s *Store) Reload() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", s.poisoned)
+		// Recovering reloads the graph.
+		return s.recoverLocked()
 	}
 	if s.externalTransaction {
 		// The transaction holds graph.lock, and began with a reload: until it
@@ -703,7 +713,8 @@ func (s *Store) ReloadForWrite() error {
 		return errors.New("ReloadForWrite is only valid for an externally-coordinated TTC graph")
 	}
 	if s.poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", s.poisoned)
+		// Recovering reloads the graph as ReloadForWrite does.
+		return s.recoverLocked()
 	}
 	if err := hostthread.Flock(int(s.lock.Fd()), syscall.LOCK_EX); err != nil {
 		return err
@@ -746,8 +757,8 @@ func (s *Store) BeginExternalTransaction() error {
 	if s.externalTransaction {
 		return errors.New("TTC snapshot graph external transaction is already active")
 	}
-	if s.poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", s.poisoned)
+	if err := s.recoverLocked(); err != nil {
+		return err
 	}
 	if err := hostthread.Flock(int(s.lock.Fd()), syscall.LOCK_EX); err != nil {
 		return err
@@ -805,6 +816,9 @@ func (s *Store) beginImplicitExternalMutationLocked() (bool, error) {
 	if !s.externallyCoordinated || s.externalTransaction {
 		return false, nil
 	}
+	if err := s.recoverLocked(); err != nil {
+		return false, err
+	}
 	if err := hostthread.Flock(int(s.lock.Fd()), syscall.LOCK_EX); err != nil {
 		return false, err
 	}
@@ -821,6 +835,49 @@ func (s *Store) endImplicitExternalMutationLocked(acquired bool) {
 		s.implicitExternalTransaction = false
 		_ = syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
 	}
+}
+
+// poisonedError is what a poisoned store answers.
+func poisonedError(poisoned error) error {
+	return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", poisoned)
+}
+
+// recoverLocked resolves the store's poison if a rollback that failed left
+// it (see rollbackPoison): it reloads the graph as reopening the store would,
+// repairing what the journal holds past its records, with graph.lock held
+// exclusively, which an externally-coordinated store takes unless a fence of
+// its own holds it. While the reload fails, as it does while the disk is
+// still full, the store stays poisoned; any other poison stays as it is.
+//
+// Preconditions: s.mu is locked.
+func (s *Store) recoverLocked() error {
+	if s.poisoned == nil {
+		return nil
+	}
+	poisoned := s.poisoned
+	if poisoned != s.rollbackPoison || s.journal == nil {
+		return poisonedError(poisoned)
+	}
+	if s.externallyCoordinated && !s.externalTransaction && !s.implicitExternalTransaction {
+		if err := hostthread.Flock(int(s.lock.Fd()), syscall.LOCK_EX); err != nil {
+			return err
+		}
+		defer syscall.Flock(int(s.lock.Fd()), syscall.LOCK_UN)
+	}
+	s.poisoned, s.rollbackPoison = nil, nil
+	if err := s.reloadForExternalWriteLocked(); err != nil {
+		if s.poisoned == nil {
+			s.poisoned, s.rollbackPoison = poisoned, poisoned
+		}
+		return fmt.Errorf("TTC snapshot graph cannot reload after an uncertain journal commit (%v): %w", poisoned, err)
+	}
+	if !s.sizedJournal {
+		// The record and the zeros meant to take it back may each be
+		// written in part: the next append clears the space past the
+		// records first.
+		s.journalTailDirty = true
+	}
+	return nil
 }
 
 // journalSize returns the size of the journal file. Every reload checks it,
@@ -2925,7 +2982,16 @@ func (s *Store) commitLockedWithMaterializedReferences(ops []journalOp, referenc
 // filesystem operations after their compact WAL record has been appended.
 func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Object, prepared func(*graphState) error) error {
 	if s.poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", s.poisoned)
+		generation, sequence := s.generation, s.state.Sequence
+		if err := s.recoverLocked(); err != nil {
+			return err
+		}
+		if s.generation != generation || s.state.Sequence != sequence {
+			// The record of the uncertain commit was whole, and the
+			// graph holds it now: ops, and the counts of references,
+			// were built before it.
+			return errors.New("TTC snapshot graph holds the record of an uncertain journal commit that this transaction was prepared before")
+		}
 	}
 	// An externally-coordinated Store may coexist with manager and Sentry
 	// handles for the same graph. Every mutation must retain graph.lock from
@@ -3065,6 +3131,7 @@ func (s *Store) commitLockedPrepared(ops []journalOp, references map[ObjectID]Ob
 		}
 		if err != nil {
 			s.poisoned = fmt.Errorf("%v; journal rollback failed: %w", cause, err)
+			s.rollbackPoison = s.poisoned
 			return s.poisoned
 		}
 		return cause
@@ -3160,8 +3227,8 @@ func writeFullAt(file *os.File, data []byte, offset int64) error {
 func (s *Store) Sync() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", s.poisoned)
+	if err := s.recoverLocked(); err != nil {
+		return err
 	}
 	if s.journal == nil {
 		return errors.New("TTC snapshot graph is closed")
@@ -3195,7 +3262,8 @@ func (s *Store) SyncConcurrent() error {
 	sized, end := s.sizedJournal, s.journalEnd
 	s.mu.RUnlock()
 	if poisoned != nil {
-		return fmt.Errorf("TTC snapshot graph requires reopen after an uncertain journal commit: %w", poisoned)
+		// Recovering holds the store, as Sync does.
+		return s.Sync()
 	}
 	if journal == nil {
 		return errors.New("TTC snapshot graph is closed")

@@ -6,6 +6,7 @@ package ttcsnapshot
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -402,5 +403,268 @@ func TestJournalSyncNotesTheSyncedEnd(t *testing.T) {
 	}
 	if synced := journalSyncedEnd(journalFile(t, dir, store.generation)); synced != store.journalEnd {
 		t.Fatalf("journal noted %d synced concurrently, its records end at %d", synced, store.journalEnd)
+	}
+}
+
+// failAppends gives store its journal read-only, so that an append fails and
+// the zeros meant to take it back fail as well, as a disk that is full can
+// refuse both. The function it returns gives the journal back, as freeing
+// the disk does.
+func failAppends(t *testing.T, store *Store) func() {
+	t.Helper()
+	readOnly, err := os.Open(filepath.Join(store.dir, graphJournalName(store.generation)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writable := store.journal
+	store.journal = readOnly
+	return func() {
+		store.journal = writable
+		readOnly.Close()
+	}
+}
+
+// writeJournalAt writes data to the journal of store's generation at offset,
+// as an append that failed may have.
+func writeJournalAt(t *testing.T, store *Store, data []byte, offset int64) {
+	t.Helper()
+	file, err := os.OpenFile(filepath.Join(store.dir, graphJournalName(store.generation)), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if _, err := file.WriteAt(data, offset); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tornRecord is the start of a record, as an append that failed can leave.
+func tornRecord() []byte {
+	var size [4]byte
+	binary.BigEndian.PutUint32(size[:], 100)
+	return append(size[:], "partial"...)
+}
+
+// failAllocation makes an allocation of store's fail with its rollback, and
+// checks the poison it leaves.
+func failAllocation(t *testing.T, store *Store) {
+	t.Helper()
+	allocateFailing := func() {
+		if _, err := store.AllocateWorking(); err == nil {
+			t.Fatal("an append to a journal that cannot be written succeeded")
+		}
+	}
+	if store.externallyCoordinated {
+		withExternalTransaction(t, store, allocateFailing)
+	} else {
+		allocateFailing()
+	}
+	if store.poisoned == nil || store.poisoned != store.rollbackPoison {
+		t.Fatalf("a failed rollback left the store's poison %v", store.poisoned)
+	}
+}
+
+// checkReopened checks that a reopened copy of store's graph is store's.
+func checkReopened(t *testing.T, store *Store) {
+	t.Helper()
+	reopened, err := Open(copyGraph(t, store.dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got, want := reopened.Inspect(), store.Inspect(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reopened graph differs:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+// checkRecordsEnd checks that the journal of store's generation holds nothing
+// but zeros past the store's records.
+func checkRecordsEnd(t *testing.T, store *Store) {
+	t.Helper()
+	data := journalFile(t, store.dir, store.generation)
+	if end := journalRecordsEnd(t, data); int64(end) != store.journalEnd || !bytes.Equal(data[end:], make([]byte, len(data)-end)) {
+		t.Fatal("an append after recovering left part of the failed record past its own")
+	}
+}
+
+// An append that fails, and whose rollback fails too, as both can on a full
+// disk, leaves the journal holding any of its record. The store stays
+// poisoned while it cannot repair the journal, and its next operation once
+// it can reloads as reopening it would, and goes on.
+func TestJournalRollbackFailureRecovers(t *testing.T) {
+	for _, entry := range []struct {
+		name string
+		call func(*Store) error
+	}{
+		{"Reload", (*Store).Reload},
+		{"ReloadForWrite", (*Store).ReloadForWrite},
+		{"BeginExternalTransaction", func(store *Store) error {
+			if err := store.BeginExternalTransaction(); err != nil {
+				return err
+			}
+			return store.EndExternalTransaction()
+		}},
+		{"Sync", (*Store).Sync},
+		{"SyncConcurrent", (*Store).SyncConcurrent},
+	} {
+		t.Run(entry.name, func(t *testing.T) {
+			store, err := OpenExternallyCoordinated(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			withExternalTransaction(t, store, func() { allocate(t, store, 2) })
+			want := store.Inspect()
+			giveBack := failAppends(t, store)
+			failAllocation(t, store)
+			writeJournalAt(t, store, tornRecord(), store.journalEnd)
+			if err := entry.call(store); err == nil {
+				t.Fatalf("%s repaired a journal that cannot be written", entry.name)
+			}
+			if store.poisoned == nil || store.poisoned != store.rollbackPoison {
+				t.Fatalf("a failed recovery left the store's poison %v", store.poisoned)
+			}
+			giveBack()
+			if err := entry.call(store); err != nil {
+				t.Fatalf("%s once the journal can be written: %v", entry.name, err)
+			}
+			if store.poisoned != nil {
+				t.Fatalf("recovered store is still poisoned: %v", store.poisoned)
+			}
+			if got := store.Inspect(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("recovered graph differs:\n got %+v\nwant %+v", got, want)
+			}
+			withExternalTransaction(t, store, func() { allocate(t, store, 1) })
+			checkRecordsEnd(t, store)
+			checkReopened(t, store)
+		})
+	}
+}
+
+// The zeros meant to take back a record may be written in part too, leaving
+// the word at the records' end zero and part of the record past it: a store
+// that recovers clears the space past its records before it appends.
+func TestJournalRollbackFailureClearsWhatTheRecordLeft(t *testing.T) {
+	store, err := OpenExternallyCoordinated(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	withExternalTransaction(t, store, func() { allocate(t, store, 2) })
+	giveBack := failAppends(t, store)
+	failAllocation(t, store)
+	writeJournalAt(t, store, []byte("the rest of a record"), store.journalEnd+4096)
+	giveBack()
+	if err := store.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	withExternalTransaction(t, store, func() { allocate(t, store, 1) })
+	checkRecordsEnd(t, store)
+	checkReopened(t, store)
+}
+
+// An append that reports failing may have written its record whole: a store
+// that recovers reads it back, as reopening it would, and as every other
+// store of the graph does.
+func TestJournalRollbackFailureReadsBackAWholeRecord(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenExternallyCoordinated(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	withExternalTransaction(t, store, func() { allocate(t, store, 2) })
+	// The same allocation in a copy of the graph appends the record.
+	copied, err := OpenExternallyCoordinated(copyGraph(t, dir, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer copied.Close()
+	start := copied.journalEnd
+	withExternalTransaction(t, copied, func() { allocate(t, copied, 1) })
+	record := journalFile(t, copied.dir, copied.generation)[start:copied.journalEnd]
+	giveBack := failAppends(t, store)
+	failAllocation(t, store)
+	writeJournalAt(t, store, record, store.journalEnd)
+	giveBack()
+	if err := store.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := store.Inspect(), copied.Inspect(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("recovered graph differs from the one the record was appended to:\n got %+v\nwant %+v", got, want)
+	}
+	withExternalTransaction(t, store, func() { allocate(t, store, 1) })
+	checkRecordsEnd(t, store)
+	checkReopened(t, store)
+}
+
+// A store of its own recovers at its next commit, and refuses one prepared
+// before a record that it reads back whole.
+func TestJournalRollbackFailureRecoversAtACommit(t *testing.T) {
+	for _, whole := range []bool{false, true} {
+		t.Run(fmt.Sprintf("whole=%t", whole), func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			allocate(t, store, 2)
+			copied, err := Open(copyGraph(t, dir, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer copied.Close()
+			start := copied.journalEnd
+			allocate(t, copied, 1)
+			record := journalFile(t, copied.dir, copied.generation)[start:copied.journalEnd]
+			giveBack := failAppends(t, store)
+			failAllocation(t, store)
+			if whole {
+				writeJournalAt(t, store, record, store.journalEnd)
+			} else {
+				writeJournalAt(t, store, tornRecord(), store.journalEnd)
+			}
+			giveBack()
+			id, err := store.AllocateWorking()
+			if whole {
+				if err == nil {
+					t.Fatalf("a commit prepared before the record read back allocated %d", id)
+				}
+				if got, want := store.Inspect(), copied.Inspect(); !reflect.DeepEqual(got, want) {
+					t.Fatalf("recovered graph differs from the one the record was appended to:\n got %+v\nwant %+v", got, want)
+				}
+				if id, err = store.AllocateWorking(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatalf("a commit once the journal can be written: %v", err)
+			}
+			if store.poisoned != nil {
+				t.Fatalf("recovered store is still poisoned: %v", store.poisoned)
+			}
+			if want := SnapshotID(4); whole && id != want || !whole && id != want-1 {
+				t.Fatalf("recovered store allocated %d", id)
+			}
+			checkRecordsEnd(t, store)
+			checkReopened(t, store)
+		})
+	}
+}
+
+// Any other poison, such as a sync that failed, still needs a reopen.
+func TestJournalOtherPoisonNeedsReopen(t *testing.T) {
+	store, err := OpenExternallyCoordinated(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	poison := errors.New("sync failed")
+	store.poisoned = poison
+	if err := store.Reload(); err == nil || !errors.Is(err, poison) || !strings.Contains(err.Error(), "requires reopen") {
+		t.Fatalf("a store a sync poisoned reloaded: %v", err)
+	}
+	if store.poisoned != poison {
+		t.Fatalf("store's poison is %v, want %v", store.poisoned, poison)
 	}
 }
