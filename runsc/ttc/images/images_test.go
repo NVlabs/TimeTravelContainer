@@ -4,10 +4,13 @@
 package images
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -964,6 +967,41 @@ func TestClosingTheStoreRemovesTransactionsNoWriteWillFinish(t *testing.T) {
 	}
 	if !slices.Equal(left, []string{"layer-sha256:0123"}) {
 		t.Errorf("transactions left: %q, want only the recent pull's", left)
+	}
+}
+
+// A load cut short, by an archive that ended or a disk that refused its layer
+// room, left the layer it was writing in the content store for a day, which
+// kept a full disk full. It now removes it.
+func TestAFailedLoadLeavesNoTransaction(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	layer := bytes.Repeat([]byte("partial layer "), 8192)
+	sum := sha256.Sum256(layer)
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writer.WriteHeader(&tar.Header{Name: "blobs/sha256/" + hex.EncodeToString(sum[:]), Mode: 0644, Size: int64(len(layer)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(layer); err != nil {
+		t.Fatal(err)
+	}
+	// The archive ends halfway through the layer, past its 512-byte header.
+	truncated := archive.Bytes()[:512+len(layer)/2]
+	if _, err := Load(ctx, LoadOptions{Root: root, Archive: bytes.NewReader(truncated)}); err == nil {
+		t.Fatal("loading a truncated archive succeeded")
+	}
+	store, err := openNativeStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	statuses, err := store.content.ListStatuses(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range statuses {
+		t.Errorf("the failed load left transaction %q of %d bytes", status.Ref, status.Offset)
 	}
 }
 

@@ -31,7 +31,8 @@ const commitIngestPrefix = "ttc-commit-"
 
 // staleIngestAge is how long a pull's or a load's transaction may go
 // unwritten before a store removes it: a day, as containerd keeps one for
-// the lease of the pull that made it.
+// the lease of the pull that made it. One that fails removes its own as it
+// returns, a pull only when the disk refused it room (see Pull and Load).
 const staleIngestAge = 24 * time.Hour
 
 type imageRecord struct {
@@ -204,6 +205,44 @@ func pruneNativeIngestDirectories(root string, now time.Time) error {
 		}
 	}
 	return result
+}
+
+// ingestRecorder is a content store that records the transaction of each
+// write it opens, for a load or a pull that fails to abort the ones it left.
+type ingestRecorder struct {
+	content.Store
+	mu   sync.Mutex
+	refs []string
+}
+
+// Writer implements content.Ingester.Writer.
+func (r *ingestRecorder) Writer(ctx context.Context, opts ...content.WriterOpt) (content.Writer, error) {
+	var options content.WriterOpts
+	for _, opt := range opts {
+		if err := opt(&options); err != nil {
+			return nil, err
+		}
+	}
+	r.mu.Lock()
+	r.refs = append(r.refs, options.Ref)
+	r.mu.Unlock()
+	return r.Store.Writer(ctx, opts...)
+}
+
+// abort removes the transactions of the writes the recorder opened. One whose
+// write committed is gone already.
+func (r *ingestRecorder) abort(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, ref := range r.refs {
+		_ = r.Store.Abort(ctx, ref)
+	}
+}
+
+// diskFull says whether err is a file system's refusal of a write for want of
+// room.
+func diskFull(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
 }
 
 // lastWritten returns the newest modification time of a transaction's

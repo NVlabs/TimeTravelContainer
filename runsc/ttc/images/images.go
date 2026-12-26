@@ -312,8 +312,16 @@ func Pull(ctx context.Context, opts PullOptions) (Info, error) {
 	if opts.Progress != nil {
 		fetcher = progressFetcher{Fetcher: fetcher, progress: opts.Progress}
 	}
-	handler := containerdimages.Handlers(remotes.FetchHandler(store.content, fetcher), children)
+	// The layers a failed pull was fetching stay for a retry to resume (see
+	// pruneNativeIngestDirectories), as Docker's and containerd's do not, but
+	// not when the disk refused them room: kept, they would keep it full, and
+	// nothing else may remove them for a day.
+	ingests := &ingestRecorder{Store: store.content}
+	handler := containerdimages.Handlers(remotes.FetchHandler(ingests, fetcher), children)
 	if err := containerdimages.Dispatch(ctx, handler, nil, target); err != nil {
+		if diskFull(err) {
+			ingests.abort(context.Background())
+		}
 		return Info{}, fmt.Errorf("pulling %q: %w", reference, err)
 	}
 	manifest, err := containerdimages.Manifest(ctx, store.content, target, matcher)
@@ -387,9 +395,14 @@ func Load(ctx context.Context, opts LoadOptions) ([]ImportedImage, error) {
 		return nil, err
 	}
 	defer store.close()
+	// A load that fails removes the layers it was writing, as Docker's and
+	// containerd's do: a retry reads its archive again anyway, and kept, they
+	// would hold a disk that refused them room full for a day.
+	ingests := &ingestRecorder{Store: store.content}
 	complete := false
 	defer func() {
 		if !complete {
+			ingests.abort(context.Background())
 			_ = store.garbageCollect(context.Background())
 		}
 	}()
@@ -399,7 +412,7 @@ func Load(ctx context.Context, opts LoadOptions) ([]ImportedImage, error) {
 		return nil, fmt.Errorf("detecting image archive compression: %w", err)
 	}
 	defer decompressed.Close()
-	index, err := archive.ImportIndex(ctx, store.content, decompressed)
+	index, err := archive.ImportIndex(ctx, ingests, decompressed)
 	if err != nil {
 		return nil, fmt.Errorf("reading image archive: %w", err)
 	}
