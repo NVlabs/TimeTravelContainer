@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1002,6 +1003,88 @@ func TestAFailedLoadLeavesNoTransaction(t *testing.T) {
 	}
 	for _, status := range statuses {
 		t.Errorf("the failed load left transaction %q of %d bytes", status.Ref, status.Offset)
+	}
+}
+
+// noise reads pseudo-random bytes, which do not compress, without end.
+type noise struct{ x uint64 }
+
+// Read implements io.Reader.
+func (n *noise) Read(p []byte) (int, error) {
+	for i := range p {
+		n.x ^= n.x << 13
+		n.x ^= n.x >> 7
+		n.x ^= n.x << 17
+		p[i] = byte(n.x)
+	}
+	return len(p), nil
+}
+
+// A commit whose layer the disk refused room said so twice, "compressing
+// committed layer: ...: no space left on device" and the refusal again on
+// a line of its own, as closing the compressor returned its failed write's
+// error again. It says so once.
+func TestACommitTheDiskRefusesSaysSoOnce(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	refusal := error(syscall.ENOSPC)
+	saved := newContentStore
+	t.Cleanup(func() { newContentStore = saved })
+	newContentStore = func(root string) (content.Store, error) {
+		local, err := saved(root)
+		if err != nil {
+			return nil, err
+		}
+		// The layer's gzip header goes, and its first segment is refused.
+		store := &refusingStore{Store: local, prefix: commitIngestPrefix + "layer-", room: 1024}
+		store.err.Store(&refusal)
+		return store, nil
+	}
+	config := ocispec.Image{
+		Platform: ocispec.Platform{Architecture: runtime.GOARCH, OS: "linux"},
+		RootFS:   ocispec.RootFS{Type: "layers"},
+	}
+	configData, err := json.Marshal(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	algorithm := ocispec.Descriptor{Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}.Digest.Algorithm()
+	configDescriptor := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageConfig, Digest: algorithm.FromBytes(configData), Size: int64(len(configData))}
+	manifest := ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Config: configDescriptor}
+	manifest.SchemaVersion = 2
+	manifestData, err := json.Marshal(&manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: algorithm.FromBytes(manifestData), Size: int64(len(manifestData))}
+	store, err := openNativeStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ref, blob := range map[string][]byte{"base-config": configData, "base-manifest": manifestData} {
+		descriptor := configDescriptor
+		if ref == "base-manifest" {
+			descriptor = target
+		}
+		if err := content.WriteBlob(ctx, store.content, ref, bytes.NewReader(blob), descriptor); err != nil {
+			store.close()
+			t.Fatal(err)
+		}
+	}
+	const base = "docker.io/library/base:latest"
+	store.catalog.Images[base] = imageRecord{Info: Info{Reference: base, Digest: target.Digest.String(), Platform: "linux/" + runtime.GOARCH}, Target: target}
+	if err := store.saveCatalog(); err != nil {
+		store.close()
+		t.Fatal(err)
+	}
+	store.close()
+	// The layer has no end: only the refusal ends its copy.
+	_, err = Commit(ctx, CommitOptions{Root: root, BaseDigest: target.Digest.String(), Reference: "full:v1", Layer: &noise{x: 1}})
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("committing onto a full disk: got %v, want %v", err, syscall.ENOSPC)
+	}
+	if n := strings.Count(err.Error(), syscall.ENOSPC.Error()); n != 1 {
+		t.Errorf("committing onto a full disk said %q, which names the refusal %d times, want once", err, n)
 	}
 }
 

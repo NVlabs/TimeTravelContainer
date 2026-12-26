@@ -908,9 +908,13 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	_, copyErr := io.Copy(compressor, io.TeeReader(opts.Layer, diffDigester.Hash()))
-	closeErr := compressor.Close()
-	if err := errors.Join(copyErr, closeErr); err != nil {
+	_, err = io.Copy(compressor, io.TeeReader(opts.Layer, diffDigester.Hash()))
+	// The compressor's errors stick: closing it after a failed write returns
+	// that write's error again, which, reported twice, read as two failures.
+	if closeErr := compressor.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return Info{}, fmt.Errorf("compressing committed layer: %w", err)
 	}
 	status, err := writer.Status()

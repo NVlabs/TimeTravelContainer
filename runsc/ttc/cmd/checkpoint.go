@@ -545,13 +545,8 @@ func (b *runtimeBackend) saveCheckpointDehydration(info ttcbundle.ContainerInfo,
 			growPipe(writer)
 			compressed := make(chan error, 1)
 			go func() {
-				compressor, err := pflate.NewWriter(memory, flate.BestSpeed)
-				if err == nil {
-					// As much at once as the pipe holds.
-					_, err = io.CopyBuffer(compressor, reader, make([]byte, 1<<20))
-					err = errors.Join(err, compressor.Close())
-					segments = compressor.Segments()
-				}
+				var err error
+				segments, err = compressMemory(memory, reader)
 				// Drain what is left if compressing failed, so the Sentry's
 				// writes do not block.
 				_, _ = io.Copy(io.Discard, reader)
@@ -579,6 +574,23 @@ func (b *runtimeBackend) saveCheckpointDehydration(info ttcbundle.ContainerInfo,
 		return nil, err
 	}
 	return segments, os.WriteFile(filepath.Join(stateDir, checkpointControlName), data, 0600)
+}
+
+// compressMemory compresses what reader holds onto memory as a stream of
+// segments, and returns their compressed lengths.
+func compressMemory(memory io.Writer, reader io.Reader) ([]int64, error) {
+	compressor, err := pflate.NewWriter(memory, flate.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	// As much at once as the pipe holds.
+	_, err = io.CopyBuffer(compressor, reader, make([]byte, 1<<20))
+	// The compressor's errors stick: closing it after a failed write returns
+	// that write's error again, which, reported twice, read as two failures.
+	if closeErr := compressor.Close(); err == nil {
+		err = closeErr
+	}
+	return compressor.Segments(), err
 }
 
 // recordedCapture replays a memory capture stream recorded to a file. The

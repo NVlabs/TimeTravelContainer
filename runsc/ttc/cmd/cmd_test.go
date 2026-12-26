@@ -14193,6 +14193,49 @@ func TestLifecycleStateRefusal(t *testing.T) {
 	}
 }
 
+// noise reads pseudo-random bytes, which do not compress, without end.
+type noise struct{ x uint64 }
+
+// Read implements io.Reader.
+func (n *noise) Read(p []byte) (int, error) {
+	for i := range p {
+		n.x ^= n.x << 13
+		n.x ^= n.x >> 7
+		n.x ^= n.x << 17
+		p[i] = byte(n.x)
+	}
+	return len(p), nil
+}
+
+// refusingFile takes room bytes, and refuses the rest for want of room.
+type refusingFile struct{ room int }
+
+// Write implements io.Writer.
+func (f *refusingFile) Write(p []byte) (int, error) {
+	if len(p) <= f.room {
+		f.room -= len(p)
+		return len(p), nil
+	}
+	n := f.room
+	f.room = 0
+	return n, &os.PathError{Op: "write", Path: "client-archive", Err: syscall.ENOSPC}
+}
+
+// A checkpoint whose memory the disk refused room said so twice, "exporting
+// the branch's memory: write client-archive: no space left on device" and
+// the refusal again on a line of its own, as closing the compressor returned
+// its failed write's error again. It says so once.
+func TestCompressingMemoryOntoAFullDiskSaysSoOnce(t *testing.T) {
+	// The memory has no end: only the refusal ends its copy.
+	_, err := compressMemory(&refusingFile{room: 1 << 20}, &noise{x: 1})
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("compressing onto a full disk: got %v, want %v", err, syscall.ENOSPC)
+	}
+	if n := strings.Count(err.Error(), syscall.ENOSPC.Error()); n != 1 {
+		t.Errorf("compressing onto a full disk said %q, which names the refusal %d times, want once", err, n)
+	}
+}
+
 // A checkpoint of a branch that was not live named it by its family's
 // physical ID, or a remote fork's by its hidden runtime, "branch
 // 377aca74...@x does not exist or is not live", of one exited, missing or
