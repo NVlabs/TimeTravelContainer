@@ -1914,6 +1914,46 @@ func TestARestartingDaemonAnswersWhyAtOnce(t *testing.T) {
 	}
 }
 
+// The image that a daemon restarting for its cluster executed answered its
+// clients only once it had waited 5 s to join the cluster: for those 5 s
+// (encl5.sh), they were told that ttcd was not running, and to start it. The
+// restarting daemon tells its next image why it restarts, and the image
+// answers why at once, until its node joins.
+func TestADaemonRestartedForItsClusterAnswersAtOnce(t *testing.T) {
+	answer := clusterWaitAnswer
+	t.Cleanup(func() { clusterWaitAnswer = answer })
+	clusterWaitAnswer = time.Hour
+	t.Setenv(daemonRestartEnv, "")
+	if restart := takeDaemonRestart(); restart != "" {
+		t.Fatalf("a daemon that did not restart took %q", restart)
+	}
+	markDaemonRestart(daemonRestartLease)
+	restart := takeDaemonRestart()
+	if restart != daemonRestartLease {
+		t.Fatalf("the next image took %q, want %q", restart, daemonRestartLease)
+	}
+	if value, ok := os.LookupEnv(daemonRestartEnv); ok {
+		t.Fatalf("the daemon left %s=%q to the processes it starts", daemonRestartEnv, value)
+	}
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	joining := &clusterJoinAnswer{socket: socket}
+	joining.answerNow(errors.New(restart), true)
+	defer joining.stop()
+	var stderr bytes.Buffer
+	if _, _, err := pingRunningDaemon(socket, &stderr); err != nil || stderr.String() != "ttcd: waiting for the cluster, with this node's sandboxes stopped: the node's execution lease ran out, and ttcd restarts\n" {
+		t.Fatalf("pingRunningDaemon = %v, %q; want the restart's reason at once", err, stderr.String())
+	}
+	joining.waiting(errors.New("joining the cluster authority, which has not answered yet"))
+	stderr.Reset()
+	if _, _, err := pingRunningDaemon(socket, &stderr); err != nil || !strings.HasSuffix(stderr.String(), ": joining the cluster authority, which has not answered yet\n") {
+		t.Fatalf("pingRunningDaemon = %v, %q; want the join's reason", err, stderr.String())
+	}
+	joining.stop()
+	if _, err := os.Lstat(socket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the join left its socket: %v", err)
+	}
+}
+
 // ttcd killed while it held a mutating command left it unanswered, and was
 // gone when the command went again: the failure said only that ttcd was not
 // running. The command may have run, so the failure names its request.

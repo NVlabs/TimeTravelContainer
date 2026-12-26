@@ -4497,6 +4497,7 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == daemonRootlessProbeArg {
 		return 0
 	}
+	restart := takeDaemonRestart()
 	socket := ""
 	runtimePlatform := defaultRuntimePlatform
 	unsafeNoHostIsolation := false
@@ -4756,6 +4757,14 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer localLock.Close()
+	// The image that restarted this daemon for its cluster answered its
+	// clients why until it ended; this one answers them from when it holds
+	// its local root until its node joins the cluster.
+	joining := &clusterJoinAnswer{socket: socket, access: access}
+	defer joining.stop()
+	if restart != "" && clusterOpts.Configured {
+		joining.answerNow(errors.New(restart), holdsFencedRuntimes(roots.local))
+	}
 	if err := prepareDaemonLayout(layout, daemonRoot); err != nil {
 		fmt.Fprintf(stderr, "ttcd: preparing %s: %v\n", rootVariable, err)
 		return 1
@@ -4795,7 +4804,6 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	if _, _, err := store.PruneSharedImagePacks(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "ttcd: warning: pruning shared image packs: %v\n", err)
 	}
-	joining := &clusterJoinAnswer{socket: socket, access: access}
 	clusterRuntime, err := prepareDaemonCluster(clusterOpts, daemonDataRoot, roots.local, runtimePlatform, stderr, joining.waiting)
 	joining.stop()
 	if err != nil {
@@ -4830,6 +4838,7 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "ttcd: %v\n", err)
 		if errors.Is(err, errLeaseSelfFenced) {
 			fmt.Fprintln(stderr, "ttcd: restarting to wait for the cluster; this node's sandboxes stay stopped until it answers")
+			markDaemonRestart(daemonRestartLease)
 			return DaemonRestartExitCode
 		}
 		if errors.Is(err, errClusterAuthorityChanged) {
@@ -4838,6 +4847,7 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 				return 0
 			}
 			fmt.Fprintln(stderr, "ttcd: restarting for the cluster's new authority; this node's sandboxes stay stopped until it answers")
+			markDaemonRestart(daemonRestartAuthority)
 			return DaemonRestartExitCode
 		}
 		return 1
@@ -4849,8 +4859,36 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 // again in the same process, as ttcd does by executing itself anew: its node
 // lost its execution lease, stopped its Sentries, and must now wait for the
 // cluster rather than end, which on a batch system would end its job and lose
-// everything the node was running.
+// everything the node was running. The environment that RunDaemon leaves
+// tells the next image why; see daemonRestartEnv.
 const DaemonRestartExitCode = 75
+
+// The reasons that a daemon restarting for its cluster gives its clients,
+// from when it stops serving until its next image joins the cluster.
+const (
+	daemonRestartLease     = "the node's execution lease ran out, and ttcd restarts"
+	daemonRestartAuthority = "the cluster's authority changed hands, and ttcd restarts"
+)
+
+// daemonRestartEnv carries, from a daemon restarting for its cluster to the
+// image that it executes, why it restarts: that image answers its clients
+// why at once, as the daemon did until it ended.
+const daemonRestartEnv = "TTCD_CLUSTER_RESTART"
+
+// markDaemonRestart has the daemon's next image answer its clients reason at
+// once.
+func markDaemonRestart(reason string) {
+	_ = os.Setenv(daemonRestartEnv, reason)
+}
+
+// takeDaemonRestart returns why an earlier image of the daemon restarted for
+// its cluster, if one did, and keeps it from the processes that the daemon
+// starts.
+func takeDaemonRestart() string {
+	reason := os.Getenv(daemonRestartEnv)
+	_ = os.Unsetenv(daemonRestartEnv)
+	return reason
+}
 
 type daemonRoots struct {
 	shared  string
@@ -7779,9 +7817,9 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 				// changed hands has the shutdown stop them. A control holder
 				// that lost the authority ends.
 				if selfFenced.Load() {
-					restarting.answerNow(errors.New("the node's execution lease ran out, and ttcd restarts"), true)
+					restarting.answerNow(errors.New(daemonRestartLease), true)
 				} else if authorityChanged.Load() != nil && clusterRuntime.self.Role != cluster.RoleControl {
-					restarting.answerNow(errors.New("the cluster's authority changed hands, and ttcd restarts"), false)
+					restarting.answerNow(errors.New(daemonRestartAuthority), false)
 				}
 				if clusterServer != nil {
 					select {
@@ -8217,7 +8255,7 @@ func (r *clusterWaitResponder) stop() {
 // server listens there. A join its authority does not answer takes 30 s to
 // fail, so the wait is timed from its first reason, not its failures. A
 // daemon that restarts for its cluster answers with one too, at once, from
-// when it stops serving until it ends.
+// when it stops serving until it ends, and so does the image it starts.
 type clusterJoinAnswer struct {
 	socket string
 	access daemonAccess
