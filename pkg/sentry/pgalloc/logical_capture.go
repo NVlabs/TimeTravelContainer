@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -117,41 +116,8 @@ type CapturedMemoryLayout struct {
 // its regions name their units, so that a snapshot of them pushes whole units
 // (see RemoteSnapshot.AtomicPushRanges).
 func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
-	// Sort indexes, and move each 100-byte binding once.
-	order := make([]int32, len(l.Bindings))
-	for i := range order {
-		order[i] = int32(i)
-	}
-	slices.SortFunc(order, func(a, b int32) int {
-		left, right := &l.Bindings[a], &l.Bindings[b]
-		// 2 MiB pages come first, so that they leave the base pages of
-		// each logical chunk together.
-		if left.Huge != right.Huge {
-			if left.Huge {
-				return -1
-			}
-			return 1
-		}
-		if c := bytes.Compare(left.Chunk.Allocator[:], right.Chunk.Allocator[:]); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Chunk.Sequence, right.Chunk.Sequence); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Slot, right.Slot); c != 0 {
-			return c
-		}
-		if c := bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:]); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Version.Sequence, right.Version.Sequence); c != 0 {
-			return c
-		}
-		if left.ResourceID != right.ResourceID {
-			return cmp.Compare(left.ResourceID.String(), right.ResourceID.String())
-		}
-		return cmp.Compare(left.OldOffset, right.OldOffset)
-	})
+	// Order indexes, and move each binding once.
+	order := chunkOrder(l.Bindings)
 	bindings := make([]CapturedPageBinding, len(order))
 	for i, index := range order {
 		bindings[i] = l.Bindings[index]
@@ -170,19 +136,29 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 	var streamOffset uint64
 	// The residency units, as InstallRemoteBindings forms them: a 2 MiB
 	// page alone; base pages by logical chunk, in a further instance of the
-	// chunk from a page whose slot the current one holds.
+	// chunk from a page whose slot the current one holds. In chunk order the
+	// base pages of a chunk come together, after the 2 MiB pages, and by
+	// slot, so the current instance holds a page's slot exactly when the
+	// page before it has that slot.
 	type unit struct {
 		chunk    LogicalChunkID
 		instance uint32
 	}
-	instances := make(map[LogicalChunkID]uint32)
-	slots := make(map[unit][logicalPagesPerChunk / 64]uint64)
+	var instance uint32
 	hugeInstance := uint32(1 << 31)
+	// A family's bindings mostly name one MemoryFile, so a binding's is
+	// looked up only when it differs from the last one's.
+	var lastResource checkpoint.ResourceID
+	var lastFile *MemoryFile
 	for i := range ordered.Bindings {
 		binding := &ordered.Bindings[i]
-		file := files[binding.ResourceID]
-		if file == nil {
-			return CapturedMemoryLayout{}, fmt.Errorf("captured binding %s:%#x has no MemoryFile", binding.ResourceID, binding.OldOffset)
+		file := lastFile
+		if file == nil || binding.ResourceID != lastResource {
+			file = files[binding.ResourceID]
+			if file == nil {
+				return CapturedMemoryLayout{}, fmt.Errorf("captured binding %s:%#x has no MemoryFile", binding.ResourceID, binding.OldOffset)
+			}
+			lastResource, lastFile = binding.ResourceID, file
 		}
 		// A branch may legitimately contain multiple content versions of one
 		// logical page. For example, two MAP_PRIVATE aliases initially share a
@@ -200,14 +176,12 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 			key.instance = hugeInstance
 			hugeInstance++
 		} else {
-			key.instance = instances[binding.Chunk]
-			if used := slots[key]; used[binding.Slot/64]&(uint64(1)<<(binding.Slot%64)) != 0 {
-				key.instance++
-				instances[binding.Chunk] = key.instance
+			if i == 0 || ordered.Bindings[i-1].Huge || ordered.Bindings[i-1].Chunk != binding.Chunk {
+				instance = 0
+			} else if ordered.Bindings[i-1].Slot == binding.Slot {
+				instance++
 			}
-			used := slots[key]
-			used[binding.Slot/64] |= uint64(1) << (binding.Slot % 64)
-			slots[key] = used
+			key.instance = instance
 		}
 		binding.StreamOffset = streamOffset
 		streamOffset += binding.Length()
@@ -225,6 +199,98 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 		})
 	}
 	return ordered, nil
+}
+
+// chunkOrder returns the indexes of bindings in chunk order (see
+// compareChunkOrder). A capture binds pages in the order of their offsets,
+// which their logical order mostly follows, so its bindings come in a few
+// runs in chunk order: chunkOrder merges those runs pairwise, as a merge
+// sort does, whatever their number.
+func chunkOrder(bindings []CapturedPageBinding) []int32 {
+	order := make([]int32, len(bindings))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	// The start of each run, then the end of the last.
+	bounds := []int{0}
+	for i := 1; i < len(bindings); i++ {
+		if compareChunkOrder(&bindings[i], &bindings[i-1]) < 0 {
+			bounds = append(bounds, i)
+		}
+	}
+	bounds = append(bounds, len(bindings))
+	if len(bounds) <= 2 {
+		return order
+	}
+	merged := make([]int32, len(bindings))
+	for runs := len(bounds) - 1; runs > 1; runs = len(bounds) - 1 {
+		next := make([]int, 1, runs/2+2)
+		for k := 0; k < runs; k += 2 {
+			start, middle := bounds[k], bounds[k+1]
+			if k+1 == runs {
+				copy(merged[start:middle], order[start:middle])
+				next = append(next, middle)
+				continue
+			}
+			end := bounds[k+2]
+			mergeChunkOrder(bindings, merged[start:end], order[start:middle], order[middle:end])
+			next = append(next, end)
+		}
+		order, merged = merged, order
+		bounds = next
+	}
+	return order
+}
+
+// mergeChunkOrder merges into dst the indexes of bindings in left and right,
+// each in chunk order, those of left first of equals.
+func mergeChunkOrder(bindings []CapturedPageBinding, dst, left, right []int32) {
+	i, j, k := 0, 0, 0
+	for i < len(left) && j < len(right) {
+		if compareChunkOrder(&bindings[right[j]], &bindings[left[i]]) < 0 {
+			dst[k] = right[j]
+			j++
+		} else {
+			dst[k] = left[i]
+			i++
+		}
+		k++
+	}
+	k += copy(dst[k:], left[i:])
+	copy(dst[k:], right[j:])
+}
+
+// compareChunkOrder orders bindings as ChunkOrdered does: 2 MiB pages first,
+// then base pages by logical chunk and slot, then by version, MemoryFile and
+// offset.
+func compareChunkOrder(left, right *CapturedPageBinding) int {
+	// 2 MiB pages come first, so that they leave the base pages of each
+	// logical chunk together.
+	if left.Huge != right.Huge {
+		if left.Huge {
+			return -1
+		}
+		return 1
+	}
+	if left.Chunk.Allocator != right.Chunk.Allocator {
+		return bytes.Compare(left.Chunk.Allocator[:], right.Chunk.Allocator[:])
+	}
+	if c := cmp.Compare(left.Chunk.Sequence, right.Chunk.Sequence); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.Slot, right.Slot); c != 0 {
+		return c
+	}
+	if left.Version.Allocator != right.Version.Allocator {
+		return bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:])
+	}
+	if c := cmp.Compare(left.Version.Sequence, right.Version.Sequence); c != 0 {
+		return c
+	}
+	if left.ResourceID != right.ResourceID {
+		return cmp.Compare(left.ResourceID.String(), right.ResourceID.String())
+	}
+	return cmp.Compare(left.OldOffset, right.OldOffset)
 }
 
 type capturedReferencedRange struct {

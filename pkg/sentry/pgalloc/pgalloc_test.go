@@ -21,11 +21,16 @@ package pgalloc
 
 import (
 	"bytes"
+	"cmp"
+	"fmt"
+	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
@@ -359,6 +364,293 @@ func TestCapturedMemoryLayoutChunkOrdered(t *testing.T) {
 		if binding.Page != identities[i].page || binding.OldOffset != wantPhysical[i] || binding.StreamOffset != uint64(i)*page {
 			t.Fatalf("binding %d=%+v, want page=%+v old=%#x stream=%#x", i, binding, identities[i].page, wantPhysical[i], uint64(i)*page)
 		}
+	}
+}
+
+// sequentialCapturedLayout is the layout of pages base pages of f whose
+// logical pages are in the order of their offsets, as a capture of memory
+// written once binds them.
+func sequentialCapturedLayout(f *MemoryFile, pages int) CapturedMemoryLayout {
+	var allocator LogicalAllocatorID
+	allocator[0] = 1
+	layout := CapturedMemoryLayout{
+		Regions:  []RemoteSnapshotRegion{{ID: 1, File: f, Range: memmap.FileRange{Start: 0, End: uint64(pages) * page}}},
+		Bindings: make([]CapturedPageBinding, pages),
+	}
+	for i := range layout.Bindings {
+		pageID := LogicalPageID{Allocator: allocator, Sequence: uint64(i)}
+		chunk, slot := pageID.Chunk()
+		layout.Bindings[i] = CapturedPageBinding{
+			OldOffset: uint64(i) * page, StreamOffset: uint64(i) * page, References: 1, Page: pageID,
+			Version: PageVersionID{Allocator: allocator, Sequence: uint64(i)}, Chunk: chunk, Slot: slot,
+		}
+	}
+	return layout
+}
+
+// The layout of a family of 2 GiB of base pages: in chunk order, and in 14
+// runs in chunk order, as the capture of a family that wrote 2 GiB once
+// binds it.
+func BenchmarkCapturedMemoryLayoutChunkOrdered(b *testing.B) {
+	sorted := sequentialCapturedLayout(newLogicalPageTestMemoryFile(), 1<<19)
+	runs := sorted
+	runs.Bindings = shuffledRuns(rand.New(rand.NewSource(1)), sorted.Bindings, 14)
+	for _, test := range []struct {
+		name   string
+		layout CapturedMemoryLayout
+	}{{"sorted", sorted}, {"runs", runs}} {
+		b.Run(test.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				if _, err := test.layout.ChunkOrdered(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(test.name+"-reference", func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				if _, err := referenceChunkOrdered(test.layout); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// referenceChunkOrdered orders a layout as ChunkOrdered does, the plain way:
+// it sorts whatever order the layout is in, and keeps the instances of each
+// logical chunk and the slots they hold in maps.
+func referenceChunkOrdered(l CapturedMemoryLayout) (CapturedMemoryLayout, error) {
+	// Sort indexes, and move each 100-byte binding once.
+	order := make([]int32, len(l.Bindings))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortFunc(order, func(a, b int32) int {
+		left, right := &l.Bindings[a], &l.Bindings[b]
+		// 2 MiB pages come first, so that they leave the base pages of
+		// each logical chunk together.
+		if left.Huge != right.Huge {
+			if left.Huge {
+				return -1
+			}
+			return 1
+		}
+		if c := bytes.Compare(left.Chunk.Allocator[:], right.Chunk.Allocator[:]); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(left.Chunk.Sequence, right.Chunk.Sequence); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(left.Slot, right.Slot); c != 0 {
+			return c
+		}
+		if c := bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:]); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(left.Version.Sequence, right.Version.Sequence); c != 0 {
+			return c
+		}
+		if left.ResourceID != right.ResourceID {
+			return cmp.Compare(left.ResourceID.String(), right.ResourceID.String())
+		}
+		return cmp.Compare(left.OldOffset, right.OldOffset)
+	})
+	bindings := make([]CapturedPageBinding, len(order))
+	for i, index := range order {
+		bindings[i] = l.Bindings[index]
+	}
+	files := make(map[checkpoint.ResourceID]*MemoryFile)
+	for _, region := range l.Regions {
+		resource := region.File.ResourceID()
+		if previous := files[resource]; previous != nil && previous != region.File {
+			return CapturedMemoryLayout{}, fmt.Errorf("captured resource %s refers to multiple MemoryFiles", resource)
+		}
+		files[resource] = region.File
+	}
+	ordered := CapturedMemoryLayout{Bindings: bindings}
+	var previousPage LogicalPageID
+	var previousVersion PageVersionID
+	var streamOffset uint64
+	// The residency units, as InstallRemoteBindings forms them: a 2 MiB
+	// page alone; base pages by logical chunk, in a further instance of the
+	// chunk from a page whose slot the current one holds.
+	type unit struct {
+		chunk    LogicalChunkID
+		instance uint32
+	}
+	instances := make(map[LogicalChunkID]uint32)
+	slots := make(map[unit][logicalPagesPerChunk / 64]uint64)
+	hugeInstance := uint32(1 << 31)
+	for i := range ordered.Bindings {
+		binding := &ordered.Bindings[i]
+		file := files[binding.ResourceID]
+		if file == nil {
+			return CapturedMemoryLayout{}, fmt.Errorf("captured binding %s:%#x has no MemoryFile", binding.ResourceID, binding.OldOffset)
+		}
+		// A branch may legitimately contain multiple content versions of one
+		// logical page. For example, two MAP_PRIVATE aliases initially share a
+		// page and then diverge through CoW. Chunk assembly deliberately places
+		// those versions in separate immutable objects. Only an identical
+		// page-version pair is ambiguous here: it would cause the same immutable
+		// version to have two physical stream sources.
+		if i != 0 && binding.Page == previousPage && binding.Version == previousVersion {
+			return CapturedMemoryLayout{}, fmt.Errorf("captured logical page %+v repeats version %+v", binding.Page, binding.Version)
+		}
+		previousPage = binding.Page
+		previousVersion = binding.Version
+		key := unit{chunk: binding.Chunk}
+		if binding.Huge {
+			key.instance = hugeInstance
+			hugeInstance++
+		} else {
+			key.instance = instances[binding.Chunk]
+			if used := slots[key]; used[binding.Slot/64]&(uint64(1)<<(binding.Slot%64)) != 0 {
+				key.instance++
+				instances[binding.Chunk] = key.instance
+			}
+			used := slots[key]
+			used[binding.Slot/64] |= uint64(1) << (binding.Slot % 64)
+			slots[key] = used
+		}
+		binding.StreamOffset = streamOffset
+		streamOffset += binding.Length()
+		page := memmap.FileRange{Start: binding.OldOffset, End: binding.OldOffset + binding.Length()}
+		if len(ordered.Regions) != 0 {
+			last := &ordered.Regions[len(ordered.Regions)-1]
+			if last.File == file && last.Range.End == page.Start && last.LogicalChunk == key.chunk && last.LogicalChunkInstance == key.instance {
+				last.Range.End = page.End
+				continue
+			}
+		}
+		ordered.Regions = append(ordered.Regions, RemoteSnapshotRegion{
+			ID: RemoteRegionID(len(ordered.Regions) + 1), File: file, Range: page,
+			LogicalChunked: true, LogicalChunk: key.chunk, LogicalChunkInstance: key.instance,
+		})
+	}
+	return ordered, nil
+}
+
+// shuffledRuns returns bindings cut at random into runs at most, in random
+// order.
+func shuffledRuns(rng *rand.Rand, bindings []CapturedPageBinding, runs int) []CapturedPageBinding {
+	cuts := []int{0, len(bindings)}
+	for i := 1; i < runs; i++ {
+		cuts = append(cuts, rng.Intn(len(bindings)+1))
+	}
+	slices.Sort(cuts)
+	segments := make([][]CapturedPageBinding, 0, runs)
+	for i := 1; i < len(cuts); i++ {
+		segments = append(segments, bindings[cuts[i-1]:cuts[i]])
+	}
+	rng.Shuffle(len(segments), func(i, j int) { segments[i], segments[j] = segments[j], segments[i] })
+	return slices.Concat(segments...)
+}
+
+// ChunkOrdered orders a layout as referenceChunkOrdered does, whether the
+// layout is in chunk order already, in a few runs in chunk order, or in no
+// order: of 2 MiB and base pages, of two MemoryFiles and two allocators,
+// with CoW versions of one page, and with a page that repeats a version,
+// which neither orders.
+func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
+	files := []*MemoryFile{newLogicalPageTestMemoryFile(), newLogicalPageTestMemoryFile()}
+	files[0].opts.ResourceID = checkpoint.ResourceID{Path: "a"}
+	files[1].opts.ResourceID = checkpoint.ResourceID{ContainerName: "c", Path: "b"}
+	var allocators [2]LogicalAllocatorID
+	allocators[0][0], allocators[1][0] = 1, 2
+	regions := func() []RemoteSnapshotRegion {
+		var regions []RemoteSnapshotRegion
+		for _, f := range files {
+			regions = append(regions, RemoteSnapshotRegion{
+				ID: RemoteRegionID(len(regions) + 1), File: f, Range: memmap.FileRange{Start: 0, End: 1 << 32},
+			})
+		}
+		return regions
+	}
+	bind := func(allocator LogicalAllocatorID, sequence, version uint64, huge bool, offset uint64) CapturedPageBinding {
+		pageID := LogicalPageID{Allocator: allocator, Sequence: sequence}
+		chunk, slot := pageID.Chunk()
+		return CapturedPageBinding{
+			ResourceID: files[0].ResourceID(), OldOffset: offset, References: 1, Page: pageID,
+			Version: PageVersionID{Allocator: allocator, Sequence: version}, Chunk: chunk, Slot: slot, Huge: huge,
+		}
+	}
+	// Pages next to each other in chunk order, which a further instance of
+	// a chunk takes or not: versions of slots in turn, a base page after a
+	// 2 MiB page of its chunk, and pages at one slot of another chunk and of
+	// a chunk of another allocator.
+	for i, bindings := range [][]CapturedPageBinding{
+		{bind(allocators[0], 0, 1, false, 0), bind(allocators[0], 0, 2, false, page), bind(allocators[0], 1, 1, false, 2*page), bind(allocators[0], 1, 2, false, 3*page)},
+		{bind(allocators[0], 0, 1, true, 0), bind(allocators[0], 0, 2, false, hugepage)},
+		{bind(allocators[0], 5, 1, false, 0), bind(allocators[0], uint64(logicalPagesPerChunk)+5, 1, false, page)},
+		{bind(allocators[0], 5, 1, false, 0), bind(allocators[1], 5, 1, false, page)},
+	} {
+		layout := CapturedMemoryLayout{Regions: regions(), Bindings: bindings}
+		want, err := referenceChunkOrdered(layout)
+		if err != nil {
+			t.Fatalf("layout %d: reference: %v", i, err)
+		}
+		got, err := layout.ChunkOrdered()
+		if err != nil {
+			t.Fatalf("layout %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("layout %d: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", i, got, want)
+		}
+	}
+	rng := rand.New(rand.NewSource(1))
+	repeats := 0
+	for iteration := 0; iteration < 400; iteration++ {
+		layout := CapturedMemoryLayout{Regions: regions()}
+		for i, n := 0, 1+rng.Intn(800); i < n; i++ {
+			// Few chunks, so that pages share slots in versions of them.
+			pageID := LogicalPageID{Allocator: allocators[rng.Intn(2)], Sequence: uint64(rng.Intn(4 * logicalPagesPerChunk))}
+			huge := rng.Intn(16) == 0
+			if huge {
+				pageID.Sequence &^= pagesPerHugePage() - 1
+			}
+			chunk, slot := pageID.Chunk()
+			layout.Bindings = append(layout.Bindings, CapturedPageBinding{
+				ResourceID: files[rng.Intn(2)].ResourceID(),
+				OldOffset:  uint64(rng.Intn(1<<18)) * page,
+				References: 1 + uint64(rng.Intn(3)),
+				Page:       pageID,
+				Version:    PageVersionID{Allocator: allocators[rng.Intn(2)], Sequence: uint64(rng.Intn(1 << 12))},
+				Chunk:      chunk,
+				Slot:       slot,
+				Huge:       huge,
+			})
+		}
+		if iteration%5 == 4 {
+			layout.Bindings = append(layout.Bindings, layout.Bindings[rng.Intn(len(layout.Bindings))])
+		}
+		// A third of the layouts come in chunk order, and a third in a few
+		// runs in chunk order, as captures make them.
+		if iteration%3 != 0 {
+			if ordered, err := referenceChunkOrdered(layout); err == nil {
+				layout.Bindings = ordered.Bindings
+				if iteration%3 == 2 {
+					layout.Bindings = shuffledRuns(rng, layout.Bindings, 2+rng.Intn(20))
+				}
+			}
+		}
+		want, wantErr := referenceChunkOrdered(layout)
+		got, err := layout.ChunkOrdered()
+		if wantErr != nil {
+			repeats++
+			if err == nil || err.Error() != wantErr.Error() {
+				t.Fatalf("iteration %d: ChunkOrdered returned %v, want %v", iteration, err, wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("iteration %d: %v", iteration, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("iteration %d: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", iteration, got, want)
+		}
+	}
+	if repeats == 0 || repeats == 400 {
+		t.Fatalf("%d of 400 layouts repeated a page's version", repeats)
 	}
 }
 
