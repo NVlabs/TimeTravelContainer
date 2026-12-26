@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"sync"
 
@@ -20,19 +21,31 @@ import (
 // the dense byte offsets of an already-running remote page load. It allows a
 // live target to change its backing source without moving resident pages.
 type GraphPackedManifestReader struct {
-	data    *ttcsnapshot.LocalDataStore
-	remote  *ttcsnapshot.ObjectRelayClient
-	pages   map[uint64]graphPackedPage
+	data   *ttcsnapshot.LocalDataStore
+	remote *ttcsnapshot.ObjectRelayClient
+	// runs are the runs of the stream's pages that an object holds in order,
+	// by offset: about one for each chunk object of a branch.
+	runs    []graphPackedRun
 	ownData bool
 	fetcher objectFetcher
 	mu      sync.Mutex
 	closed  bool
 }
 
-type graphPackedPage struct {
+// graphPackedRun is a run of the packed stream's pages that one object holds
+// in order.
+type graphPackedRun struct {
+	// stream is the offset of the run's first page in the stream.
+	stream uint64
+	pages  uint64
 	object ttcsnapshot.ObjectID
-	// page is the page of object that holds it.
+	// page is the page of object that holds the run's first page.
 	page uint8
+}
+
+// end returns the offset in the stream that follows run.
+func (run *graphPackedRun) end() uint64 {
+	return run.stream + run.pages*hostarch.PageSize
 }
 
 // NewGraphPackedManifestReader constructs a graph-backed reader in the packed
@@ -70,35 +83,55 @@ func NewGraphPackedManifestReader(data *ttcsnapshot.LocalDataStore, remote *ttcs
 		previousEnd = load.Target.End
 		totalPages += load.Target.Length() / hostarch.PageSize
 	}
-	findStreamOffset := func(old uint64) (uint64, bool) {
-		i := sort.Search(len(ordered), func(i int) bool { return ordered[i].Target.End > old })
-		if i == len(ordered) || old < ordered[i].Target.Start {
-			return 0, false
-		}
-		return ordered[i].StreamOffset + old - ordered[i].Target.Start, true
-	}
-	pages := make(map[uint64]graphPackedPage, totalPages)
+	// Each manifest run's pages, in the pieces that the load ranges put in
+	// the stream.
+	var runs []graphPackedRun
 	for _, run := range manifest.Runs {
 		object, ok := objects[run.Object]
 		if !ok {
 			return fail(fmt.Errorf("graph manifest object %s has no graph identity", run.Object))
 		}
-		for i := uint16(0); i < run.Pages; i++ {
-			old := run.OldOffset + uint64(i)*hostarch.PageSize
-			stream, ok := findStreamOffset(old)
-			if !ok {
+		if !hostarch.IsPageAligned(run.OldOffset) {
+			return fail(fmt.Errorf("graph manifest offset %#x is not page-aligned", run.OldOffset))
+		}
+		for i := uint64(0); i < uint64(run.Pages); {
+			old := run.OldOffset + i*hostarch.PageSize
+			j := sort.Search(len(ordered), func(j int) bool { return ordered[j].Target.End > old })
+			if j == len(ordered) || old < ordered[j].Target.Start {
 				return fail(fmt.Errorf("graph manifest offset %#x has no packed load range", old))
 			}
-			if _, exists := pages[stream]; exists {
-				return fail(fmt.Errorf("graph packed stream repeats page at %#x", stream))
-			}
-			pages[stream] = graphPackedPage{object: object, page: run.ObjectPage + uint8(i)}
+			load := &ordered[j]
+			pages := min(uint64(run.Pages)-i, (load.Target.End-old)/hostarch.PageSize)
+			runs = append(runs, graphPackedRun{
+				stream: load.StreamOffset + old - load.Target.Start, pages: pages,
+				object: object, page: run.ObjectPage + uint8(i),
+			})
+			i += pages
 		}
 	}
-	if uint64(len(pages)) != totalPages {
-		return fail(fmt.Errorf("graph manifest maps %d pages, load ranges require %d", len(pages), totalPages))
+	// The runs in stream order, with each run that goes on in the stream and
+	// in its object where the last ended joined to it.
+	sort.Slice(runs, func(i, j int) bool { return runs[i].stream < runs[j].stream })
+	joined := runs[:0]
+	var mapped uint64
+	for _, run := range runs {
+		mapped += run.pages
+		if n := len(joined); n != 0 {
+			last := &joined[n-1]
+			if run.stream < last.end() {
+				return fail(fmt.Errorf("graph packed stream repeats page at %#x", run.stream))
+			}
+			if run.stream == last.end() && run.object == last.object && uint64(run.page) == uint64(last.page)+last.pages {
+				last.pages += run.pages
+				continue
+			}
+		}
+		joined = append(joined, run)
 	}
-	return &GraphPackedManifestReader{data: data, remote: remote, pages: pages, ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
+	if mapped != totalPages {
+		return fail(fmt.Errorf("graph manifest maps %d pages, load ranges require %d", mapped, totalPages))
+	}
+	return &GraphPackedManifestReader{data: data, remote: remote, runs: slices.Clip(joined), ownData: ownData, fetcher: objectFetcher{data: data, remote: remote}}, nil
 }
 
 func (r *GraphPackedManifestReader) openObject(id ttcsnapshot.ObjectID) (*os.File, error) {
@@ -134,37 +167,29 @@ func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error
 		return err
 	}
 	written := 0
-	for written < len(dst) {
+	// The run of the next byte to read, or the first after it.
+	i := sort.Search(len(r.runs), func(i int) bool { return r.runs[i].end() > uint64(offset) })
+	for ; written < len(dst); i++ {
 		absolute := uint64(offset) + uint64(written)
-		pageOffset := absolute &^ uint64(hostarch.PageSize-1)
-		page, ok := r.pages[pageOffset]
-		if !ok {
+		if i == len(r.runs) || absolute < r.runs[i].stream {
 			if err := closeFile(); err != nil {
 				return written, err
 			}
 			return written, io.EOF
 		}
-		within := absolute - pageOffset
-		n := min(len(dst)-written, int(hostarch.PageSize-within))
-		// The run goes on over the pages that the object holds next.
-		for next := 1; written+n < len(dst); next++ {
-			following, ok := r.pages[pageOffset+uint64(next)*hostarch.PageSize]
-			if !ok || following.object != page.object || int(following.page) != int(page.page)+next {
-				break
-			}
-			n = min(len(dst)-written, n+hostarch.PageSize)
-		}
-		if file == nil || object != page.object {
+		run := &r.runs[i]
+		n := int(min(uint64(len(dst)-written), run.end()-absolute))
+		if file == nil || object != run.object {
 			if err := closeFile(); err != nil {
 				return written, err
 			}
 			var err error
-			if file, err = r.openObject(page.object); err != nil {
+			if file, err = r.openObject(run.object); err != nil {
 				return written, err
 			}
-			object = page.object
+			object = run.object
 		}
-		readOffset := int64(page.page)*hostarch.PageSize + int64(within)
+		readOffset := int64(run.page)*hostarch.PageSize + int64(absolute-run.stream)
 		read, readErr := file.ReadAt(dst[written:written+n], readOffset)
 		written += read
 		if readErr != nil {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -46,6 +47,16 @@ type packedReaderFixture struct {
 }
 
 func newPackedReaderFixture(tb testing.TB, objects int, runs []packedRun, loads []packedLoad) *packedReaderFixture {
+	tb.Helper()
+	f, err := newPackedReader(tb, objects, runs, loads)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return f
+}
+
+// newPackedReader is newPackedReaderFixture, but returns the reader's error.
+func newPackedReader(tb testing.TB, objects int, runs []packedRun, loads []packedLoad) (*packedReaderFixture, error) {
 	tb.Helper()
 	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(tb.TempDir(), "objects"))
 	if err != nil {
@@ -92,10 +103,10 @@ func newPackedReaderFixture(tb testing.TB, objects int, runs []packedRun, loads 
 		}
 	}
 	if f.reader, err = NewGraphPackedManifestReader(data, nil, manifest, remoteLoads, false); err != nil {
-		tb.Fatal(err)
+		return nil, err
 	}
 	tb.Cleanup(func() { f.reader.Close() })
-	return f
+	return f, nil
 }
 
 // readAt is what f.reader.ReadAt is to read: the stream's bytes up to its
@@ -167,6 +178,32 @@ func TestGraphPackedManifestReaderReadsRuns(t *testing.T) {
 	}
 }
 
+// TestGraphPackedManifestReaderJoinsRuns tests that the reader keeps the
+// fixture's stream as its runs: in stream order, each as long as its object
+// holds the stream's pages in order.
+func TestGraphPackedManifestReaderJoinsRuns(t *testing.T) {
+	f := packedReaderTestFixture(t)
+	run := func(stream, pages uint64, object int, objectPage uint8) graphPackedRun {
+		return graphPackedRun{stream: stream * hostarch.PageSize, pages: pages, object: f.objects[object], page: objectPage}
+	}
+	want := []graphPackedRun{
+		// The first object's pages 0 to 149, across two load ranges and
+		// manifest runs, and then its page 151.
+		run(0, 150, 0, 0),
+		run(150, 10, 0, 151),
+		// The second object's pages, before and after a gap.
+		run(160, 20, 1, 10),
+		run(190, 30, 1, 30),
+		// The third object's last pages, its first, and the fourth's.
+		run(220, 10, 2, 246),
+		run(230, 10, 2, 0),
+		run(240, 26, 3, 10),
+	}
+	if !slices.Equal(f.reader.runs, want) {
+		t.Errorf("runs %+v, want %+v", f.reader.runs, want)
+	}
+}
+
 func TestGraphPackedManifestReaderRandomReads(t *testing.T) {
 	f := packedReaderTestFixture(t)
 	rng := rand.New(rand.NewSource(2))
@@ -199,6 +236,84 @@ func TestGraphPackedManifestReaderMissingObject(t *testing.T) {
 	want := make([]byte, 5*page)
 	if _, err := f.readAt(want, 215*int64(page)); err != nil || !bytes.Equal(got[:n], want) {
 		t.Fatalf("ReadAt(20 pages at page 215) read other bytes before the lost object (%v)", err)
+	}
+}
+
+func TestGraphPackedManifestReaderRefusesManifests(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		runs  []packedRun
+		loads []packedLoad
+		want  string
+	}{
+		{
+			name:  "a page that no load range puts in the stream",
+			runs:  []packedRun{{oldPage: 0, pages: 10, object: 0}},
+			loads: []packedLoad{{oldPage: 0, pages: 5, streamPage: 0}},
+			want:  "graph manifest offset 0x5000 has no packed load range",
+		},
+		{
+			name:  "a page of the stream twice",
+			runs:  []packedRun{{oldPage: 0, pages: 10, object: 0}, {oldPage: 10, pages: 10, object: 1}},
+			loads: []packedLoad{{oldPage: 0, pages: 10, streamPage: 0}, {oldPage: 10, pages: 10, streamPage: 5}},
+			want:  "graph packed stream repeats page at 0x5000",
+		},
+		{
+			name:  "fewer pages than the load ranges",
+			runs:  []packedRun{{oldPage: 0, pages: 5, object: 0}},
+			loads: []packedLoad{{oldPage: 0, pages: 10, streamPage: 0}},
+			want:  "graph manifest maps 5 pages, load ranges require 10",
+		},
+	} {
+		if _, err := newPackedReader(t, 2, c.runs, c.loads); err == nil || err.Error() != c.want {
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
+// A manifest run that does not start at a page is refused.
+func TestGraphPackedManifestReaderRefusesUnalignedRuns(t *testing.T) {
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(t.TempDir(), "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	object := graphChunkResidencyID(ttcsnapshot.ObjectID{Snapshot: 7, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: 1})
+	manifest := Manifest{Runs: []ManifestRun{{OldOffset: 100, References: 1, Pages: 1, Object: object}}}
+	loads := []pgalloc.RemoteLoadRange{{Target: memmap.FileRange{Start: 0, End: 2 * hostarch.PageSize}}}
+	want := "graph manifest offset 0x64 is not page-aligned"
+	if _, err := NewGraphPackedManifestReader(data, nil, manifest, loads, false); err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
+	}
+}
+
+// The reader of a branch of 2 GiB of base pages, in the order a capture puts
+// them.
+func BenchmarkNewGraphPackedManifestReader(b *testing.B) {
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(b.TempDir(), "objects"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer data.Close()
+	const objects = 2048
+	var manifest Manifest
+	for k := range objects {
+		object := graphChunkResidencyID(ttcsnapshot.ObjectID{Snapshot: 7, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: uint64(k + 1)})
+		manifest.Runs = append(manifest.Runs, ManifestRun{OldOffset: uint64(k) * pgalloc.SparseChunkBytes, References: 1, Pages: PagesPerChunk, Object: object})
+	}
+	var loads []pgalloc.RemoteLoadRange
+	for k := range objects {
+		start := uint64(k) * pgalloc.SparseChunkBytes
+		loads = append(loads, pgalloc.RemoteLoadRange{Target: memmap.FileRange{Start: start, End: start + pgalloc.SparseChunkBytes}, StreamOffset: start})
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		reader, err := NewGraphPackedManifestReader(data, nil, manifest, loads, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		reader.Close()
 	}
 }
 
