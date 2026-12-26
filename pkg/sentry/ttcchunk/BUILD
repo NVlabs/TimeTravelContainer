@@ -39,6 +39,7 @@ go_test(
         "graph_test.go",
         "huge_test.go",
         "manifest_test.go",
+        "packed_reader_test.go",
     ],
     library = ":ttcchunk",
     deps = [

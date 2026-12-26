@@ -105,7 +105,10 @@ func (r *GraphPackedManifestReader) openObject(id ttcsnapshot.ObjectID) (*os.Fil
 	return r.fetcher.open(id, int64(pgalloc.SparseChunkBytes))
 }
 
-// ReadAt implements io.ReaderAt without decoding a compatibility chunk.
+// ReadAt implements io.ReaderAt without decoding a compatibility chunk. The
+// pages of dst that one object holds in order are read from it with one read,
+// and an object stays open while the runs read are its: a demand load of a
+// logical chunk opens the chunk's object once and reads it whole.
 func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error) {
 	if offset < 0 {
 		return 0, errors.New("negative graph packed manifest offset")
@@ -116,32 +119,59 @@ func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error
 	if closed {
 		return 0, errors.New("graph packed manifest reader is closed")
 	}
+	// file is open on object, the object of the last run read, until a run
+	// of another object is read or the read ends.
+	var (
+		file   *os.File
+		object ttcsnapshot.ObjectID
+	)
+	closeFile := func() error {
+		if file == nil {
+			return nil
+		}
+		err := file.Close()
+		file = nil
+		return err
+	}
 	written := 0
 	for written < len(dst) {
 		absolute := uint64(offset) + uint64(written)
 		pageOffset := absolute &^ uint64(hostarch.PageSize-1)
 		page, ok := r.pages[pageOffset]
 		if !ok {
-			if written == 0 {
-				return 0, io.EOF
+			if err := closeFile(); err != nil {
+				return written, err
 			}
 			return written, io.EOF
 		}
 		within := absolute - pageOffset
 		n := min(len(dst)-written, int(hostarch.PageSize-within))
-		file, err := r.openObject(page.object)
-		if err != nil {
-			return written, err
+		// The run goes on over the pages that the object holds next.
+		for next := 1; written+n < len(dst); next++ {
+			following, ok := r.pages[pageOffset+uint64(next)*hostarch.PageSize]
+			if !ok || following.object != page.object || int(following.page) != int(page.page)+next {
+				break
+			}
+			n = min(len(dst)-written, n+hostarch.PageSize)
+		}
+		if file == nil || object != page.object {
+			if err := closeFile(); err != nil {
+				return written, err
+			}
+			var err error
+			if file, err = r.openObject(page.object); err != nil {
+				return written, err
+			}
+			object = page.object
 		}
 		readOffset := int64(page.page)*hostarch.PageSize + int64(within)
 		read, readErr := file.ReadAt(dst[written:written+n], readOffset)
-		closeErr := file.Close()
 		written += read
-		if readErr != nil || closeErr != nil {
-			return written, errors.Join(readErr, closeErr)
+		if readErr != nil {
+			return written, errors.Join(readErr, closeFile())
 		}
 	}
-	return written, nil
+	return written, closeFile()
 }
 
 // Close releases the relay and donated local data store.
