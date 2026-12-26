@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -114,14 +115,9 @@ type CapturedMemoryLayout struct {
 // CoW, so the ordinary address-ordered layout cannot provide this property.
 // Live remote readers require it to load and publish a unit atomically, and
 // its regions name their units, so that a snapshot of them pushes whole units
-// (see RemoteSnapshot.AtomicPushRanges).
+// (see RemoteSnapshot.AtomicPushRanges). It orders l.Bindings in place where
+// it can, so l is not to be used after.
 func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
-	// Order indexes, and move each binding once.
-	order := chunkOrder(l.Bindings)
-	bindings := make([]CapturedPageBinding, len(order))
-	for i, index := range order {
-		bindings[i] = l.Bindings[index]
-	}
 	files := make(map[checkpoint.ResourceID]*MemoryFile)
 	for _, region := range l.Regions {
 		resource := region.File.ResourceID()
@@ -130,7 +126,7 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 		}
 		files[resource] = region.File
 	}
-	ordered := CapturedMemoryLayout{Bindings: bindings}
+	ordered := CapturedMemoryLayout{Bindings: sortChunkOrder(l.Bindings)}
 	var previousPage LogicalPageID
 	var previousVersion PageVersionID
 	var streamOffset uint64
@@ -201,16 +197,20 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 	return ordered, nil
 }
 
-// chunkOrder returns the indexes of bindings in chunk order (see
-// compareChunkOrder). A capture binds pages in the order of their offsets,
-// which their logical order mostly follows, so its bindings come in a few
-// runs in chunk order: chunkOrder merges those runs pairwise, as a merge
-// sort does, whatever their number.
-func chunkOrder(bindings []CapturedPageBinding) []int32 {
-	order := make([]int32, len(bindings))
-	for i := range order {
-		order[i] = int32(i)
-	}
+// sortChunkOrder orders bindings in chunk order (see compareChunkOrder) and
+// returns them. Bindings equal in chunk order bind one page twice, which
+// ChunkOrdered refuses, so their order does not matter.
+//
+// A capture binds pages in the order of their offsets, which their logical
+// order mostly follows, so its bindings come in a few runs in chunk order:
+// nearly all of them in long runs that follow each other in chunk order too,
+// split by the few pages rewritten since they were first written. Their
+// bindings move once at most, many together, and the others are set aside,
+// sorted and put back between them: bindings are ordered in place, without
+// a copy of them all (71 MB for 2 GiB of base pages). Bindings that are not
+// in such an order are sorted into a new slice, their runs merged pairwise,
+// as a merge sort does, whatever their number.
+func sortChunkOrder(bindings []CapturedPageBinding) []CapturedPageBinding {
 	// The start of each run, then the end of the last.
 	bounds := []int{0}
 	for i := 1; i < len(bindings); i++ {
@@ -219,10 +219,244 @@ func chunkOrder(bindings []CapturedPageBinding) []int32 {
 		}
 	}
 	bounds = append(bounds, len(bindings))
+	if len(bounds) <= 2 || sortKeptChunkOrderRuns(bindings, bounds) {
+		return bindings
+	}
+	order := make([]int32, len(bindings))
+	for i := range order {
+		order[i] = int32(i)
+	}
+	sorted := make([]CapturedPageBinding, len(bindings))
+	for i, index := range mergeChunkOrderRuns(bindings, order, bounds) {
+		sorted[i] = bindings[index]
+	}
+	return sorted
+}
+
+// maxKeptChunkOrderRuns is the most runs in chunk order, the longest, that
+// sortKeptChunkOrderRuns considers keeping in place.
+const maxKeptChunkOrderRuns = 64
+
+// maxChunkOrderTrim is the most bindings that chunkOrderTrims drops from the
+// end of a run while it also drops some from the start of the next.
+const maxChunkOrderTrim = 16
+
+// chunkOrderRun is bindings[start:end] of a slice of bindings in chunk order.
+type chunkOrderRun struct {
+	start, end int
+}
+
+// sortKeptChunkOrderRuns orders bindings, which come in the runs in chunk
+// order that bounds delimit, in place, and reports true, if three quarters
+// of them or more are in a chain of runs that follow each other in chunk
+// order but for a few bindings at their ends, as a page rewritten since a
+// capture's pages were first written can be bound next to them. It keeps
+// the longest such chain of the longest runs, and sets aside the other
+// bindings, sorts them and puts them back between the kept ones.
+func sortKeptChunkOrderRuns(bindings []CapturedPageBinding, bounds []int) bool {
+	runs := make([]chunkOrderRun, len(bounds)-1)
+	for i := range runs {
+		runs[i] = chunkOrderRun{start: bounds[i], end: bounds[i+1]}
+	}
+	candidates := runs
+	if len(runs) > maxKeptChunkOrderRuns {
+		candidates = slices.Clone(runs)
+		slices.SortFunc(candidates, func(a, b chunkOrderRun) int { return cmp.Compare(b.end-b.start, a.end-a.start) })
+		candidates = candidates[:maxKeptChunkOrderRuns]
+		slices.SortFunc(candidates, func(a, b chunkOrderRun) int { return cmp.Compare(a.start, b.start) })
+	}
+	// kept[i] is the number of bindings that the longest chain of candidates
+	// ending with candidate i keeps, all of i but its first head[i];
+	// previous[i] is the candidate before i in that chain, or -1, of which it
+	// keeps those that its own chain does but the last tail[i].
+	kept := make([]int, len(candidates))
+	head := make([]int, len(candidates))
+	previous := make([]int, len(candidates))
+	tail := make([]int, len(candidates))
+	longest := 0
+	for i, c := range candidates {
+		length := c.end - c.start
+		kept[i], head[i], previous[i], tail[i] = length, 0, -1, 0
+		for k, before := range candidates[:i] {
+			gain := kept[k] + length - kept[i]
+			if gain <= 0 {
+				continue
+			}
+			if compareChunkOrder(&bindings[before.end-1], &bindings[c.start]) <= 0 {
+				kept[i], head[i], previous[i], tail[i] = kept[k]+length, 0, k, 0
+			} else if t, h, ok := chunkOrderTrims(bindings, before, c, head[k], gain); ok {
+				kept[i], head[i], previous[i], tail[i] = kept[k]+length-t-h, h, k, t
+			}
+		}
+		if kept[i] > kept[longest] {
+			longest = i
+		}
+	}
+	aside := len(bindings) - kept[longest]
+	if aside > len(bindings)/4 {
+		return false
+	}
+	var chain []chunkOrderRun
+	for i, drop := longest, 0; i >= 0; i = previous[i] {
+		chain = append(chain, chunkOrderRun{start: candidates[i].start + head[i], end: candidates[i].end - drop})
+		drop = tail[i]
+	}
+	slices.Reverse(chain)
+
+	// The bindings set aside, in chunk order.
+	order := make([]int32, 0, aside)
+	asideBounds := []int{0}
+	next := 0
+	for _, r := range runs {
+		pieces := [2]chunkOrderRun{r}
+		if next < len(chain) && chain[next].start >= r.start && chain[next].end <= r.end {
+			pieces = [2]chunkOrderRun{{start: r.start, end: chain[next].start}, {start: chain[next].end, end: r.end}}
+			next++
+		}
+		for _, piece := range pieces {
+			if piece.start == piece.end {
+				continue
+			}
+			for i := piece.start; i < piece.end; i++ {
+				order = append(order, int32(i))
+			}
+			asideBounds = append(asideBounds, len(order))
+		}
+	}
+	set := make([]CapturedPageBinding, aside)
+	for i, index := range mergeChunkOrderRuns(bindings, order, asideBounds) {
+		set[i] = bindings[index]
+	}
+
+	// before[j] is the number of kept bindings that set[j] follows in chunk
+	// order. Set-aside bindings are in chunk order, so each follows those
+	// that the one before it follows: they are found from there, galloping
+	// and then by binary search.
+	before := make([]int, len(set))
+	k, lo, rank := 0, chain[0].start, 0
+	for j := range set {
+		x := &set[j]
+		for k < len(chain) && compareChunkOrder(&bindings[chain[k].end-1], x) < 0 {
+			rank += chain[k].end - chain[k].start
+			if k++; k < len(chain) {
+				lo = chain[k].start
+			}
+		}
+		if k == len(chain) {
+			before[j] = rank
+			continue
+		}
+		// x precedes the last kept binding of chain[k], and follows those
+		// before lo.
+		last := chain[k].end - 1
+		hi := last
+		for step := 1; lo+step-1 < last; step *= 2 {
+			if compareChunkOrder(&bindings[lo+step-1], x) >= 0 {
+				hi = lo + step - 1
+				break
+			}
+			lo += step
+		}
+		for lo < hi {
+			if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], x) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		before[j] = rank + lo - chain[k].start
+	}
+
+	// A kept binding's place is after the kept and set-aside bindings that
+	// precede it, so the kept bindings of a run between two set-aside ones'
+	// places move together, by as much: those that move toward the start
+	// first, from the start, then those that move toward the end, from the
+	// end, so that none moves onto one yet to move.
+	type move struct {
+		from, to, length int
+	}
+	var moves []move
+	j := 0
+	rank = 0
+	for _, r := range chain {
+		for p := r.start; p < r.end; {
+			for j < len(before) && before[j] <= rank+p-r.start {
+				j++
+			}
+			end := r.end
+			if j < len(before) {
+				end = min(end, r.start+before[j]-rank)
+			}
+			moves = append(moves, move{from: p, to: rank + p - r.start + j, length: end - p})
+			p = end
+		}
+		rank += r.end - r.start
+	}
+	for _, m := range moves {
+		if m.to < m.from {
+			copy(bindings[m.to:m.to+m.length], bindings[m.from:m.from+m.length])
+		}
+	}
+	for i := len(moves) - 1; i >= 0; i-- {
+		if m := moves[i]; m.to > m.from {
+			copy(bindings[m.to:m.to+m.length], bindings[m.from:m.from+m.length])
+		}
+	}
+	for j := range set {
+		bindings[before[j]+j] = set[j]
+	}
+	return true
+}
+
+// chunkOrderTrims returns the fewest bindings, fewer than limit, to drop
+// from the end of run before, whose first skip are dropped already, and
+// from the start of run after, for the rest of before to precede the rest
+// of after in chunk order, with one of each left at least; ok is false if
+// there are none such. It drops at most maxChunkOrderTrim from the end of
+// before where it drops some from the start of after too.
+func chunkOrderTrims(bindings []CapturedPageBinding, before, after chunkOrderRun, skip, limit int) (tail, head int, ok bool) {
+	// The rest of before precedes all of after.
+	lo, hi := before.start+skip, before.end
+	for lo < hi {
+		if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], &bindings[after.start]) <= 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if t := before.end - lo; lo > before.start+skip && t < limit {
+		tail, ok, limit = t, true, t
+	}
+	// The first of after that the last left of before precedes, as more of
+	// before is dropped, is no later.
+	first := after.end
+	for t := 0; t < limit && t <= maxChunkOrderTrim && t < before.end-before.start-skip; t++ {
+		last := &bindings[before.end-1-t]
+		lo, hi := after.start, first
+		for lo < hi {
+			if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], last) < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		first = lo
+		if h := first - after.start; first < after.end && t+h < limit {
+			tail, head, ok, limit = t, h, true, t+h
+		}
+	}
+	return tail, head, ok
+}
+
+// mergeChunkOrderRuns merges the runs of order that bounds delimit, the
+// start of each and then the end of the last, each of indexes of bindings in
+// chunk order, pairwise, as a merge sort does, and returns the indexes in
+// chunk order. It reuses order.
+func mergeChunkOrderRuns(bindings []CapturedPageBinding, order []int32, bounds []int) []int32 {
 	if len(bounds) <= 2 {
 		return order
 	}
-	merged := make([]int32, len(bindings))
+	merged := make([]int32, len(order))
 	for runs := len(bounds) - 1; runs > 1; runs = len(bounds) - 1 {
 		next := make([]int, 1, runs/2+2)
 		for k := 0; k < runs; k += 2 {

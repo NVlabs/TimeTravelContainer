@@ -388,20 +388,30 @@ func sequentialCapturedLayout(f *MemoryFile, pages int) CapturedMemoryLayout {
 	return layout
 }
 
-// The layout of a family of 2 GiB of base pages: in chunk order, and in 14
-// runs in chunk order, as the capture of a family that wrote 2 GiB once
-// binds it.
+// The layout of a family of 2 GiB of base pages: in chunk order, as the
+// capture of a family that wrote 2 GiB once binds it; in 14 runs in chunk
+// order; and as such a capture binds it after a few of its pages were
+// rewritten.
 func BenchmarkCapturedMemoryLayoutChunkOrdered(b *testing.B) {
 	sorted := sequentialCapturedLayout(newLogicalPageTestMemoryFile(), 1<<19)
 	runs := sorted
 	runs.Bindings = shuffledRuns(rand.New(rand.NewSource(1)), sorted.Bindings, 14)
+	rewritten := sorted
+	rewritten.Bindings = rewrittenBindings(rand.New(rand.NewSource(1)), sorted.Bindings, 12)
 	for _, test := range []struct {
 		name   string
 		layout CapturedMemoryLayout
-	}{{"sorted", sorted}, {"runs", runs}} {
+	}{{"sorted", sorted}, {"runs", runs}, {"rewritten", rewritten}} {
+		// ChunkOrdered orders bindings in place, so each iteration orders a
+		// copy.
+		layout := test.layout
+		layout.Bindings = make([]CapturedPageBinding, len(test.layout.Bindings))
 		b.Run(test.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				if _, err := test.layout.ChunkOrdered(); err != nil {
+				b.StopTimer()
+				copy(layout.Bindings, test.layout.Bindings)
+				b.StartTimer()
+				if _, err := layout.ChunkOrdered(); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -426,34 +436,7 @@ func referenceChunkOrdered(l CapturedMemoryLayout) (CapturedMemoryLayout, error)
 		order[i] = int32(i)
 	}
 	slices.SortFunc(order, func(a, b int32) int {
-		left, right := &l.Bindings[a], &l.Bindings[b]
-		// 2 MiB pages come first, so that they leave the base pages of
-		// each logical chunk together.
-		if left.Huge != right.Huge {
-			if left.Huge {
-				return -1
-			}
-			return 1
-		}
-		if c := bytes.Compare(left.Chunk.Allocator[:], right.Chunk.Allocator[:]); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Chunk.Sequence, right.Chunk.Sequence); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Slot, right.Slot); c != 0 {
-			return c
-		}
-		if c := bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:]); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(left.Version.Sequence, right.Version.Sequence); c != 0 {
-			return c
-		}
-		if left.ResourceID != right.ResourceID {
-			return cmp.Compare(left.ResourceID.String(), right.ResourceID.String())
-		}
-		return cmp.Compare(left.OldOffset, right.OldOffset)
+		return referenceCompareChunkOrder(&l.Bindings[a], &l.Bindings[b])
 	})
 	bindings := make([]CapturedPageBinding, len(order))
 	for i, index := range order {
@@ -530,6 +513,107 @@ func referenceChunkOrdered(l CapturedMemoryLayout) (CapturedMemoryLayout, error)
 	return ordered, nil
 }
 
+// referenceCompareChunkOrder orders bindings as referenceChunkOrdered does.
+func referenceCompareChunkOrder(left, right *CapturedPageBinding) int {
+	// 2 MiB pages come first, so that they leave the base pages of each
+	// logical chunk together.
+	if left.Huge != right.Huge {
+		if left.Huge {
+			return -1
+		}
+		return 1
+	}
+	if c := bytes.Compare(left.Chunk.Allocator[:], right.Chunk.Allocator[:]); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.Chunk.Sequence, right.Chunk.Sequence); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.Slot, right.Slot); c != 0 {
+		return c
+	}
+	if c := bytes.Compare(left.Version.Allocator[:], right.Version.Allocator[:]); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(left.Version.Sequence, right.Version.Sequence); c != 0 {
+		return c
+	}
+	if left.ResourceID != right.ResourceID {
+		return cmp.Compare(left.ResourceID.String(), right.ResourceID.String())
+	}
+	return cmp.Compare(left.OldOffset, right.OldOffset)
+}
+
+// movedBindings returns bindings with groups of up to 8 of them that follow
+// each other moved to random places among the rest.
+func movedBindings(rng *rand.Rand, bindings []CapturedPageBinding, groups int) []CapturedPageBinding {
+	type group struct {
+		at       int
+		bindings []CapturedPageBinding
+	}
+	moved := make([]bool, len(bindings))
+	var places []group
+	for i := 0; i < groups; i++ {
+		start := rng.Intn(len(bindings))
+		end := min(len(bindings), start+1+rng.Intn(8))
+		g := group{at: rng.Intn(len(bindings) + 1)}
+		for k := start; k < end; k++ {
+			if !moved[k] {
+				moved[k] = true
+				g.bindings = append(g.bindings, bindings[k])
+			}
+		}
+		places = append(places, g)
+	}
+	slices.SortStableFunc(places, func(a, b group) int { return cmp.Compare(a.at, b.at) })
+	result := make([]CapturedPageBinding, 0, len(bindings))
+	for i := 0; i <= len(bindings); i++ {
+		for len(places) != 0 && places[0].at == i {
+			result = append(result, places[0].bindings...)
+			places = places[1:]
+		}
+		if i < len(bindings) && !moved[i] {
+			result = append(result, bindings[i])
+		}
+	}
+	return result
+}
+
+// rewrittenBindings returns bindings, which are in chunk order, as a capture
+// of the memory they bind binds them after groups of up to 4 of its pages
+// were rewritten: as the remote fork of a family that wrote 2 GiB once binds
+// them, in two runs, each followed by half of the rewritten pages, in no
+// order.
+func rewrittenBindings(rng *rand.Rand, bindings []CapturedPageBinding, groups int) []CapturedPageBinding {
+	rewritten := make([]bool, len(bindings))
+	var moved [][]CapturedPageBinding
+	for i := 0; i < groups; i++ {
+		start := rng.Intn(len(bindings))
+		end := min(len(bindings), start+1+rng.Intn(4))
+		var group []CapturedPageBinding
+		for k := start; k < end; k++ {
+			if !rewritten[k] {
+				rewritten[k] = true
+				group = append(group, bindings[k])
+			}
+		}
+		moved = append(moved, group)
+	}
+	rng.Shuffle(len(moved), func(i, j int) { moved[i], moved[j] = moved[j], moved[i] })
+	result := make([]CapturedPageBinding, 0, len(bindings))
+	for half, end := range []int{len(bindings) / 2, len(bindings)} {
+		for k := half * (len(bindings) / 2); k < end; k++ {
+			if !rewritten[k] {
+				result = append(result, bindings[k])
+			}
+		}
+		for _, group := range moved[half*len(moved)/2 : (half+1)*len(moved)/2] {
+			result = append(result, group...)
+		}
+	}
+	return result
+}
+
 // shuffledRuns returns bindings cut at random into runs at most, in random
 // order.
 func shuffledRuns(rng *rand.Rand, bindings []CapturedPageBinding, runs int) []CapturedPageBinding {
@@ -547,10 +631,11 @@ func shuffledRuns(rng *rand.Rand, bindings []CapturedPageBinding, runs int) []Ca
 }
 
 // ChunkOrdered orders a layout as referenceChunkOrdered does, whether the
-// layout is in chunk order already, in a few runs in chunk order, or in no
-// order: of 2 MiB and base pages, of two MemoryFiles and two allocators,
-// with CoW versions of one page, and with a page that repeats a version,
-// which neither orders.
+// layout is in chunk order already, in a few runs in chunk order, in chunk
+// order but for a few groups of bindings elsewhere, which it orders in place
+// mostly, or in no order: of 2 MiB and base pages, of two MemoryFiles and two
+// allocators, with CoW versions of one page, and with a page that repeats a
+// version, which neither orders.
 func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 	files := []*MemoryFile{newLogicalPageTestMemoryFile(), newLogicalPageTestMemoryFile()}
 	files[0].opts.ResourceID = checkpoint.ResourceID{Path: "a"}
@@ -598,7 +683,7 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 		}
 	}
 	rng := rand.New(rand.NewSource(1))
-	repeats := 0
+	repeats, moved, inPlace := 0, 0, 0
 	for iteration := 0; iteration < 400; iteration++ {
 		layout := CapturedMemoryLayout{Regions: regions()}
 		for i, n := 0, 1+rng.Intn(800); i < n; i++ {
@@ -623,16 +708,19 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 		if iteration%5 == 4 {
 			layout.Bindings = append(layout.Bindings, layout.Bindings[rng.Intn(len(layout.Bindings))])
 		}
-		// A third of the layouts come in chunk order, and a third in a few
-		// runs in chunk order, as captures make them.
-		if iteration%3 != 0 {
-			if ordered, err := referenceChunkOrdered(layout); err == nil {
-				layout.Bindings = ordered.Bindings
-				if iteration%3 == 2 {
-					layout.Bindings = shuffledRuns(rng, layout.Bindings, 2+rng.Intn(20))
-				}
+		// A quarter of the layouts come in chunk order, a quarter in a few
+		// runs in chunk order, and a quarter in chunk order but for a few
+		// groups of bindings elsewhere, as captures make them.
+		if iteration%4 != 0 {
+			slices.SortFunc(layout.Bindings, func(a, b CapturedPageBinding) int { return referenceCompareChunkOrder(&a, &b) })
+			switch iteration % 4 {
+			case 2:
+				layout.Bindings = shuffledRuns(rng, layout.Bindings, 2+rng.Intn(20))
+			case 3:
+				layout.Bindings = movedBindings(rng, layout.Bindings, 1+rng.Intn(1+len(layout.Bindings)/32))
 			}
 		}
+		bindings := layout.Bindings
 		want, wantErr := referenceChunkOrdered(layout)
 		got, err := layout.ChunkOrdered()
 		if wantErr != nil {
@@ -648,9 +736,79 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("iteration %d: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", iteration, got, want)
 		}
+		if iteration%4 == 3 {
+			moved++
+			if &got.Bindings[0] == &bindings[0] {
+				inPlace++
+			}
+		}
 	}
 	if repeats == 0 || repeats == 400 {
 		t.Fatalf("%d of 400 layouts repeated a page's version", repeats)
+	}
+	if inPlace < moved*3/4 {
+		t.Errorf("%d of %d layouts with bindings moved were ordered in place", inPlace, moved)
+	}
+}
+
+// ChunkOrdered orders in place the bindings of a capture of memory written
+// once, as referenceChunkOrdered does, but for a few pages rewritten since,
+// which the capture binds where they are now: after the runs in chunk order
+// of its halves and at their ends, and between more runs than it considers
+// keeping.
+func TestCapturedMemoryLayoutChunkOrderedInPlace(t *testing.T) {
+	sequential := sequentialCapturedLayout(newLogicalPageTestMemoryFile(), 4096)
+	// The bindings of sequential from the first to the last of each span.
+	spans := func(spans ...[2]int) []CapturedPageBinding {
+		var bindings []CapturedPageBinding
+		for _, span := range spans {
+			bindings = append(bindings, sequential.Bindings[span[0]:span[1]+1]...)
+		}
+		return bindings
+	}
+	// The first 4000 pages but 96 rewritten since, then each of those before
+	// one of the last 96.
+	interleaved := [][2]int{{0, 8}}
+	for k := 1; k < 96; k++ {
+		interleaved = append(interleaved, [2]int{20*k - 10, 20*k + 8})
+	}
+	interleaved = append(interleaved, [2]int{1910, 3999})
+	for k := 0; k < 96; k++ {
+		interleaved = append(interleaved, [2]int{20*k + 9, 20*k + 9}, [2]int{4000 + k, 4000 + k})
+	}
+	for _, test := range []struct {
+		name     string
+		bindings []CapturedPageBinding
+	}{
+		{"sorted", spans([2]int{0, 4095})},
+		// A page of the second half follows the first, and a page of the
+		// first precedes the second: its run ends, and the next starts, with
+		// them, the only bindings to drop from the two for one to precede
+		// the other; from either alone, a quarter of all would be.
+		{"halves", spans(
+			[2]int{0, 999}, [2]int{1001, 1499}, [2]int{1501, 2047}, [2]int{3500, 3500},
+			[2]int{1000, 1000}, [2]int{2048, 3499}, [2]int{3501, 3999}, [2]int{4001, 4095},
+			[2]int{4000, 4000}, [2]int{1500, 1500})},
+		{"interleaved", spans(interleaved...)},
+	} {
+		layout := CapturedMemoryLayout{Regions: sequential.Regions, Bindings: test.bindings}
+		if len(layout.Bindings) != 4096 {
+			t.Fatalf("%s: %d bindings", test.name, len(layout.Bindings))
+		}
+		want, err := referenceChunkOrdered(layout)
+		if err != nil {
+			t.Fatalf("%s: reference: %v", test.name, err)
+		}
+		got, err := layout.ChunkOrdered()
+		if err != nil {
+			t.Fatalf("%s: %v", test.name, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", test.name, got, want)
+		}
+		if &got.Bindings[0] != &test.bindings[0] {
+			t.Errorf("%s: ChunkOrdered copied the bindings", test.name)
+		}
 	}
 }
 
