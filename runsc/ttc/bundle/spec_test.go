@@ -3717,6 +3717,44 @@ func TestContainerPublicationIsAtomicAgainstRecovery(t *testing.T) {
 	}
 }
 
+// A root's first removal goes on a full disk: RecoverContainerRemovals, run
+// at the daemon's start, makes the directory that removals move containers
+// into ahead of them, and a removal makes nothing. A root that takes no new
+// entry stands in for a full disk, which takes no new directory.
+func TestFirstContainerRemovalMakesNoDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root makes entries in a directory whose mode forbids it")
+	}
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "demo")
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentContainerFixture(filepath.Join(containerDir, "container.json"), &ContainerInfo{
+		ID: "demo", Name: "demo", BundleDir: bundleDir, State: "exited", CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	if _, err := store.RecoverContainerRemovals(); err != nil {
+		t.Fatalf("RecoverContainerRemovals: %v", err)
+	}
+	if err := os.Chmod(root, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(root, 0700)
+	if err := store.RemoveContainer("demo"); err != nil {
+		t.Fatalf("RemoveContainer: %v", err)
+	}
+	if _, err := os.Lstat(containerDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the removed container's directory: %v", err)
+	}
+	if entries, err := os.ReadDir(store.removedContainersRoot()); err != nil || len(entries) != 0 {
+		t.Errorf("removed containers left=%v, err=%v", entries, err)
+	}
+}
+
 // A daemon killed while it made a container left the container's directory,
 // in containers/ marked as being made or in the staging area, for good: no
 // command lists or removes a container without a record, and recovery takes

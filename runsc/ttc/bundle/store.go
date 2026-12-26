@@ -7173,13 +7173,23 @@ func (s Store) removeContainerInfo(info ContainerInfo) error {
 // of the active namespace, then retries every tombstone independently. It is
 // intended to run at daemon startup and during periodic maintenance while the
 // data-root mutation lock is held.
+//
+// It makes the directory that removals move containers into, if there is
+// none, ahead of them: a removal then makes nothing that the disk must find
+// room for, and goes on a full disk, which removing containers is how a user
+// frees. On a root that had removed nothing, the first removal on a full disk
+// failed, "creating removed-container staging directory: ... no space left on
+// device".
 func (s Store) RecoverContainerRemovals() (int, error) {
+	var result error
+	if err := os.MkdirAll(s.removedContainersRoot(), 0700); err != nil {
+		result = fmt.Errorf("creating removed-container staging directory: %w", err)
+	}
 	containersRoot := filepath.Join(s.Root, "containers")
 	entries, err := readDirWithStaleRetry(containersRoot)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return 0, fmt.Errorf("scanning incomplete container removals: %w", err)
+		return 0, errors.Join(result, fmt.Errorf("scanning incomplete container removals: %w", err))
 	}
-	var result error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
