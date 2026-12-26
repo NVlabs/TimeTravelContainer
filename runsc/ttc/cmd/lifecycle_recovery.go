@@ -399,8 +399,10 @@ func clusterPlacesRunningHere(state *cluster.AuthorityState, nodeID, container, 
 // is paused: a resume that ttcd did not record left one that ps listed as
 // running, that exec refused as paused, and a resume as running. A branch the
 // Sentry runs that its record has dehydrated is the exception, recorded as it
-// runs: see completeInterruptedRehydration. A branch a command here is making is its
-// own, and so is a family a long operation works on. A cluster node's runtimes
+// runs: see completeInterruptedRehydration. A branch its record runs or
+// pauses that the Sentry does not have, and of which no filesystem is left,
+// a removal left: see finishInterruptedRemovals. A branch a command here is
+// making is its own, and so is a family a long operation works on. A cluster node's runtimes
 // are cleanupNonOwnedRuntimeBranches', and their paused branches
 // reconcileClusterPausedBranches'. It reports false while a long operation
 // works, or a rehydration's runsc, which outlives ttcd, does, for the daemon
@@ -473,6 +475,9 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() (bool, error) {
 				}
 			}
 		}
+		if err := b.finishInterruptedRemovals(info, runtime); err != nil {
+			result = errors.Join(result, err)
+		}
 		if len(unrecorded) == 0 {
 			continue
 		}
@@ -521,6 +526,79 @@ func (b *runtimeBackend) reconcileRuntimeBranchesWithRecords() (bool, error) {
 		}
 	}
 	return complete, result
+}
+
+// finishInterruptedRemovals finishes the removal of each branch that info,
+// the record of a family whose live Sentry listed its branches in runtime,
+// runs or pauses, but that the Sentry does not have, and of which no
+// repository of the family keeps a filesystem branch. A removal destroys its
+// branch in the Sentry, and its filesystems and artifacts, before it removes
+// the branch's record: one whose record could not be written, as on a full
+// disk, or that ttcd was killed in, left a branch that ps listed as running,
+// and that exec could not find ("branch "f1" does not exist"), after a
+// restart too, until the removal was made again. A branch whose init exited,
+// as a stop that could not record the exit left one, keeps its filesystems,
+// and its wait status, from which reconcileObservedInitExits records its
+// exit. A branch the Sentry has under another name, as a rename left it,
+// keeps its filesystems too. A branch a command here is making, or another
+// request is removing, is the command's.
+// A record none of whose branches the Sentry has is left as it is.
+func (b *runtimeBackend) finishInterruptedRemovals(info ttcbundle.ContainerInfo, runtime Family) error {
+	listed := make(map[string]bool, len(runtime.Branches))
+	for _, branch := range runtime.Branches {
+		listed[branch.ID] = true
+	}
+	if !slices.ContainsFunc(info.Branches, func(branch ttcbundle.BranchInfo) bool { return listed[branch.ID] }) {
+		return nil
+	}
+	store := b.containerStore()
+	var result error
+	for _, branch := range info.Branches {
+		switch normalizeLifecycleState(branch.State) {
+		case "running", "paused":
+		default:
+			continue
+		}
+		if listed[branch.ID] || b.operations.beingMade(info.ID, branch.ID) || b.operations.beingRemoved(info.ID, branch.ID, b) {
+			continue
+		}
+		paths := store.BranchConsolePathsOf(info.ID, branch.ID)
+		if _, exited, err := readConsoleWaitStatus(paths.WaitStatus); err != nil || exited {
+			result = errors.Join(result, err)
+			continue
+		}
+		if removed, err := store.BranchFilesystemsRemoved(info.ID, branch); err != nil || !removed {
+			result = errors.Join(result, err)
+			continue
+		}
+		if err := b.finishRemoval(info, branch, paths); err != nil {
+			result = errors.Join(result, fmt.Errorf("finishing the removal of %s@%s: %w", info.Name, branch.ID, err))
+		}
+	}
+	return result
+}
+
+// finishRemoval does for branch of info, which the family's Sentry has no
+// more, and whose filesystems are gone, what its removal does after it
+// destroys the branch in the Sentry, as the removal made again does: it stops
+// following its console, stops its published ports, releases what backed it,
+// and removes its artifacts and its record.
+func (b *runtimeBackend) finishRemoval(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, paths ttcbundle.ConsolePaths) error {
+	if err := b.stopConsoleDrain(paths); err != nil {
+		return fmt.Errorf("stopping its console follower: %w", err)
+	}
+	portErr := b.stopPublishedPortsForBranch(info, branch.ID)
+	if err := b.reclaimBranchBacking(info, branch); err != nil {
+		return errors.Join(fmt.Errorf("reclaiming its backing: %w", err), portErr)
+	}
+	store := b.containerStore()
+	if err := store.RemoveBranchArtifacts(info.ID, branch); err != nil {
+		return errors.Join(fmt.Errorf("removing its artifacts: %w", err), portErr)
+	}
+	if err := store.RemoveBranchRecord(info.ID, branch.ID); err != nil {
+		return errors.Join(fmt.Errorf("removing its record: %w", err), portErr)
+	}
+	return portErr
 }
 
 // renamedRuntimeBranch returns the recorded name of runtime, a branch of

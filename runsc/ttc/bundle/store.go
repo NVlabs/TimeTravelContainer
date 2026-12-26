@@ -6195,6 +6195,69 @@ func (s Store) RemoveBranchFilesystems(name string, branch BranchInfo) error {
 	return err
 }
 
+// filesystemBranchOf is the filesystem branch that branch of the family with
+// this ID has in each of the family's repositories, as a repository whose
+// configuration names its main branch has main's under that name.
+func filesystemBranchOf(familyID string, branch BranchInfo) string {
+	if branch.FilesystemBranch != "" {
+		return branch.FilesystemBranch
+	}
+	if branch.ID == "main" {
+		return ttcvolume.MainBranch
+	}
+	return ttcvolume.ScopedBranchID(familyID, branch.ID)
+}
+
+// BranchFilesystemsRemoved reports whether no repository of the family name
+// that RemoveBranchFilesystems removes branch's filesystem branch from has it
+// any longer, as a removal of the branch leaves them: nothing of the branch
+// is left to run. It reads only the repositories' branch pointers. It reports
+// false for a family without such a repository, of which nothing tells.
+func (s Store) BranchFilesystemsRemoved(name string, branch BranchInfo) (bool, error) {
+	info, err := s.LoadContainer(name)
+	if err != nil {
+		return false, err
+	}
+	spec, err := s.LoadSpecOf(info)
+	if err != nil {
+		return false, err
+	}
+	repositories, err := specutils.TTCVolumeRepositories(spec)
+	if err != nil {
+		return false, err
+	}
+	persistentBranch := filesystemBranchOf(info.ID, branch)
+	manager, err := ttcvolume.OpenManager(s.activeRoot())
+	if err != nil {
+		return false, err
+	}
+	removed := false
+	for _, config := range repositories {
+		repositoryBranch := persistentBranch
+		if persistentBranch == ttcvolume.MainBranch && config.Branch != "" {
+			repositoryBranch = config.Branch
+		}
+		if repositoryBranch == ttcvolume.MainBranch && !repositoryCanonicalBranchBelongsToFamily(config) {
+			// A named volume's canonical branch stays with the volume.
+			continue
+		}
+		branches, err := manager.PrivateBranches(filepath.Clean(config.Path))
+		if errors.Is(err, fs.ErrNotExist) {
+			// The repository went with its last branch.
+			removed = true
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(branches, repositoryBranch) {
+			return false, nil
+		}
+		removed = true
+	}
+	return removed, nil
+}
+
 // RemoveBranchFilesystemsVia is RemoveBranchFilesystems with runtimeReclaim,
 // if not nil, to have the family's running Sentry remove the branch's
 // filesystem branch from all of its repositories first, which its own handles
@@ -6217,14 +6280,7 @@ func (s Store) RemoveBranchFilesystemsVia(name string, branch BranchInfo, runtim
 	if len(repositories) == 0 {
 		return false, nil
 	}
-	persistentBranch := branch.FilesystemBranch
-	if persistentBranch == "" {
-		if branch.ID == "main" {
-			persistentBranch = ttcvolume.MainBranch
-		} else {
-			persistentBranch = ttcvolume.ScopedBranchID(info.ID, branch.ID)
-		}
-	}
+	persistentBranch := filesystemBranchOf(info.ID, branch)
 	manager, err := ttcvolume.OpenManager(s.activeRoot())
 	if err != nil {
 		return false, err

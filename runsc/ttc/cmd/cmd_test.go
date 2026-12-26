@@ -11410,7 +11410,12 @@ func TestRemoveNewFamilyRemovesItsAnonymousVolumes(t *testing.T) {
 // would be every branch's, and passes over a runtime it cannot list. It
 // resumes a branch the Sentry has paused that its record runs, as a commit
 // left one, and pauses one the Sentry runs that its record has paused, as an
-// unrecorded resume left one, but a branch being made.
+// unrecorded resume left one, but a branch being made. It finishes the
+// removal of a branch its record runs or pauses that the Sentry does not
+// have, and whose filesystems are gone, as an unrecorded removal left one,
+// but not of one whose filesystem branch is left, nor of one whose init's
+// exit is to record, as an unrecorded stop left one, nor of one being made
+// or removed.
 func TestReconcileRuntimeBranchesWithRecords(t *testing.T) {
 	fixture := func(t *testing.T) (*runtimeBackend, string, string) {
 		dir := t.TempDir()
@@ -11422,11 +11427,16 @@ if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
 fi
 case "$3" in
 list)
-	printf '[{"id":"web","pid":%s,"status":"running"},{"id":"wedged","pid":%s,"status":"running"},{"id":"orphan","pid":%s,"status":"running"},{"id":"cold","pid":%s,"status":"running"}]\n' "$PPID" "$PPID" "$PPID" "$PPID"
+	printf '[{"id":"web","pid":%s,"status":"running"},{"id":"wedged","pid":%s,"status":"running"},{"id":"orphan","pid":%s,"status":"running"},{"id":"cold","pid":%s,"status":"running"},{"id":"plain","pid":%s,"status":"running"}]\n' "$PPID" "$PPID" "$PPID" "$PPID" "$PPID"
 	;;
 timetravel)
 	case "$5" in
 	branches)
+		# plain's runs its main alone.
+		if [ "$4" = plain ]; then
+			printf '[{"ID":"main","FilesystemBranch":"main","State":"running"}]\n'
+			exit 0
+		fi
 		# orphan, which has no record, runs web's branches.
 		if [ "$4" = wedged ]; then
 			echo "$4 does not answer" >&2
@@ -11480,7 +11490,7 @@ esac
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, branch := range []string{"b-old", "b-f4", "b-ck", "b-mk"} {
+		for _, branch := range []string{"b-old", "b-f4", "b-ck", "b-mk", "b-kept"} {
 			if err := repository.Fork(ttcvolume.MainBranch, branch); err != nil {
 				t.Fatal(err)
 			}
@@ -11512,6 +11522,16 @@ esac
 				{ID: "napping", FilesystemBranch: "b-nap", State: "paused"},
 				{ID: "mkp", FilesystemBranch: "b-mkp", State: "running"},
 				{ID: "live", FilesystemBranch: "b-live", State: "running"},
+				// The Sentry has none of these: a removal destroyed removed
+				// and unparked, and their filesystem branches, and a stop
+				// stopped, but none recorded it. kept's filesystem branch is
+				// left, mkr is being made, and rmg removed.
+				{ID: "removed", FilesystemBranch: "b-removed", State: "running"},
+				{ID: "unparked", FilesystemBranch: "b-unparked", State: "paused"},
+				{ID: "stopped", FilesystemBranch: "b-stopped", State: "running"},
+				{ID: "kept", FilesystemBranch: "b-kept", State: "running"},
+				{ID: "mkr", FilesystemBranch: "b-mkr", State: "running"},
+				{ID: "rmg", FilesystemBranch: "b-rmg", State: "running"},
 				// The Sentry rehydrated these, from the capture it held and
 				// from the image, but ttcd recorded neither.
 				{ID: "risen", FilesystemBranch: "b-risen", State: "dehydrated", StorageState: ttcbundle.StorageResident},
@@ -11533,6 +11553,12 @@ esac
 			{ID: "wedged", Name: "wedged", State: "running", Branches: []ttcbundle.BranchInfo{
 				{ID: "m1", FilesystemBranch: "main", State: "running"},
 			}},
+			// A family without repositories, whose Sentry does not have p1:
+			// nothing tells that a removal left it so.
+			{ID: "plain", Name: "plain", State: "running", Branches: []ttcbundle.BranchInfo{
+				{ID: "main", FilesystemBranch: "main", State: "running"},
+				{ID: "p1", FilesystemBranch: "b-p1", State: "running"},
+			}},
 		} {
 			containerDir := filepath.Join(dataRoot, "containers", info.ID)
 			info.BundleDir = filepath.Join(containerDir, "bundle")
@@ -11551,7 +11577,7 @@ esac
 			}
 		}
 		containerDir := filepath.Join(dataRoot, "containers", "web")
-		for _, branch := range []ttcbundle.BranchInfo{{ID: "main", FilesystemBranch: "main"}, {ID: "f4", FilesystemBranch: "b-f4"}} {
+		for _, branch := range []ttcbundle.BranchInfo{{ID: "main", FilesystemBranch: "main"}, {ID: "f4", FilesystemBranch: "b-f4"}, {ID: "removed", FilesystemBranch: "b-removed"}} {
 			if err := os.MkdirAll(filepath.Join(containerDir, "memory", "active", ttcbundle.MemoryBranchKey(branch)), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -11561,6 +11587,10 @@ esac
 			if err := os.WriteFile(filepath.Join(containerDir, "console", branch.ID+".log"), nil, 0600); err != nil {
 				t.Fatal(err)
 			}
+		}
+		// The wait status of the init stopped's stop ended.
+		if err := ttcconsole.WriteWaitStatus(filepath.Join(containerDir, "console", "stopped.wait-status"), 9); err != nil {
+			t.Fatal(err)
 		}
 		// The images of the dehydrated branches, and the repository
 		// identity the restore from woken's named its filesystem by.
@@ -11582,7 +11612,8 @@ esac
 		}
 		var operations familyOperations
 		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, operations: &operations}
-		t.Cleanup(b.beginMaking("web", "mk", "mkp", "mkd"))
+		t.Cleanup(b.beginMaking("web", "mk", "mkp", "mkd", "mkr"))
+		t.Cleanup(operations.beginRemoving("web", "rmg", &runtimeBackend{}))
 		return b, runsc, containerDir
 	}
 	actions := func(runsc string) []string {
@@ -11640,6 +11671,28 @@ esac
 			if got := recorded(t, b, container, id); got.State != want {
 				t.Errorf("%s recorded %s, want %s", branch, got.State, want)
 			}
+		}
+		info, err := b.containerStore().LoadContainer("web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := recorded(t, b, "plain", "p1"); got.State != "running" {
+			t.Errorf("plain@p1, of a family without repositories, recorded %s, want running", got.State)
+		}
+		for branch, want := range map[string]string{"removed": "", "unparked": "", "stopped": "running", "kept": "running", "mkr": "running", "rmg": "running", "gone": "exited"} {
+			got := ""
+			if recorded, err := persistentBranchInfo(info, branch); err == nil {
+				got = recorded.State
+			}
+			if got != want {
+				t.Errorf("web@%s recorded %q, want %q", branch, got, want)
+			}
+		}
+		if exists(filepath.Join(containerDir, "console", "removed.log")) || exists(filepath.Join(containerDir, "memory", "active", ttcbundle.MemoryBranchKey(ttcbundle.BranchInfo{FilesystemBranch: "b-removed"}))) {
+			t.Error("the finished removal's artifacts remain")
+		}
+		if !exists(filepath.Join(containerDir, "console", "stopped.wait-status")) {
+			t.Error("the stopped branch's wait status was removed")
 		}
 		if got := recorded(t, b, "web", "risen"); got.StorageState != "local" {
 			t.Errorf("rehydrated risen's storage state is %q, want local", got.StorageState)
@@ -16821,5 +16874,185 @@ esac
 				t.Errorf("%s recorded %s, want %s", test.branch, recorded.State, test.recorded)
 			}
 		})
+	}
+}
+
+// A stop has the Sentry end its branch before ttcd records the exit, whose
+// wait status the branch's console keeps. One whose record cannot be
+// written, as on a full disk, has a standalone daemon reconcile again, which
+// records the exit from the wait status; a cluster node asks for nothing.
+func TestUnrecordedExitAsksForReconciliation(t *testing.T) {
+	for _, nodeID := range []string{"", "n1"} {
+		t.Run("node "+nodeID, func(t *testing.T) {
+			dataRoot := filepath.Join(t.TempDir(), "data")
+			containerDir := filepath.Join(dataRoot, "containers", "web")
+			bundleDir := filepath.Join(containerDir, "bundle")
+			if err := os.MkdirAll(bundleDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+				Name: "web", BundleDir: bundleDir, State: "running", CreatedAt: time.Now(),
+				Branches: []ttcbundle.BranchInfo{{ID: "main", State: "running"}, {ID: "f1", ParentID: "main", State: "running"}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(containerDir, 0500); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+			requests := 0
+			b := &runtimeBackend{root: "/runtime", runsc: "/runsc", dataRoot: dataRoot, nodeID: nodeID, reconcileAgain: func() { requests++ }}
+			b.recordWaitState(selector{container: "web", branch: "f1"}, 0)
+			want := 0
+			if nodeID == "" {
+				want = 1
+			}
+			if requests != want {
+				t.Errorf("an unrecorded exit asked for reconciliation %d times, want %d", requests, want)
+			}
+			info, err := ttcbundle.Store{Root: dataRoot}.LoadContainer("web")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if branch, err := persistentBranchInfo(info, "f1"); err != nil || branch.State != "running" {
+				t.Fatalf("f1 recorded %+v, %v; want it running, its exit unrecorded", branch, err)
+			}
+		})
+	}
+}
+
+// A removal destroys its branch in the Sentry, and its filesystems, before
+// it removes the branch's record. One whose record cannot be written, as on
+// a full disk, has a standalone daemon reconcile again, which, once the
+// record can be written, finishes the removal: the branch, which ps listed
+// as running and exec could not find, is gone.
+func TestUnrecordedRemovalIsFinished(t *testing.T) {
+	dir := t.TempDir()
+	runsc := filepath.Join(dir, "runsc")
+	dataRoot := filepath.Join(dir, "data")
+	containerDir := filepath.Join(dataRoot, "containers", "web")
+	// The Sentry's destroy of child makes the record unwritable, as the disk
+	// filling up then would.
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" != "--root" ] || [ "$2" != "/runtime" ]; then
+	echo "unexpected globals: $*" >&2
+	exit 2
+fi
+case "$3" in
+list)
+	printf '[{"id":"web","pid":%%s,"status":"running"}]\n' "$PPID"
+	;;
+timetravel)
+	case "$5" in
+	branches)
+		if [ -e "$0.destroyed" ]; then
+			printf '[{"ID":"main","FilesystemBranch":"main","State":"running"}]\n'
+		else
+			printf '[{"ID":"main","FilesystemBranch":"main","State":"running"},{"ID":"child","FilesystemBranch":"b-child","State":"running"}]\n'
+		fi
+		;;
+	prepare-stop|filesystem-reclaim|filesystem-gc)
+		echo "$5 $6" >> "$0.log"
+		;;
+	destroy-reclaim)
+		echo "$5 $6" >> "$0.log"
+		: > "$0.destroyed"
+		chmod 0500 %q
+		;;
+	*)
+		echo "unexpected timetravel command: $*" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "unexpected command: $*" >&2
+	exit 2
+	;;
+esac
+`, containerDir)
+	if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(containerDir, 0700) })
+	upper := filepath.Join(containerDir, "rootfs-upper")
+	if err := os.MkdirAll(containerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := ttcvolume.OpenManager(dataRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := manager.CreatePrivate(upper, "rootfs-upper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Fork(ttcvolume.MainBranch, "b-child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.Close(); err != nil {
+		t.Fatal(err)
+	}
+	repositories, err := json.Marshal([]specutils.TTCVolumeRepository{{
+		Source: specutils.TTCRootfsUpperSource, Path: upper, Branch: ttcvolume.MainBranch,
+		CopyMode: string(ttcvolume.CopyModeFull), Private: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := json.Marshal(map[string]any{"annotations": map[string]string{specutils.AnnotationTTCVolumeRepositories: string(repositories)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(bundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "config.json"), config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+		Name: "web", BundleDir: bundleDir, State: "running", CreatedAt: time.Now(),
+		Branches: []ttcbundle.BranchInfo{
+			{ID: "main", FilesystemBranch: "main", State: "running"},
+			{ID: "child", ParentID: "main", FilesystemBranch: "b-child", State: "running"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot, reconcileAgain: func() { requests++ }}
+	branches := func() []string {
+		t.Helper()
+		info, err := ttcbundle.Store{Root: dataRoot}.LoadContainer("web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, branch := range info.Branches {
+			ids = append(ids, branch.ID)
+		}
+		return ids
+	}
+	if err := b.destroy(selector{container: "web", branch: "child"}, true); err == nil || !strings.Contains(err.Error(), "persisting deletion") {
+		t.Fatalf("removing child whose record cannot be written: %v, want it to fail persisting the deletion", err)
+	}
+	if requests != 1 {
+		t.Errorf("an unrecorded removal asked for reconciliation %d times, want 1", requests)
+	}
+	if got := branches(); !slices.Equal(got, []string{"main", "child"}) {
+		t.Fatalf("branches after the unrecorded removal: %v, want main and child", got)
+	}
+	if err := os.Chmod(containerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.reconcileRuntimeBranchesWithRecords(); err != nil {
+		t.Fatalf("reconcileRuntimeBranchesWithRecords: %v", err)
+	}
+	if got := branches(); !slices.Equal(got, []string{"main"}) {
+		t.Errorf("branches once reconciled: %v, want main", got)
 	}
 }

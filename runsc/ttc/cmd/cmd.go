@@ -22793,16 +22793,26 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 	if err := destroyRuntime(); err != nil {
 		return err
 	}
+	// The Sentry has the branch no more, which its record runs until it is
+	// removed below. A standalone daemon finishes a removal that fails from
+	// here on, as one whose record a full disk refuses, as it reconciles:
+	// see finishInterruptedRemovals.
+	unfinished := func(err error) error {
+		if b.nodeID == "" {
+			b.requestReconciliation()
+		}
+		return err
+	}
 	portErr := b.stopPublishedPortsForBranch(info, target.branch)
 	if b.dataRoot != "" {
 		if err := b.reclaimBranchBacking(info, *recorded); err != nil {
 			if portErr != nil {
-				return fmt.Errorf("reclaiming filesystems for %s: %w (stopping published ports also failed: %v)", target, err, portErr)
+				return unfinished(fmt.Errorf("reclaiming filesystems for %s: %w (stopping published ports also failed: %v)", target, err, portErr))
 			}
-			return fmt.Errorf("reclaiming branch backing for %s: %w", target, err)
+			return unfinished(fmt.Errorf("reclaiming branch backing for %s: %w", target, err))
 		}
 		if err := store.RemoveBranchArtifacts(target.container, *recorded); err != nil {
-			return fmt.Errorf("removing persistent artifacts for %s: %w", target, err)
+			return unfinished(fmt.Errorf("removing persistent artifacts for %s: %w", target, err))
 		}
 		if err := store.RemoveBranchRecord(target.container, target.branch); err != nil {
 			if errors.Is(err, ttcbundle.ErrLastPhysicalBranch) {
@@ -22819,9 +22829,9 @@ func (b *runtimeBackend) destroy(target selector, force bool) error {
 				}
 			}
 			if portErr != nil {
-				return fmt.Errorf("persisting deletion of %s: %w (stopping published ports also failed: %v)", target, err, portErr)
+				return unfinished(fmt.Errorf("persisting deletion of %s: %w (stopping published ports also failed: %v)", target, err, portErr))
 			}
-			return fmt.Errorf("persisting deletion of %s: %w", target, err)
+			return unfinished(fmt.Errorf("persisting deletion of %s: %w", target, err))
 		}
 		// A migration that brought the branch back into its family's own
 		// runtime left the branch's own record beside the migration's. It goes
@@ -23902,8 +23912,18 @@ func (b *runtimeBackend) recordWaitState(target selector, status uint32) {
 			(status&ttcconsole.OOMKilledStatus != 0 || runtimeCgroupOOMKilled(info.BundleDir))
 	}
 	exitStatus := waitStatusExitCode(status)
-	if err := store.RecordBranchExit(target.container, target.branch, exitStatus, oomKilled); err != nil && b.stderr != nil {
-		fmt.Fprintf(b.stderr, "ttc: warning: recording branch exit state for %s: %v\n", target, err)
+	if err := store.RecordBranchExit(target.container, target.branch, exitStatus, oomKilled); err != nil {
+		if b.stderr != nil {
+			fmt.Fprintf(b.stderr, "ttc: warning: recording branch exit state for %s: %v\n", target, err)
+		}
+		// The branch's wait status stays, from which a standalone daemon's
+		// reconciliation records the exit (reconcileObservedInitExits): a stop
+		// whose record could not be written, as on a full disk, left a branch
+		// that ps listed as running, and that exec could not find ("branch
+		// "f1" does not exist"), until ttcd restarted.
+		if b.nodeID == "" {
+			b.requestReconciliation()
+		}
 	}
 	// A branch that a start or a migration runs in another runtime of its
 	// family than the family's own ended with this init. The family's record
