@@ -560,6 +560,117 @@ func TestSandboxFamilyDistributedForkCaptureMany(t *testing.T) {
 	}
 }
 
+// A distributed fork session canceled before it existed is never registered:
+// a daemon that starts again cancels the forks its predecessor left under
+// way, whose captures the Sentry may still be making, and a session that
+// registered after the cancel kept every page it captured, which nothing
+// released. A capture that starts after the cancel fails before it
+// captures its source, and one under way when the cancel came fails once it
+// has, leaving its source running as it found it. Another fork's session is
+// captured as before.
+func TestSandboxFamilyDistributedForkSessionCanceledBeforeItExisted(t *testing.T) {
+	parent, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	parent.PipeMount().IncRef()
+	parent.SetHostMount(parent.PipeMount())
+	parent.Pause()
+	if err := parent.StartPaused(); err != nil {
+		t.Fatalf("StartPaused: %v", err)
+	}
+	parent.Unpause()
+	defer func() {
+		parent.Pause()
+		parent.Release()
+	}()
+
+	family := NewSandboxFamily(parent, SandboxFamilyOptions{LiveForkEligible: true})
+	capture := func(id string) (*DistributedForkSessionInfo, error) {
+		return family.CaptureDistributedFork(&DistributedForkCaptureArgs{
+			SessionID: id, FamilyID: "family-1", TargetBranchID: "remote-" + id,
+			ListenAddress: "127.0.0.1:0", MaxTransferBytes: 64 << 10,
+		})
+	}
+	captures := 0
+	family.testOnlyDistributedCaptureHook = func() { captures++ }
+	if err := family.CancelDistributedForkSession("tx-early"); err != nil {
+		t.Fatalf("canceling a session that does not exist: %v", err)
+	}
+	if _, err := capture("tx-early"); err == nil || !strings.Contains(err.Error(), "was canceled") {
+		t.Fatalf("capture of a session canceled before it started: %v, want it refused", err)
+	}
+	if captures != 0 {
+		t.Fatal("the capture of a session canceled before it started captured its source")
+	}
+	family.testOnlyDistributedCaptureHook = func() {
+		captures++
+		if err := family.CancelDistributedForkSession("tx-late"); err != nil {
+			t.Errorf("canceling a session under capture: %v", err)
+		}
+	}
+	if _, err := capture("tx-late"); err == nil || !strings.Contains(err.Error(), "canceled while it was captured") || captures != 1 {
+		t.Fatalf("capture of a session canceled while it went on: %v after %d captures, want it refused after 1", err, captures)
+	}
+	family.testOnlyDistributedCaptureHook = nil
+	for _, id := range []string{"tx-early", "tx-late"} {
+		if _, err := family.DistributedForkSessionStatus(id); err == nil {
+			t.Errorf("session %s, canceled before it existed, exists", id)
+		}
+	}
+	if parent.IsPaused() || branchStateForTest(family.List(), DefaultBranchID) != BranchRunning {
+		t.Fatalf("source not running after refused captures: paused=%t branches=%+v", parent.IsPaused(), family.List())
+	}
+	info, err := capture("tx-other")
+	if err != nil {
+		t.Fatalf("capture of another session: %v", err)
+	}
+	if info.Address == "" || info.StreamBytes == 0 {
+		t.Fatalf("incomplete session info: %+v", info)
+	}
+	if _, err := family.DistributedForkSessionStatus("tx-other"); err != nil {
+		t.Fatalf("session of another fork: %v", err)
+	}
+	if err := family.CancelDistributedForkSession("tx-other"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A family remembers the distributed fork sessions canceled before they
+// existed for canceledSessionLifetime, and maxCanceledSessions of them at
+// most, forgetting the one canceled longest ago first.
+func TestSandboxFamilyForgetsCanceledSessions(t *testing.T) {
+	f := &SandboxFamily{}
+	start := time.Unix(1000, 0)
+	f.rememberCanceledSessionLocked("first", start)
+	for i := 1; i < maxCanceledSessions; i++ {
+		f.rememberCanceledSessionLocked(fmt.Sprintf("s%d", i), start.Add(time.Duration(i)*time.Millisecond))
+	}
+	now := start.Add(time.Minute)
+	if !f.canceledSessionLocked("first", now) || f.canceledSessionLocked("never", now) {
+		t.Fatalf("a minute on: first remembered=%t, never canceled remembered=%t", f.canceledSessionLocked("first", now), f.canceledSessionLocked("never", now))
+	}
+	f.rememberCanceledSessionLocked("s1", now)
+	if len(f.canceledSessions) != maxCanceledSessions || !f.canceledSessionLocked("first", now) {
+		t.Fatalf("canceling a remembered session again: %d remembered, first=%t", len(f.canceledSessions), f.canceledSessionLocked("first", now))
+	}
+	f.rememberCanceledSessionLocked("one more", now)
+	if len(f.canceledSessions) != maxCanceledSessions || f.canceledSessionLocked("first", now) {
+		t.Fatalf("one past the most: %d remembered, first=%t; want %d, not first", len(f.canceledSessions), f.canceledSessionLocked("first", now), maxCanceledSessions)
+	}
+	if !f.canceledSessionLocked("s2", now) || !f.canceledSessionLocked("one more", now) {
+		t.Fatal("forgot a session other than the one canceled longest ago")
+	}
+	expired := now.Add(canceledSessionLifetime)
+	if f.canceledSessionLocked("one more", expired) {
+		t.Fatal("remembers a session canceled canceledSessionLifetime ago")
+	}
+	f.rememberCanceledSessionLocked("new", expired)
+	if len(f.canceledSessions) != 1 || !f.canceledSessionLocked("new", expired) {
+		t.Fatalf("after the others expired: %d remembered, want only new", len(f.canceledSessions))
+	}
+}
+
 func TestSandboxFamilyDehydrateRehydrateForkedBranch(t *testing.T) {
 	parent, err := testutil.Boot()
 	if err != nil {

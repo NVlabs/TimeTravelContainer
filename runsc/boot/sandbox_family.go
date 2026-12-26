@@ -754,6 +754,9 @@ type SandboxFamily struct {
 	watchdogOpts                   *watchdog.Opts
 	testOnlyForkFailureInjector    func(SandboxForkStage) error
 	testOnlyExecFailureInjector    func(SandboxExecStage) error
+	// testOnlyDistributedCaptureHook, if set, runs once a distributed
+	// capture has captured its source, before it registers its sessions.
+	testOnlyDistributedCaptureHook func()
 	volumeBranchScope              string
 	distributedSessions            map[string]*distributedForkSession
 	distributedHandoffs            map[string]*distributedForkHandoff
@@ -764,6 +767,10 @@ type SandboxFamily struct {
 	retainFilesystemOrphans        func(string) func(reap bool) error
 	reclaimFilesystemBranch        func(branch string, collect bool) error
 	holdsTransactionSources        func() bool
+	// canceledSessions holds for a while the IDs of the distributed fork
+	// sessions canceled before they existed, and when: a capture that would
+	// register one of them ends it instead (see captureDistributedForkMany).
+	canceledSessions map[string]time.Time
 	// clockMonotonicRaw is whether the clocks of new branches' Kernels
 	// track host CLOCK_MONOTONIC_RAW, as the loader's do.
 	clockMonotonicRaw bool
@@ -1028,6 +1035,10 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 			f.mu.Unlock()
 			return nil, fmt.Errorf("distributed fork session %q already exists", child.SessionID)
 		}
+		if f.canceledSessionLocked(child.SessionID, time.Now()) {
+			f.mu.Unlock()
+			return nil, fmt.Errorf("distributed fork session %q was canceled", child.SessionID)
+		}
 	}
 	f.mu.Unlock()
 	if sourceID == "" {
@@ -1198,12 +1209,22 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 		_ = resume()
 		return nil, fmt.Errorf("closing unused distributed capture reservations: %w", err)
 	}
+	if f.testOnlyDistributedCaptureHook != nil {
+		f.testOnlyDistributedCaptureHook()
+	}
 	f.mu.Lock()
 	for _, child := range children {
 		if _, ok := f.distributedSessions[child.SessionID]; ok {
 			f.mu.Unlock()
 			_ = resume()
 			return nil, fmt.Errorf("distributed fork session %q was created concurrently", child.SessionID)
+		}
+		// A cancel that came while the capture went on found no session to
+		// end: one registered now would be left to hold what it captured.
+		if f.canceledSessionLocked(child.SessionID, time.Now()) {
+			f.mu.Unlock()
+			_ = resume()
+			return nil, fmt.Errorf("distributed fork session %q was canceled while it was captured", child.SessionID)
 		}
 	}
 	for i, child := range children {
@@ -1317,7 +1338,11 @@ func (f *SandboxFamily) DistributedForkSessionStatus(id string) (*DistributedFor
 
 // CancelDistributedForkSession closes the transport and releases every page
 // still retained for the target. It is idempotent for a session that already
-// completed cancellation in this process.
+// completed cancellation in this process. A session that does not exist yet
+// is never registered, if its capture ends within canceledSessionLifetime:
+// a daemon that starts again cancels the forks its predecessor left under
+// way, whose captures the Sentry may still be making, for a time that grows
+// with the source's memory.
 func (f *SandboxFamily) CancelDistributedForkSession(id string) error {
 	f.mu.Lock()
 	session := f.distributedSessions[id]
@@ -1325,6 +1350,8 @@ func (f *SandboxFamily) CancelDistributedForkSession(id string) error {
 		delete(f.distributedSessions, id)
 		// The Sentry may wait for its sessions to exit; see WaitDefaultExit.
 		f.stateChanged.Broadcast()
+	} else {
+		f.rememberCanceledSessionLocked(id, time.Now())
 	}
 	f.mu.Unlock()
 	if session == nil {
@@ -1338,6 +1365,49 @@ func (f *SandboxFamily) CancelDistributedForkSession(id string) error {
 	}
 	session.mu.Unlock()
 	return errors.Join(session.server.Close(), sparseErr, removeDistributedFilesystemBranch(session.resources, session.filesystemBranch))
+}
+
+// canceledSessionLifetime and maxCanceledSessions bound how long, and for how
+// many sessions, a family remembers the distributed fork sessions canceled
+// before they existed.
+const (
+	canceledSessionLifetime = 10 * time.Minute
+	maxCanceledSessions     = 1024
+)
+
+// rememberCanceledSessionLocked records that the distributed fork session id
+// was canceled at now, before it existed, forgetting the sessions canceled
+// longer than canceledSessionLifetime ago, and the one canceled longest ago
+// if it remembers maxCanceledSessions.
+//
+// Preconditions: f.mu is locked.
+func (f *SandboxFamily) rememberCanceledSessionLocked(id string, now time.Time) {
+	if f.canceledSessions == nil {
+		f.canceledSessions = make(map[string]time.Time)
+	}
+	oldest := ""
+	for other, canceled := range f.canceledSessions {
+		if now.Sub(canceled) >= canceledSessionLifetime {
+			delete(f.canceledSessions, other)
+			continue
+		}
+		if oldest == "" || canceled.Before(f.canceledSessions[oldest]) {
+			oldest = other
+		}
+	}
+	if _, ok := f.canceledSessions[id]; !ok && len(f.canceledSessions) >= maxCanceledSessions {
+		delete(f.canceledSessions, oldest)
+	}
+	f.canceledSessions[id] = now
+}
+
+// canceledSessionLocked reports whether the distributed fork session id was
+// canceled before it existed, less than canceledSessionLifetime before now.
+//
+// Preconditions: f.mu is locked.
+func (f *SandboxFamily) canceledSessionLocked(id string, now time.Time) bool {
+	canceled, ok := f.canceledSessions[id]
+	return ok && now.Sub(canceled) < canceledSessionLifetime
 }
 
 func removeDistributedFilesystemBranch(resources vfs.LiveForkFilesystemResources, branch string) error {
