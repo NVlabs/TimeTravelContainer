@@ -16,6 +16,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -310,6 +312,54 @@ func TestGraphChunkReaderCommitsEachRunAtOnce(t *testing.T) {
 	}
 	if !bytes.Equal(unit, content) {
 		t.Error("the unit does not hold the chunk")
+	}
+}
+
+// TestGraphChunkReaderReusesItsChunkBuffers tests that reads of a chunk from
+// its file read it into buffers that later reads reuse.
+func TestGraphChunkReaderReusesItsChunkBuffers(t *testing.T) {
+	data, err := ttcsnapshot.OpenLocalDataStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	content := make([]byte, pgalloc.SparseChunkBytes)
+	rand.New(rand.NewSource(1)).Read(content)
+	var chunk ID
+	chunk[0] = 1
+	object := ttcsnapshot.ObjectID{Snapshot: 19, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: 1}
+	if err := data.WithGraphMutation(func() error {
+		return data.Install(object, bytes.NewReader(content), int64(len(content)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	installed := []InstalledChunk{{Object: chunk, Target: memmap.FileRange{Start: 0, End: pgalloc.SparseChunkBytes}}}
+	reader, err := NewGraphChunkReader(data, map[ID]ttcsnapshot.ObjectID{chunk: object}, installed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	// No collection empties the pool meanwhile. A buffer that a read returns
+	// on one processor may be one that a read on another cannot take, so the
+	// reads may make as many as there are processors, and no more.
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	procs := runtime.GOMAXPROCS(0)
+	reads := 2*procs + 2
+	dst := make([]byte, pgalloc.SparseChunkBytes)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < reads; i++ {
+		clear(dst)
+		if n, err := reader.ReadAt(dst, 0); err != nil || n != len(dst) {
+			t.Fatalf("read %d: %d bytes, %v", i, n, err)
+		}
+		if !bytes.Equal(dst, content) {
+			t.Fatalf("read %d does not return the chunk", i)
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if allocated, limit := after.TotalAlloc-before.TotalAlloc, uint64(procs+1)*pgalloc.SparseChunkBytes; allocated >= limit {
+		t.Errorf("%d reads of a chunk allocated %d bytes, %d or more", reads, allocated, limit)
 	}
 }
 

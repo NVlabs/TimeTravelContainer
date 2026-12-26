@@ -1559,10 +1559,13 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 		if err != nil {
 			return written, err
 		}
-		// The chunk: the bytes fetched of it, or those of its file.
+		// The chunk: the bytes fetched of it, or those of its file, read
+		// into a buffer of chunkBuffers.
 		data := contents.data
+		var buffer *[]byte
 		if data == nil {
-			data = make([]byte, pgalloc.SparseChunkBytes)
+			buffer = chunkBuffers.Get().(*[]byte)
+			data = *buffer
 			_, readErr := io.ReadFull(contents.file, data)
 			closeErr := contents.file.Close()
 			if readErr != nil {
@@ -1583,6 +1586,9 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 		default:
 			n = copyNonzeroPages(dst, data[within:], within)
 		}
+		if buffer != nil {
+			chunkBuffers.Put(buffer)
+		}
 		written += n
 		dst = dst[n:]
 		off += int64(n)
@@ -1592,6 +1598,13 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 	}
 	return written, nil
 }
+
+// chunkBuffers holds buffers of a chunk's size, which reads of chunks from
+// their files read them into, copy out of and return.
+var chunkBuffers = sync.Pool{New: func() any {
+	buffer := make([]byte, pgalloc.SparseChunkBytes)
+	return &buffer
+}}
 
 // copyNonzeroPages copies src to dst as copy does, but leaves unwritten in
 // dst the whole pages of src that are zero; off is where src begins in its
