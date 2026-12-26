@@ -1323,7 +1323,14 @@ func TestDaemonCommandMayAwaitColdUnplacementUsesAuthority(t *testing.T) {
 	if !daemonCommandMayAwaitColdUnplacement(root, catalog, []string{"rehydrate", "web@cold"}) {
 		t.Fatal("authority-authorized process-free publication was hidden by stale derived metadata")
 	}
+	// The publication committed since the command was routed by the
+	// placement its commit released.
 	branch := catalog.branches["family-id\x00cold"]
+	branch.Lifecycle = "dehydrated"
+	catalog.branches["family-id\x00cold"] = branch
+	if !daemonCommandMayAwaitColdUnplacement(root, catalog, []string{"rehydrate", "web@cold"}) {
+		t.Fatal("a command routed before its branch's dehydration committed may not wait for the released placement")
+	}
 	branch.Lifecycle = "running"
 	catalog.branches["family-id\x00cold"] = branch
 	if daemonCommandMayAwaitColdUnplacement(root, catalog, []string{"rehydrate", "web@cold"}) {

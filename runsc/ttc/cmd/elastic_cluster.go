@@ -2171,8 +2171,14 @@ func daemonCommandMayAwaitColdUnplacement(dataRoot string, placements cluster.Pl
 			if branch.PublicationID == "" && (branch.Lifecycle != "exited" || branch.Roots.FilesystemRoot == "" || branch.Roots.MemoryRoot != "" || branch.Roots.MemorySnapshot != 0) {
 				return false
 			}
+			// The publication is under way, or committed, with the lifecycle
+			// it published: its commit released the placement, as it may
+			// have since the command was routed by it, which the wait then
+			// finds released at once. A rehydration on another node routed
+			// just before a dehydration's publication committed was refused,
+			// "branch is already placed on node ...".
 			switch normalizeLifecycleState(branch.Lifecycle) {
-			case "dehydrating", "exited":
+			case "dehydrating", "dehydrated", "exited":
 			default:
 				return false
 			}
