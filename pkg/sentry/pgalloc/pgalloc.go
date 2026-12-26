@@ -1921,6 +1921,26 @@ func tryPopulate(b safemem.Block) bool {
 	return tryPopulateMlock(b)
 }
 
+// PopulateForWrite commits the whole pages of b, a mapping of a MemoryFile,
+// writable, as writes to each would, but with one host call rather than a
+// fault for each page, where the host can. Where it cannot, or b holds no
+// more than one whole page, it does nothing, and the pages are committed as
+// they are written.
+func PopulateForWrite(b []byte) {
+	addr := safemem.BlockFromSafeSlice(b).Addr()
+	start, ok := hostarch.Addr(addr).RoundUp()
+	if !ok {
+		return
+	}
+	head := int(uintptr(start) - addr)
+	tail := int((addr + uintptr(len(b))) % hostarch.PageSize)
+	if head+tail >= len(b) {
+		// b holds no whole page.
+		return
+	}
+	tryPopulateMadv(safemem.BlockFromSafeSlice(b[head : len(b)-tail]))
+}
+
 // Decommit uncommits the given pages, causing them to become zeroed.
 //
 // Preconditions:

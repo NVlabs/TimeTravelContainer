@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
@@ -179,6 +180,40 @@ func TestGraphPackedManifestReaderReadsRuns(t *testing.T) {
 		if n != wantN || err != wantErr || !bytes.Equal(got[:n], want[:wantN]) {
 			t.Errorf("%s: ReadAt(%d bytes at %#x) = %d, %v; want %d, %v", read.name, read.length, read.offset, n, err, wantN, wantErr)
 		}
+	}
+}
+
+// TestGraphPackedManifestReaderCommitsEachRun tests that the reader commits
+// the pages of each run that it reads into before reading into them.
+func TestGraphPackedManifestReaderCommitsEachRun(t *testing.T) {
+	f := packedReaderTestFixture(t)
+	page := int64(hostarch.PageSize)
+	got := bytes.Repeat([]byte{0xaa}, int(266*page))
+	base := safemem.BlockFromSafeSlice(got).Addr()
+	var populated [][2]uint64
+	populateForWrite = func(b []byte) {
+		start := uint64(safemem.BlockFromSafeSlice(b).Addr() - base)
+		if !bytes.Equal(b, bytes.Repeat([]byte{0xaa}, len(b))) {
+			t.Errorf("bytes %#x-%#x were read into before they were committed", start, start+uint64(len(b)))
+		}
+		populated = append(populated, [2]uint64{start, start + uint64(len(b))})
+	}
+	defer func() { populateForWrite = pgalloc.PopulateForWrite }()
+	n, err := f.reader.ReadAt(got, 0)
+	wantN, wantErr := f.readAt(make([]byte, len(got)), 0)
+	if n != wantN || err != wantErr {
+		t.Fatalf("ReadAt = %d, %v; want %d, %v", n, err, wantN, wantErr)
+	}
+	// Each run, up to the stream's first gap, where the read ends.
+	var want [][2]uint64
+	for _, run := range f.reader.runs {
+		if run.stream >= uint64(n) {
+			break
+		}
+		want = append(want, [2]uint64{run.stream, min(run.end(), uint64(n))})
+	}
+	if !slices.Equal(populated, want) {
+		t.Errorf("committed %v, want %v", populated, want)
 	}
 }
 

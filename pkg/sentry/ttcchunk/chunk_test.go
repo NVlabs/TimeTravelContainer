@@ -20,7 +20,9 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -220,6 +222,94 @@ func TestGraphChunkReaderLeavesZeroPagesUnwritten(t *testing.T) {
 	}
 	if !bytes.Equal(view, make([]byte, len(view))) {
 		t.Error("ReadAt wrote through a view")
+	}
+}
+
+// TestGraphChunkReaderCommitsEachRunAtOnce tests that the reader that loads
+// units commits each run of the pages that it writes before writing it, and
+// commits none of the zero pages between them.
+func TestGraphChunkReaderCommitsEachRunAtOnce(t *testing.T) {
+	data, err := ttcsnapshot.OpenLocalDataStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	const chunkPages = pgalloc.SparseChunkBytes / hostarch.PageSize
+	// The runs of pages that hold data, as their first page and the page
+	// after their last; the others hold zeroes.
+	runs := [][2]int{{0, 3}, {4, 5}, {8, 100}, {101, 102}, {200, chunkPages}}
+	content := make([]byte, pgalloc.SparseChunkBytes)
+	for _, run := range runs {
+		for page := run[0]; page < run[1]; page++ {
+			copy(content[page*hostarch.PageSize:], bytes.Repeat([]byte{byte(page%251 + 1)}, hostarch.PageSize))
+		}
+	}
+	var chunk ID
+	chunk[0] = 1
+	object := ttcsnapshot.ObjectID{Snapshot: 18, Kind: ttcsnapshot.ObjectKindMemoryChunk, Ordinal: 1}
+	if err := data.WithGraphMutation(func() error {
+		return data.Install(object, bytes.NewReader(content), int64(len(content)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	installed := []InstalledChunk{{Object: chunk, Target: memmap.FileRange{Start: 0, End: pgalloc.SparseChunkBytes}}}
+	reader, err := NewGraphChunkReader(data, map[ID]ttcsnapshot.ObjectID{chunk: object}, installed, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ar := reader.AsyncReader(1)
+	defer ar.Close()
+	// The unit, in a memfd as the Sentry's memory file is.
+	fd, err := unix.MemfdCreate("ttc-chunk-runs", 0)
+	if err != nil {
+		t.Fatalf("memfd_create: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Ftruncate(fd, pgalloc.SparseChunkBytes); err != nil {
+		t.Fatal(err)
+	}
+	unit, err := unix.Mmap(fd, 0, pgalloc.SparseChunkBytes, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(unit)
+	var populated [][2]int
+	populateForWrite = func(b []byte) {
+		first := int(safemem.BlockFromSafeSlice(b).Addr()-safemem.BlockFromSafeSlice(unit).Addr()) / hostarch.PageSize
+		populated = append(populated, [2]int{first, first + len(b)/hostarch.PageSize})
+		pgalloc.PopulateForWrite(b)
+	}
+	defer func() { populateForWrite = pgalloc.PopulateForWrite }()
+	ar.AddRead(0, 0, nil, installed[0].Target, unit)
+	if cs, err := ar.Wait(nil, 1); err != nil || len(cs) != 1 || cs[0].Err != nil || cs[0].N != pgalloc.SparseChunkBytes {
+		t.Fatalf("reading the chunk: completions %+v, err %v", cs, err)
+	}
+	if !reflect.DeepEqual(populated, runs) {
+		t.Errorf("committed runs %v, want %v", populated, runs)
+	}
+	// The host holds the pages of the runs and none of the others. Look
+	// before reading the unit, which commits the pages it reads.
+	var held [][2]int
+	for off := int64(0); off < pgalloc.SparseChunkBytes; {
+		start, err := unix.Seek(fd, off, unix.SEEK_DATA)
+		if err == unix.ENXIO {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, err := unix.Seek(fd, start, unix.SEEK_HOLE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, [2]int{int(start) / hostarch.PageSize, int(end) / hostarch.PageSize})
+		off = end
+	}
+	if !reflect.DeepEqual(held, runs) {
+		t.Errorf("the host holds pages %v, want %v", held, runs)
+	}
+	if !bytes.Equal(unit, content) {
+		t.Error("the unit does not hold the chunk")
 	}
 }
 

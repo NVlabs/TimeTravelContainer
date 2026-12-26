@@ -139,7 +139,8 @@ func (r *GraphPackedManifestReader) openObject(id ttcsnapshot.ObjectID) (objectC
 
 // ReadAt implements io.ReaderAt without decoding a compatibility chunk. The
 // pages of dst that one object holds in order are read from it with one read,
-// and an object stays open while the runs read are its: a demand load of a
+// into pages committed at once before it (see pgalloc.PopulateForWrite), and
+// an object stays open while the runs read are its: a demand load of a
 // logical chunk opens the chunk's object once and reads it whole.
 func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error) {
 	if offset < 0 {
@@ -189,6 +190,8 @@ func (r *GraphPackedManifestReader) ReadAt(dst []byte, offset int64) (int, error
 			object, open = run.object, true
 		}
 		readOffset := int64(run.page)*hostarch.PageSize + int64(absolute-run.stream)
+		// The read writes every page of the run: commit them at once first.
+		populateForWrite(dst[written : written+n])
 		read, readErr := contents.ReadAt(dst[written:written+n], readOffset)
 		written += read
 		if readErr != nil {

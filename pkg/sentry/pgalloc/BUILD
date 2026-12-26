@@ -268,6 +268,7 @@ go_test(
         "numa_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
+        "populate_test.go",
         "remote_snapshot_test.go",
         "save_restore_test.go",
         "slot_identity_test.go",

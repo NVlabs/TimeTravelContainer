@@ -1595,18 +1595,39 @@ func (r *GraphChunkReader) readAt(dst []byte, off int64, zeroed bool) (int, erro
 
 // copyNonzeroPages copies src to dst as copy does, but leaves unwritten in
 // dst the whole pages of src that are zero; off is where src begins in its
-// chunk.
+// chunk. It commits the pages of each run that it writes before writing
+// them, at once rather than at a fault for each.
 func copyNonzeroPages(dst, src []byte, off uint64) int {
 	n := min(len(dst), len(src))
+	// run is where the run of pages to write that ends at i begins, or -1.
+	run := -1
 	for i := 0; i < n; {
 		end := min(n, i+int(hostarch.PageSize-(off+uint64(i))%hostarch.PageSize))
-		if end-i != hostarch.PageSize || !bytes.Equal(src[i:end], zeroGraphCapturePage[:]) {
-			copy(dst[i:end], src[i:end])
+		if end-i == hostarch.PageSize && bytes.Equal(src[i:end], zeroGraphCapturePage[:]) {
+			writeRun(dst[:i], src, run)
+			run = -1
+		} else if run < 0 {
+			run = i
 		}
 		i = end
 	}
+	writeRun(dst[:n], src, run)
 	return n
 }
+
+// writeRun copies src[start:] to dst[start:], as much of it as dst holds,
+// committing dst's pages first (see pgalloc.PopulateForWrite). It writes
+// nothing if start is negative.
+func writeRun(dst, src []byte, start int) {
+	if start < 0 {
+		return
+	}
+	populateForWrite(dst[start:])
+	copy(dst[start:], src[start:])
+}
+
+// populateForWrite is pgalloc.PopulateForWrite, which tests replace.
+var populateForWrite = pgalloc.PopulateForWrite
 
 // AsyncReader wraps graph chunks with the same atomic 1 MiB demand geometry
 // as the existing sparse loader. It reads into the units that an
