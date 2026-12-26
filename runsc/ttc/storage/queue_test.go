@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -219,6 +221,48 @@ func TestCancelBranchRemovesSupersededPublications(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("completed branch cancellation retained markers: %v", entries)
+	}
+}
+
+// A cancellation's fence is an empty file, which a full disk takes: a
+// branch's removal cancels its pending publications, and removing branches is
+// how a user frees a full disk. RLIMIT_FSIZE of 0, which refuses every byte a
+// file would hold, as a full disk refuses every block, stands in for one here.
+func TestCancelBranchOnAFullDisk(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fills the disk with Linux's RLIMIT_FSIZE")
+	}
+	publisher := &testPublisher{failed: true, completed: make(chan Intent, 1)}
+	queue, err := Open(t.TempDir(), publisher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer queue.Close()
+	if err := queue.Enqueue(Intent{Container: "family", Branch: "main", PublicationID: "publication-1", Kind: "stop", FilesystemBranch: "capture"}); err != nil {
+		t.Fatal(err)
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	full := limit
+	full.Cur = 0
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &full); err != nil {
+		t.Fatal(err)
+	}
+	canceled, err := queue.CancelBranch("family", "main")
+	if restoreErr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	if err != nil || canceled != 1 {
+		t.Fatalf("CancelBranch on a full disk = %d, %v, want 1 publication canceled", canceled, err)
+	}
+	if pending, err := queue.Pending(); err != nil || len(pending) != 0 {
+		t.Fatalf("pending after the cancellation = %+v, %v", pending, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(queue.root, "canceled"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("markers after the cancellation = %v, %v", entries, err)
 	}
 }
 

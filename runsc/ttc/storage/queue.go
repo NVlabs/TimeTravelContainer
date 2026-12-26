@@ -245,7 +245,13 @@ func (q *Queue) cancel(container, branch, publicationID string) (committed bool,
 	if errors.Is(readErr, os.ErrNotExist) {
 		readErr = nil
 	}
-	if err := writeJSONAtomic(q.path("canceled", id), map[string]any{"id": id, "canceled_at": time.Now().UTC()}); err != nil {
+	// The fence is an empty file, which a full disk takes: a branch's
+	// removal cancels its pending publications, and removing branches is how
+	// a user frees a full disk. Written whole, through a temporary file, it
+	// was refused there, and so was the removal, "canceling pending
+	// publications for ...: open .../.intent-....tmp: no space left on
+	// device". Only whether it is there is read.
+	if err := writeEmptyFile(q.path("canceled", id)); err != nil {
 		return false, err
 	}
 	if readErr == nil && intent.ID != "" {
@@ -783,6 +789,23 @@ func intentID(container, branch, publicationID string) string {
 	}
 	digest := sha256.Sum256([]byte(raw))
 	return "sha256-" + hex.EncodeToString(digest[:])
+}
+
+// writeEmptyFile makes an empty file at path, if there is none, durably. It
+// takes no data block of the disk.
+func writeEmptyFile(path string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func writeJSONAtomic(path string, value any) error {
