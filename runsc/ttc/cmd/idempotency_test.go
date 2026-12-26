@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -336,6 +338,83 @@ func TestDaemonMutationJournalExtendsAndCompactsSupersededRecords(t *testing.T) 
 		if _, replay, err := replayCompletedDaemonMutation(root, request); err != nil || !replay {
 			t.Fatalf("request %d after compaction: replay=%t err=%v", i+1, replay, err)
 		}
+	}
+}
+
+// A journal is extended ahead of need, so that on a full disk, which takes no
+// extension but takes writes over the zeros a journal has, as RLIMIT_FSIZE
+// does here, the zeros left hold the records of the commands that free it.
+// Extended only when a record ran past its zeros, a journal with less than a
+// quarter of an extent of them left, as this one would have, refused the
+// commands, "persisting daemon mutation intent: ... no space left on device".
+func TestDaemonMutationJournalHoldsRecordsOnAFullDisk(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("fills the disk with Linux's RLIMIT_FSIZE")
+	}
+	root := t.TempDir()
+	output := bytes.Repeat([]byte("x"), 16<<10)
+	commands := 0
+	command := func() error {
+		commands++
+		request := daemonRequest{Version: daemonAPIVersion, Action: "command", RequestID: fmt.Sprintf("%032x", commands), Args: []string{"rm", "demo"}}
+		record, _, err := beginDaemonMutation(root, request)
+		if err == nil {
+			_, err = completeDaemonMutation(root, record, 0, output, nil)
+		}
+		return err
+	}
+	if err := command(); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := openMutationJournal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := func() (used, left int64) {
+		journal.mu.Lock()
+		defer journal.mu.Unlock()
+		return journal.end - int64(len(mutationJournalHeader)), journal.zeroed - journal.end
+	}
+	for used, _ := space(); used%mutationJournalExtent < mutationJournalExtent*3/4; used, _ = space() {
+		if err := command(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start, left := space()
+	if left < mutationJournalExtent/2 {
+		t.Fatalf("%d bytes of zeros left after %d bytes of records, want at least %d", left, start, mutationJournalExtent/2)
+	}
+	info, err := os.Stat(mutationJournalPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	full := limit
+	full.Cur = uint64(info.Size())
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &full); err != nil {
+		t.Fatal(err)
+	}
+	// Records that take all but 64 KiB of the zeros, more than the half
+	// extent below which the journal tries, and fails, to extend.
+	var failed error
+	for used, _ := space(); used-start < left-64<<10 && failed == nil; used, _ = space() {
+		failed = command()
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if failed != nil {
+		t.Fatalf("command %d on a full disk: %v", commands, failed)
+	}
+	if after, err := os.Stat(mutationJournalPath(root)); err != nil || after.Size() != info.Size() {
+		t.Fatalf("the journal of %d bytes on a full disk: %v, %v", info.Size(), after, err)
+	}
+	reloadMutationJournal(t, root)
+	if got := daemonMutationIDs(t, root, "completed"); len(got) != commands {
+		t.Fatalf("%d completed records, want %d", len(got), commands)
 	}
 }
 

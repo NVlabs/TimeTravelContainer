@@ -380,22 +380,27 @@ func (j *mutationJournal) append(record daemonMutationRecord) error {
 // j.written after it. A write that fails leaves the end where it was: what
 // it wrote, if anything, is overwritten by the next, or ends the log.
 //
+// The journal is extended ahead of need, too, once the frame would leave less
+// than half an extent of zeros, and the frame is written if that extension
+// fails: a full disk takes no extension, but on most filesystems takes writes
+// over the zeros a file has, and those left hold the records of the commands,
+// removals among them, that free it. Extended only when a frame ran past the
+// zeros, a journal with few left refused every command on a full disk,
+// "persisting daemon mutation intent: ... no space left on device".
+//
 // Preconditions: j.mu is locked.
 func (j *mutationJournal) writeLocked(record daemonMutationRecord, frame []byte) (int64, error) {
 	if j.broken != nil {
 		return 0, fmt.Errorf("daemon mutation journal is unusable: %w", j.broken)
 	}
 	if need := j.end + int64(len(frame)); need > j.zeroed {
-		zeroed := j.zeroed + max(mutationJournalExtent, need-j.zeroed)
-		if _, err := j.file.WriteAt(make([]byte, zeroed-j.zeroed), j.zeroed); err != nil {
+		if err := j.extendLocked(max(mutationJournalExtent, need-j.zeroed)); err != nil {
 			return 0, err
 		}
-		// The journal's size changed: this sync commits it.
-		if err := j.file.Sync(); err != nil {
-			j.broken = err
+	} else if j.zeroed-need < mutationJournalExtent/2 {
+		if err := j.extendLocked(mutationJournalExtent); err != nil && j.broken != nil {
 			return 0, err
 		}
-		j.zeroed = zeroed
 	}
 	if _, err := j.file.WriteAt(frame, j.end); err != nil {
 		return 0, err
@@ -404,6 +409,23 @@ func (j *mutationJournal) writeLocked(record daemonMutationRecord, frame []byte)
 	j.entries[record.RequestID] = newMutationJournalEntry(record, j.end, int64(len(frame)), j.written)
 	j.end += int64(len(frame))
 	return j.written, nil
+}
+
+// extendLocked extends the journal with size bytes of zeros. A write of them
+// that fails leaves the journal as it was.
+//
+// Preconditions: j.mu is locked.
+func (j *mutationJournal) extendLocked(size int64) error {
+	if _, err := j.file.WriteAt(make([]byte, size), j.zeroed); err != nil {
+		return err
+	}
+	// The journal's size changed: this sync commits it.
+	if err := j.file.Sync(); err != nil {
+		j.broken = err
+		return err
+	}
+	j.zeroed += size
+	return nil
 }
 
 // waitDurableLocked waits until j.durable reaches written, syncing the
