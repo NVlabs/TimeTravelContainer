@@ -1706,6 +1706,110 @@ func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
 	}
 }
 
+// ttcd waiting for its cluster, as a node whose sandboxes a fence stopped
+// waits for as long as the cluster is away, listened on its socket and
+// answered nothing: every command hung, ttc ps and ttc daemon status too. It
+// answers that it waits, and why, and leaves the socket to its own server
+// once it no longer waits.
+func TestADaemonWaitingForItsClusterAnswersWhy(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	waiting := &clusterWaitResponder{listener: listener, fenced: true}
+	waiting.waiting(errors.New("the shared root is full"))
+	var stderr bytes.Buffer
+	if running, status, err := pingRunningDaemon(socket, &stderr); !running || status != 1 || err != nil {
+		t.Fatalf("pingRunningDaemon = %t, %d, %v; want a refusal", running, status, err)
+	}
+	if want := "ttcd: waiting for the cluster, with this node's sandboxes stopped: the shared root is full\n"; stderr.String() != want {
+		t.Fatalf("the waiting daemon answered %q, want %q", stderr.String(), want)
+	}
+	waiting.waiting(errors.New("the authority does not answer"))
+	stderr.Reset()
+	if running, status, err := pingRunningDaemon(socket, &stderr); !running || status != 1 || err != nil || !strings.Contains(stderr.String(), ": the authority does not answer\n") {
+		t.Fatalf("pingRunningDaemon = %t, %d, %v, %q; want the latest reason", running, status, err, stderr.String())
+	}
+	waiting.stop()
+	// The daemon's own server answers from now on.
+	served := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			// The close resets the ping's connection, which then fails.
+			listener.Close()
+			served <- err
+			return
+		}
+		defer conn.Close()
+		if _, _, _, err := readDaemonRequestHeader(conn); err != nil {
+			served <- err
+			return
+		}
+		var writeMu sync.Mutex
+		served <- writeDaemonStatus(conn, &writeMu, 0)
+	}()
+	stderr.Reset()
+	if running, status, err := pingRunningDaemon(socket, &stderr); !running || status != 0 || err != nil {
+		t.Fatalf("pingRunningDaemon once registered = %t, %d, %v, %q; want an answer", running, status, err, stderr.String())
+	}
+	if err := <-served; err != nil {
+		t.Fatal(err)
+	}
+	// A node that is not fenced waits without its sandboxes stopped.
+	other := filepath.Join(t.TempDir(), "ttcd.sock")
+	unfenced, err := net.Listen("unix", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unfenced.Close()
+	waiting = &clusterWaitResponder{listener: unfenced}
+	waiting.waiting(errors.New("the shared root is full"))
+	defer waiting.stop()
+	stderr.Reset()
+	if _, _, err := pingRunningDaemon(other, &stderr); err != nil || stderr.String() != "ttcd: waiting for the cluster: the shared root is full\n" {
+		t.Fatalf("an unfenced waiting daemon answered %q, %v", stderr.String(), err)
+	}
+}
+
+// failingRegistrations is a node directory whose first registrations fail.
+type failingRegistrations struct {
+	cluster.NodeCatalog
+	failures int
+}
+
+func (n *failingRegistrations) Register(record cluster.NodeRecord, _ time.Time, _ time.Duration) (*cluster.NodeRecord, error) {
+	if n.failures > 0 {
+		n.failures--
+		return nil, fmt.Errorf("the shared root is full (%d more)", n.failures)
+	}
+	return &record, nil
+}
+
+// A daemon's registration that fails says it waits only once it has failed
+// for clusterWaitAnswer, so that a start's brief wait answers its clients
+// as before, once it registers; a longer one tells each why.
+func TestARegistrationThatKeepsFailingSaysWhy(t *testing.T) {
+	answer := clusterWaitAnswer
+	t.Cleanup(func() { clusterWaitAnswer = answer })
+	var reasons []string
+	waiting := func(err error) { reasons = append(reasons, err.Error()) }
+	record := cluster.NodeRecord{NodeID: "n1"}
+	clusterWaitAnswer = time.Hour
+	if registered, err := registerClusterNodeWithRetry(&failingRegistrations{failures: 2}, record, time.Second, true, io.Discard, waiting); err != nil || registered.NodeID != "n1" || len(reasons) != 0 {
+		t.Fatalf("a brief wait = %v, %v, said %q; want no answer", registered, err, reasons)
+	}
+	clusterWaitAnswer = 0
+	if registered, err := registerClusterNodeWithRetry(&failingRegistrations{failures: 3}, record, time.Second, true, io.Discard, waiting); err != nil || registered.NodeID != "n1" {
+		t.Fatalf("registerClusterNodeWithRetry = %v, %v", registered, err)
+	}
+	if want := []string{"the shared root is full (2 more)", "the shared root is full (1 more)", "the shared root is full (0 more)"}; !reflect.DeepEqual(reasons, want) {
+		t.Fatalf("a long wait said %q, want %q", reasons, want)
+	}
+}
+
 // ttcd killed while it held a mutating command left it unanswered, and was
 // gone when the command went again: the failure said only that ttcd was not
 // running. The command may have run, so the failure names its request.

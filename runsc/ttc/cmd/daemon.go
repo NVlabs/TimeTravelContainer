@@ -7557,7 +7557,9 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 				clusterListener.Close()
 				return fmt.Errorf("loading elastic drain recovery state: %w", err)
 			}
-			registered, err := registerClusterNodeWithRetry(clusterRuntime.directory, clusterRuntime.nodeRecord, clusterRuntime.lease, holdsFencedRuntimes(localRoot), stderr)
+			waiting := &clusterWaitResponder{listener: listener, access: access, fenced: holdsFencedRuntimes(localRoot)}
+			registered, err := registerClusterNodeWithRetry(clusterRuntime.directory, clusterRuntime.nodeRecord, clusterRuntime.lease, waiting.fenced, stderr, waiting.waiting)
+			waiting.stop()
 			if err != nil {
 				clusterListener.Close()
 				return fmt.Errorf("registering elastic cluster node: %w", err)
@@ -8060,10 +8062,16 @@ func holdsFencedRuntimes(localRoot string) bool {
 // clusterWaitReport is how often a daemon waiting for its cluster says so.
 const clusterWaitReport = 30 * time.Second
 
+// clusterWaitAnswer is how long a daemon's registration with its cluster
+// fails before the daemon answers its clients that it waits for the cluster.
+var clusterWaitAnswer = 5 * time.Second
+
 // registerClusterNodeWithRetry registers record, retrying for a bounded time,
 // or for as long as it takes if wait is set: a daemon whose Sentries a fence
 // stopped must not end while they wait, however long the cluster is away.
-func registerClusterNodeWithRetry(directory cluster.NodeCatalog, record cluster.NodeRecord, lease time.Duration, wait bool, stderr io.Writer) (*cluster.NodeRecord, error) {
+// Once registering has failed for clusterWaitAnswer, waiting, if set, has
+// each failure.
+func registerClusterNodeWithRetry(directory cluster.NodeCatalog, record cluster.NodeRecord, lease time.Duration, wait bool, stderr io.Writer, waiting func(error)) (*cluster.NodeRecord, error) {
 	if directory == nil {
 		return nil, errors.New("cluster node directory is unavailable")
 	}
@@ -8071,8 +8079,9 @@ func registerClusterNodeWithRetry(directory cluster.NodeCatalog, record cluster.
 	if timeout < time.Minute {
 		timeout = time.Minute
 	}
-	deadline := time.Now().Add(timeout)
-	report := time.Now().Add(clusterWaitReport)
+	started := time.Now()
+	deadline := started.Add(timeout)
+	report := started.Add(clusterWaitReport)
 	var lastErr error
 	for {
 		registered, err := directory.Register(record, time.Now(), lease)
@@ -8087,8 +8096,90 @@ func registerClusterNodeWithRetry(directory cluster.NodeCatalog, record cluster.
 			fmt.Fprintf(stderr, "ttcd: waiting for the cluster, with this node's sandboxes stopped: %v\n", lastErr)
 			report = time.Now().Add(clusterWaitReport)
 		}
+		if waiting != nil && time.Since(started) >= clusterWaitAnswer {
+			waiting(lastErr)
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// clusterWaitResponder answers a daemon's clients while its node waits to
+// register with its cluster, as a node whose sandboxes a fence stopped does
+// for as long as the cluster is away. The daemon listens before it
+// registers, so a command would otherwise wait unanswered for as long; the
+// responder refuses it with why.
+type clusterWaitResponder struct {
+	listener net.Listener
+	access   daemonAccess
+	// fenced is set when the node's sandboxes are stopped.
+	fenced bool
+
+	mu     sync.Mutex
+	reason error
+	// done is closed once the responder stopped accepting, if it began.
+	done chan struct{}
+}
+
+// waiting has the responder answer that the node waits for its cluster,
+// which reason keeps from registering it.
+func (r *clusterWaitResponder) waiting(reason error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reason = reason
+	if _, ok := r.listener.(interface{ SetDeadline(time.Time) error }); !ok || r.done != nil {
+		return
+	}
+	r.done = make(chan struct{})
+	go r.serve()
+}
+
+func (r *clusterWaitResponder) serve() {
+	defer close(r.done)
+	for {
+		conn, err := r.listener.Accept()
+		if err != nil {
+			return
+		}
+		go r.answer(conn)
+	}
+}
+
+func (r *clusterWaitResponder) answer(conn net.Conn) {
+	defer conn.Close()
+	if _, err := checkDaemonPeer(conn, r.access); err != nil {
+		return
+	}
+	_, _, files, err := readDaemonRequestHeader(conn)
+	for _, file := range files {
+		_ = file.Close()
+	}
+	if err != nil {
+		return
+	}
+	r.mu.Lock()
+	message := "waiting for the cluster: " + r.reason.Error()
+	if r.fenced {
+		message = "waiting for the cluster, with this node's sandboxes stopped: " + r.reason.Error()
+	}
+	r.mu.Unlock()
+	var writeMu sync.Mutex
+	_ = writeDaemonFrame(conn, &writeMu, daemonFrameStderr, []byte("ttcd: "+message+"\n"))
+	_ = writeDaemonStatus(conn, &writeMu, 1)
+}
+
+// stop ends the responder's answers, and leaves the listener to the daemon's
+// server.
+func (r *clusterWaitResponder) stop() {
+	r.mu.Lock()
+	done := r.done
+	r.mu.Unlock()
+	if done == nil {
+		return
+	}
+	listener := r.listener.(interface{ SetDeadline(time.Time) error })
+	_ = listener.SetDeadline(time.Now())
+	<-done
+	_ = listener.SetDeadline(time.Time{})
 }
 
 // retireDaemonNode removes the record of the node nodeID, whose
