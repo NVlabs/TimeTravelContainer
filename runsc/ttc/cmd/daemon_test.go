@@ -2219,6 +2219,101 @@ func TestStopFinishesABranchWhoseRuntimeIsGone(t *testing.T) {
 	}
 }
 
+// refusingDaemonStopBackend is a fakeBackend that fails with err each
+// dehydration, publication and stop of a daemon's stop.
+type refusingDaemonStopBackend struct {
+	*fakeBackend
+	err error
+}
+
+func (b *refusingDaemonStopBackend) dehydrate(selector) error {
+	return b.err
+}
+
+func (b *refusingDaemonStopBackend) queueBranchPublication(selector, string) error {
+	return b.err
+}
+
+func (b *refusingDaemonStopBackend) prepareStop(selector) error {
+	return b.err
+}
+
+// A daemon's stop addresses each branch by its family's ID, and named it so
+// in what it said, though the user never sees the ID: "managed branches are
+// still active: 226f6ccb3d2a...@f1 (running), 226f6ccb3d2a...@main
+// (running)", or "dehydrating 226f6ccb3d2a...@main: ... no space left on
+// device". It names the branch by its family's name.
+func TestDaemonStopNamesBranchesByTheirFamilyName(t *testing.T) {
+	const id = "226f6ccb3d2a8f0e4c1b9a7d5e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f"
+	refused := errors.New("no space left on device")
+	publish := func(b backend) error {
+		_, err := publishCreatedDaemonContainers(b)
+		return err
+	}
+	for _, test := range []struct {
+		name   string
+		stop   func(backend) error
+		states []string
+		want   string
+	}{
+		{
+			name:   "refused for active branches",
+			stop:   rejectActiveDaemonContainers,
+			states: []string{"running", "running"},
+			want:   "managed branches are still active: fam@f1 (running), fam@main (running); use --migrate-all, --dehydrate-all, or --stop-all",
+		},
+		{
+			name:   "dehydration failed",
+			stop:   dehydrateDaemonContainers,
+			states: []string{"running"},
+			want:   "dehydrating fam@main: no space left on device",
+		},
+		{
+			name:   "dehydration of a branch in another state",
+			stop:   dehydrateDaemonContainers,
+			states: []string{"unavailable"},
+			want:   "branch fam@main is unavailable",
+		},
+		{
+			name:   "publication failed",
+			stop:   publish,
+			states: []string{"created"},
+			want:   "publishing prepared branch fam@main: ",
+		},
+		{
+			name:   "stop failed",
+			stop:   stopDaemonContainers,
+			states: []string{"running"},
+			want:   "stopping fam@main: ",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var branches []Branch
+			var inspected []InspectBranch
+			for i, state := range test.states {
+				branch := Branch{ID: []string{defaultBranchID, "f1"}[i], State: state}
+				branches = append(branches, branch)
+				inspected = append(inspected, InspectBranch{Metadata: branch})
+			}
+			b := &refusingDaemonStopBackend{
+				fakeBackend: &fakeBackend{
+					families:    []Family{{ID: id, Name: "fam", Branches: branches}},
+					inspectInfo: InspectInfo{TTC: TTCInspectInfo{Branches: inspected}},
+				},
+				err: refused,
+			}
+			err := test.stop(b)
+			if err == nil {
+				t.Fatal("the stop succeeded")
+			}
+			t.Logf("said %q", err)
+			if !strings.HasPrefix(err.Error(), test.want) {
+				t.Errorf("said %q, want it to begin %q", err, test.want)
+			}
+		})
+	}
+}
+
 func TestBranchOwnedByBackendRequiresExplicitBranchOwner(t *testing.T) {
 	backend := &runtimeBackend{nodeID: "node-a"}
 	if branchOwnedByBackend(backend, Family{NodeID: "node-b"}, Branch{ID: "main"}) {

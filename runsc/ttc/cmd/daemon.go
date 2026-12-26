@@ -3154,6 +3154,16 @@ func (s *daemonServer) configureCommandBackend(backend *runtimeBackend) {
 
 type daemonStopTarget struct {
 	selector selector
+	// name is how the stop's messages name the branch, which the selector
+	// addresses by its family's ID.
+	name string
+}
+
+// daemonBranchName names a branch of family in what a daemon's stop says:
+// by the family's name, which the user gave it, rather than by the ID the
+// stop addresses it by, which the user never sees.
+func daemonBranchName(family Family, branch Branch) string {
+	return familyDisplayName(family) + "@" + branch.ID
 }
 
 func branchOwnedByBackend(backend backend, family Family, branch Branch) bool {
@@ -3194,7 +3204,7 @@ func stopDaemonContainers(backend backend) error {
 	var stopErrors []error
 	for _, target := range targets {
 		if err := runStop([]string{target.selector.String()}, io.Discard, io.Discard, backend); err != nil {
-			stopErrors = append(stopErrors, fmt.Errorf("stopping %s: %w", target.selector, err))
+			stopErrors = append(stopErrors, fmt.Errorf("stopping %s: %w", target.name, err))
 		}
 	}
 	return errors.Join(stopErrors...)
@@ -3236,6 +3246,7 @@ func daemonStopTargets(backend backend) ([]daemonStopTarget, error) {
 			}
 			targets = append(targets, daemonStopTarget{
 				selector: selector{container: family.ID, branch: branch.ID},
+				name:     daemonBranchName(family, branch),
 			})
 		}
 	}
@@ -3265,11 +3276,11 @@ func dehydrateDaemonContainers(backend backend) error {
 			switch branch.State {
 			case "running", "paused":
 				if err := db.dehydrate(selector{container: family.ID, branch: branch.ID}); err != nil {
-					return fmt.Errorf("dehydrating %s@%s: %w", family.ID, branch.ID, err)
+					return fmt.Errorf("dehydrating %s: %w", daemonBranchName(family, branch), err)
 				}
 			case "dehydrated", "exited", "stopped", "created":
 			default:
-				return fmt.Errorf("branch %s@%s is %s", family.ID, branch.ID, branch.State)
+				return fmt.Errorf("branch %s is %s", daemonBranchName(family, branch), branch.State)
 			}
 		}
 	}
@@ -3309,7 +3320,7 @@ func publishCreatedDaemonContainers(backend backend) (bool, error) {
 				state:    branch.State,
 			}
 			if err := stopBranchLifecycle(target, 0, 0, backend, true); err != nil {
-				return published, fmt.Errorf("publishing prepared branch %s@%s: %w", family.ID, branch.ID, err)
+				return published, fmt.Errorf("publishing prepared branch %s: %w", daemonBranchName(family, branch), err)
 			}
 			published = true
 		}
@@ -3330,7 +3341,7 @@ func rejectActiveDaemonContainers(backend backend) error {
 			}
 			switch branch.State {
 			case "running", "paused", "restarting", "dehydrating", "rehydrating":
-				active = append(active, selector{container: family.ID, branch: branch.ID}.String()+" ("+branch.State+")")
+				active = append(active, daemonBranchName(family, branch)+" ("+branch.State+")")
 			}
 		}
 	}
