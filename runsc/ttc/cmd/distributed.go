@@ -2827,7 +2827,7 @@ func (p *branchPublisher) completeRepositoryOriginHandoff(repository *ttcvolume.
 // rollForwardRepositoryOrigin completes, in the background, the frozen
 // handoff of origin, a filesystem origin of the repository at path, retrying
 // until it completes, as rollForwardFrozenFilesystemOrigin does an origin it
-// finds by its ID.
+// finds by its ID, or until the repository is gone.
 func (p *branchPublisher) rollForwardRepositoryOrigin(path string, mode ttcvolume.CopyMode, origin ttcsnapshot.SnapshotID) {
 	if p == nil || p.peers == nil || origin == 0 {
 		return
@@ -2852,6 +2852,15 @@ func (p *branchPublisher) rollForwardRepositoryOrigin(path string, mode ttcvolum
 				return errors.Join(p.completeRepositoryOriginHandoff(repository, origin, handoff), repository.Close())
 			}()
 			if err == nil || errors.Is(err, errFrozenOriginOwned) {
+				return
+			}
+			if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+				// The repository was removed, as with its family, and the
+				// frozen handoff with it: none is left to complete. The node's
+				// origin reconciliation abandons the origin if the authority
+				// still has it here, and the shared collection then releases
+				// its handoff's bridge.
+				p.peers.requestOriginReconcile()
 				return
 			}
 			fmt.Fprintf(os.Stderr, "ttcd: completing the frozen handoff of filesystem origin %d: %v\n", origin, err)

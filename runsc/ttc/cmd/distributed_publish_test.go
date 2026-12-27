@@ -2076,3 +2076,56 @@ func TestExportWaitsForItsImportHandoff(t *testing.T) {
 		<-retried
 	}
 }
+
+// A canceled publication adopts the frozen handoff it began of a filesystem
+// origin, which a roll-forward completes in the repository at its path. A
+// family removed meanwhile took the repository, and the handoff with it, and
+// the roll-forward retried every 30 s for good: "open .../rootfs-upper: no
+// such file or directory". It ends once the path is gone, and asks for the
+// node's origins to be reconciled; while the path is there, a repository it
+// cannot open is retried.
+func TestRepositoryOriginRollForwardEndsWithItsRepository(t *testing.T) {
+	authority, nodes := testNodeAuthority(t, "node-a")
+	node := nodes["node-a"]
+	allocation, err := authority.AllocateSnapshotOrigins(node.NodeID, node.Incarnation, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := ttcsnapshot.SnapshotID(allocation.First)
+	publisher := &branchPublisher{
+		sharedRoot: t.TempDir(), nodeID: node.NodeID, incarnation: node.Incarnation,
+		authority: authority, peers: &distributedSourceRuntime{},
+	}
+	// An empty directory is no repository: opening it fails while the path
+	// is there.
+	path := filepath.Join(t.TempDir(), "rootfs-upper")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	running := func() bool {
+		_, ok := publisher.peers.rollingForward.Load(origin)
+		return ok
+	}
+	publisher.rollForwardRepositoryOrigin(path, ttcvolume.CopyModeFull, origin)
+	// The first two attempts fail.
+	time.Sleep(1500 * time.Millisecond)
+	if !running() {
+		t.Fatal("the roll-forward ended while its repository's path is there")
+	}
+	if publisher.peers.reconcileOrigins.Load() {
+		t.Fatal("a roll-forward that goes on asked for the node's origins to be reconciled")
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for running() {
+		if time.Now().After(deadline) {
+			t.Fatal("the roll-forward of a removed repository's origin did not end")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !publisher.peers.reconcileOrigins.Load() {
+		t.Fatal("the roll-forward of a removed repository's origin did not ask for the node's origins to be reconciled")
+	}
+}
