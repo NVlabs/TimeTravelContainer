@@ -1120,13 +1120,15 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 		_ = rollbackFilesystem()
 	}()
 	// The capture holds the pages it took, so the source runs on while its
-	// sessions are made: their metadata is encoded from the capture alone.
+	// sessions are made: their metadata is encoded from the capture alone,
+	// and so are its bindings, one for each base page it took.
 	// A source to be left paused stays paused, unless this capture fails.
 	if !leaveSourcePaused {
 		if err := resume(); err != nil {
 			return nil, fmt.Errorf("resuming source branch %q: %w", sourceID, err)
 		}
 	}
+	bindings := capture.MemoryBindings()
 	snapshots := capture.Snapshots
 	if capture.Snapshot != nil {
 		snapshots = []*pgalloc.RemoteSnapshot{capture.Snapshot}
@@ -1148,7 +1150,7 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 		metadata, err := (&ttcremote.SessionMetadata{
 			FamilyID: familyID, SourceBranchID: sourceID, TargetBranchID: child.TargetBranchID,
 			KernelMetadata: capture.KernelMetadata, AllocatorMetadata: capture.AllocatorMetadata,
-			LoadRanges: capture.LoadRanges, MemoryBindings: capture.MemoryBindings,
+			LoadRanges: capture.LoadRanges, MemoryBindings: bindings,
 		}).MarshalBinary()
 		if err != nil {
 			_ = resume()
@@ -1197,7 +1199,7 @@ func (f *SandboxFamily) captureDistributedForkMany(sourceID, familyID string, ch
 		sessions[i] = &distributedForkSession{
 			source: sourceID, address: address, filesystemBranch: volumeBranches[i],
 			resources: capture.FilesystemResources, server: server,
-			sparseSnapshot: handoffSnapshots[i], memoryBindings: capture.MemoryBindings,
+			sparseSnapshot: handoffSnapshots[i], memoryBindings: bindings,
 			sourceFilesystemBranch: source.filesystemBranch,
 		}
 		copy(sessions[i].filesystemToken[:], token[:])

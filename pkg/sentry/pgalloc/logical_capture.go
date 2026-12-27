@@ -6,10 +6,10 @@ package pgalloc
 import (
 	"bytes"
 	"cmp"
+	"container/heap"
 	"fmt"
 	"math"
 	"reflect"
-	"slices"
 	"sort"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -115,8 +115,7 @@ type CapturedMemoryLayout struct {
 // CoW, so the ordinary address-ordered layout cannot provide this property.
 // Live remote readers require it to load and publish a unit atomically, and
 // its regions name their units, so that a snapshot of them pushes whole units
-// (see RemoteSnapshot.AtomicPushRanges). It orders l.Bindings in place where
-// it can, so l is not to be used after.
+// (see RemoteSnapshot.AtomicPushRanges).
 func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 	files := make(map[checkpoint.ResourceID]*MemoryFile)
 	for _, region := range l.Regions {
@@ -126,10 +125,243 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 		}
 		files[resource] = region.File
 	}
-	ordered := CapturedMemoryLayout{Bindings: sortChunkOrder(l.Bindings)}
-	var previousPage LogicalPageID
-	var previousVersion PageVersionID
-	var streamOffset uint64
+	ordered, err := chunkOrderRuns(files, capturedBindingRuns(l.Bindings))
+	if err != nil {
+		return CapturedMemoryLayout{}, err
+	}
+	return CapturedMemoryLayout{Regions: ordered.Regions, Bindings: ordered.Bindings()}, nil
+}
+
+// ChunkOrderedLayout is a CapturedMemoryLayout in chunk order (see
+// CapturedMemoryLayout.ChunkOrdered) that makes its bindings when asked for
+// them. It holds them as runs of bindings that follow each other, as a
+// capture binds a branch's pages: a few runs for pages written once, where
+// a branch of 2 GiB of base pages has 524,288 bindings.
+type ChunkOrderedLayout struct {
+	// Regions are the layout's regions, as CapturedMemoryLayout.ChunkOrdered
+	// returns them.
+	Regions []RemoteSnapshotRegion
+
+	// runs are the layout's bindings, in the order the capture made them.
+	runs []capturedBindingRun
+	// segments are the bindings of runs in chunk order.
+	segments []chunkOrderSegment
+	// bindings is the number of the layout's bindings.
+	bindings int
+}
+
+// Len returns the number of the layout's bindings.
+func (l *ChunkOrderedLayout) Len() int {
+	return l.bindings
+}
+
+// Bindings returns the layout's bindings, in chunk order, as
+// CapturedMemoryLayout.ChunkOrdered returns them. It makes them from l alone,
+// which holds the identities of the pages that its capture bound as they were
+// then, so it may be called once the capture's Kernel runs again.
+func (l *ChunkOrderedLayout) Bindings() []CapturedPageBinding {
+	bindings := make([]CapturedPageBinding, l.bindings)
+	next := bindings
+	for _, segment := range l.segments {
+		l.runs[segment.run].fill(next[:segment.count], segment.first, segment.streamOffset)
+		next = next[segment.count:]
+	}
+	return bindings
+}
+
+// capturedBindingRun is a run of bindings that follow each other: each after
+// the first binds the base page after the page of the one before it, at the
+// next offset of their MemoryFile and of the packed stream, and with the next
+// sequences of their logical page and version. A 2 MiB page's binding is a
+// run alone.
+type capturedBindingRun struct {
+	// first is the run's first binding.
+	first CapturedPageBinding
+	// count is the number of the run's bindings.
+	count int
+}
+
+// at returns the run's binding i.
+func (r *capturedBindingRun) at(i int) CapturedPageBinding {
+	b := r.first
+	if i != 0 {
+		delta := uint64(i)
+		b.OldOffset += delta * hostarch.PageSize
+		b.StreamOffset += delta * hostarch.PageSize
+		b.Page.Sequence += delta
+		b.Version.Sequence += delta
+		b.Chunk, b.Slot = b.Page.Chunk()
+	}
+	return b
+}
+
+// fill sets bindings, which are zero, to the run's bindings from its binding
+// first on, in the packed stream from streamOffset.
+func (r *capturedBindingRun) fill(bindings []CapturedPageBinding, first int, streamOffset uint64) {
+	if len(bindings) == 0 {
+		return
+	}
+	if first == 0 {
+		bindings[0] = r.first
+		bindings[0].StreamOffset = streamOffset
+		bindings = bindings[1:]
+		first, streamOffset = 1, streamOffset+r.first.Length()
+	}
+	// The rest bind base pages, each the page after the one before it. A
+	// zero ResourceID, a branch MemoryFile's, is left as it is.
+	resource := r.first.ResourceID
+	setResource := resource != (checkpoint.ResourceID{})
+	references := r.first.References
+	delta := uint64(first)
+	oldOffset := r.first.OldOffset + delta*hostarch.PageSize
+	page, version := r.first.Page, r.first.Version
+	page.Sequence += delta
+	version.Sequence += delta
+	for i := range bindings {
+		b := &bindings[i]
+		if setResource {
+			b.ResourceID = resource
+		}
+		b.OldOffset = oldOffset
+		b.StreamOffset = streamOffset
+		b.References = references
+		b.Page = page
+		b.Version = version
+		b.Chunk, b.Slot = page.Chunk()
+		oldOffset += hostarch.PageSize
+		streamOffset += hostarch.PageSize
+		page.Sequence++
+		version.Sequence++
+	}
+}
+
+// takes reports whether b is the binding after the run's last, as at makes
+// it: of the base page of the same MemoryFile at the next offset, with as many
+// references, at the next offset of the packed stream, with the next
+// sequences of the last's logical page and version, whose logical chunk and
+// slot are b's. A run's bindings are in chunk order, so its pages' sequences
+// do not wrap around.
+func (r *capturedBindingRun) takes(b *CapturedPageBinding) bool {
+	first := &r.first
+	n := uint64(r.count)
+	if first.Huge || b.Huge || b.ResourceID != first.ResourceID || b.References != first.References ||
+		b.Page.Allocator != first.Page.Allocator || b.Version.Allocator != first.Version.Allocator ||
+		b.Page.Sequence <= first.Page.Sequence || b.Page.Sequence-first.Page.Sequence != n ||
+		b.Version.Sequence-first.Version.Sequence != n ||
+		b.OldOffset-first.OldOffset != n*hostarch.PageSize || b.StreamOffset-first.StreamOffset != n*hostarch.PageSize {
+		return false
+	}
+	chunk, slot := b.Page.Chunk()
+	return b.Chunk == chunk && b.Slot == slot
+}
+
+// capturedBindingRuns returns bindings as runs, in their order: each binding
+// in the run before it if that takes it (see capturedBindingRun.takes).
+func capturedBindingRuns(bindings []CapturedPageBinding) []capturedBindingRun {
+	var runs []capturedBindingRun
+	for i := range bindings {
+		runs = appendCapturedBindingRun(runs, capturedBindingRun{first: bindings[i], count: 1})
+	}
+	return runs
+}
+
+// appendCapturedBindingRun appends run to runs: to their last run, if it
+// takes run's first binding (see capturedBindingRun.takes).
+func appendCapturedBindingRun(runs []capturedBindingRun, run capturedBindingRun) []capturedBindingRun {
+	if n := len(runs); n != 0 && runs[n-1].takes(&run.first) {
+		runs[n-1].count += run.count
+		return runs
+	}
+	return append(runs, run)
+}
+
+// chunkOrderSegment is count bindings of runs[run], from its binding first on,
+// that follow each other in chunk order, in the packed stream from
+// streamOffset.
+type chunkOrderSegment struct {
+	run, first, count int
+	streamOffset      uint64
+}
+
+// chunkOrderCursor is a run in a chunkOrderHeap: next is the index of its
+// next binding to order, and head is that binding.
+type chunkOrderCursor struct {
+	run, next int
+	head      CapturedPageBinding
+}
+
+// chunkOrderHeap holds runs by their next bindings, in chunk order.
+type chunkOrderHeap []chunkOrderCursor
+
+func (h chunkOrderHeap) Len() int { return len(h) }
+
+func (h chunkOrderHeap) Less(i, j int) bool {
+	return compareChunkOrder(&h[i].head, &h[j].head) < 0
+}
+
+func (h chunkOrderHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *chunkOrderHeap) Push(x any) { *h = append(*h, x.(chunkOrderCursor)) }
+
+func (h *chunkOrderHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
+}
+
+// chunkOrderSegments returns the bindings of runs, each in chunk order, in
+// chunk order: as segments of runs, each of the bindings of a run that come
+// before the next of any other run's. Bindings equal in chunk order bind a
+// page twice, which chunkOrderRuns refuses, so their order does not matter.
+func chunkOrderSegments(runs []capturedBindingRun) []chunkOrderSegment {
+	h := make(chunkOrderHeap, 0, len(runs))
+	for i := range runs {
+		if runs[i].count != 0 {
+			h = append(h, chunkOrderCursor{run: i, head: runs[i].first})
+		}
+	}
+	heap.Init(&h)
+	var segments []chunkOrderSegment
+	for len(h) != 0 {
+		c := &h[0]
+		r := &runs[c.run]
+		take := r.count - c.next
+		if len(h) > 1 {
+			// The next binding of the other runs that comes first.
+			other := &h[1]
+			if len(h) > 2 && h.Less(2, 1) {
+				other = &h[2]
+			}
+			// The run's next bindings that come before it, of which its
+			// next does.
+			lo, hi := 1, take
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if b := r.at(c.next + mid); compareChunkOrder(&b, &other.head) < 0 {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			take = lo
+		}
+		segments = append(segments, chunkOrderSegment{run: c.run, first: c.next, count: take})
+		if c.next += take; c.next == r.count {
+			heap.Pop(&h)
+		} else {
+			c.head = r.at(c.next)
+			heap.Fix(&h, 0)
+		}
+	}
+	return segments
+}
+
+// chunkOrderRuns returns the layout of the bindings of runs in chunk order
+// (see CapturedMemoryLayout.ChunkOrdered), whose regions are of the
+// MemoryFiles that files names.
+func chunkOrderRuns(files map[checkpoint.ResourceID]*MemoryFile, runs []capturedBindingRun) (ChunkOrderedLayout, error) {
+	layout := ChunkOrderedLayout{runs: runs, segments: chunkOrderSegments(runs)}
 	// The residency units, as InstallRemoteBindings forms them: a 2 MiB
 	// page alone; base pages by logical chunk, in a further instance of the
 	// chunk from a page whose slot the current one holds. In chunk order the
@@ -140,19 +372,37 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 		chunk    LogicalChunkID
 		instance uint32
 	}
+	addRegion := func(file *MemoryFile, pages memmap.FileRange, key unit) {
+		if n := len(layout.Regions); n != 0 {
+			last := &layout.Regions[n-1]
+			if last.File == file && last.Range.End == pages.Start && last.LogicalChunk == key.chunk && last.LogicalChunkInstance == key.instance {
+				last.Range.End = pages.End
+				return
+			}
+		}
+		layout.Regions = append(layout.Regions, RemoteSnapshotRegion{
+			ID: RemoteRegionID(len(layout.Regions) + 1), File: file, Range: pages,
+			LogicalChunked: true, LogicalChunk: key.chunk, LogicalChunkInstance: key.instance,
+		})
+	}
+	// previous is the binding before the next segment's first, if any.
+	var previous CapturedPageBinding
+	hasPrevious := false
 	var instance uint32
 	hugeInstance := uint32(1 << 31)
-	// A family's bindings mostly name one MemoryFile, so a binding's is
-	// looked up only when it differs from the last one's.
+	var streamOffset uint64
+	// A family's bindings mostly name one MemoryFile, so a run's is looked up
+	// only when it differs from the last one's.
 	var lastResource checkpoint.ResourceID
 	var lastFile *MemoryFile
-	for i := range ordered.Bindings {
-		binding := &ordered.Bindings[i]
+	for i := range layout.segments {
+		segment := &layout.segments[i]
+		run := &runs[segment.run]
+		binding := run.at(segment.first)
 		file := lastFile
 		if file == nil || binding.ResourceID != lastResource {
-			file = files[binding.ResourceID]
-			if file == nil {
-				return CapturedMemoryLayout{}, fmt.Errorf("captured binding %s:%#x has no MemoryFile", binding.ResourceID, binding.OldOffset)
+			if file = files[binding.ResourceID]; file == nil {
+				return ChunkOrderedLayout{}, fmt.Errorf("captured binding %s:%#x has no MemoryFile", binding.ResourceID, binding.OldOffset)
 			}
 			lastResource, lastFile = binding.ResourceID, file
 		}
@@ -161,337 +411,38 @@ func (l CapturedMemoryLayout) ChunkOrdered() (CapturedMemoryLayout, error) {
 		// page and then diverge through CoW. Chunk assembly deliberately places
 		// those versions in separate immutable objects. Only an identical
 		// page-version pair is ambiguous here: it would cause the same immutable
-		// version to have two physical stream sources.
-		if i != 0 && binding.Page == previousPage && binding.Version == previousVersion {
-			return CapturedMemoryLayout{}, fmt.Errorf("captured logical page %+v repeats version %+v", binding.Page, binding.Version)
+		// version to have two physical stream sources. The pages of a run
+		// differ, so only a segment's first binding can repeat the binding
+		// before it.
+		if hasPrevious && binding.Page == previous.Page && binding.Version == previous.Version {
+			return ChunkOrderedLayout{}, fmt.Errorf("captured logical page %+v repeats version %+v", binding.Page, binding.Version)
 		}
-		previousPage = binding.Page
-		previousVersion = binding.Version
-		key := unit{chunk: binding.Chunk}
+		segment.streamOffset = streamOffset
+		layout.bindings += segment.count
 		if binding.Huge {
-			key.instance = hugeInstance
+			addRegion(file, memmap.FileRange{Start: binding.OldOffset, End: binding.OldOffset + binding.Length()}, unit{chunk: binding.Chunk, instance: hugeInstance})
 			hugeInstance++
-		} else {
-			if i == 0 || ordered.Bindings[i-1].Huge || ordered.Bindings[i-1].Chunk != binding.Chunk {
-				instance = 0
-			} else if ordered.Bindings[i-1].Slot == binding.Slot {
-				instance++
-			}
-			key.instance = instance
-		}
-		binding.StreamOffset = streamOffset
-		streamOffset += binding.Length()
-		page := memmap.FileRange{Start: binding.OldOffset, End: binding.OldOffset + binding.Length()}
-		if len(ordered.Regions) != 0 {
-			last := &ordered.Regions[len(ordered.Regions)-1]
-			if last.File == file && last.Range.End == page.Start && last.LogicalChunk == key.chunk && last.LogicalChunkInstance == key.instance {
-				last.Range.End = page.End
-				continue
-			}
-		}
-		ordered.Regions = append(ordered.Regions, RemoteSnapshotRegion{
-			ID: RemoteRegionID(len(ordered.Regions) + 1), File: file, Range: page,
-			LogicalChunked: true, LogicalChunk: key.chunk, LogicalChunkInstance: key.instance,
-		})
-	}
-	return ordered, nil
-}
-
-// sortChunkOrder orders bindings in chunk order (see compareChunkOrder) and
-// returns them. Bindings equal in chunk order bind one page twice, which
-// ChunkOrdered refuses, so their order does not matter.
-//
-// A capture binds pages in the order of their offsets, which their logical
-// order mostly follows, so its bindings come in a few runs in chunk order:
-// nearly all of them in long runs that follow each other in chunk order too,
-// split by the few pages rewritten since they were first written. Their
-// bindings move once at most, many together, and the others are set aside,
-// sorted and put back between them: bindings are ordered in place, without
-// a copy of them all (71 MB for 2 GiB of base pages). Bindings that are not
-// in such an order are sorted into a new slice, their runs merged pairwise,
-// as a merge sort does, whatever their number.
-func sortChunkOrder(bindings []CapturedPageBinding) []CapturedPageBinding {
-	// The start of each run, then the end of the last.
-	bounds := []int{0}
-	for i := 1; i < len(bindings); i++ {
-		if compareChunkOrder(&bindings[i], &bindings[i-1]) < 0 {
-			bounds = append(bounds, i)
-		}
-	}
-	bounds = append(bounds, len(bindings))
-	if len(bounds) <= 2 || sortKeptChunkOrderRuns(bindings, bounds) {
-		return bindings
-	}
-	order := make([]int32, len(bindings))
-	for i := range order {
-		order[i] = int32(i)
-	}
-	sorted := make([]CapturedPageBinding, len(bindings))
-	for i, index := range mergeChunkOrderRuns(bindings, order, bounds) {
-		sorted[i] = bindings[index]
-	}
-	return sorted
-}
-
-// maxKeptChunkOrderRuns is the most runs in chunk order, the longest, that
-// sortKeptChunkOrderRuns considers keeping in place.
-const maxKeptChunkOrderRuns = 64
-
-// maxChunkOrderTrim is the most bindings that chunkOrderTrims drops from the
-// end of a run while it also drops some from the start of the next.
-const maxChunkOrderTrim = 16
-
-// chunkOrderRun is bindings[start:end] of a slice of bindings in chunk order.
-type chunkOrderRun struct {
-	start, end int
-}
-
-// sortKeptChunkOrderRuns orders bindings, which come in the runs in chunk
-// order that bounds delimit, in place, and reports true, if three quarters
-// of them or more are in a chain of runs that follow each other in chunk
-// order but for a few bindings at their ends, as a page rewritten since a
-// capture's pages were first written can be bound next to them. It keeps
-// the longest such chain of the longest runs, and sets aside the other
-// bindings, sorts them and puts them back between the kept ones.
-func sortKeptChunkOrderRuns(bindings []CapturedPageBinding, bounds []int) bool {
-	runs := make([]chunkOrderRun, len(bounds)-1)
-	for i := range runs {
-		runs[i] = chunkOrderRun{start: bounds[i], end: bounds[i+1]}
-	}
-	candidates := runs
-	if len(runs) > maxKeptChunkOrderRuns {
-		candidates = slices.Clone(runs)
-		slices.SortFunc(candidates, func(a, b chunkOrderRun) int { return cmp.Compare(b.end-b.start, a.end-a.start) })
-		candidates = candidates[:maxKeptChunkOrderRuns]
-		slices.SortFunc(candidates, func(a, b chunkOrderRun) int { return cmp.Compare(a.start, b.start) })
-	}
-	// kept[i] is the number of bindings that the longest chain of candidates
-	// ending with candidate i keeps, all of i but its first head[i];
-	// previous[i] is the candidate before i in that chain, or -1, of which it
-	// keeps those that its own chain does but the last tail[i].
-	kept := make([]int, len(candidates))
-	head := make([]int, len(candidates))
-	previous := make([]int, len(candidates))
-	tail := make([]int, len(candidates))
-	longest := 0
-	for i, c := range candidates {
-		length := c.end - c.start
-		kept[i], head[i], previous[i], tail[i] = length, 0, -1, 0
-		for k, before := range candidates[:i] {
-			gain := kept[k] + length - kept[i]
-			if gain <= 0 {
-				continue
-			}
-			if compareChunkOrder(&bindings[before.end-1], &bindings[c.start]) <= 0 {
-				kept[i], head[i], previous[i], tail[i] = kept[k]+length, 0, k, 0
-			} else if t, h, ok := chunkOrderTrims(bindings, before, c, head[k], gain); ok {
-				kept[i], head[i], previous[i], tail[i] = kept[k]+length-t-h, h, k, t
-			}
-		}
-		if kept[i] > kept[longest] {
-			longest = i
-		}
-	}
-	aside := len(bindings) - kept[longest]
-	if aside > len(bindings)/4 {
-		return false
-	}
-	var chain []chunkOrderRun
-	for i, drop := longest, 0; i >= 0; i = previous[i] {
-		chain = append(chain, chunkOrderRun{start: candidates[i].start + head[i], end: candidates[i].end - drop})
-		drop = tail[i]
-	}
-	slices.Reverse(chain)
-
-	// The bindings set aside, in chunk order.
-	order := make([]int32, 0, aside)
-	asideBounds := []int{0}
-	next := 0
-	for _, r := range runs {
-		pieces := [2]chunkOrderRun{r}
-		if next < len(chain) && chain[next].start >= r.start && chain[next].end <= r.end {
-			pieces = [2]chunkOrderRun{{start: r.start, end: chain[next].start}, {start: chain[next].end, end: r.end}}
-			next++
-		}
-		for _, piece := range pieces {
-			if piece.start == piece.end {
-				continue
-			}
-			for i := piece.start; i < piece.end; i++ {
-				order = append(order, int32(i))
-			}
-			asideBounds = append(asideBounds, len(order))
-		}
-	}
-	set := make([]CapturedPageBinding, aside)
-	for i, index := range mergeChunkOrderRuns(bindings, order, asideBounds) {
-		set[i] = bindings[index]
-	}
-
-	// before[j] is the number of kept bindings that set[j] follows in chunk
-	// order. Set-aside bindings are in chunk order, so each follows those
-	// that the one before it follows: they are found from there, galloping
-	// and then by binary search.
-	before := make([]int, len(set))
-	k, lo, rank := 0, chain[0].start, 0
-	for j := range set {
-		x := &set[j]
-		for k < len(chain) && compareChunkOrder(&bindings[chain[k].end-1], x) < 0 {
-			rank += chain[k].end - chain[k].start
-			if k++; k < len(chain) {
-				lo = chain[k].start
-			}
-		}
-		if k == len(chain) {
-			before[j] = rank
+			streamOffset += binding.Length()
+			previous, hasPrevious = binding, true
 			continue
 		}
-		// x precedes the last kept binding of chain[k], and follows those
-		// before lo.
-		last := chain[k].end - 1
-		hi := last
-		for step := 1; lo+step-1 < last; step *= 2 {
-			if compareChunkOrder(&bindings[lo+step-1], x) >= 0 {
-				hi = lo + step - 1
-				break
+		// The segment's base pages, a logical chunk's at a time: those of a
+		// chunk follow each other in their MemoryFile and are of one unit.
+		for done := 0; done < segment.count; {
+			first := run.at(segment.first + done)
+			n := min(segment.count-done, logicalPagesPerChunk-int(first.Slot))
+			if !hasPrevious || previous.Huge || previous.Chunk != first.Chunk {
+				instance = 0
+			} else if previous.Slot == first.Slot {
+				instance++
 			}
-			lo += step
+			addRegion(file, memmap.FileRange{Start: first.OldOffset, End: first.OldOffset + uint64(n)*hostarch.PageSize}, unit{chunk: first.Chunk, instance: instance})
+			done += n
+			previous, hasPrevious = run.at(segment.first+done-1), true
 		}
-		for lo < hi {
-			if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], x) < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		before[j] = rank + lo - chain[k].start
+		streamOffset += uint64(segment.count) * hostarch.PageSize
 	}
-
-	// A kept binding's place is after the kept and set-aside bindings that
-	// precede it, so the kept bindings of a run between two set-aside ones'
-	// places move together, by as much: those that move toward the start
-	// first, from the start, then those that move toward the end, from the
-	// end, so that none moves onto one yet to move.
-	type move struct {
-		from, to, length int
-	}
-	var moves []move
-	j := 0
-	rank = 0
-	for _, r := range chain {
-		for p := r.start; p < r.end; {
-			for j < len(before) && before[j] <= rank+p-r.start {
-				j++
-			}
-			end := r.end
-			if j < len(before) {
-				end = min(end, r.start+before[j]-rank)
-			}
-			moves = append(moves, move{from: p, to: rank + p - r.start + j, length: end - p})
-			p = end
-		}
-		rank += r.end - r.start
-	}
-	for _, m := range moves {
-		if m.to < m.from {
-			copy(bindings[m.to:m.to+m.length], bindings[m.from:m.from+m.length])
-		}
-	}
-	for i := len(moves) - 1; i >= 0; i-- {
-		if m := moves[i]; m.to > m.from {
-			copy(bindings[m.to:m.to+m.length], bindings[m.from:m.from+m.length])
-		}
-	}
-	for j := range set {
-		bindings[before[j]+j] = set[j]
-	}
-	return true
-}
-
-// chunkOrderTrims returns the fewest bindings, fewer than limit, to drop
-// from the end of run before, whose first skip are dropped already, and
-// from the start of run after, for the rest of before to precede the rest
-// of after in chunk order, with one of each left at least; ok is false if
-// there are none such. It drops at most maxChunkOrderTrim from the end of
-// before where it drops some from the start of after too.
-func chunkOrderTrims(bindings []CapturedPageBinding, before, after chunkOrderRun, skip, limit int) (tail, head int, ok bool) {
-	// The rest of before precedes all of after.
-	lo, hi := before.start+skip, before.end
-	for lo < hi {
-		if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], &bindings[after.start]) <= 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if t := before.end - lo; lo > before.start+skip && t < limit {
-		tail, ok, limit = t, true, t
-	}
-	// The first of after that the last left of before precedes, as more of
-	// before is dropped, is no later.
-	first := after.end
-	for t := 0; t < limit && t <= maxChunkOrderTrim && t < before.end-before.start-skip; t++ {
-		last := &bindings[before.end-1-t]
-		lo, hi := after.start, first
-		for lo < hi {
-			if mid := int(uint(lo+hi) >> 1); compareChunkOrder(&bindings[mid], last) < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		first = lo
-		if h := first - after.start; first < after.end && t+h < limit {
-			tail, head, ok, limit = t, h, true, t+h
-		}
-	}
-	return tail, head, ok
-}
-
-// mergeChunkOrderRuns merges the runs of order that bounds delimit, the
-// start of each and then the end of the last, each of indexes of bindings in
-// chunk order, pairwise, as a merge sort does, and returns the indexes in
-// chunk order. It reuses order.
-func mergeChunkOrderRuns(bindings []CapturedPageBinding, order []int32, bounds []int) []int32 {
-	if len(bounds) <= 2 {
-		return order
-	}
-	merged := make([]int32, len(order))
-	for runs := len(bounds) - 1; runs > 1; runs = len(bounds) - 1 {
-		next := make([]int, 1, runs/2+2)
-		for k := 0; k < runs; k += 2 {
-			start, middle := bounds[k], bounds[k+1]
-			if k+1 == runs {
-				copy(merged[start:middle], order[start:middle])
-				next = append(next, middle)
-				continue
-			}
-			end := bounds[k+2]
-			mergeChunkOrder(bindings, merged[start:end], order[start:middle], order[middle:end])
-			next = append(next, end)
-		}
-		order, merged = merged, order
-		bounds = next
-	}
-	return order
-}
-
-// mergeChunkOrder merges into dst the indexes of bindings in left and right,
-// each in chunk order, those of left first of equals.
-func mergeChunkOrder(bindings []CapturedPageBinding, dst, left, right []int32) {
-	i, j, k := 0, 0, 0
-	for i < len(left) && j < len(right) {
-		if compareChunkOrder(&bindings[right[j]], &bindings[left[i]]) < 0 {
-			dst[k] = right[j]
-			j++
-		} else {
-			dst[k] = left[i]
-			i++
-		}
-		k++
-	}
-	k += copy(dst[k:], left[i:])
-	copy(dst[k:], right[j:])
+	return layout, nil
 }
 
 // compareChunkOrder orders bindings as ChunkOrdered does: 2 MiB pages first,
@@ -679,7 +630,26 @@ func (c *MemoryRangeCapture) Bindings() ([]CapturedPageBinding, error) {
 // recorded ranges hold whole, if huge, whose References is the most that any
 // of its base pages has.
 func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) {
-	var result []CapturedPageBinding
+	runs, err := c.bindingRuns(huge)
+	if err != nil {
+		return nil, err
+	}
+	count := 0
+	for i := range runs {
+		count += runs[i].count
+	}
+	bindings := make([]CapturedPageBinding, count)
+	next := bindings
+	for i := range runs {
+		runs[i].fill(next[:runs[i].count], 0, runs[i].first.StreamOffset)
+		next = next[runs[i].count:]
+	}
+	return bindings, nil
+}
+
+// bindingRuns returns the bindings that bindings returns, in its order, as
+// runs.
+func (c *MemoryRangeCapture) bindingRuns(huge bool) ([]capturedBindingRun, error) {
 	streamRanges := make(map[*MemoryFile][]struct {
 		range_ memmap.FileRange
 		start  uint64
@@ -692,16 +662,8 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 		}{captured.Range, nextStreamOffset})
 		nextStreamOffset += captured.Range.Length()
 	}
-	pages := uint64(0)
-	for _, mf := range c.files {
-		for _, referenced := range referencedCapturedRanges(c.ranges[mf]) {
-			pages += referenced.range_.Length() / hostarch.PageSize
-		}
-	}
 	// The 2 MiB pages that the recorded ranges of each file hold whole, in
-	// order, if huge: each is bound once, and made room for once. Made room
-	// for a binding of each base page, a 6 GiB branch's 3,072 bindings took
-	// 200 MB, which the Sentry's collector scanned.
+	// order, if huge: each is bound once.
 	hugePagesOf := make(map[*MemoryFile][]memmap.FileRange)
 	if huge {
 		for _, mf := range c.files {
@@ -717,19 +679,17 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 				}
 			}
 			hugePagesOf[mf] = hugePages
-			if bound := uint64(len(hugePages)) * (pagesPerHugePage() - 1); bound < pages {
-				pages -= bound
-			}
 		}
 	}
-	result = make([]CapturedPageBinding, 0, pages)
+	var runs []capturedBindingRun
 	for _, mf := range c.files {
+		resource := mf.ResourceID()
 		// The stream ranges of mf are sorted and disjoint, and its referenced
 		// ranges are visited in ascending order, so the stream range of each
 		// page is at or after the previous page's.
 		ranges := streamRanges[mf]
 		index := 0
-		// The index in result of the binding of each 2 MiB page that has one
+		// The index in runs of the binding of each 2 MiB page that has one
 		// yet.
 		hugePages := hugePagesOf[mf]
 		hugeBindings := make(map[uint64]int)
@@ -759,41 +719,54 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 						// page, however its references cover it.
 						page := hugePages[hugeIndex]
 						if i, ok := hugeBindings[page.Start]; ok {
-							result[i].References = max(result[i].References, referenced.references)
+							runs[i].first.References = max(runs[i].first.References, referenced.references)
 						} else {
 							first := (off - page.Start) / hostarch.PageSize
 							pageID.Sequence -= first
 							versionID.Sequence -= first
 							chunkID, slot := pageID.Chunk()
-							hugeBindings[page.Start] = len(result)
-							result = append(result, CapturedPageBinding{
-								ResourceID:   mf.ResourceID(),
-								OldOffset:    page.Start,
-								StreamOffset: ranges[index].start + page.Start - ranges[index].range_.Start,
-								References:   referenced.references,
-								Page:         pageID,
-								Version:      versionID,
-								Chunk:        chunkID,
-								Slot:         slot,
-								Huge:         true,
+							hugeBindings[page.Start] = len(runs)
+							runs = append(runs, capturedBindingRun{
+								first: CapturedPageBinding{
+									ResourceID:   resource,
+									OldOffset:    page.Start,
+									StreamOffset: ranges[index].start + page.Start - ranges[index].range_.Start,
+									References:   referenced.references,
+									Page:         pageID,
+									Version:      versionID,
+									Chunk:        chunkID,
+									Slot:         slot,
+									Huge:         true,
+								},
+								count: 1,
 							})
 						}
 						off = min(page.End, run.Range.End)
 						continue
 					}
-					streamOffset := ranges[index].start + off - ranges[index].range_.Start
+					// The base pages from off to the end of the run, or to
+					// the next 2 MiB page. The run is of a referenced range,
+					// which is of one stream range, a range of the coalesced
+					// recorded ones.
+					end := run.Range.End
+					if hugeIndex < len(hugePages) {
+						end = min(end, hugePages[hugeIndex].Start)
+					}
 					chunkID, slot := pageID.Chunk()
-					result = append(result, CapturedPageBinding{
-						ResourceID:   mf.ResourceID(),
-						OldOffset:    off,
-						StreamOffset: streamOffset,
-						References:   referenced.references,
-						Page:         pageID,
-						Version:      versionID,
-						Chunk:        chunkID,
-						Slot:         slot,
+					runs = appendCapturedBindingRun(runs, capturedBindingRun{
+						first: CapturedPageBinding{
+							ResourceID:   resource,
+							OldOffset:    off,
+							StreamOffset: ranges[index].start + off - ranges[index].range_.Start,
+							References:   referenced.references,
+							Page:         pageID,
+							Version:      versionID,
+							Chunk:        chunkID,
+							Slot:         slot,
+						},
+						count: int((end - off) / hostarch.PageSize),
 					})
-					off += hostarch.PageSize
+					off = end
 				}
 				cursor = run.Range.End
 			}
@@ -802,7 +775,7 @@ func (c *MemoryRangeCapture) bindings(huge bool) ([]CapturedPageBinding, error) 
 			}
 		}
 	}
-	return result, nil
+	return runs, nil
 }
 
 // SnapshotLayout returns the regions and page bindings needed to pin exactly
@@ -818,6 +791,27 @@ func (c *MemoryRangeCapture) SnapshotLayout() (CapturedMemoryLayout, error) {
 // pages whole.
 func (c *MemoryRangeCapture) HugePageSnapshotLayout() (CapturedMemoryLayout, error) {
 	return c.snapshotLayout(true)
+}
+
+// ChunkOrderedHugePageLayout is HugePageSnapshotLayout in chunk order (see
+// CapturedMemoryLayout.ChunkOrdered), which makes its bindings when asked for
+// them (see ChunkOrderedLayout.Bindings): a remote fork pins its regions while
+// its source is paused, and needs its bindings, one for each base page, only
+// after the source runs again.
+func (c *MemoryRangeCapture) ChunkOrderedHugePageLayout() (ChunkOrderedLayout, error) {
+	runs, err := c.bindingRuns(true)
+	if err != nil {
+		return ChunkOrderedLayout{}, err
+	}
+	files := make(map[checkpoint.ResourceID]*MemoryFile, len(c.files))
+	for _, mf := range c.files {
+		resource := mf.ResourceID()
+		if previous := files[resource]; previous != nil && previous != mf {
+			return ChunkOrderedLayout{}, fmt.Errorf("captured resource %s refers to multiple MemoryFiles", resource)
+		}
+		files[resource] = mf
+	}
+	return chunkOrderRuns(files, runs)
 }
 
 func (c *MemoryRangeCapture) snapshotLayout(huge bool) (CapturedMemoryLayout, error) {

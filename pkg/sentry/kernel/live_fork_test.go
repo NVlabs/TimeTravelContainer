@@ -506,7 +506,7 @@ func TestPortableDistributedForkCaptureLoadTCP(t *testing.T) {
 	ownedReader := &ownedKernelTCPReader{AsyncReader: reader, server: server, serveDone: serveDone}
 	targetMF := newRemoteKernelMemoryFile(t)
 	child, err := kernel.LoadDistributedFork(parent.SupervisorContext(), parent.Platform, targetMF,
-		capture.KernelMetadata, capture.AllocatorMetadata, capture.LoadRanges, capture.MemoryBindings, ownedReader,
+		capture.KernelMetadata, capture.AllocatorMetadata, capture.LoadRanges, capture.MemoryBindings(), ownedReader,
 		kernel.DistributedForkLoadOptions{
 			Clocks: sentrytime.NewCalibratedClocks(false), ChildBranchID: "remote",
 			FilesystemResources: capture.FilesystemResources, DemandOnly: true,
@@ -550,8 +550,8 @@ func TestDistributedForkRepeatedImportSharesMemoryFile(t *testing.T) {
 	}
 	// The target installs the pages the bindings name: the capture has no use
 	// for the family's allocator.
-	if len(capture.MemoryBindings) == 0 || len(capture.AllocatorMetadata) != 0 {
-		t.Errorf("the capture has %d bindings and %d bytes of allocator metadata, want bindings only", len(capture.MemoryBindings), len(capture.AllocatorMetadata))
+	if len(capture.MemoryBindings()) == 0 || len(capture.AllocatorMetadata) != 0 {
+		t.Errorf("the capture has %d bindings and %d bytes of allocator metadata, want bindings only", len(capture.MemoryBindings()), len(capture.AllocatorMetadata))
 	}
 	// Nor does it pin the pages for a durable image unless asked to.
 	if capture.SparseSnapshot != nil || capture.SparseSnapshots != nil {
@@ -563,7 +563,7 @@ func TestDistributedForkRepeatedImportSharesMemoryFile(t *testing.T) {
 		reader := pgalloc.NewLoopbackRemoteReader(capture.Snapshots[i], pgalloc.SparseChunkBytes, pgalloc.PagesPerSparseChunk(), 4)
 		capture.Snapshots[i] = nil
 		child, err := kernel.LoadDistributedFork(parent.SupervisorContext(), parent.Platform, targetMF,
-			capture.KernelMetadata, capture.AllocatorMetadata, capture.LoadRanges, capture.MemoryBindings, reader,
+			capture.KernelMetadata, capture.AllocatorMetadata, capture.LoadRanges, capture.MemoryBindings(), reader,
 			kernel.DistributedForkLoadOptions{
 				Clocks: sentrytime.NewCalibratedClocks(false), ChildBranchID: id,
 				FilesystemResources: capture.FilesystemResources, DemandOnly: true,
@@ -636,7 +636,7 @@ func TestPortableDistributedForkCaptureManySharesPages(t *testing.T) {
 		t.Fatalf("CaptureDistributedFork: %v", err)
 	}
 	defer capture.Close()
-	for _, binding := range capture.MemoryBindings {
+	for _, binding := range capture.MemoryBindings() {
 		if binding.Page == orphanPage {
 			t.Fatalf("branch-scoped capture included unrelated allocator page %+v", orphanPage)
 		}
@@ -747,7 +747,7 @@ func TestPortableDistributedForkKernelSubprocess(t *testing.T) {
 	}
 	envelope, err := (&ttcremote.SessionMetadata{
 		FamilyID: "kernel-subprocess", SourceBranchID: "main", TargetBranchID: "subprocess",
-		KernelMetadata: capture.KernelMetadata, AllocatorMetadata: capture.AllocatorMetadata, LoadRanges: capture.LoadRanges, MemoryBindings: capture.MemoryBindings,
+		KernelMetadata: capture.KernelMetadata, AllocatorMetadata: capture.AllocatorMetadata, LoadRanges: capture.LoadRanges, MemoryBindings: capture.MemoryBindings(),
 	}).MarshalBinary()
 	if err != nil {
 		t.Fatal(err)

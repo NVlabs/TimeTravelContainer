@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 )
 
@@ -53,12 +54,8 @@ type DistributedForkCapture struct {
 	// unrelated branches and sparse-chunk cache holes across migrations.
 	AllocatorMetadata []byte
 	LoadRanges        []pgalloc.RemoteLoadRange
-	// MemoryBindings is the exact branch-scoped page graph. LoadRanges describes
-	// the same pages in their chunk-ordered packed stream. AllocatorMetadata is
-	// retained for wire compatibility; relocated restore uses MemoryBindings.
-	MemoryBindings []pgalloc.CapturedPageBinding
-	Snapshot       *pgalloc.RemoteSnapshot
-	Snapshots      []*pgalloc.RemoteSnapshot
+	Snapshot          *pgalloc.RemoteSnapshot
+	Snapshots         []*pgalloc.RemoteSnapshot
 	// SparseSnapshot independently pins exactly MemoryBindings for callers that
 	// publish a durable branch image instead of transferring the live stream,
 	// if they ask for it (see DistributedForkCaptureOptions.SparseSnapshots).
@@ -69,14 +66,31 @@ type DistributedForkCapture struct {
 	// manifest after a live target is already visible.
 	HandoffSnapshot  *pgalloc.RemoteSnapshot
 	HandoffSnapshots []*pgalloc.RemoteSnapshot
-	// HandoffBindings is an alias of MemoryBindings retained in the in-process
-	// API while callers transition to the branch-scoped name.
-	HandoffBindings []pgalloc.CapturedPageBinding
 
 	// FilesystemResources contains process-local handles. A same-process target
 	// may use them directly; a remote ttcd reopens equivalent handles from its
 	// shared repository before calling LoadDistributedFork.
 	FilesystemResources vfs.LiveForkFilesystemResources
+
+	// layout is the exact branch-scoped page graph, whose bindings
+	// MemoryBindings makes.
+	layout pgalloc.ChunkOrderedLayout
+	// bindingsOnce makes bindings, layout's bindings.
+	bindingsOnce sync.Once
+	bindings     []pgalloc.CapturedPageBinding
+}
+
+// MemoryBindings returns the exact branch-scoped page graph. LoadRanges
+// describes the same pages in their chunk-ordered packed stream.
+// AllocatorMetadata is retained for wire compatibility; relocated restore uses
+// MemoryBindings. It makes the bindings, one for each base page, the first
+// time it is called, from what the capture recorded while its Kernel was
+// paused, so it may be called once the Kernel runs again.
+func (c *DistributedForkCapture) MemoryBindings() []pgalloc.CapturedPageBinding {
+	c.bindingsOnce.Do(func() {
+		c.bindings = c.layout.Bindings()
+	})
+	return c.bindings
 }
 
 // Close cancels all outstanding remote pages.
@@ -212,8 +226,11 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 			return fmt.Errorf("capturing distributed-fork kernel memory graph: %w", err)
 		}
 		k.mf.MarkSavable()
-		// A 2 MiB page travels whole, and its target installs it whole.
-		layout, err := memoryCapture.HugePageSnapshotLayout()
+		// A 2 MiB page travels whole, and its target installs it whole. The
+		// snapshots pin the layout's regions while the source is paused; its
+		// bindings, one for each base page, are made once the source may run
+		// again (see DistributedForkCapture.MemoryBindings).
+		layout, err := memoryCapture.ChunkOrderedHugePageLayout()
 		if err != nil {
 			return fmt.Errorf("resolving sparse distributed-fork memory graph: %w", err)
 		}
@@ -222,14 +239,10 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 		// family MemoryFile's lock while it serializes all of it, and first
 		// evicts every branch's evictable file cache.
 		var allocatorMetadata []byte
-		if len(layout.Bindings) == 0 {
+		if layout.Len() == 0 {
 			if allocatorMetadata, _, _, err = pgalloc.ExportMemoryFileMetadataForRemote(ctx, k.mf); err != nil {
 				return err
 			}
-		}
-		layout, err = layout.ChunkOrdered()
-		if err != nil {
-			return fmt.Errorf("ordering distributed-fork memory chunks: %w", err)
 		}
 		loads := make([]pgalloc.RemoteLoadRange, len(layout.Regions))
 		var streamOffset uint64
@@ -315,7 +328,7 @@ func (k *Kernel) CaptureDistributedFork(ctx context.Context, opts DistributedFor
 		committed = true
 		capture = &DistributedForkCapture{
 			KernelMetadata: kernelMetadata.Bytes(), AllocatorMetadata: allocatorMetadata,
-			LoadRanges: loads, MemoryBindings: layout.Bindings, HandoffBindings: layout.Bindings, FilesystemResources: fsResources,
+			LoadRanges: loads, layout: layout, FilesystemResources: fsResources,
 		}
 		if len(snapshots) == 1 {
 			capture.Snapshot = snapshots[0]

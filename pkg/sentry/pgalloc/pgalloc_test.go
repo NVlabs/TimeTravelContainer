@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"math"
 	"math/rand"
 	"reflect"
 	"slices"
@@ -402,15 +403,9 @@ func BenchmarkCapturedMemoryLayoutChunkOrdered(b *testing.B) {
 		name   string
 		layout CapturedMemoryLayout
 	}{{"sorted", sorted}, {"runs", runs}, {"rewritten", rewritten}} {
-		// ChunkOrdered orders bindings in place, so each iteration orders a
-		// copy.
 		layout := test.layout
-		layout.Bindings = make([]CapturedPageBinding, len(test.layout.Bindings))
 		b.Run(test.name, func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
-				b.StopTimer()
-				copy(layout.Bindings, test.layout.Bindings)
-				b.StartTimer()
 				if _, err := layout.ChunkOrdered(); err != nil {
 					b.Fatal(err)
 				}
@@ -423,6 +418,410 @@ func BenchmarkCapturedMemoryLayoutChunkOrdered(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// capturedFamily returns a capture of a family of 2 GiB of base pages,
+// recorded in 1 MiB extents as a file's pages are.
+func capturedFamily(b *testing.B) *MemoryRangeCapture {
+	f := &MemoryFile{
+		opts: MemoryFileOpts{DisableMemoryAccounting: true},
+	}
+	f.initFields()
+	chunks := make([]chunkInfo, 3)
+	f.chunks.Store(&chunks)
+	f.unfreeSmall.RemoveRange(memmap.FileRange{0, 3 * chunkSize})
+	capture := NewMemoryRangeCapture()
+	for i := 0; i < 2048; i++ {
+		fr, err := f.findAllocatableAndMarkUsed(&allocState{
+			length: 1 << 20,
+			opts:   AllocOpts{Dir: BottomUp},
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := capture.Record(f, fr); err != nil {
+			b.Fatal(err)
+		}
+	}
+	return capture
+}
+
+// The layout of a capture of a family of 2 GiB of base pages.
+func BenchmarkMemoryRangeCaptureHugePageSnapshotLayout(b *testing.B) {
+	capture := capturedFamily(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		layout, err := capture.HugePageSnapshotLayout()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(layout.Bindings) != 1<<19 {
+			b.Fatalf("%d bindings, want %d", len(layout.Bindings), 1<<19)
+		}
+	}
+}
+
+// The same capture's layout in chunk order, which a remote fork makes while
+// its source is paused, and the layout's bindings, which it makes after.
+func BenchmarkMemoryRangeCaptureChunkOrderedHugePageLayout(b *testing.B) {
+	capture := capturedFamily(b)
+	b.Run("layout", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			layout, err := capture.ChunkOrderedHugePageLayout()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if layout.Len() != 1<<19 {
+				b.Fatalf("%d bindings, want %d", layout.Len(), 1<<19)
+			}
+		}
+	})
+	layout, err := capture.ChunkOrderedHugePageLayout()
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("bindings", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if bindings := layout.Bindings(); len(bindings) != 1<<19 {
+				b.Fatalf("%d bindings, want %d", len(bindings), 1<<19)
+			}
+		}
+	})
+}
+
+// referenceCaptureBindings binds the pages of c as MemoryRangeCapture.bindings
+// does, as it did a binding at a time.
+func referenceCaptureBindings(c *MemoryRangeCapture, huge bool) ([]CapturedPageBinding, error) {
+	var result []CapturedPageBinding
+	streamRanges := make(map[*MemoryFile][]struct {
+		range_ memmap.FileRange
+		start  uint64
+	})
+	var nextStreamOffset uint64
+	for _, captured := range c.Ranges() {
+		streamRanges[captured.MemoryFile] = append(streamRanges[captured.MemoryFile], struct {
+			range_ memmap.FileRange
+			start  uint64
+		}{captured.Range, nextStreamOffset})
+		nextStreamOffset += captured.Range.Length()
+	}
+	pages := uint64(0)
+	for _, mf := range c.files {
+		for _, referenced := range referencedCapturedRanges(c.ranges[mf]) {
+			pages += referenced.range_.Length() / hostarch.PageSize
+		}
+	}
+	// The 2 MiB pages that the recorded ranges of each file hold whole, in
+	// order, if huge: each is bound once, and made room for once. Made room
+	// for a binding of each base page, a 6 GiB branch's 3,072 bindings took
+	// 200 MB, which the Sentry's collector scanned.
+	hugePagesOf := make(map[*MemoryFile][]memmap.FileRange)
+	if huge {
+		for _, mf := range c.files {
+			var hugePages []memmap.FileRange
+			for _, captured := range streamRanges[mf] {
+				for _, run := range mf.LogicalPageRanges(captured.range_) {
+					if !run.Huge {
+						continue
+					}
+					for start := hostarch.MustHugePageRoundUp(run.Range.Start); start < hostarch.HugePageRoundDown(run.Range.End); start += hostarch.HugePageSize {
+						hugePages = append(hugePages, memmap.FileRange{Start: start, End: start + hostarch.HugePageSize})
+					}
+				}
+			}
+			hugePagesOf[mf] = hugePages
+			if bound := uint64(len(hugePages)) * (pagesPerHugePage() - 1); bound < pages {
+				pages -= bound
+			}
+		}
+	}
+	result = make([]CapturedPageBinding, 0, pages)
+	for _, mf := range c.files {
+		// The stream ranges of mf are sorted and disjoint, and its referenced
+		// ranges are visited in ascending order, so the stream range of each
+		// page is at or after the previous page's.
+		ranges := streamRanges[mf]
+		index := 0
+		// The index in result of the binding of each 2 MiB page that has one
+		// yet.
+		hugePages := hugePagesOf[mf]
+		hugeBindings := make(map[uint64]int)
+		hugeIndex := 0
+		for _, referenced := range referencedCapturedRanges(c.ranges[mf]) {
+			capturedRange := referenced.range_
+			cursor := capturedRange.Start
+			for _, run := range mf.LogicalPageRanges(capturedRange) {
+				if run.Range.Start != cursor {
+					return nil, fmt.Errorf("captured MemoryFile range %v has no logical page at offset %#x", capturedRange, cursor)
+				}
+				for off := run.Range.Start; off < run.Range.End; {
+					for index < len(ranges) && ranges[index].range_.End <= off {
+						index++
+					}
+					if index == len(ranges) || ranges[index].range_.Start > off {
+						return nil, fmt.Errorf("captured MemoryFile offset %#x has no packed stream range", off)
+					}
+					for hugeIndex < len(hugePages) && hugePages[hugeIndex].End <= off {
+						hugeIndex++
+					}
+					pageDelta := (off - run.Range.Start) / hostarch.PageSize
+					pageID := LogicalPageID{Allocator: run.First.Allocator, Sequence: run.First.Sequence + pageDelta}
+					versionID := PageVersionID{Allocator: run.FirstVersion.Allocator, Sequence: run.FirstVersion.Sequence + pageDelta}
+					if hugeIndex < len(hugePages) && hugePages[hugeIndex].Start <= off {
+						// The 2 MiB page is bound once, by its first base
+						// page, however its references cover it.
+						page := hugePages[hugeIndex]
+						if i, ok := hugeBindings[page.Start]; ok {
+							result[i].References = max(result[i].References, referenced.references)
+						} else {
+							first := (off - page.Start) / hostarch.PageSize
+							pageID.Sequence -= first
+							versionID.Sequence -= first
+							chunkID, slot := pageID.Chunk()
+							hugeBindings[page.Start] = len(result)
+							result = append(result, CapturedPageBinding{
+								ResourceID:   mf.ResourceID(),
+								OldOffset:    page.Start,
+								StreamOffset: ranges[index].start + page.Start - ranges[index].range_.Start,
+								References:   referenced.references,
+								Page:         pageID,
+								Version:      versionID,
+								Chunk:        chunkID,
+								Slot:         slot,
+								Huge:         true,
+							})
+						}
+						off = min(page.End, run.Range.End)
+						continue
+					}
+					streamOffset := ranges[index].start + off - ranges[index].range_.Start
+					chunkID, slot := pageID.Chunk()
+					result = append(result, CapturedPageBinding{
+						ResourceID:   mf.ResourceID(),
+						OldOffset:    off,
+						StreamOffset: streamOffset,
+						References:   referenced.references,
+						Page:         pageID,
+						Version:      versionID,
+						Chunk:        chunkID,
+						Slot:         slot,
+					})
+					off += hostarch.PageSize
+				}
+				cursor = run.Range.End
+			}
+			if cursor != capturedRange.End {
+				return nil, fmt.Errorf("captured MemoryFile range %v has no logical page at offset %#x", capturedRange, cursor)
+			}
+		}
+	}
+	return result, nil
+}
+
+// A capture binds the pages recorded in it as it did a binding at a time
+// (see referenceCaptureBindings), and ChunkOrderedHugePageLayout orders them
+// as referenceChunkOrdered does, as ChunkOrdered does too: 2 MiB and base
+// pages, copies of them on write, ranges recorded more than once and in part,
+// and pages of two MemoryFiles.
+func TestMemoryRangeCaptureBindingRunsMatchReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	// subrange returns some of the pages of fr, which follow each other.
+	subrange := func(fr memmap.FileRange) memmap.FileRange {
+		pages := int(fr.Length() / page)
+		first := rng.Intn(pages)
+		last := first + rng.Intn(pages-first)
+		return memmap.FileRange{Start: fr.Start + uint64(first)*page, End: fr.Start + uint64(last+1)*page}
+	}
+	hugeCopies, runs := 0, 0
+	for iteration := 0; iteration < 200; iteration++ {
+		files := []*MemoryFile{newHugePageTestMemoryFile(), newHugePageTestMemoryFile()}
+		files[1].opts.ResourceID = checkpoint.ResourceID{ContainerName: "c", Path: "b"}
+		capture := NewMemoryRangeCapture()
+		for _, f := range files[:1+rng.Intn(2)] {
+			var allocated []memmap.FileRange
+			for i, n := 0, 1+rng.Intn(4); i < n; i++ {
+				if rng.Intn(3) == 0 {
+					allocated = append(allocated, allocateTestPages(t, f, uint64(1+rng.Intn(3))*hugepage, true))
+				} else {
+					allocated = append(allocated, allocateTestPages(t, f, uint64(1+rng.Intn(700))*page, false))
+				}
+			}
+			// Copies on write: of a 2 MiB page whole, into a 2 MiB page, and
+			// of pages into base pages.
+			for i, n := 0, rng.Intn(4); i < n; i++ {
+				source := allocated[rng.Intn(len(allocated))]
+				var target memmap.FileRange
+				if _, ok := f.HugePageAt(source.Start); ok && rng.Intn(2) == 0 {
+					source.End = source.Start + hugepage
+					target = allocateTestPages(t, f, hugepage, true)
+					hugeCopies++
+				} else {
+					source = subrange(source)
+					target = allocateTestPages(t, f, source.Length(), false)
+				}
+				if err := f.AdoptCOWIdentities(f, source, target); err != nil {
+					t.Fatal(err)
+				}
+				allocated = append(allocated, target)
+			}
+			for i, n := 0, 1+rng.Intn(8); i < n; i++ {
+				fr := allocated[rng.Intn(len(allocated))]
+				if rng.Intn(2) == 0 {
+					fr = subrange(fr)
+				}
+				if err := capture.Record(f, fr); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		var regions []RemoteSnapshotRegion
+		for i, captured := range capture.Ranges() {
+			regions = append(regions, RemoteSnapshotRegion{ID: RemoteRegionID(i + 1), File: captured.MemoryFile, Range: captured.Range})
+		}
+		for _, huge := range []bool{false, true} {
+			want, err := referenceCaptureBindings(capture, huge)
+			if err != nil {
+				t.Fatalf("iteration %d: reference: %v", iteration, err)
+			}
+			got, err := capture.bindings(huge)
+			if err != nil {
+				t.Fatalf("iteration %d: %v", iteration, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("iteration %d: bindings (2 MiB pages %t) differ from the reference:\n got %+v\nwant %+v", iteration, huge, got, want)
+			}
+			if !huge {
+				continue
+			}
+			if made, err := capture.bindingRuns(true); err == nil && len(made) < len(want) {
+				runs++
+			}
+			wantOrdered, err := referenceChunkOrdered(CapturedMemoryLayout{Regions: regions, Bindings: want})
+			if err != nil {
+				t.Fatalf("iteration %d: reference: %v", iteration, err)
+			}
+			ordered, err := capture.ChunkOrderedHugePageLayout()
+			if err != nil {
+				t.Fatalf("iteration %d: %v", iteration, err)
+			}
+			if bindings := ordered.Bindings(); ordered.Len() != len(bindings) || !reflect.DeepEqual(ordered.Regions, wantOrdered.Regions) || !reflect.DeepEqual(bindings, wantOrdered.Bindings) {
+				t.Fatalf("iteration %d: ChunkOrderedHugePageLayout differs from the reference:\n got %+v (%d bindings) %+v\nwant %+v", iteration, ordered.Regions, ordered.Len(), bindings, wantOrdered)
+			}
+			if got, err := (CapturedMemoryLayout{Regions: regions, Bindings: want}).ChunkOrdered(); err != nil || !reflect.DeepEqual(got, wantOrdered) {
+				t.Fatalf("iteration %d: ChunkOrdered differs from the reference (%v):\n got %+v\nwant %+v", iteration, err, got, wantOrdered)
+			}
+		}
+	}
+	if hugeCopies == 0 || runs < 100 {
+		t.Fatalf("%d copies of 2 MiB pages, and %d of 200 captures with runs of more than a binding", hugeCopies, runs)
+	}
+}
+
+// A capture of two MemoryFiles that one resource names has no layout in chunk
+// order, as it has none that ChunkOrdered orders.
+func TestChunkOrderedHugePageLayoutRefusesSharedResource(t *testing.T) {
+	capture := NewMemoryRangeCapture()
+	for i := 0; i < 2; i++ {
+		f := newLogicalPageTestMemoryFile()
+		if err := capture.Record(f, allocateTestPages(t, f, page, false)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := fmt.Sprintf("captured resource %s refers to multiple MemoryFiles", checkpoint.ResourceID{})
+	if _, err := capture.ChunkOrderedHugePageLayout(); err == nil || err.Error() != want {
+		t.Fatalf("a capture of two MemoryFiles of one resource has a layout in chunk order (%v), want %q", err, want)
+	}
+	layout, err := capture.HugePageSnapshotLayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := layout.ChunkOrdered(); err == nil || err.Error() != want {
+		t.Fatalf("ChunkOrdered orders a layout of two MemoryFiles of one resource (%v), want %q", err, want)
+	}
+}
+
+// A run makes its bindings, and takes a binding exactly when it is the one it
+// would make after its last: of a base page, of the same MemoryFile, with as
+// many references, at the next offsets of the MemoryFile and of the packed
+// stream, with the next sequences of the logical page and version, and with
+// that page's chunk and slot, but not one whose page's sequence wraps around.
+func TestCapturedBindingRunTakes(t *testing.T) {
+	var allocators [2]LogicalAllocatorID
+	allocators[0][0], allocators[1][0] = 1, 2
+	bind := func(sequence uint64) CapturedPageBinding {
+		pageID := LogicalPageID{Allocator: allocators[0], Sequence: sequence}
+		chunk, slot := pageID.Chunk()
+		return CapturedPageBinding{
+			OldOffset: 0x100000 + sequence*page, StreamOffset: 0x40000 + sequence*page, References: 2, Page: pageID,
+			Version: PageVersionID{Allocator: allocators[0], Sequence: 1000 + sequence}, Chunk: chunk, Slot: slot,
+		}
+	}
+	// The run's pages end one logical chunk and start the next.
+	last := uint64(logicalPagesPerChunk)
+	run := capturedBindingRun{first: bind(last - 2), count: 3}
+	for i := 0; i < run.count; i++ {
+		if got, want := run.at(i), bind(last-2+uint64(i)); got != want {
+			t.Fatalf("binding %d of the run is %+v, want %+v", i, got, want)
+		}
+	}
+	made := make([]CapturedPageBinding, 2)
+	run.fill(made, 1, 0x9000)
+	for i, b := range made {
+		want := bind(last - 1 + uint64(i))
+		want.StreamOffset = 0x9000 + uint64(i)*page
+		if b != want {
+			t.Fatalf("binding %d that the run made from its second is %+v, want %+v", i, b, want)
+		}
+	}
+	next := bind(last + 1)
+	if !run.takes(&next) {
+		t.Fatalf("the run does not take the binding after its last, %+v", next)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(b *CapturedPageBinding)
+	}{
+		{"a 2 MiB page", func(b *CapturedPageBinding) { b.Huge = true }},
+		{"another MemoryFile", func(b *CapturedPageBinding) { b.ResourceID = checkpoint.ResourceID{Path: "b"} }},
+		{"more references", func(b *CapturedPageBinding) { b.References++ }},
+		{"another offset", func(b *CapturedPageBinding) { b.OldOffset += page }},
+		{"another offset of the stream", func(b *CapturedPageBinding) { b.StreamOffset += page }},
+		{"another page", func(b *CapturedPageBinding) { b.Page.Sequence++; b.Chunk, b.Slot = b.Page.Chunk() }},
+		{"another allocator of its page", func(b *CapturedPageBinding) {
+			b.Page.Allocator = allocators[1]
+			b.Chunk, b.Slot = b.Page.Chunk()
+		}},
+		{"another version", func(b *CapturedPageBinding) { b.Version.Sequence++ }},
+		{"another allocator of its version", func(b *CapturedPageBinding) { b.Version.Allocator = allocators[1] }},
+		{"another chunk", func(b *CapturedPageBinding) { b.Chunk.Sequence++ }},
+		{"another slot", func(b *CapturedPageBinding) { b.Slot++ }},
+	} {
+		b := next
+		test.change(&b)
+		if run.takes(&b) {
+			t.Errorf("the run takes the binding after its last but for %s: %+v", test.name, b)
+		}
+	}
+	// A 2 MiB page's binding is a run alone.
+	huge := capturedBindingRun{first: bind(0), count: 1}
+	huge.first.Huge = true
+	if b := bind(1); huge.takes(&b) {
+		t.Errorf("a 2 MiB page's run takes %+v", b)
+	}
+	// A run's version may wrap around, and its page's may not.
+	wrapping := capturedBindingRun{first: bind(7), count: 1}
+	wrapping.first.Version.Sequence = math.MaxUint64
+	if b := wrapping.at(1); b.Version.Sequence != 0 || !wrapping.takes(&b) {
+		t.Errorf("the run of %+v does not take %+v", wrapping.first, b)
+	}
+	wrapping.first.Page.Sequence = math.MaxUint64
+	wrapping.first.Chunk, wrapping.first.Slot = wrapping.first.Page.Chunk()
+	if b := wrapping.at(1); wrapping.takes(&b) {
+		t.Errorf("the run of %+v takes %+v, whose page's sequence wraps around", wrapping.first, b)
 	}
 }
 
@@ -632,10 +1031,9 @@ func shuffledRuns(rng *rand.Rand, bindings []CapturedPageBinding, runs int) []Ca
 
 // ChunkOrdered orders a layout as referenceChunkOrdered does, whether the
 // layout is in chunk order already, in a few runs in chunk order, in chunk
-// order but for a few groups of bindings elsewhere, which it orders in place
-// mostly, or in no order: of 2 MiB and base pages, of two MemoryFiles and two
-// allocators, with CoW versions of one page, and with a page that repeats a
-// version, which neither orders.
+// order but for a few groups of bindings elsewhere, or in no order: of 2 MiB
+// and base pages, of two MemoryFiles and two allocators, with CoW versions of
+// one page, and with a page that repeats a version, which neither orders.
 func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 	files := []*MemoryFile{newLogicalPageTestMemoryFile(), newLogicalPageTestMemoryFile()}
 	files[0].opts.ResourceID = checkpoint.ResourceID{Path: "a"}
@@ -683,7 +1081,7 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 		}
 	}
 	rng := rand.New(rand.NewSource(1))
-	repeats, moved, inPlace := 0, 0, 0
+	repeats := 0
 	for iteration := 0; iteration < 400; iteration++ {
 		layout := CapturedMemoryLayout{Regions: regions()}
 		for i, n := 0, 1+rng.Intn(800); i < n; i++ {
@@ -720,7 +1118,6 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 				layout.Bindings = movedBindings(rng, layout.Bindings, 1+rng.Intn(1+len(layout.Bindings)/32))
 			}
 		}
-		bindings := layout.Bindings
 		want, wantErr := referenceChunkOrdered(layout)
 		got, err := layout.ChunkOrdered()
 		if wantErr != nil {
@@ -736,27 +1133,18 @@ func TestCapturedMemoryLayoutChunkOrderedMatchesReference(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("iteration %d: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", iteration, got, want)
 		}
-		if iteration%4 == 3 {
-			moved++
-			if &got.Bindings[0] == &bindings[0] {
-				inPlace++
-			}
-		}
 	}
 	if repeats == 0 || repeats == 400 {
 		t.Fatalf("%d of 400 layouts repeated a page's version", repeats)
 	}
-	if inPlace < moved*3/4 {
-		t.Errorf("%d of %d layouts with bindings moved were ordered in place", inPlace, moved)
-	}
 }
 
-// ChunkOrdered orders in place the bindings of a capture of memory written
-// once, as referenceChunkOrdered does, but for a few pages rewritten since,
-// which the capture binds where they are now: after the runs in chunk order
-// of its halves and at their ends, and between more runs than it considers
-// keeping.
-func TestCapturedMemoryLayoutChunkOrderedInPlace(t *testing.T) {
+// ChunkOrdered orders the bindings of a capture of memory written once as
+// referenceChunkOrdered does, but for a few pages rewritten since, which the
+// capture binds where they are now: after the runs in chunk order of its
+// halves and at their ends, and between many runs. It orders each run whole,
+// where no other's bindings come between its own.
+func TestCapturedMemoryLayoutChunkOrderedOrdersRunsWhole(t *testing.T) {
 	sequential := sequentialCapturedLayout(newLogicalPageTestMemoryFile(), 4096)
 	// The bindings of sequential from the first to the last of each span.
 	spans := func(spans ...[2]int) []CapturedPageBinding {
@@ -779,8 +1167,9 @@ func TestCapturedMemoryLayoutChunkOrderedInPlace(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		bindings []CapturedPageBinding
+		runs     int
 	}{
-		{"sorted", spans([2]int{0, 4095})},
+		{"sorted", spans([2]int{0, 4095}), 1},
 		// A page of the second half follows the first, and a page of the
 		// first precedes the second: its run ends, and the next starts, with
 		// them, the only bindings to drop from the two for one to precede
@@ -788,8 +1177,8 @@ func TestCapturedMemoryLayoutChunkOrderedInPlace(t *testing.T) {
 		{"halves", spans(
 			[2]int{0, 999}, [2]int{1001, 1499}, [2]int{1501, 2047}, [2]int{3500, 3500},
 			[2]int{1000, 1000}, [2]int{2048, 3499}, [2]int{3501, 3999}, [2]int{4001, 4095},
-			[2]int{4000, 4000}, [2]int{1500, 1500})},
-		{"interleaved", spans(interleaved...)},
+			[2]int{4000, 4000}, [2]int{1500, 1500}), 10},
+		{"interleaved", spans(interleaved...), len(interleaved)},
 	} {
 		layout := CapturedMemoryLayout{Regions: sequential.Regions, Bindings: test.bindings}
 		if len(layout.Bindings) != 4096 {
@@ -806,8 +1195,9 @@ func TestCapturedMemoryLayoutChunkOrderedInPlace(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: ChunkOrdered differs from the reference:\n got %+v\nwant %+v", test.name, got, want)
 		}
-		if &got.Bindings[0] != &test.bindings[0] {
-			t.Errorf("%s: ChunkOrdered copied the bindings", test.name)
+		runs := capturedBindingRuns(test.bindings)
+		if segments := chunkOrderSegments(runs); len(runs) != test.runs || len(segments) != len(runs) {
+			t.Errorf("%s: ChunkOrdered orders %d runs in %d segments, want %d runs, each one", test.name, len(runs), len(segments), test.runs)
 		}
 	}
 }

@@ -410,6 +410,13 @@ func TestSandboxFamilyDistributedForkSessionLifecycle(t *testing.T) {
 	if metadata.FamilyID != "family-1" || metadata.SourceBranchID != DefaultBranchID || metadata.TargetBranchID != "remote-1" {
 		t.Fatalf("metadata identity: %+v", metadata)
 	}
+	// The envelope binds for the target the pages that the session hands off.
+	family.mu.Lock()
+	handoff := family.distributedSessions["tx-1"].memoryBindings
+	family.mu.Unlock()
+	if len(metadata.MemoryBindings) == 0 || !slices.Equal(metadata.MemoryBindings, handoff) {
+		t.Fatalf("envelope binds %d pages, the session hands off %d or others", len(metadata.MemoryBindings), len(handoff))
+	}
 	status, err := family.DistributedForkSessionStatus("tx-1")
 	if err != nil {
 		t.Fatalf("DistributedForkSessionStatus: %v", err)
