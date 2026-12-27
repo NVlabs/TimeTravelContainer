@@ -160,6 +160,112 @@ func TestRetiringNodeSettlesAnOriginPublicationDoesNotFind(t *testing.T) {
 	}
 }
 
+// A remote fork's handoff whose pack write failed, as on a full shared root,
+// left the handoff that the publication began in the graph, which collects no
+// object of an origin it hands off: the discard of the origin failed, "still
+// owns 544 reachable objects", the authority kept it as the node's, and the
+// node's retirement then published the whole capture, or failed for good. A
+// discard cancels a handoff begun and not frozen, once a publication of the
+// origin under way ends; it keeps one whose pack was committed, and refuses an
+// origin frozen for its handoff, which completes instead.
+func TestDiscardCancelsTheHandoffOfAFailedOrigin(t *testing.T) {
+	authority, nodes := testNodeAuthority(t, "node-a")
+	root := t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(root, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer graph.Close()
+	data, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(root, "objects"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(root, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{
+		dataRoot: root, nodeID: "node-a", snapshotGraph: graph, snapshotData: data, snapshotShared: shared,
+		distributedSource: &distributedSourceRuntime{authority: authority, incarnation: nodes["node-a"].Incarnation},
+	}
+	// capture returns an origin of a capture whose publication began its
+	// handoff. Unless published, its chunk's bulk is not in the data store,
+	// which fails the publication after it began the handoff, as a pack write
+	// that fails does.
+	capture := func(name string, published bool) ttcsnapshot.SnapshotID {
+		t.Helper()
+		origin, sealState, built, err := b.allocateGraphSnapshotOrigin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer built()
+		chunk, err := graph.ReserveObject(origin, ttcsnapshot.ObjectKindMemoryChunk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if published {
+			if err := data.Install(chunk, bytes.NewReader(make([]byte, 4096)), 4096); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := graph.CommitReservedObject(chunk, name+"/pin", 4096, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.SetRoot(name, chunk); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.DeletePin(name + "/pin"); err != nil {
+			t.Fatal(err)
+		}
+		if err := graph.Seal(origin, sealState); err != nil {
+			t.Fatal(err)
+		}
+		if err := shared.PublishHandoff(context.Background(), graph, origin, data); (err == nil) != published {
+			t.Fatalf("publishing %s: %v", name, err)
+		}
+		return origin
+	}
+	failed := capture("remote/failed", false)
+	// A publication of the origin, as another's dependency, holds its lock
+	// from its start to its end: the discard waits for it, rather than cancel
+	// the handoff that it began.
+	unlock := b.distributedSource.lockSnapshotOrigin(failed)
+	discarded := make(chan error, 1)
+	go func() { discarded <- b.discardFailedGraphHandoff(failed) }()
+	time.Sleep(100 * time.Millisecond)
+	if _, _, _, err := graph.SnapshotLedgerHandoffChanges(failed, 0); err != nil {
+		t.Errorf("the discard canceled a handoff under way: %v", err)
+	}
+	unlock()
+	if err := <-discarded; err != nil {
+		t.Fatalf("discarding an origin whose handoff failed: %v", err)
+	}
+	if _, ok := graph.Snapshot(failed); ok {
+		t.Error("the graph kept the discarded origin")
+	}
+	if provider, _, err := authority.SnapshotProvider(uint64(failed)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the authority kept the discarded origin: %+v, %v", provider, err)
+	}
+	published := capture("remote/published", true)
+	_ = b.discardFailedGraphHandoff(published)
+	if _, _, frozen, err := graph.SnapshotLedgerHandoffChanges(published, 0); err != nil || frozen {
+		t.Errorf("the discard of an origin whose pack was committed canceled or froze its handoff: %t, %v", frozen, err)
+	}
+	frozen := capture("remote/frozen", false)
+	if err := graph.FreezeSnapshotLedgerHandoff(frozen); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.discardFailedGraphHandoff(frozen); err == nil {
+		t.Fatal("discarded an origin frozen for its handoff")
+	}
+	if !graph.SnapshotLedgerFrozen(frozen) {
+		t.Error("the refused discard canceled the frozen handoff")
+	}
+	if provider, volatile, err := authority.SnapshotProvider(uint64(frozen)); err != nil || !volatile || provider.NodeID != "node-a" {
+		t.Errorf("the frozen origin's provider: %+v, %t, %v; want node-a's", provider, volatile, err)
+	}
+}
+
 // A retiring node publishes what its repositories hold. A fork of a
 // dehydrated branch copies the branch's image to the node that runs it, and
 // the copy's catalog refers to the image, which the shared GC retires once

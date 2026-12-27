@@ -2149,7 +2149,7 @@ func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID strin
 			b.graphOriginPublisher().rollForwardFrozenOrigin(origin)
 			return
 		}
-		if err := b.discardFailedGraphSnapshot(origin); err != nil && b.stderr != nil {
+		if err := b.discardFailedGraphHandoff(origin); err != nil && b.stderr != nil {
 			fmt.Fprintf(b.stderr, "ttc: warning: discarding failed live handoff snapshot %d: %v\n", origin, err)
 		}
 	}()
@@ -2291,6 +2291,33 @@ func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID strin
 		GraphManifest: manifestRelative, GraphSnapshot: uint64(origin),
 		GraphRootObjects: strings.Join(rootObjects, ","),
 	}, rootNames, rootObjects, nil
+}
+
+// discardFailedGraphHandoff is discardFailedGraphSnapshot for the origin of a
+// graph handoff's capture. Its publication may have begun the origin's handoff
+// before a pack write that failed, and the graph collects no object of an
+// origin it hands off, so the discard cancels that handoff first, as a
+// canceled publication does. It holds the origin's lock, which a publication
+// of the origin as another's dependency holds from its start to its end, so
+// the handoff it cancels is never one under way. It keeps a handoff whose pack
+// was committed, as the pack's manifest holds the handoff's baseline, and
+// refuses one frozen, which completes instead (see rollForwardFrozenOrigin).
+func (b *runtimeBackend) discardFailedGraphHandoff(origin ttcsnapshot.SnapshotID) error {
+	if b.snapshotGraph != nil && b.snapshotShared != nil && b.distributedSource != nil {
+		unlock := b.distributedSource.lockSnapshotOrigin(origin)
+		defer unlock()
+		if b.snapshotGraph.SnapshotLedgerFrozen(origin) {
+			return fmt.Errorf("failed snapshot origin %d is frozen for its handoff", origin)
+		}
+		if err := b.snapshotShared.CheckManifest(origin); errors.Is(err, os.ErrNotExist) {
+			if err := b.snapshotGraph.UnfreezeSnapshotLedger(origin); err != nil {
+				return fmt.Errorf("canceling failed snapshot origin %d handoff: %w", origin, err)
+			}
+		} else if err != nil {
+			return fmt.Errorf("checking failed snapshot origin %d publication: %w", origin, err)
+		}
+	}
+	return b.discardFailedGraphSnapshot(origin)
 }
 
 // distributedExportImages returns the images whose pages an export of the
