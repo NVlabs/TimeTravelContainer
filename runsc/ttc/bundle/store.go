@@ -8149,6 +8149,17 @@ func (s Store) resolveImage(ctx context.Context, reference, platform, policy str
 		if found {
 			return match, nil, nil
 		}
+		if strings.HasPrefix(reference, "sha256:") {
+			// A family's image, whose tag names another image now: the
+			// family's lease keeps it.
+			pinned, found, err := images.Pinned(ctx, s.Root, reference, platform)
+			if err != nil {
+				return images.Info{}, nil, err
+			}
+			if found {
+				return pinned, nil, nil
+			}
+		}
 		if policy == "never" {
 			if platform == "" {
 				return images.Info{}, nil, fmt.Errorf("image %q is not present locally and pull policy is never", reference)
@@ -8300,6 +8311,7 @@ func (s Store) prepareImageRootLocked(ctx context.Context, pulled images.Info, p
 	rootOptions := images.RootFSOptions{
 		StoreRoot: s.Root,
 		Reference: pulled.Reference,
+		Digest:    pulled.Digest,
 		Platform:  platform,
 		Root:      rootfs,
 		Progress:  progress,

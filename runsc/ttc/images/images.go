@@ -839,15 +839,9 @@ func Commit(ctx context.Context, opts CommitOptions) (Info, error) {
 		return Info{}, err
 	}
 	defer store.close()
-	var base imageRecord
-	found := false
-	for _, record := range store.catalog.Images {
-		if record.Info.Digest == opts.BaseDigest {
-			base = record
-			found = true
-			break
-		}
-	}
+	// A base that no tag names any more has no platform of its own: its
+	// manifest is the guest's.
+	base, found := store.recordOfDigest(opts.BaseDigest)
 	if !found {
 		return Info{}, fmt.Errorf("base image %s is not present", opts.BaseDigest)
 	}
@@ -1100,6 +1094,25 @@ func ConfigOf(ctx context.Context, root, digest string) (ocispec.Image, error) {
 	return config, nil
 }
 
+// Pinned returns the image whose digest is digest when no tag names it and a
+// family's lease keeps it, as the lease keeps the image the family was made
+// from once its tag names another image. The image has no reference, and
+// the platform it is asked for, which materializing its root checks.
+func Pinned(ctx context.Context, root, digest, platform string) (Info, bool, error) {
+	store, err := openNativeStore(root)
+	if err != nil {
+		return Info{}, false, err
+	}
+	defer store.close()
+	record, found := store.recordOfDigest(digest)
+	if !found || record.Info.Reference != "" {
+		return Info{}, false, nil
+	}
+	info := record.Info
+	info.Platform = platform
+	return info, true, nil
+}
+
 // ContainerLeaseID returns the deterministic native content pin for a TTC family.
 func ContainerLeaseID(containerID string) string {
 	return "ttc-" + containerID
@@ -1118,17 +1131,11 @@ func CreateContentLease(ctx context.Context, opts ContentLeaseOptions) error {
 	if _, exists := store.catalog.Leases[opts.LeaseID]; exists {
 		return fmt.Errorf("content lease %q already exists", opts.LeaseID)
 	}
-	var target ocispec.Descriptor
-	for _, image := range store.catalog.Images {
-		if image.Info.Digest == opts.Digest {
-			target = image.Target
-			break
-		}
-	}
-	if target.Digest == "" {
+	record, ok := store.recordOfDigest(opts.Digest)
+	if !ok {
 		return fmt.Errorf("cannot pin unknown image target %s", opts.Digest)
 	}
-	store.catalog.Leases[opts.LeaseID] = leaseRecord{Digest: opts.Digest, Target: target}
+	store.catalog.Leases[opts.LeaseID] = leaseRecord{Digest: opts.Digest, Target: record.Target}
 	if err := store.saveCatalog(); err != nil {
 		return fmt.Errorf("saving content lease %q: %w", opts.LeaseID, err)
 	}

@@ -1368,6 +1368,63 @@ func savedImage(t *testing.T, name string) []byte {
 	return tarOf([2]string{"config.json", string(config)}, [2]string{"layer.tar", string(layer)}, [2]string{"manifest.json", string(manifest)})
 }
 
+// A family's image, which a load or a pull of its tag made another image's,
+// is still its family's, whose lease keeps it: a node that rehydrated or
+// restored the family, or took its fork or migration, found the image by
+// its tag only, "image ... is not present locally and pull policy is
+// never", and the rehydrated branch stayed materializing. It finds it by
+// its digest now, and unpacks its root, not the root of the image that its
+// tag names.
+func TestAFamilysImageIsFoundAfterItsTagMoves(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	imported, err := images.Load(ctx, images.LoadOptions{Root: root, Archive: bytes.NewReader(savedImage(t, "local:1"))})
+	if err != nil {
+		t.Fatalf("loading the image: %v", err)
+	}
+	if err := images.PublishLoaded(ctx, root, imported); err != nil {
+		t.Fatalf("publishing the image: %v", err)
+	}
+	digest := imported[0].Info.Digest
+	if err := images.CreateContentLease(ctx, images.ContentLeaseOptions{Root: root, LeaseID: images.ContainerLeaseID("family"), Digest: digest}); err != nil {
+		t.Fatal(err)
+	}
+	var layer bytes.Buffer
+	writer := tar.NewWriter(&layer)
+	if err := writer.WriteHeader(&tar.Header{Name: "added", Mode: 0644, Size: 1, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := images.Commit(ctx, images.CommitOptions{Root: root, BaseDigest: digest, Reference: "local:2", Layer: &layer}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := images.Tag(ctx, images.TagOptions{Root: root, Source: "local:2", Target: "local:1"}); err != nil {
+		t.Fatal(err)
+	}
+	store := Store{Root: root}
+	platform := "linux/" + runtime.GOARCH
+	resolved, _, err := store.resolveImage(ctx, digest, platform, "never", nil)
+	if err != nil || resolved.Digest != digest {
+		t.Fatalf("resolving the family's image = %+v, %v", resolved, err)
+	}
+	info := ContainerInfo{Name: "family", Digest: digest, Platform: platform}
+	if err := store.PrepareContainerImageRootOf(ctx, info); err != nil {
+		t.Fatalf("preparing the family's image root: %v", err)
+	}
+	rootfs := filepath.Join(store.imageRootDir(), imageRootKey(digest, platform), "rootfs")
+	if got, err := os.ReadFile(filepath.Join(rootfs, "hello")); err != nil || string(got) != "hello\n" {
+		t.Fatalf("the family's image root holds hello = %q, %v", got, err)
+	}
+	if _, err := os.Lstat(filepath.Join(rootfs, "added")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the family's image root holds the file of the image its tag names: %v", err)
+	}
+}
+
 // An image that is here already, one a commit made say, has its root
 // unpacked without a pull's progress, as Docker runs a local image without
 // a word: running it printed "Pull complete" for each of its layers.

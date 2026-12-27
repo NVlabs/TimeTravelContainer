@@ -36,9 +36,13 @@ import (
 type RootFSOptions struct {
 	StoreRoot string
 	Reference string
-	Platform  string
-	Root      string
-	Progress  ProgressFunc
+	// Digest, if not empty, is the digest of the image to materialize:
+	// Reference's image if it has that digest, or else the stored image
+	// whose digest it is, which no tag may name any more (see Pinned).
+	Digest   string
+	Platform string
+	Root     string
+	Progress ProgressFunc
 	// Bases are image roots that Root may be made from (see RootFSBase).
 	Bases []RootFSBase
 }
@@ -62,9 +66,12 @@ type RootFSInfo struct {
 // their image UIDs and GIDs are persisted in a sidecar manifest for the gofer
 // to expose to the Sentry.
 func MaterializeRootFS(ctx context.Context, opts RootFSOptions) (RootFSInfo, error) {
-	reference, err := NormalizeReference(opts.Reference)
-	if err != nil {
-		return RootFSInfo{}, err
+	var reference string
+	if opts.Digest == "" || opts.Reference != "" {
+		var err error
+		if reference, err = NormalizeReference(opts.Reference); err != nil {
+			return RootFSInfo{}, err
+		}
 	}
 	store, err := openNativeStore(opts.StoreRoot)
 	if err != nil {
@@ -72,6 +79,12 @@ func MaterializeRootFS(ctx context.Context, opts RootFSOptions) (RootFSInfo, err
 	}
 	defer store.close()
 	record, ok := store.catalog.Images[reference]
+	if opts.Digest != "" && (!ok || record.Info.Digest != opts.Digest) {
+		// The tag names another image now, or none.
+		if record, ok = store.recordOfDigest(opts.Digest); !ok {
+			return RootFSInfo{}, fmt.Errorf("finding image %s: %w", opts.Digest, ErrNotFound)
+		}
+	}
 	if !ok {
 		return RootFSInfo{}, fmt.Errorf("finding image %q: %w", reference, ErrNotFound)
 	}

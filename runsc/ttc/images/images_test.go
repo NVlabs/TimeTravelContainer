@@ -1207,3 +1207,118 @@ func TestRemovingARootWhoseTargetIsKeptCollectsNothing(t *testing.T) {
 		t.Fatalf("removing the last root left content: target %t, orphan %t", present(target), present(orphan))
 	}
 }
+
+// storeTestImage stores, as reference, an image of one layer whose file
+// "which" holds which, and returns its digest.
+func storeTestImage(t *testing.T, ctx context.Context, root, reference, which string) string {
+	t.Helper()
+	algorithm := ocispec.Descriptor{Digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}.Digest.Algorithm()
+	layerData := makeLayer(t, false, []tarEntry{{name: "which", body: which, mode: 0644}})
+	layer := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageLayer, Digest: algorithm.FromBytes(layerData), Size: int64(len(layerData))}
+	config := ocispec.Image{Platform: ocispec.Platform{Architecture: "amd64", OS: "linux"}, RootFS: ocispec.RootFS{Type: "layers"}}
+	config.RootFS.DiffIDs = append(config.RootFS.DiffIDs, layer.Digest)
+	configData, err := json.Marshal(&config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configDescriptor := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageConfig, Digest: algorithm.FromBytes(configData), Size: int64(len(configData))}
+	manifest := ocispec.Manifest{MediaType: ocispec.MediaTypeImageManifest, Config: configDescriptor, Layers: []ocispec.Descriptor{layer}}
+	manifest.SchemaVersion = 2
+	manifestData, err := json.Marshal(&manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := ocispec.Descriptor{MediaType: ocispec.MediaTypeImageManifest, Digest: algorithm.FromBytes(manifestData), Size: int64(len(manifestData))}
+	store, err := openNativeStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.close()
+	for _, blob := range []struct {
+		data       []byte
+		descriptor ocispec.Descriptor
+	}{{layerData, layer}, {configData, configDescriptor}, {manifestData, target}} {
+		if err := content.WriteBlob(ctx, store.content, which+blob.descriptor.Digest.String(), bytes.NewReader(blob.data), blob.descriptor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.catalog.Images[reference] = imageRecord{
+		Info:   Info{Reference: reference, Digest: target.Digest.String(), Platform: "linux/amd64"},
+		Target: target,
+	}
+	if err := store.saveCatalog(); err != nil {
+		t.Fatal(err)
+	}
+	return target.Digest.String()
+}
+
+// A family's lease keeps the image the family was made from once its tag
+// names another image, as a load or a pull of the tag makes it. The image
+// was found only by its tag: the family's fork or migration to another node
+// could not pin it, "cannot pin unknown image target", nor its rehydration
+// there find it, nor its commit find its base. Each finds it by its digest
+// now, and a materialization by digest takes it over the image its tag
+// names; once no lease keeps it, it is gone.
+func TestAFamilysImageOutlivesItsTag(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	old := storeTestImage(t, ctx, root, "docker.io/library/app:1", "old")
+	if err := CreateContentLease(ctx, ContentLeaseOptions{Root: root, LeaseID: ContainerLeaseID("family"), Digest: old}); err != nil {
+		t.Fatal(err)
+	}
+	newer := storeTestImage(t, ctx, root, "docker.io/library/next:1", "new")
+	if _, err := Tag(ctx, TagOptions{Root: root, Source: "next:1", Target: "app:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if info, found, err := Pinned(ctx, root, old, "linux/amd64"); err != nil || !found || info.Digest != old || info.Reference != "" || info.Platform != "linux/amd64" {
+		t.Fatalf("Pinned of the family's image = %+v, %t, %v", info, found, err)
+	}
+	for _, digest := range []string{newer, "sha256:" + strings.Repeat("c", 64)} {
+		if info, found, err := Pinned(ctx, root, digest, "linux/amd64"); err != nil || found {
+			t.Fatalf("Pinned of %s, which a tag names or nothing keeps = %+v, %t, %v", digest, info, found, err)
+		}
+	}
+	// A fork's, on another node.
+	if err := CreateContentLease(ctx, ContentLeaseOptions{Root: root, LeaseID: ContainerLeaseID("fork"), Digest: old}); err != nil {
+		t.Fatalf("pinning the family's image again: %v", err)
+	}
+	materialize := func(reference, digest string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "rootfs")
+		if _, err := MaterializeRootFS(ctx, RootFSOptions{StoreRoot: root, Reference: reference, Digest: digest, Platform: "linux/amd64", Root: dir}); err != nil {
+			t.Fatalf("materializing %q by %q: %v", reference, digest, err)
+		}
+		which, err := os.ReadFile(filepath.Join(dir, "which"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(which)
+	}
+	if got := materialize("", old); got != "old" {
+		t.Errorf("the root of the family's image holds %q, want old", got)
+	}
+	if got := materialize("app:1", old); got != "old" {
+		t.Errorf("the root of the family's image by its moved tag holds %q, want old", got)
+	}
+	if got := materialize("app:1", ""); got != "new" {
+		t.Errorf("the root of app:1 holds %q, want new", got)
+	}
+	layer := makeLayer(t, false, []tarEntry{{name: "added", body: "x", mode: 0644}})
+	if _, err := Commit(ctx, CommitOptions{Root: root, BaseDigest: old, Reference: "committed:1", Layer: bytes.NewReader(layer)}); err != nil {
+		t.Fatalf("committing on the family's image: %v", err)
+	}
+	for _, family := range []string{"family", "fork"} {
+		if err := DeleteContentLease(ctx, ContentLeaseOptions{Root: root, LeaseID: ContainerLeaseID(family)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Delete(ctx, DeleteOptions{Root: root, Reference: "docker.io/library/committed:1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := Pinned(ctx, root, old, "linux/amd64"); err != nil || found {
+		t.Fatalf("Pinned of an image no lease keeps = %t, %v", found, err)
+	}
+	if err := CreateContentLease(ctx, ContentLeaseOptions{Root: root, LeaseID: ContainerLeaseID("late"), Digest: old}); err == nil || !strings.Contains(err.Error(), "cannot pin unknown image target") {
+		t.Fatalf("pinning an image no lease keeps = %v", err)
+	}
+}

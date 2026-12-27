@@ -372,6 +372,32 @@ func (s *nativeStore) keeps(target ocispec.Descriptor) bool {
 	return false
 }
 
+// recordOfDigest returns the record of the stored image whose digest is
+// digest: a tagged image's or else, for one that no tag names, a lease's. A
+// family's lease keeps the image the family was made from once its tag
+// names another image, as a load or a pull of the tag makes it, and a
+// family's fork, migration or restore on another node, or its commit, finds
+// the image by its digest. A lease has only the image's digest and target.
+func (s *nativeStore) recordOfDigest(digest string) (imageRecord, bool) {
+	if digest == "" {
+		return imageRecord{}, false
+	}
+	for _, image := range s.catalog.Images {
+		if image.Info.Digest == digest {
+			return image, true
+		}
+	}
+	for _, lease := range s.catalog.Leases {
+		if lease.Digest == digest && lease.Target.Digest != "" {
+			return imageRecord{
+				Info:   Info{Digest: digest, MediaType: lease.Target.MediaType, Size: lease.Target.Size},
+				Target: lease.Target,
+			}, true
+		}
+	}
+	return imageRecord{}, false
+}
+
 func (s *nativeStore) garbageCollect(ctx context.Context) error {
 	reachable := make(map[string]bool)
 	var mark func(ocispec.Descriptor) error
