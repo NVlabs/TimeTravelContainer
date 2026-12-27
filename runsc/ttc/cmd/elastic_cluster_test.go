@@ -3399,6 +3399,90 @@ exit 2
 // is permitted", once in 10 runs. A node that joins again after a crash
 // fences such a branch, as before.
 func TestPlacementReconciliationStopsABranchOfALostRuntime(t *testing.T) {
+	backend, stopped := lostRuntimeNode(t, "web", lostRuntimeRecord("web", "running"))
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf: %v", err)
+	}
+	if want := []string{"web@main"}; !slices.Equal(*stopped, want) {
+		t.Errorf("the serving node stopped %q, want %q", *stopped, want)
+	}
+	placements := backend.distributedSource.placements
+	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementRunning {
+		t.Errorf("the placement of the branch the serving node stops is %+v, %v", record, err)
+	}
+
+	// The node's daemon restarts, and the node joins again.
+	*stopped = nil
+	if _, err := backend.distributedSource.authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf while joining: %v", err)
+	}
+	if len(*stopped) != 0 {
+		t.Errorf("the joining node stopped %q", *stopped)
+	}
+	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementCorrupted {
+		t.Errorf("the placement of the branch the joining node fences is %+v, %v", record, err)
+	}
+}
+
+// A cluster node stops a branch whose Sentry was killed as soon as the
+// console of the branch's init ends with no exit of the init to record. ps
+// and inspect showed the branch running until a command on its family found
+// the runtime gone, and a start of the branch did nothing but find it so. A
+// runtime of a remote fork or of a migration names the branch's logical
+// family, whose placements the node reconciles; a branch whose record the
+// command that ended its runtime changed, as a dehydration does, is left to
+// that command.
+func TestEndedInitConsoleStopsTheBranchOfALostRuntime(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// runtime is the container of the branch's runtime, and state the
+		// branch's state in its record.
+		runtime, state string
+		want           []string
+	}{
+		{name: "family runtime", runtime: "web", state: "running", want: []string{"web@main"}},
+		{name: "remote fork runtime", runtime: "fork-0123", state: "running", want: []string{"web@main"}},
+		{name: "dehydrated branch", runtime: "web", state: "dehydrated"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			backend, stopped := lostRuntimeNode(t, test.runtime, lostRuntimeRecord(test.runtime, test.state))
+			var warnings bytes.Buffer
+			s := &daemonServer{
+				root: backend.root, runsc: backend.runsc, dataRoot: backend.dataRoot, localRoot: backend.localRoot,
+				clusterCapabilities: &cluster.Capabilities{NodeID: "node-a"}, distributedSource: backend.distributedSource,
+				stderr: &warnings,
+			}
+			s.observeInitConsoleExit(selector{container: test.runtime, branch: "main"})
+			if !slices.Equal(*stopped, test.want) {
+				t.Errorf("the node stopped %q, want %q; warnings: %s", *stopped, test.want, warnings.String())
+			}
+		})
+	}
+}
+
+// lostRuntimeRecord is the record of runtime, a runtime of family web on node
+// node-a, whose branch main is in state.
+func lostRuntimeRecord(runtime, state string) ttcbundle.ContainerInfo {
+	info := ttcbundle.ContainerInfo{
+		ID: runtime, Name: runtime, NodeID: "node-a",
+		Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: state, CreatedAt: time.Unix(1, 0).UTC()}},
+	}
+	if runtime != "web" {
+		info.DistributedFamilyID = "web"
+	}
+	return info
+}
+
+// lostRuntimeNode returns the backend of a cluster node, node-a, ready, on
+// which web@main runs in runtime by its placement, and whose runtime records
+// info, while runsc lists no sandbox: web's Sentry is gone. It returns too the
+// branches the node stops as those of runtimes it lost, which it does not
+// stop.
+func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo) (*runtimeBackend, *[]string) {
+	t.Helper()
 	shared := cluster.NewSharedCluster(t.TempDir())
 	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
 	if err != nil {
@@ -3425,29 +3509,23 @@ func TestPlacementReconciliationStopsABranchOfALostRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	capacity := testElasticCapacityRecord("node-a", 0, 1<<60)
-	node, err := authority.Register(capacity, time.Now(), time.Minute)
+	node, err := authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if node, err = authority.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	// web@main runs on node-a, whose record has it running, and whose
-	// runtime lists no sandbox of it.
 	placements := authority.Placements()
 	if _, err := placements.Create(cluster.PlacementRecord{
-		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+		FamilyID: "web", BranchID: "main", PhysicalContainer: runtime, PhysicalBranch: "main", FamilyName: "web",
 		OwnerNode: "node-a", OwnerIncarnation: node.Incarnation, State: cluster.PlacementRunning,
 	}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	containerDir := filepath.Join(root, "containers", "web")
-	info := ttcbundle.ContainerInfo{
-		ID: "web", Name: "web", NodeID: "node-a", BundleDir: filepath.Join(containerDir, "bundle"),
-		Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", CreatedAt: time.Unix(1, 0).UTC()}},
-	}
+	containerDir := filepath.Join(root, "containers", info.ID)
+	info.BundleDir = filepath.Join(containerDir, "bundle")
 	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -3461,10 +3539,10 @@ func TestPlacementReconciliationStopsABranchOfALostRuntime(t *testing.T) {
 	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	var stopped []string
+	stopped := new([]string)
 	previous := stopBranchesOfLostRuntimes
 	stopBranchesOfLostRuntimes = func(_ *runtimeBackend, targets []string) error {
-		stopped = append(stopped, targets...)
+		*stopped = append(*stopped, targets...)
 		return nil
 	}
 	t.Cleanup(func() { stopBranchesOfLostRuntimes = previous })
@@ -3476,30 +3554,7 @@ func TestPlacementReconciliationStopsABranchOfALostRuntime(t *testing.T) {
 			incarnation: node.Incarnation,
 		},
 	}
-	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
-		t.Fatalf("reconcilePlacementCatalogOf: %v", err)
-	}
-	if want := []string{"web@main"}; !slices.Equal(stopped, want) {
-		t.Errorf("the serving node stopped %q, want %q", stopped, want)
-	}
-	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementRunning {
-		t.Errorf("the placement of the branch the serving node stops is %+v, %v", record, err)
-	}
-
-	// The node's daemon restarts, and the node joins again.
-	stopped = nil
-	if _, err := authority.Register(capacity, time.Now(), time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
-		t.Fatalf("reconcilePlacementCatalogOf while joining: %v", err)
-	}
-	if len(stopped) != 0 {
-		t.Errorf("the joining node stopped %q", stopped)
-	}
-	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementCorrupted {
-		t.Errorf("the placement of the branch the joining node fences is %+v, %v", record, err)
-	}
+	return backend, stopped
 }
 
 // The cleanup of runtime branches a node does not own leaves alone one that a

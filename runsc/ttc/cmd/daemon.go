@@ -3198,11 +3198,54 @@ func (s *daemonServer) observeInitConsoleExit(target selector) {
 	if err == nil && changed {
 		// The exit changed only the family of the branch.
 		err = backend.reconcilePlacementCatalogOf(backend.resolvedFamilies.list()...)
+	} else if err == nil {
+		if lostErr := backend.reconcileEndedInitConsole(target); lostErr != nil && s.stderr != nil {
+			fmt.Fprintf(s.stderr, "ttcd: warning: reconciling the runtime of %s, whose init's console ended: %v\n", target, lostErr)
+		}
 	}
 	var remoteOwner *remoteBranchOwnershipError
 	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.As(err, &remoteOwner) && s.stderr != nil {
 		fmt.Fprintf(s.stderr, "ttcd: warning: finalizing natural exit for %s: %v\n", target, err)
 	}
+}
+
+// reconcileEndedInitConsole has a cluster node reconcile the placements of the
+// family of target, whose init's console ended with no exit of the init to
+// record while the branch's record had it running. Such a console ends with
+// its runtime, killed or crashed: the node finds the runtime gone and stops
+// the branch at once (see reconcilePlacementCatalogOf), which ps and inspect
+// then show exited, 137, as Docker shows a container killed so. Until a
+// command on the family found the runtime gone, they showed the branch
+// running, and a start of it did nothing but find it gone. A console whose
+// init's exit its follower recorded is left to that exit's finalization, as
+// the reconciliation leaves it.
+func (b *runtimeBackend) reconcileEndedInitConsole(target selector) error {
+	if b.nodeID == "" {
+		return nil
+	}
+	store := b.containerStore()
+	info, err := store.LoadRuntimeContainer(target.container)
+	if err != nil {
+		return nil
+	}
+	branch, err := persistentBranchInfo(info, target.branch)
+	if err != nil {
+		return nil
+	}
+	switch normalizeLifecycleState(branch.State) {
+	case "running", "paused":
+	default:
+		// The command that ended the runtime, a dehydration's or a
+		// migration's, recorded what became of the branch.
+		return nil
+	}
+	// The placements are the logical family's, which a runtime of a remote
+	// fork or a migration names.
+	family := info.ID
+	if info.DistributedFamilyID != "" {
+		family = info.DistributedFamilyID
+	}
+	return b.reconcilePlacementCatalogOf(family)
 }
 
 func (s *daemonServer) ownedConsoleSidecars() int {
