@@ -1124,6 +1124,9 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 		}
 	}
 	if b.distributedSource.authority != nil {
+		// The branches of the runtimes lost while the node serves, which it
+		// stops below.
+		var lost []string
 		for key, record := range placementByBranch {
 			if record.OwnerNode != b.nodeID || (record.State != cluster.PlacementRunning && record.State != cluster.PlacementPaused) {
 				continue
@@ -1173,6 +1176,26 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 			if placementHasProcessFreePublication(authorityState, record) {
 				continue
 			}
+			// A runtime lost while the node serves, its Sentry killed or
+			// crashed under a live daemon, ended its branches as a killed
+			// container ends: exited, 137 (see recordLostRuntime), able to
+			// start again. The node stops them, as its stop and its drains
+			// do (see stopLostRuntimeBranches): the stop publishes what they
+			// hold and releases their placements. Marked corrupted, as a
+			// pass that met one first marked it, the branch could only be
+			// removed, "branch ... is corrupted; only rm is permitted", though
+			// a stop --stop-all of its node, a moment later, would have
+			// stopped it. A daemon that joins after a crash cannot tell how a
+			// runtime it finds lost ended, nor what its records missed, and
+			// fences the branches.
+			if current.State != cluster.NodeJoining {
+				name := record.FamilyName
+				if name == "" {
+					name = record.FamilyID
+				}
+				lost = append(lost, selector{container: name, branch: record.BranchID}.String())
+				continue
+			}
 			reason := fmt.Sprintf("physical runtime %q on node %q was lost while branch was %s", physicalContainer, b.nodeID, record.State)
 			if _, corruptErr := b.distributedSource.authority.MarkBranchCorrupted(record.FamilyID, record.BranchID, reason); corruptErr != nil {
 				result = errors.Join(result, fmt.Errorf("fencing lost placement %s@%s: %w", record.FamilyID, record.BranchID, corruptErr))
@@ -1186,6 +1209,9 @@ func (b *runtimeBackend) reconcilePlacementCatalogOf(families ...string) error {
 			if currentPlacement, lookupErr := b.distributedSource.authority.LookupPlacement(record.FamilyID, record.BranchID); lookupErr == nil {
 				placementByBranch[key] = *currentPlacement
 			}
+		}
+		if err := b.stopLostBranches(lost); err != nil {
+			result = errors.Join(result, err)
 		}
 	}
 	known := make(map[string]struct{})
@@ -8257,12 +8283,26 @@ func (b *runtimeBackend) stopLostRuntimeBranches() (bool, error) {
 	if len(targets) == 0 {
 		return false, nil
 	}
+	return true, b.stopLostBranches(targets)
+}
+
+// stopLostBranches stops the branches targets names, whose runtime is gone,
+// as a stop of each does.
+func (b *runtimeBackend) stopLostBranches(targets []string) error {
+	if len(targets) == 0 {
+		return nil
+	}
 	sort.Strings(targets)
 	log.Infof("Stopping %d branches whose runtime is gone: %s", len(targets), strings.Join(targets, " "))
-	if err := runStop(targets, io.Discard, io.Discard, b); err != nil {
-		return true, fmt.Errorf("stopping branches whose runtime is gone: %w", err)
+	if err := stopBranchesOfLostRuntimes(b, targets); err != nil {
+		return fmt.Errorf("stopping branches whose runtime is gone: %w", err)
 	}
-	return true, nil
+	return nil
+}
+
+// stopBranchesOfLostRuntimes is stopLostBranches' stop; tests replace it.
+var stopBranchesOfLostRuntimes = func(b *runtimeBackend, targets []string) error {
+	return runStop(targets, io.Discard, io.Discard, b)
 }
 
 // releaseStaleClaims releases the placements this node holds claimed for a

@@ -3390,6 +3390,118 @@ exit 2
 	}
 }
 
+// A node that serves stops a branch whose runtime is gone, its Sentry killed,
+// as its stop and its drains stop one: the branch ends as a killed container
+// ends, and can start again. The node's reconciliation marked it corrupted
+// when it met the branch first, and the branch could only be removed: the
+// cluster stage c30 killed a branch's Sentry and stopped its node with
+// --stop-all, and the branch's start failed, "branch ... is corrupted; only rm
+// is permitted", once in 10 runs. A node that joins again after a crash
+// fences such a branch, as before.
+func TestPlacementReconciliationStopsABranchOfALostRuntime(t *testing.T) {
+	shared := cluster.NewSharedCluster(t.TempDir())
+	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heartbeat.Stop)
+	self := cluster.AuthorityRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute, ControlURL: "http://node-a:7443", Epoch: 1}
+	if won, err := shared.ClaimEpoch(self); err != nil || !won {
+		t.Fatalf("claiming epoch 1: %t, %v", won, err)
+	}
+	if err := shared.WriteAuthority(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.PrepareEpoch(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+	authorityNode := cluster.NewAuthorityNode("node-a", 0, shared.ReadAuthority)
+	if err := authorityNode.Hold(cluster.AuthorityOptions{NodeID: "node-a", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authorityNode.Close() })
+	authority, err := cluster.NewAuthorityCatalog(authorityNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capacity := testElasticCapacityRecord("node-a", 0, 1<<60)
+	node, err := authority.Register(capacity, time.Now(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node, err = authority.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	// web@main runs on node-a, whose record has it running, and whose
+	// runtime lists no sandbox of it.
+	placements := authority.Placements()
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+		OwnerNode: "node-a", OwnerIncarnation: node.Incarnation, State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	containerDir := filepath.Join(root, "containers", "web")
+	info := ttcbundle.ContainerInfo{
+		ID: "web", Name: "web", NodeID: "node-a", BundleDir: filepath.Join(containerDir, "bundle"),
+		Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", CreatedAt: time.Unix(1, 0).UTC()}},
+	}
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+	runsc := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	var stopped []string
+	previous := stopBranchesOfLostRuntimes
+	stopBranchesOfLostRuntimes = func(_ *runtimeBackend, targets []string) error {
+		stopped = append(stopped, targets...)
+		return nil
+	}
+	t.Cleanup(func() { stopBranchesOfLostRuntimes = previous })
+	backend := &runtimeBackend{
+		root: filepath.Join(t.TempDir(), "runtime"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
+		operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+		distributedSource: &distributedSourceRuntime{
+			directory: authority, placements: placements, transactions: authority.Transactions(), authority: authority,
+			incarnation: node.Incarnation,
+		},
+	}
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf: %v", err)
+	}
+	if want := []string{"web@main"}; !slices.Equal(stopped, want) {
+		t.Errorf("the serving node stopped %q, want %q", stopped, want)
+	}
+	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementRunning {
+		t.Errorf("the placement of the branch the serving node stops is %+v, %v", record, err)
+	}
+
+	// The node's daemon restarts, and the node joins again.
+	stopped = nil
+	if _, err := authority.Register(capacity, time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.reconcilePlacementCatalogOf("web"); err != nil {
+		t.Fatalf("reconcilePlacementCatalogOf while joining: %v", err)
+	}
+	if len(stopped) != 0 {
+		t.Errorf("the joining node stopped %q", stopped)
+	}
+	if record, err := placements.Lookup("web", "main"); err != nil || record.State != cluster.PlacementCorrupted {
+		t.Errorf("the placement of the branch the joining node fences is %+v, %v", record, err)
+	}
+}
+
 // The cleanup of runtime branches a node does not own leaves alone one that a
 // command there is making: a fork's new branch runs before its record names
 // it, as a checkpoint's hidden branch does all its life.
