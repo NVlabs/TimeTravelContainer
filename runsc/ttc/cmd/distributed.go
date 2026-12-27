@@ -2120,7 +2120,7 @@ func distributedRepositoryCachePath(activeRoot, containerID, source string) stri
 // exportDistributedGraph publishes the fork-time memory retained by session
 // into a graph-native snapshot origin. The Sentry writes a bounded capture
 // stream directly to the daemon; no compatibility repository is created.
-func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID string) (_ cluster.GraphHandoffDescriptor, rootNames, rootObjects []string, retErr error) {
+func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID string) (_ cluster.GraphHandoffDescriptor, _, _ []string, retErr error) {
 	if b.snapshotGraph == nil || b.snapshotData == nil || b.snapshotShared == nil || b.distributedSource == nil || b.distributedSource.authority == nil {
 		return cluster.GraphHandoffDescriptor{}, nil, nil, errors.New("distributed graph publication is unavailable")
 	}
@@ -2129,6 +2129,10 @@ func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID strin
 		return cluster.GraphHandoffDescriptor{}, nil, nil, err
 	}
 	defer built()
+	// The roots that the capture's import committed, which a failed export
+	// releases. They are not the results, which an error return sets to nil
+	// before the cleanup below reads them.
+	var rootNames, rootObjects []string
 	shared, ledgerFrozen := false, false
 	manifestRelative := filepath.Join("cluster", "memory-manifests", transactionID+".manifest")
 	manifestPath := filepath.Join(b.dataRoot, manifestRelative)
@@ -2137,8 +2141,12 @@ func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID strin
 			return
 		}
 		_ = os.Remove(manifestPath)
+		// The export is background work, whose output is discarded: the
+		// daemon's log says what its cleanup could not do.
 		if shared {
-			_ = b.releaseSharedGraphMemoryRoots(rootNames, rootObjects)
+			if err := b.releaseSharedGraphMemoryRoots(rootNames, rootObjects); err != nil {
+				fmt.Fprintf(os.Stderr, "ttcd: releasing failed live handoff snapshot %d roots: %v\n", origin, err)
+			}
 		} else if !ledgerFrozen {
 			_ = removeSharedPublicationBridgeIntent(b.dataRoot, origin)
 			_ = b.releaseGraphMemoryRoots(rootNames)
@@ -2149,8 +2157,8 @@ func (b *runtimeBackend) exportDistributedGraph(containerID, transactionID strin
 			b.graphOriginPublisher().rollForwardFrozenOrigin(origin)
 			return
 		}
-		if err := b.discardFailedGraphHandoff(origin); err != nil && b.stderr != nil {
-			fmt.Fprintf(b.stderr, "ttc: warning: discarding failed live handoff snapshot %d: %v\n", origin, err)
+		if err := b.discardFailedGraphHandoff(origin); err != nil {
+			fmt.Fprintf(os.Stderr, "ttcd: discarding failed live handoff snapshot %d: %v\n", origin, err)
 		}
 	}()
 
