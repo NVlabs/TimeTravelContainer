@@ -1909,6 +1909,42 @@ func placementHasProcessFreePublication(state *cluster.AuthorityState, placement
 	return false
 }
 
+// livePlacementsOfNode returns the placements of the branches the authority
+// has running or paused on this node, which its runtimes run, but for those a
+// stop or a dehydration released the runtime of for its publication (see
+// placementHasProcessFreePublication).
+func (b *runtimeBackend) livePlacementsOfNode() ([]cluster.PlacementRecord, error) {
+	var records []cluster.PlacementRecord
+	var state *cluster.AuthorityState
+	if b.distributedSource != nil && b.distributedSource.authority != nil {
+		query := cluster.AuthorityQuery{Placements: cluster.All[string](), Branches: cluster.All[string](), Publications: cluster.All[string](), Owner: b.nodeID}
+		var err error
+		if state, err = b.distributedSource.authority.AuthorityStateOf(query); err != nil {
+			return nil, err
+		}
+		records = state.PlacementList()
+	} else {
+		placements, err := b.placementCatalog()
+		if err != nil {
+			return nil, err
+		}
+		if records, err = placements.List(); err != nil {
+			return nil, err
+		}
+	}
+	var live []cluster.PlacementRecord
+	for _, record := range records {
+		if record.OwnerNode != b.nodeID || (record.State != cluster.PlacementRunning && record.State != cluster.PlacementPaused) {
+			continue
+		}
+		if state != nil && placementHasProcessFreePublication(state, record) {
+			continue
+		}
+		live = append(live, record)
+	}
+	return live, nil
+}
+
 // runtimeSandboxIDs returns the IDs of the sandboxes runsc keeps state for.
 // It reads them from runsc's directory, and asks no Sentry: loading each
 // sandbox, as runsc list does, asks its Sentry whether it runs, which one

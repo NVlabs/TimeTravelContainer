@@ -10291,47 +10291,8 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 		}
 	}
 	quarantineReconciled := lifecycleErr == nil && lifecycleReconciled && !busy && runtimeBranchesErr == nil && runtimeBranchesReconciled
-	for _, family := range families {
-		if _, working := s.operations.lookup(family.ID); working {
-			continue
-		}
-		container, containerErr := backend.containerStore().LoadContainer(family.ID)
-		if containerErr != nil {
-			quarantineReconciled = false
-		}
-		for _, branch := range family.Branches {
-			if branch.State != "running" && branch.State != "paused" {
-				continue
-			}
-			target := selector{container: family.ID, branch: branch.ID}
-			_, _ = backend.ensureConsoleDrain(target, false)
-			if containerErr == nil {
-				if durable, branchErr := persistentBranchInfo(container, branch.ID); branchErr == nil {
-					action := "unquarantine"
-					if durable.Quarantined {
-						action = "quarantine"
-					}
-					// Recover a daemon crash between changing the live link and
-					// committing the durable policy bit. Kernel-side transitions are
-					// idempotent, so durable metadata always wins.
-					if _, err := backend.command("timetravel", family.ID, action, branch.ID); err != nil {
-						quarantineReconciled = false
-					}
-				} else {
-					quarantineReconciled = false
-				}
-				_ = backend.ensurePublishedPortsForBranch(container, branch.ID)
-			}
-			sessions, err := backend.execSessions(target)
-			if err != nil {
-				continue
-			}
-			for _, session := range sessions {
-				if session.State == "running" {
-					_, _ = backend.ensureExecConsoleDrain(target, session, false)
-				}
-			}
-		}
+	if !s.reconcileLiveBranches(backend, families) {
+		quarantineReconciled = false
 	}
 	if busy {
 		return
@@ -10358,6 +10319,127 @@ func (s *daemonServer) reconcile(backend *runtimeBackend) {
 	if quarantineReconciled {
 		s.reconciled[key] = requests + 1
 	}
+}
+
+// reconcileLiveBranches is reconcile's reconciliation of the branches the
+// daemon's runtimes run or hold paused, of families as it listed them (see
+// reconcileLiveBranch). It leaves the branches of families a long operation
+// works on to it, and reports whether it reconciled each of the others.
+func (s *daemonServer) reconcileLiveBranches(backend *runtimeBackend, families []Family) bool {
+	if backend.nodeID != "" {
+		// A cluster node lists the families of the cluster, whose branches
+		// run on the nodes that own them, in runtimes a remote fork or a
+		// migration names apart from their families. Asked of each branch it
+		// listed by its family's name, its runsc found no runtime for those
+		// of other nodes, nor for its own remote forks, and a node that
+		// started while other nodes ran branches never completed the pass:
+		// it made the pass again before each of its commands, each of which
+		// took the lifecycle lock alone for it and waited for it.
+		return s.reconcileRuntimeBranchesOfNode(backend)
+	}
+	reconciled := true
+	for _, family := range families {
+		if _, working := s.operations.lookup(family.ID); working {
+			continue
+		}
+		container, containerErr := backend.containerStore().LoadContainer(family.ID)
+		if containerErr != nil {
+			reconciled = false
+		}
+		for _, branch := range family.Branches {
+			if branch.State != "running" && branch.State != "paused" {
+				continue
+			}
+			if !backend.reconcileLiveBranch(selector{container: family.ID, branch: branch.ID}, container, containerErr) {
+				reconciled = false
+			}
+		}
+	}
+	return reconciled
+}
+
+// reconcileRuntimeBranchesOfNode is reconcileLiveBranches on a cluster node:
+// of the branches the authority has running or paused on the node, by the
+// names their runtimes give them.
+func (s *daemonServer) reconcileRuntimeBranchesOfNode(backend *runtimeBackend) bool {
+	placements, err := backend.livePlacementsOfNode()
+	if err != nil {
+		if backend.stderr != nil {
+			fmt.Fprintf(backend.stderr, "ttcd: warning: reading the placements of the branches this node runs: %v\n", err)
+		}
+		return false
+	}
+	reconciled := true
+	type runtimeRecord struct {
+		info ttcbundle.ContainerInfo
+		err  error
+	}
+	records := make(map[string]runtimeRecord)
+	for _, placement := range placements {
+		runtime, branch := placement.PhysicalContainer, placement.PhysicalBranch
+		if runtime == "" {
+			runtime = placement.FamilyID
+		}
+		if branch == "" {
+			branch = placement.BranchID
+		}
+		if _, working := s.operations.lookup(placement.FamilyID); working {
+			continue
+		}
+		if _, working := s.operations.lookup(runtime); working {
+			continue
+		}
+		record, read := records[runtime]
+		if !read {
+			record.info, record.err = backend.containerStore().LoadRuntimeContainer(runtime)
+			records[runtime] = record
+			if record.err != nil {
+				reconciled = false
+			}
+		}
+		if !backend.reconcileLiveBranch(selector{container: runtime, branch: branch}, record.info, record.err) {
+			reconciled = false
+		}
+	}
+	return reconciled
+}
+
+// reconcileLiveBranch has target, a branch its runtime runs or holds paused,
+// as the daemon would have left it had it not crashed: its init's console and
+// its running exec sessions followed, its published ports forwarded, and its
+// runtime's quarantine as record, the runtime's record, has it. It reports
+// whether it could put the quarantine. It does nothing that needs record if
+// recordErr, the error of reading it, is set.
+func (b *runtimeBackend) reconcileLiveBranch(target selector, record ttcbundle.ContainerInfo, recordErr error) bool {
+	_, _ = b.ensureConsoleDrain(target, false)
+	reconciled := true
+	if recordErr == nil {
+		if durable, err := persistentBranchInfo(record, target.branch); err == nil {
+			action := "unquarantine"
+			if durable.Quarantined {
+				action = "quarantine"
+			}
+			// Recover a daemon crash between changing the live link and
+			// committing the durable policy bit. Kernel-side transitions are
+			// idempotent, so durable metadata always wins.
+			if _, err := b.command("timetravel", target.container, action, target.branch); err != nil {
+				reconciled = false
+			}
+		} else {
+			reconciled = false
+		}
+		_ = b.ensurePublishedPortsForBranch(record, target.branch)
+	}
+	sessions, err := b.execSessions(target)
+	if err != nil {
+		return reconciled
+	}
+	for _, session := range sessions {
+		if session.State == "running" {
+			_, _ = b.ensureExecConsoleDrain(target, session, false)
+		}
+	}
+	return reconciled
 }
 
 // writeDaemonFrame writes a frame, its header and payload in one write where

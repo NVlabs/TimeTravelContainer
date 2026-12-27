@@ -3476,12 +3476,9 @@ func lostRuntimeRecord(runtime, state string) ttcbundle.ContainerInfo {
 	return info
 }
 
-// lostRuntimeNode returns the backend of a cluster node, node-a, ready, on
-// which web@main runs in runtime by its placement, and whose runtime records
-// info, while runsc lists no sandbox: web's Sentry is gone. It returns too the
-// branches the node stops as those of runtimes it lost, which it does not
-// stop.
-func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo) (*runtimeBackend, *[]string) {
+// testNodeAuthority returns the placement authority of a cluster that node-a
+// holds, in which each of nodes is registered and ready, with their records.
+func testNodeAuthority(t *testing.T, nodes ...string) (*cluster.AuthorityCatalog, map[string]*cluster.NodeRecord) {
 	t.Helper()
 	shared := cluster.NewSharedCluster(t.TempDir())
 	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
@@ -3509,13 +3506,28 @@ func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
-	if err != nil {
-		t.Fatal(err)
+	records := make(map[string]*cluster.NodeRecord)
+	for _, id := range nodes {
+		node, err := authority.Register(testElasticCapacityRecord(id, 0, 1<<60), time.Now(), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if records[id], err = authority.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if node, err = authority.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
-		t.Fatal(err)
-	}
+	return authority, records
+}
+
+// lostRuntimeNode returns the backend of a cluster node, node-a, ready, on
+// which web@main runs in runtime by its placement, and whose runtime records
+// info, while runsc lists no sandbox: web's Sentry is gone. It returns too the
+// branches the node stops as those of runtimes it lost, which it does not
+// stop.
+func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo) (*runtimeBackend, *[]string) {
+	t.Helper()
+	authority, nodes := testNodeAuthority(t, "node-a")
+	node := nodes["node-a"]
 	placements := authority.Placements()
 	if _, err := placements.Create(cluster.PlacementRecord{
 		FamilyID: "web", BranchID: "main", PhysicalContainer: runtime, PhysicalBranch: "main", FamilyName: "web",
@@ -3524,17 +3536,7 @@ func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo)
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	containerDir := filepath.Join(root, "containers", info.ID)
-	info.BundleDir = filepath.Join(containerDir, "bundle")
-	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
-		t.Fatal(err)
-	}
+	writeRuntimeRecord(t, root, info)
 	runsc := filepath.Join(t.TempDir(), "runsc")
 	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
 		t.Fatal(err)
@@ -3555,6 +3557,136 @@ func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo)
 		},
 	}
 	return backend, stopped
+}
+
+// writeRuntimeRecord writes info, a runtime's record, in the data root root.
+func writeRuntimeRecord(t *testing.T, root string, info ttcbundle.ContainerInfo) {
+	t.Helper()
+	containerDir := filepath.Join(root, "containers", info.ID)
+	info.BundleDir = filepath.Join(containerDir, "bundle")
+	if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A cluster node's reconciliation of its runtimes reconciles the branches the
+// authority places on it, in the runtimes that run them, by the names they
+// have there: a remote fork's in the fork's runtime. It leaves another node's
+// branches, which its runsc has no runtime for, to that node. Asked of every
+// branch of the cluster by its family's name, its runsc failed, and a node
+// that started while other nodes ran branches reconciled its runtimes again
+// before each command. A branch it is still making is not yet live, and one
+// fenced as corrupted, or whose runtime a stop released for its publication,
+// is no longer. A runtime of its own that its runsc no longer has, or whose
+// record it cannot read, leaves the reconciliation to be made again.
+func TestClusterNodeReconcilesTheBranchesItsRuntimesRun(t *testing.T) {
+	both := []string{"timetravel fork-0123 quarantine rf", "timetravel web unquarantine main"}
+	for _, test := range []struct {
+		name       string
+		runtimes   string
+		unrecorded string
+		want       bool
+		wantCalls  []string
+	}{
+		{name: "its runtimes run", runtimes: "web fork-0123 db bad pub", want: true, wantCalls: both},
+		{name: "a runtime of its lost", runtimes: "web db bad pub", want: false, wantCalls: both},
+		{name: "a runtime of its unrecorded", runtimes: "web fork-0123 db bad pub", unrecorded: "fork-0123", want: false, wantCalls: both[1:]},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			authority, nodes := testNodeAuthority(t, "node-a", "node-b")
+			placements := authority.Placements()
+			for _, placement := range []cluster.PlacementRecord{
+				{FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web", OwnerNode: "node-a", State: cluster.PlacementRunning},
+				{FamilyID: "web", BranchID: "rf", PhysicalContainer: "fork-0123", PhysicalBranch: "rf", FamilyName: "web", OwnerNode: "node-a", State: cluster.PlacementPaused},
+				{FamilyID: "api", BranchID: "main", PhysicalContainer: "api", PhysicalBranch: "main", FamilyName: "api", OwnerNode: "node-b", State: cluster.PlacementRunning},
+				{FamilyID: "db", BranchID: "main", PhysicalContainer: "db", PhysicalBranch: "main", FamilyName: "db", OwnerNode: "node-a", State: cluster.PlacementMaterializing},
+				{FamilyID: "bad", BranchID: "main", PhysicalContainer: "bad", PhysicalBranch: "main", FamilyName: "bad", OwnerNode: "node-a", State: cluster.PlacementRunning},
+				{FamilyID: "pub", BranchID: "main", PhysicalContainer: "pub", PhysicalBranch: "main", FamilyName: "pub", OwnerNode: "node-a", State: cluster.PlacementRunning},
+			} {
+				placement.OwnerIncarnation = nodes[placement.OwnerNode].Incarnation
+				if _, err := placements.Create(placement, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := authority.MarkBranchCorrupted("bad", "main", "fenced by the test"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := authority.EnsurePublicationPreparing("pub", "main", "publication-1", "exited"); err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			for _, info := range []ttcbundle.ContainerInfo{
+				{ID: "web", Name: "web", NodeID: "node-a", Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", CreatedAt: time.Unix(1, 0).UTC()}}},
+				{ID: "fork-0123", Name: "fork-0123", NodeID: "node-a", DistributedFamilyID: "web", Branches: []ttcbundle.BranchInfo{{ID: "rf", NodeID: "node-a", State: "paused", Quarantined: true, CreatedAt: time.Unix(1, 0).UTC()}}},
+				{ID: "api", Name: "api", NodeID: "node-b", Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-b", State: "running", CreatedAt: time.Unix(1, 0).UTC()}}},
+				{ID: "db", Name: "db", NodeID: "node-a", Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "materializing", CreatedAt: time.Unix(1, 0).UTC()}}},
+				{ID: "bad", Name: "bad", NodeID: "node-a", Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", CreatedAt: time.Unix(1, 0).UTC()}}},
+				{ID: "pub", Name: "pub", NodeID: "node-a", Branches: []ttcbundle.BranchInfo{{ID: "main", NodeID: "node-a", State: "running", CreatedAt: time.Unix(1, 0).UTC()}}},
+			} {
+				if info.ID != test.unrecorded {
+					writeRuntimeRecord(t, root, info)
+				}
+			}
+			// runsc has the runtimes of test.runtimes, and nothing else.
+			runsc := filepath.Join(t.TempDir(), "runsc")
+			script := fmt.Sprintf(`#!/bin/sh
+echo "$3 $4 $5 $6" >> "$0.log"
+case "$3:$5" in
+timetravel:quarantine|timetravel:unquarantine)
+	case " %s " in *" $4 "*) exit 0 ;; esac
+	echo "loading container: file does not exist" >&2
+	exit 1
+	;;
+list:*)
+	echo '[]'
+	exit 0
+	;;
+esac
+exit 2
+`, test.runtimes)
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			backend := &runtimeBackend{
+				root: filepath.Join(t.TempDir(), "runtime"), runsc: runsc, dataRoot: root, localRoot: t.TempDir(), nodeID: "node-a",
+				operations: &familyOperations{}, stdin: strings.NewReader(""), stdout: io.Discard, stderr: io.Discard,
+				distributedSource: &distributedSourceRuntime{
+					directory: authority, placements: placements, transactions: authority.Transactions(), authority: authority,
+					incarnation: nodes["node-a"].Incarnation,
+				},
+			}
+			// The families as the node lists them: the cluster's.
+			families := []Family{
+				{ID: "web", Name: "web", Branches: []Branch{{ID: "main", NodeID: "node-a", State: "running"}, {ID: "rf", NodeID: "node-a", State: "paused"}}},
+				{ID: "api", Name: "api", Branches: []Branch{{ID: "main", NodeID: "node-b", State: "running"}}},
+				{ID: "db", Name: "db", Branches: []Branch{{ID: "main", NodeID: "node-a", State: "materializing"}}},
+			}
+			s := &daemonServer{}
+			if got := s.reconcileLiveBranches(backend, families); got != test.want {
+				t.Errorf("the node reconciled its runtimes: %t, want %t", got, test.want)
+			}
+			data, err := os.ReadFile(runsc + ".log")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var quarantines []string
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if fields := strings.Fields(line); len(fields) == 4 && fields[0] == "timetravel" && strings.HasSuffix(fields[2], "quarantine") {
+					quarantines = append(quarantines, line)
+				}
+			}
+			slices.Sort(quarantines)
+			if !slices.Equal(quarantines, test.wantCalls) {
+				t.Errorf("the node put the quarantine of %q, want %q", quarantines, test.wantCalls)
+			}
+		})
+	}
 }
 
 // The cleanup of runtime branches a node does not own leaves alone one that a
