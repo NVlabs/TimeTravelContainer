@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sparsefile"
 )
 
 // setTimes sets the access and modification times of the file at path, which
@@ -104,6 +105,13 @@ func TestCopyKeepsMetadata(t *testing.T) {
 	if err := sparse.Truncate(sparseSize); err != nil {
 		t.Fatal(err)
 	}
+	// APFS allocates the gap that a write skips: its holes are punched.
+	if err := sparse.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparsefile.PunchZeros(sparse, sparseSize); err != nil {
+		t.Fatal(err)
+	}
 	if err := sparse.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -115,12 +123,15 @@ func TestCopyKeepsMetadata(t *testing.T) {
 		}
 		xattrs = false
 	}
-	// Times of each file, all different, with nanoseconds.
+	// Times of each file, all different, with nanoseconds, each access
+	// after the modification: macOS moves an earlier access time to the
+	// next read of the file, as a scan of each file written by an antivirus
+	// is.
 	names := []string{"dir/file", "setuid", "link1", "sticky", "symlink", "fifo", "sparse", "dir", "."}
 	times := make(map[string][2]time.Time)
 	for index, name := range names {
-		atime := time.Date(2001, 2, 3, 4, 5, 6, 100+index, time.UTC)
-		mtime := time.Date(2002, 3, 4, 5, 6, 7, 200+index, time.UTC)
+		atime := time.Date(2002, 3, 4, 5, 6, 7, 200+index, time.UTC)
+		mtime := time.Date(2001, 2, 3, 4, 5, 6, 100+index, time.UTC)
 		setTimes(t, filepath.Join(source, name), atime, mtime)
 		times[name] = [2]time.Time{atime, mtime}
 	}

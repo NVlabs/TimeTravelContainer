@@ -675,6 +675,13 @@ func TestCaptureKeepsHostMountMetadata(t *testing.T) {
 	if err := sparse.Truncate(sparseSize); err != nil {
 		t.Fatal(err)
 	}
+	// APFS allocates the gap that a write skips: its holes are punched.
+	if err := sparse.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sparsefile.PunchZeros(sparse, sparseSize); err != nil {
+		t.Fatal(err)
+	}
 	if err := sparse.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -713,11 +720,13 @@ func TestCaptureKeepsHostMountMetadata(t *testing.T) {
 		xattrs = false
 	}
 	// Times of each file, all different, with nanoseconds, of directories
-	// once their entries are there.
+	// once their entries are there, each access after the modification:
+	// macOS moves an earlier access time to the next read of the file, as a
+	// scan of each file written by an antivirus is.
 	times := make(map[string][2]time.Time)
 	for index, name := range []string{"dir/file", "setuid", "link1", "symlink", "fifo", "sparse", "sticky", "dir", "."} {
-		atime := time.Date(2001, 2, 3, 4, 5, 6, 100+index, time.UTC)
-		mtime := time.Date(2002, 3, 4, 5, 6, 7, 200+index, time.UTC)
+		atime := time.Date(2002, 3, 4, 5, 6, 7, 200+index, time.UTC)
+		mtime := time.Date(2001, 2, 3, 4, 5, 6, 100+index, time.UTC)
 		ts := []unix.Timespec{unix.NsecToTimespec(atime.UnixNano()), unix.NsecToTimespec(mtime.UnixNano())}
 		if err := unix.UtimesNanoAt(unix.AT_FDCWD, filepath.Join(source, name), ts, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			t.Fatal(err)

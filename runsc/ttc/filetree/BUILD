@@ -27,5 +27,8 @@ go_test(
     size = "small",
     srcs = ["filetree_test.go"],
     library = ":filetree",
-    deps = ["@org_golang_x_sys//unix:go_default_library"],
+    deps = [
+        "//pkg/sparsefile",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
