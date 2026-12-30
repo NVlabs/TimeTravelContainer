@@ -210,6 +210,68 @@ func TestSharedPackObjectSendsExtents(t *testing.T) {
 	}
 }
 
+// macOS's sendfile(2), as Go's syscall.Sendfile calls it, leaves the offset
+// where it was, and may send part of what it is asked to before it says
+// EAGAIN, as a nonblocking socket fills, or EINTR: an object sent so is the
+// object. The relay sent the extent again from where it began after each
+// part, and did not count the part that came with EAGAIN: on macOS, the
+// test of a nonblocking socket above sent the first extent until the host
+// killed it for its memory.
+func TestSharedPackObjectSendsAsMacOSSendfileDoes(t *testing.T) {
+	length := 2*int(sharedPackExtent) + 12345
+	shared, ids, contents := relayTestStore(t, []int{length})
+	defer func(saved func(int, int, *int64, int) (int, error)) {
+		sendfile = saved
+	}(sendfile)
+	for _, nonblocking := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nonblocking=%t", nonblocking), func(t *testing.T) {
+			// It sends a page at most, and leaves the offset be; of each
+			// three calls that send, the first says EAGAIN and the second
+			// EINTR.
+			calls := 0
+			sendfile = func(outfd, infd int, offset *int64, count int) (int, error) {
+				page := make([]byte, min(count, 4096))
+				n, err := syscall.Pread(infd, page, *offset)
+				if n <= 0 {
+					return 0, err
+				}
+				if n, err = syscall.Write(outfd, page[:n]); n <= 0 {
+					return 0, err
+				}
+				calls++
+				switch calls % 3 {
+				case 1:
+					return n, syscall.EAGAIN
+				case 2:
+					return n, syscall.EINTR
+				}
+				return n, nil
+			}
+			reader, _, err := shared.Fetch(context.Background(), ids[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			server, client := relaySocketPair(t, nonblocking)
+			received := make(chan []byte, 1)
+			go func() {
+				// More than the object is no use to read.
+				data, _ := io.ReadAll(io.LimitReader(client, int64(length)+1))
+				client.Close()
+				received <- data
+			}()
+			sent, err := reader.(objectSender).sendObject(server, int64(length))
+			server.Close()
+			if sent != int64(length) || err != nil {
+				t.Fatalf("sent %d bytes, err %v; want %d, nil", sent, err, length)
+			}
+			if got := <-received; !bytes.Equal(got, contents[0]) {
+				t.Fatalf("received %d bytes that differ from the object's %d", len(got), length)
+			}
+		})
+	}
+}
+
 func TestSharedPackObjectCopiesWithoutSendfile(t *testing.T) {
 	length := int(sharedPackExtent) + 4321
 	shared, ids, contents := relayTestStore(t, []int{length})

@@ -1099,7 +1099,17 @@ func (reader *extentReadCloser) sendObject(conn io.Writer, n int64) (int64, erro
 			var count int
 			var sendErr error
 			if err := raw.Write(func(fd uintptr) bool {
+				start := offset
 				count, sendErr = sendfile(int(fd), int(file.Fd()), &offset, int(remaining))
+				if count > 0 {
+					// macOS's sendfile(2), as Go calls it, leaves the
+					// offset where it was, and may send part of the extent
+					// before it says EAGAIN or EINTR: what it sent counts.
+					offset = start + int64(count)
+					if sendErr == syscall.EAGAIN || sendErr == syscall.EINTR {
+						sendErr = nil
+					}
+				}
 				return sendErr != syscall.EAGAIN
 			}); err != nil {
 				return sent, err
