@@ -4993,9 +4993,11 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 	if _, err := store.RecoverContainerRemovals(); err != nil {
 		fmt.Fprintf(stderr, "ttcd: warning: recovering removed containers before startup inventory: %v\n", err)
 	}
+	// A record that the scan refuses keeps every image root, as it does in
+	// maintenance's prune, and the daemon serves: every start refused it, and
+	// the record, which no command could load, stayed.
 	if _, err := store.PruneImageRoots(context.Background()); err != nil {
-		fmt.Fprintf(stderr, "ttcd: pruning stale image roots: %v\n", err)
-		return 1
+		fmt.Fprintf(stderr, "ttcd: warning: pruning stale image roots: %v\n", err)
 	}
 	if _, _, err := store.PruneSharedImagePacks(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "ttcd: warning: pruning shared image packs: %v\n", err)

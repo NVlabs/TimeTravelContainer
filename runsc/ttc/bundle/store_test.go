@@ -91,6 +91,39 @@ func writeCurrentContainerFixture(path string, input *ContainerInfo) error {
 	return writeJSON(path, &info)
 }
 
+// A restore publishes its record only if every load of the container takes
+// it: one that the loader refused, as an edited archive's, could be neither
+// loaded nor removed, and every start of the daemon after failed.
+func TestCheckNewContainerRecord(t *testing.T) {
+	record := func() ContainerInfo {
+		return ContainerInfo{
+			ID: "restored", Name: "restored", BundleDir: "/ttc/containers/restored/bundle",
+			State: "created", LiveForkEligible: true,
+			Branches: []BranchInfo{{ID: "main", FilesystemBranch: ttcvolume.MainBranch, State: "created", StorageState: "local"}},
+		}
+	}
+	valid := record()
+	if err := checkNewContainerRecord("restored", &valid); err != nil {
+		t.Fatalf("a record that loads: %v", err)
+	}
+	invalidTimeout := -2
+	for _, test := range []struct {
+		name   string
+		change func(*ContainerInfo)
+	}{
+		{"log driver", func(info *ContainerInfo) { info.LogDriver = "syslog" }},
+		{"no waiver", func(info *ContainerInfo) { info.LiveForkEligible = false }},
+		{"stop timeout", func(info *ContainerInfo) { info.StopTimeout = &invalidTimeout }},
+		{"another key", func(info *ContainerInfo) { info.ID = "another" }},
+	} {
+		info := record()
+		test.change(&info)
+		if err := checkNewContainerRecord("restored", &info); err == nil {
+			t.Errorf("%s: a record that no load takes was taken", test.name)
+		}
+	}
+}
+
 func TestMarkedRootRejectsLegacyContainerMetadata(t *testing.T) {
 	root := t.TempDir()
 	marker, err := json.Marshal(map[string]any{"version": 2, "schema": "ttc-root", "role": "standalone-authority"})

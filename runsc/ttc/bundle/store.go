@@ -2380,6 +2380,13 @@ func (s Store) PrepareRestore(ctx context.Context, opts RestoreOptions) (Prepare
 			metadata.Volumes[index].Anonymous = true
 		}
 	}
+	// The record is checked as every load of it is. One that the loader
+	// refused, as an edited archive's that names a log driver TTC does not
+	// have, was published all the same, and neither the restore's cleanup nor
+	// a removal could load it: every start of the daemon after failed.
+	if err := checkNewContainerRecord(id, &metadata); err != nil {
+		return Prepared{}, fmt.Errorf("checkpoint has an invalid container record: %w", err)
+	}
 	if err := s.writeNewContainer(ctx, id, containerDir, images.ContentLeaseOptions{Root: s.Root, LeaseID: leaseID, Digest: pulled.Digest}, &spec, &metadata); err != nil {
 		return Prepared{}, fmt.Errorf("restoring container: %w", err)
 	}
@@ -4003,39 +4010,48 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 	if err != nil {
 		return ContainerInfo{}, journalScan{}, fmt.Errorf("decoding container %q: %w", key, err)
 	}
+	if info, err = checkContainerRecord(key, info); err != nil {
+		return ContainerInfo{}, journalScan{}, err
+	}
+	return info, scan, nil
+}
+
+// checkContainerRecord checks and normalizes info, the decoded record of the
+// container whose key is key, as every load of the container does.
+func checkContainerRecord(key string, info ContainerInfo) (ContainerInfo, error) {
 	if info.ID != key || info.Name == "" || info.BundleDir == "" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid metadata", key)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid metadata", key)
 	}
 	if err := validateName(info.Name); err != nil {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid metadata: %w", key, err)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid metadata: %w", key, err)
 	}
 	if info.State == "" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has no lifecycle state", key)
+		return ContainerInfo{}, fmt.Errorf("container %q has no lifecycle state", key)
 	}
 	if len(info.Branches) == 0 && !info.DistributedCatalogOnly {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has no branch metadata", key)
+		return ContainerInfo{}, fmt.Errorf("container %q has no branch metadata", key)
 	}
 	if info.DistributedCatalogOnly && info.IsDistributedPhysicalRuntime() {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("physical container %q cannot be a catalog-only family", key)
+		return ContainerInfo{}, fmt.Errorf("physical container %q cannot be a catalog-only family", key)
 	}
 	seenBranches := make(map[string]struct{}, len(info.Branches))
 	for i := range info.Branches {
 		branch := &info.Branches[i]
 		if err := validateObjectName("branch", branch.ID); err != nil {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid branch metadata: %w", key, err)
+			return ContainerInfo{}, fmt.Errorf("container %q has invalid branch metadata: %w", key, err)
 		}
 		if branch.ID == branch.ParentID {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q branch %q is its own parent", key, branch.ID)
+			return ContainerInfo{}, fmt.Errorf("container %q branch %q is its own parent", key, branch.ID)
 		}
 		if _, ok := seenBranches[branch.ID]; ok {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q contains duplicate branch %q", key, branch.ID)
+			return ContainerInfo{}, fmt.Errorf("container %q contains duplicate branch %q", key, branch.ID)
 		}
 		seenBranches[branch.ID] = struct{}{}
 		if branch.FilesystemBranch == "" {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q branch %q has no filesystem identity", key, branch.ID)
+			return ContainerInfo{}, fmt.Errorf("container %q branch %q has no filesystem identity", key, branch.ID)
 		}
 		if branch.StorageState == "" {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q branch %q has no storage state", key, branch.ID)
+			return ContainerInfo{}, fmt.Errorf("container %q branch %q has no storage state", key, branch.ID)
 		}
 	}
 	seenPortEndpoints := make(map[string]struct{}, len(info.PublishedPorts))
@@ -4044,7 +4060,7 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 		candidate := info.PublishedPorts[i]
 		binding, err := normalizePortBinding(candidate)
 		if err != nil {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid published-port metadata: %w", key, err)
+			return ContainerInfo{}, fmt.Errorf("container %q has invalid published-port metadata: %w", key, err)
 		}
 		if _, ok := seenBranches[binding.BranchID]; !ok {
 			// Drop bindings whose branch no longer exists.
@@ -4052,7 +4068,7 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 		}
 		endpoint := portHostEndpoint(binding)
 		if _, ok := seenPortEndpoints[endpoint]; ok {
-			return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q contains duplicate published host endpoint %s", key, endpoint)
+			return ContainerInfo{}, fmt.Errorf("container %q contains duplicate published host endpoint %s", key, endpoint)
 		}
 		seenPortEndpoints[endpoint] = struct{}{}
 		bindings = append(bindings, binding)
@@ -4060,23 +4076,23 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 	info.PublishedPorts = bindings
 	networkMode, err := normalizeNetworkMode(info.NetworkMode)
 	if err != nil {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid metadata: %w", key, err)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid metadata: %w", key, err)
 	}
 	info.NetworkMode = networkMode
 	if info.LiveForkEligible && info.LiveForkWaiver != "" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q is live-fork eligible but records waiver %q", key, info.LiveForkWaiver)
+		return ContainerInfo{}, fmt.Errorf("container %q is live-fork eligible but records waiver %q", key, info.LiveForkWaiver)
 	}
 	if info.LiveForkEligible && networkMode == "host" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q is live-fork eligible but uses host networking", key)
+		return ContainerInfo{}, fmt.Errorf("container %q is live-fork eligible but uses host networking", key)
 	}
 	if !info.LiveForkEligible && info.LiveForkWaiver == "" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q is not live-fork eligible but has no waiver", key)
+		return ContainerInfo{}, fmt.Errorf("container %q is not live-fork eligible but has no waiver", key)
 	}
 	if err := checkGPURecord(info.GPUOptions, info.LiveForkEligible); err != nil {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid GPU options: %w", key, err)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid GPU options: %w", key, err)
 	}
 	if len(info.PublishedPorts) != 0 && networkMode != "ttc" {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q publishes ports with network mode %q", key, networkMode)
+		return ContainerInfo{}, fmt.Errorf("container %q publishes ports with network mode %q", key, networkMode)
 	}
 	if info.LogDriver == "" {
 		info.LogDriver = DefaultLogDriver
@@ -4084,7 +4100,7 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 	switch info.LogDriver {
 	case "local", "json-file", "none":
 	default:
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid log driver %q", key, info.LogDriver)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid log driver %q", key, info.LogDriver)
 	}
 	if info.StopSignal == "" {
 		info.StopSignal = DefaultStopSignal
@@ -4094,19 +4110,34 @@ func decodeContainerRecordScan(key string, record containerRecord) (ContainerInf
 		info.StopTimeout = &value
 	}
 	if *info.StopTimeout < -1 {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid stop timeout %d", key, *info.StopTimeout)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid stop timeout %d", key, *info.StopTimeout)
 	}
 	if info.ShmSize == nil {
 		value := DefaultShmSizeBytes
 		info.ShmSize = &value
 	}
 	if *info.ShmSize < 0 {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid shared memory size %d", key, *info.ShmSize)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid shared memory size %d", key, *info.ShmSize)
 	}
 	if err := validateResourceLimits(SpecOptions{PidsLimit: info.PidsLimit, MemoryLimit: info.MemoryLimit, MemorySwap: info.MemorySwap, NanoCPUs: info.NanoCPUs, CPUShares: info.CPUShares, CPUPeriod: info.CPUPeriod, CPUQuota: info.CPUQuota}); err != nil {
-		return ContainerInfo{}, journalScan{}, fmt.Errorf("container %q has invalid resource limits: %w", key, err)
+		return ContainerInfo{}, fmt.Errorf("container %q has invalid resource limits: %w", key, err)
 	}
-	return info, scan, nil
+	return info, nil
+}
+
+// checkNewContainerRecord checks record, with which a new container whose key
+// is key is about to be published, as every load of the container will.
+func checkNewContainerRecord(key string, record *ContainerInfo) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	info, _, err := decodeRecordScan(data, nil)
+	if err != nil {
+		return fmt.Errorf("decoding container %q: %w", key, err)
+	}
+	_, err = checkContainerRecord(key, info)
+	return err
 }
 
 // LoadSpec returns the generated OCI runtime spec for a persistent container.
