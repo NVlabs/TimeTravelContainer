@@ -14,6 +14,12 @@ bazel_dep(name = "bazel_lib", version = "3.2.2")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "rules_pkg", version = "1.0.1")
 bazel_dep(name = "rules_img", version = "0.3.23")
+
+# macOS builds take apple_support's C++ toolchain, which rules_cc's must follow:
+# the toolchain rules_cc configures allows the system files of the Command Line
+# Tools' SDK but not of Xcode's, whose SDKSettings.json the clang of Xcode 27.3
+# reads in every compile. Toolchains register in the order of their modules.
+bazel_dep(name = "apple_support", version = "2.8.0")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "llvm", version = "0.8.24")
 bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
