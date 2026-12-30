@@ -1779,6 +1779,31 @@ func commonPrefix(a, b []byte) int {
 	return n
 }
 
+// makeSocketFile makes a Unix socket's file at path: one that a bind made in a
+// directory of a short path, and that a rename moved, as macOS lets only root
+// make one with mknod, and binds only short paths.
+func makeSocketFile(t *testing.T, path string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "ttc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := filepath.Join(dir, "socket")
+	err = unix.Bind(fd, &unix.SockaddrUnix{Name: bound})
+	unix.Close(fd)
+	if err == nil {
+		err = os.Rename(bound, path)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The copies into a volume of a host path bound :copy and of an image path
 // copy their FIFOs, Unix sockets and devices, as Docker's do.
 func TestSeedCopiesKeepSpecialFiles(t *testing.T) {
@@ -1790,9 +1815,7 @@ func TestSeedCopiesKeepSpecialFiles(t *testing.T) {
 		if err := unix.Mkfifo(filepath.Join(dir, "fifo"), 0640); err != nil {
 			t.Fatal(err)
 		}
-		if err := unix.Mknod(filepath.Join(dir, "socket"), unix.S_IFSOCK|0750, 0); err != nil {
-			t.Fatal(err)
-		}
+		makeSocketFile(t, filepath.Join(dir, "socket"))
 		if err := unix.Mknod(filepath.Join(dir, "device"), unix.S_IFCHR|0604, 0); err != nil {
 			t.Logf("making a whiteout: %v", err)
 			whiteouts = false
@@ -1867,7 +1890,8 @@ func TestSeedCopiesKeepSpecialFiles(t *testing.T) {
 	}
 	check(t, imageCopy)
 
-	// A device copies with its numbers: /dev/null is character device 1:3.
+	// A device copies with its numbers: those of /dev/null, character device
+	// 1:3 on Linux and 3:2 on macOS.
 	devices, err := manager.Create("devices")
 	if err != nil {
 		t.Fatal(err)
@@ -1885,8 +1909,13 @@ func TestSeedCopiesKeepSpecialFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if inode.Type != "char" || inode.DevMajor != 1 || inode.DevMinor != 3 {
-		t.Errorf("/dev/null copies as %s %d:%d, want char 1:3", inode.Type, inode.DevMajor, inode.DevMinor)
+	var stat unix.Stat_t
+	if err := unix.Lstat("/dev/null", &stat); err != nil {
+		t.Fatal(err)
+	}
+	major, minor := unix.Major(uint64(stat.Rdev)), unix.Minor(uint64(stat.Rdev))
+	if inode.Type != "char" || inode.DevMajor != major || inode.DevMinor != minor {
+		t.Errorf("/dev/null copies as %s %d:%d, want char %d:%d", inode.Type, inode.DevMajor, inode.DevMinor, major, minor)
 	}
 	if _, copied, err := copySpecialIntoRepository(devices, ttcvolume.RootInode, "directory", mustLstat(t, source), 0755, 0, 0); copied || err != nil {
 		t.Errorf("a directory copies as a special file: %v", err)
