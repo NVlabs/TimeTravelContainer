@@ -6602,16 +6602,25 @@ func prepareClusterIdentity(sharedRoot, localRoot, repositoryID, nodeID string) 
 		return "", err
 	}
 	localPath := filepath.Join(localDir, "cluster-id")
-	if local, err := os.ReadFile(localPath); err == nil {
-		if strings.TrimSpace(string(local)) != identity.ClusterID {
-			return "", errors.New("TTC_LOCAL_ROOT belongs to another cluster")
+	local, err := os.ReadFile(localPath)
+	if err == nil && strings.TrimSpace(string(local)) == "" {
+		// A binding that names no cluster is one that a full disk, a kill or
+		// a host's crash cut short, as builds through 20261217-6fc3035d8f
+		// wrote it, in place and unsynced: every start after refused the
+		// local root, "belongs to another cluster". It is bound again.
+		if err = os.Remove(localPath); err == nil {
+			err = os.ErrNotExist
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		if err := os.WriteFile(localPath, []byte(identity.ClusterID+"\n"), 0600); err != nil {
-			return "", err
-		}
-	} else {
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		// Bound whole and synced, or not at all.
+		local, err = publishOnce(localPath, []byte(identity.ClusterID+"\n"))
+	}
+	if err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(string(local)) != identity.ClusterID {
+		return "", errors.New("TTC_LOCAL_ROOT belongs to another cluster")
 	}
 	return identity.ClusterID, nil
 }

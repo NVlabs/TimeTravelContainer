@@ -5354,6 +5354,51 @@ func TestClusterIdentity(t *testing.T) {
 	}
 }
 
+// A local root whose binding to its cluster a full disk, a kill or a host's
+// crash left empty is bound again: every start refused it, "belongs to
+// another cluster".
+func TestClusterIdentityBindsAnEmptyBindingAgain(t *testing.T) {
+	shared := t.TempDir()
+	clusterID, err := prepareClusterIdentity(shared, t.TempDir(), "repository", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{"", "\n"} {
+		local := t.TempDir()
+		path := filepath.Join(local, "cluster", "cluster-id")
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if bound, err := prepareClusterIdentity(shared, local, "repository", "node-b"); err != nil || bound != clusterID {
+			t.Fatalf("binding %q: (%q, %v), want %q", content, bound, err, clusterID)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != clusterID+"\n" {
+			t.Fatalf("binding %q became (%q, %v), want %q", content, data, err, clusterID+"\n")
+		}
+		entries, err := os.ReadDir(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("the binding left %d files, want 1", len(entries))
+		}
+	}
+	// A binding to another cluster is refused, as before.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "cluster"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "cluster", "cluster-id"), []byte("another\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareClusterIdentity(shared, other, "repository", "node-c"); err == nil || !strings.Contains(err.Error(), "another cluster") {
+		t.Fatalf("a local root of another cluster: %v", err)
+	}
+}
+
 func TestLocalIncarnationReset(t *testing.T) {
 	const (
 		node        = "node-a"
