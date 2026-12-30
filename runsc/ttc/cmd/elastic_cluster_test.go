@@ -3537,8 +3537,10 @@ func lostRuntimeNode(t *testing.T, runtime string, info ttcbundle.ContainerInfo)
 	}
 	root := t.TempDir()
 	writeRuntimeRecord(t, root, info)
+	// The daemon of a macOS node gives runsc the flags of its isolation before
+	// the command.
 	runsc := filepath.Join(t.TempDir(), "runsc")
-	if err := os.WriteFile(runsc, []byte("#!/bin/sh\n[ \"$3\" = list ] && { echo '[]'; exit 0; }\nexit 2\n"), 0755); err != nil {
+	if err := os.WriteFile(runsc, []byte("#!/bin/sh\nfor arg; do [ \"$arg\" = list ] && { echo '[]'; exit 0; }; done\nexit 2\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	stopped := new([]string)
