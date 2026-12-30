@@ -6235,3 +6235,41 @@ func TestStartupAcceptsTheControlRootOfAPrunedImage(t *testing.T) {
 		}
 	}
 }
+
+// A daemon starts on the record of a branch dehydrated beside a live branch
+// of its family, whose capture stays in the family's Sentry: it names the
+// memory roots of the image it was forked from, and no control root. ttcd
+// killed after such a dehydration never started again, "c@x: dehydrated
+// branch omits graph-native process control state; this root is not
+// migrated". A dehydrated branch whose capture is durable must still name
+// its control root.
+func TestStartupAcceptsAResidentDehydration(t *testing.T) {
+	memory := ttcsnapshot.ObjectID{Snapshot: 1, Kind: ttcsnapshot.ObjectKindMemoryNode, Ordinal: 0x90}.String()
+	for _, test := range []struct{ storage, err string }{
+		{storage: ttcbundle.StorageResident},
+		{storage: "local", err: "c@x: dehydrated branch omits graph-native process control state; this root is not migrated"},
+	} {
+		dataRoot := t.TempDir()
+		containerDir := filepath.Join(dataRoot, "containers", "c")
+		image := ttcbundle.BranchInfo{
+			ID: "main", State: "running", SnapshotID: 1,
+			MemoryRoots: []string{"memory/0000000000000001/0"}, MemoryRootObjects: []string{memory},
+		}
+		dehydrated := image
+		dehydrated.ID, dehydrated.State, dehydrated.StorageState = "x", "dehydrated", test.storage
+		info := ttcbundle.ContainerInfo{
+			ID: "c", Name: "c", State: "running", BundleDir: filepath.Join(containerDir, "bundle"),
+			Branches: []ttcbundle.BranchInfo{image, dehydrated},
+		}
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		err := validatePersistedMemoryGraph(ttcbundle.Store{Root: dataRoot})
+		if got := fmt.Sprint(err); err == nil && test.err != "" || err != nil && got != test.err {
+			t.Errorf("a %s dehydration: startup validation: %v, want %q", test.storage, err, test.err)
+		}
+	}
+}

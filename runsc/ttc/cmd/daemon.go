@@ -8266,7 +8266,12 @@ func validatePersistedMemoryGraph(store ttcbundle.Store) error {
 			if err := validateRetainedGraphControlRoot(branch.SnapshotID, branch.ControlRoot, branch.ControlRootObject); err != nil {
 				return fmt.Errorf("%s@%s: %w; this root predates graph-native process control state and is not migrated", container.Name, branch.ID, err)
 			}
-			if normalizeLifecycleState(branch.State) == "dehydrated" && branch.ControlRoot == "" {
+			// A resident dehydration's control state is in its family's
+			// Sentry, as its capture is, until the family's last live branch
+			// on the node goes: ttcd killed meanwhile could not start again.
+			// One whose Sentry went too is lost as a running branch is (see
+			// lostResidentDehydration).
+			if normalizeLifecycleState(branch.State) == "dehydrated" && branch.ControlRoot == "" && branch.StorageState != ttcbundle.StorageResident {
 				return fmt.Errorf("%s@%s: dehydrated branch omits graph-native process control state; this root is not migrated", container.Name, branch.ID)
 			}
 		}
