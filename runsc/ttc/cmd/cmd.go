@@ -18541,21 +18541,54 @@ func appendGraphRoot(roots []string, root string) []string {
 	return append(roots, root)
 }
 
+// validateGraphControlRoot checks the control root of a capture's record, as
+// a dehydration publishes it or a fork of a dehydrated branch clones it: root
+// names object, a filesystem root of the capture's snapshot, snapshotID, or
+// the record has no control root.
 func validateGraphControlRoot(snapshotID uint64, root, object string) error {
+	id, err := parseGraphControlRoot(snapshotID, root, object)
+	if err != nil || id.IsZero() {
+		return err
+	}
+	if uint64(id.Snapshot) != snapshotID {
+		return fmt.Errorf("control root object %s is not of snapshot %d", id, snapshotID)
+	}
+	return nil
+}
+
+// validateRetainedGraphControlRoot checks the control root of a branch's or a
+// runtime memory backing's record as a daemon finds it when it starts, as
+// validateGraphControlRoot checks a capture's, but its object may be of an
+// earlier snapshot than the record's memory. A rehydrated branch keeps its
+// image's control root until its Kernel reads no more from the image (see
+// releaseConsumedStandaloneMemoryBacking), and a prune of the image moves the
+// image's memory to a new snapshot meanwhile (see pruneRetainedImage); a
+// backing parked from such a branch keeps both. Checked as a capture's, such a
+// record kept the daemon from starting, "control root object ... is not a
+// filesystem root".
+func validateRetainedGraphControlRoot(snapshotID uint64, root, object string) error {
+	_, err := parseGraphControlRoot(snapshotID, root, object)
+	return err
+}
+
+// parseGraphControlRoot returns the object of a record's control root, which
+// root names and which must be a filesystem root, or the zero ID if the
+// record has no control root.
+func parseGraphControlRoot(snapshotID uint64, root, object string) (ttcsnapshot.ObjectID, error) {
 	if root == "" && object == "" {
-		return nil
+		return ttcsnapshot.ObjectID{}, nil
 	}
 	if snapshotID == 0 || root == "" || object == "" {
-		return errors.New("control root requires a snapshot, logical name, and immutable object")
+		return ttcsnapshot.ObjectID{}, errors.New("control root requires a snapshot, logical name, and immutable object")
 	}
 	id, err := ttcsnapshot.ParseObjectID(object)
 	if err != nil {
-		return fmt.Errorf("parsing control root object: %w", err)
+		return ttcsnapshot.ObjectID{}, fmt.Errorf("parsing control root object: %w", err)
 	}
-	if id.Snapshot == 0 || uint64(id.Snapshot) != snapshotID || id.Kind != ttcsnapshot.ObjectKindMetadata {
-		return fmt.Errorf("control root object %s is not a filesystem root", id)
+	if id.Snapshot == 0 || id.Kind != ttcsnapshot.ObjectKindMetadata {
+		return ttcsnapshot.ObjectID{}, fmt.Errorf("control root object %s is not a filesystem root", id)
 	}
-	return nil
+	return id, nil
 }
 
 // cloneGraphMemoryRoots gives a branch O(1)-with-respect-to-memory references

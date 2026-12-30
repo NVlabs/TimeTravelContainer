@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cputopology"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	ttcpolicy "gvisor.dev/gvisor/pkg/ttcremote"
+	"gvisor.dev/gvisor/pkg/ttcsnapshot"
 	"gvisor.dev/gvisor/pkg/ttcvolume"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
@@ -6144,5 +6145,86 @@ func TestUnrecordedMigratedSourceKeepsWhatItsBranchesNeed(t *testing.T) {
 				t.Fatalf("the runtime's node-local state kept: %t, want %t", err == nil, test.kept)
 			}
 		})
+	}
+}
+
+// A daemon starts on the records that a prune of a rehydrated branch's image
+// leaves, whose control root is of an earlier snapshot than their memory: the
+// record of the branch, which runs, and that of a runtime memory backing
+// parked from it, as a dehydration of the branch parks one while another
+// branch may still load from its image. The daemon refused to start on them,
+// "control root object ... is not a filesystem root" (GitHub issue 10). A
+// control root that is not a filesystem root is still refused, and a
+// capture's record, as a dehydration publishes one or a fork of a dehydrated
+// branch clones it, must have its control root of its own snapshot.
+func TestStartupAcceptsTheControlRootOfAPrunedImage(t *testing.T) {
+	memory := ttcsnapshot.ObjectID{Snapshot: 2, Kind: ttcsnapshot.ObjectKindMemoryNode, Ordinal: 0x90}.String()
+	control := ttcsnapshot.ObjectID{Snapshot: 1, Kind: ttcsnapshot.ObjectKindMetadata, Ordinal: 0x6c}.String()
+	notFilesystem := ttcsnapshot.ObjectID{Snapshot: 1, Kind: ttcsnapshot.ObjectKindMemoryNode, Ordinal: 0x6c}.String()
+	pruned := func(object string) ttcbundle.BranchInfo {
+		return ttcbundle.BranchInfo{
+			ID: "main", State: "running", SnapshotID: 2,
+			MemoryRoots: []string{"memory/0000000000000002/0"}, MemoryRootObjects: []string{memory},
+			ControlRoot: "control/capture/0000000000000001", ControlRootObject: object,
+		}
+	}
+	parked := func(object string) []ttcbundle.RuntimeMemoryBacking {
+		branch := pruned(object)
+		return []ttcbundle.RuntimeMemoryBacking{{
+			ID: "main-0000000000000002", SnapshotID: branch.SnapshotID,
+			MemoryRoots: branch.MemoryRoots, MemoryRootObjects: branch.MemoryRootObjects,
+			ControlRoot: branch.ControlRoot, ControlRootObject: branch.ControlRootObject,
+		}}
+	}
+	exited := ttcbundle.BranchInfo{ID: "main", State: "exited"}
+	for _, test := range []struct {
+		name     string
+		branch   ttcbundle.BranchInfo
+		backings []ttcbundle.RuntimeMemoryBacking
+		err      string
+	}{
+		{name: "pruned branch", branch: pruned(control)},
+		{name: "backing parked from a pruned branch", branch: exited, backings: parked(control)},
+		{
+			name: "branch whose control root is no filesystem root", branch: pruned(notFilesystem),
+			err: "c@main: control root object " + notFilesystem + " is not a filesystem root; this root predates graph-native process control state and is not migrated",
+		},
+		{
+			name: "backing whose control root is no filesystem root", branch: exited, backings: parked(notFilesystem),
+			err: "c runtime memory backing main-0000000000000002: control root object " + notFilesystem + " is not a filesystem root",
+		},
+	} {
+		dataRoot := t.TempDir()
+		containerDir := filepath.Join(dataRoot, "containers", "c")
+		info := ttcbundle.ContainerInfo{
+			ID: "c", Name: "c", State: test.branch.State, BundleDir: filepath.Join(containerDir, "bundle"),
+			Branches: []ttcbundle.BranchInfo{test.branch}, RuntimeMemoryBackings: test.backings,
+		}
+		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
+			t.Fatal(err)
+		}
+		err := validatePersistedMemoryGraph(ttcbundle.Store{Root: dataRoot})
+		if got := fmt.Sprint(err); err == nil && test.err != "" || err != nil && got != test.err {
+			t.Errorf("%s: startup validation: %v, want %q", test.name, err, test.err)
+		}
+	}
+	branch := pruned(control)
+	for _, test := range []struct {
+		snapshot     uint64
+		root, object string
+		err          string
+	}{
+		{snapshot: 2, root: branch.ControlRoot, object: control, err: "control root object " + control + " is not of snapshot 2"},
+		{snapshot: 1, root: branch.ControlRoot, object: control},
+		{snapshot: 2},
+		{snapshot: 1, root: branch.ControlRoot, object: notFilesystem, err: "control root object " + notFilesystem + " is not a filesystem root"},
+	} {
+		err := validateGraphControlRoot(test.snapshot, test.root, test.object)
+		if got := fmt.Sprint(err); err == nil && test.err != "" || err != nil && got != test.err {
+			t.Errorf("capture of snapshot %d, control root %q: %v, want %q", test.snapshot, test.object, err, test.err)
+		}
 	}
 }

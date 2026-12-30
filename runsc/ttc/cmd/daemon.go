@@ -8234,7 +8234,9 @@ func reconcileDistributedGraphReferencesAtStartup(backend *runtimeBackend, lease
 // validatePersistedMemoryGraph rejects incomplete intermediate development
 // layouts at daemon startup. A root name is only a branch-local handle; every
 // graph-backed branch must also retain the immutable root object IDs needed
-// after its origin moves to shared storage or another node.
+// after its origin moves to shared storage or another node. A control root
+// may be of an earlier snapshot than the memory it is recorded with (see
+// validateRetainedGraphControlRoot).
 func validatePersistedMemoryGraph(store ttcbundle.Store) error {
 	containers, err := store.ListContainersForGC()
 	if err != nil {
@@ -8258,7 +8260,7 @@ func validatePersistedMemoryGraph(store ttcbundle.Store) error {
 				}
 				names[name] = struct{}{}
 			}
-			if err := validateGraphControlRoot(branch.SnapshotID, branch.ControlRoot, branch.ControlRootObject); err != nil {
+			if err := validateRetainedGraphControlRoot(branch.SnapshotID, branch.ControlRoot, branch.ControlRootObject); err != nil {
 				return fmt.Errorf("%s@%s: %w; this root predates graph-native process control state and is not migrated", container.Name, branch.ID, err)
 			}
 			if normalizeLifecycleState(branch.State) == "dehydrated" && branch.ControlRoot == "" {
@@ -8269,7 +8271,7 @@ func validatePersistedMemoryGraph(store ttcbundle.Store) error {
 			if err := validateGraphRootObjects(backing.SnapshotID, backing.MemoryRoots, backing.MemoryRootObjects); err != nil {
 				return fmt.Errorf("%s runtime memory backing %s: %w", container.Name, backing.ID, err)
 			}
-			if err := validateGraphControlRoot(backing.SnapshotID, backing.ControlRoot, backing.ControlRootObject); err != nil {
+			if err := validateRetainedGraphControlRoot(backing.SnapshotID, backing.ControlRoot, backing.ControlRootObject); err != nil {
 				return fmt.Errorf("%s runtime memory backing %s: %w", container.Name, backing.ID, err)
 			}
 		}
