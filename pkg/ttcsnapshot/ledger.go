@@ -852,6 +852,23 @@ func (ledger *ReferenceLedger) OwnsEdge(parent ObjectID, slot uint16, child Obje
 	return false
 }
 
+// Collected reports whether id is an object of an origin this ledger owns
+// that the ledger no longer has: one it collected, or one the origin's
+// manifest no longer held when the origin came in. Nothing can retain such an
+// object again. An object that is reclaiming is not collected yet.
+func (ledger *ReferenceLedger) Collected(id ObjectID) bool {
+	if ledger == nil {
+		return false
+	}
+	ledger.mu.RLock()
+	defer ledger.mu.RUnlock()
+	if !ledger.state.owns(id) {
+		return false
+	}
+	_, ok := ledger.state.Objects[id]
+	return !ok
+}
+
 // AcknowledgeOutbound removes only the oldest mutation. Serial acknowledgement
 // ensures a release can never overtake its edge's retain after retries.
 func (ledger *ReferenceLedger) AcknowledgeOutbound(sequence uint64) error {

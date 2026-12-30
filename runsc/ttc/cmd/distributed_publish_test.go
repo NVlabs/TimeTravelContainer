@@ -810,7 +810,7 @@ func TestColdFilesystemReferencesKeepTheDiffBase(t *testing.T) {
 	}
 	state.Branches["fork"] = cluster.BranchAuthority{FamilyID: "family", BranchID: "fork", PublicationID: manifest.PublicationID, Roots: cluster.DurableRoots{FilesystemRoot: relative}}
 	service := &sharedReferenceService{sharedRoot: sharedRoot, packs: packs}
-	desired, err := service.authoritativeColdReferences(state)
+	desired, owners, err := service.authoritativeColdReferences(state)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -820,8 +820,15 @@ func TestColdFilesystemReferencesKeepTheDiffBase(t *testing.T) {
 		t.Fatalf("the references of a fork's publication are %v, want its root as %q and its base", desired, rootName)
 	}
 	for name, object := range desired {
-		if name != rootName && object != base {
-			t.Fatalf("reference %q selects %s, want the base %s", name, object, base)
+		what := "root"
+		if name != rootName {
+			if object != base {
+				t.Fatalf("reference %q selects %s, want the base %s", name, object, base)
+			}
+			what = "diff base"
+		}
+		if want := fmt.Sprintf("the %s of filesystem \"rootfs\" of branch \"fork\" of \"family\"", what); owners[name] != want {
+			t.Fatalf("reference %q is described as %q, want %q", name, owners[name], want)
 		}
 	}
 	for _, test := range []struct {
@@ -836,6 +843,126 @@ func TestColdFilesystemReferencesKeepTheDiffBase(t *testing.T) {
 		references, err := coldFilesystemRootReferences(state, identity, filesystem(test.base))
 		if err != nil || len(references) != 1 || references[rootName] != root {
 			t.Fatalf("%s: references = (%v, %v), want the root alone as %q", test.name, references, err, rootName)
+		}
+	}
+}
+
+// A durable branch's root that names an object its origin no longer holds
+// keeps nothing, and a pass of the coordinator's leaves it out, naming it
+// once, as it does when the ledger missed the origin. Its retain failed every
+// pass, and with them the coordinator's collections and its node's stop: a
+// remote fork's filesystem diff base, which only its node's claim kept, was
+// collected while the node was offline, and the fork's next dehydration
+// published a cold manifest that names it.
+func TestColdRootsOfCollectedObjectsKeepNothing(t *testing.T) {
+	sharedRoot, localRoot := t.TempDir(), t.TempDir()
+	packs, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(sharedRoot, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Origin 9, which the ledger has, holds the fork's tree and no longer
+	// its diff base.
+	tree := ttcsnapshot.ObjectID{Snapshot: 9, Ordinal: 0x10, Kind: ttcsnapshot.ObjectKindMetadata}
+	base := ttcsnapshot.ObjectID{Snapshot: 9, Ordinal: 0x01, Kind: ttcsnapshot.ObjectKindMetadata}
+	ledger := ttcsnapshot.NewReferenceLedger()
+	if err := ledger.ImportOrigin(9, []ttcsnapshot.Object{{ID: tree, State: ttcsnapshot.ObjectLive}}, map[string]ttcsnapshot.ObjectID{"remote/9/branch-f/00000000": tree}); err != nil {
+		t.Fatal(err)
+	}
+	// Origin 11, which the ledger missed, holds another branch's tree and
+	// no longer its diff base.
+	graph, err := ttcsnapshot.Open(filepath.Join(localRoot, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { graph.Close() })
+	local, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(localRoot, "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.AdoptWorking(11); err != nil {
+		t.Fatal(err)
+	}
+	missedTree, err := graph.CreateObject(11, "construction/tree", ttcsnapshot.ObjectKindMetadata, []byte("tree"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Seal(11, ttcsnapshot.SnapshotSealedLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := packs.Publish(context.Background(), graph, 11, local); err != nil {
+		t.Fatal(err)
+	}
+	missedBase := ttcsnapshot.ObjectID{Snapshot: 11, Ordinal: 0x77, Kind: ttcsnapshot.ObjectKindMetadata}
+	state := &cluster.AuthorityState{NextSnapshotID: 12, SharedOrigins: map[uint64]bool{9: true, 11: true}, Branches: map[string]cluster.BranchAuthority{}}
+	type branchRoot struct {
+		family, branch string
+		object         ttcsnapshot.ObjectID
+	}
+	publish := func(tree, base branchRoot) {
+		t.Helper()
+		manifest := coldBranchManifest{
+			Version: 5, Container: tree.family, Branch: tree.branch, PublicationID: "publication-" + tree.branch, Kind: "stop",
+			CreatedAt: time.Now().UTC(), Filesystems: []coldFilesystemSnapshot{{
+				Root: cluster.FilesystemRootDescriptor{
+					Source: "rootfs", RepositoryID: "repository", RestoreID: "repository", BranchID: "ttc-publish-" + tree.branch,
+					Root: tree.object.String(), BaseRoot: base.object.String(), NextInode: 10,
+				},
+				Origins: []uint64{uint64(tree.object.Snapshot)},
+			}},
+		}
+		path := coldManifestPath(sharedRoot, manifest.Container, manifest.Branch, manifest.PublicationID)
+		if err := writeDurableJSON(path, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		relative, err := filepath.Rel(sharedRoot, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.Branches[tree.branch] = cluster.BranchAuthority{FamilyID: tree.family, BranchID: tree.branch, PublicationID: manifest.PublicationID, Roots: cluster.DurableRoots{FilesystemRoot: relative}}
+	}
+	trees := []branchRoot{{"fork-1", "f", tree}, {"family", "g", missedTree}}
+	bases := []branchRoot{{"fork-1", "f", base}, {"family", "g", missedBase}}
+	for index := range trees {
+		publish(trees[index], bases[index])
+	}
+	var log bytes.Buffer
+	service := &sharedReferenceService{sharedRoot: sharedRoot, packs: packs, stderr: &log}
+	withLedger := func(fn func(*ttcsnapshot.ReferenceLedger) error) error { return fn(ledger) }
+	for pass := 1; pass <= 2; pass++ {
+		if err := service.reconcileColdReferencesOf(state, withLedger); err != nil {
+			t.Fatalf("pass %d with roots on collected objects: %v", pass, err)
+		}
+	}
+	name := func(root branchRoot) string {
+		identity := coldBranchReferenceIdentity(root.family, root.branch, "publication-"+root.branch)
+		return fmt.Sprintf("root/cold/%x", sha256.Sum256([]byte(identity+"\x00rootfs\x00"+root.object.String())))
+	}
+	references := ledger.References()
+	for _, root := range trees {
+		if got := references[name(root)]; got != root.object {
+			t.Fatalf("branch %q's tree is not retained: the references are %v", root.branch, references)
+		}
+	}
+	var want []string
+	for _, root := range bases {
+		if got, ok := references[name(root)]; ok {
+			t.Fatalf("branch %q's diff base is retained as %s", root.branch, got)
+		}
+		want = append(want, fmt.Sprintf("ttcd: warning: the diff base of filesystem \"rootfs\" of branch %q of %q is object %s, which shared origin %d no longer holds; the shared GC leaves it out", root.branch, root.family, root.object, root.object.Snapshot))
+	}
+	got := strings.Split(strings.TrimSuffix(log.String(), "\n"), "\n")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the passes logged %q, want %q, each once", got, want)
+	}
+	// Collection goes on, and keeps the trees.
+	if _, err := ledger.Collect(16); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range trees {
+		if ledger.Collected(root.object) {
+			t.Fatalf("branch %q's tree was collected", root.branch)
 		}
 	}
 }

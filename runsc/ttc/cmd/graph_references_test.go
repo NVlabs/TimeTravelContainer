@@ -824,15 +824,20 @@ func TestSharedSingleReleaseSurvivesCoordinatorReceiptLoss(t *testing.T) {
 	}
 }
 
-// A node's claim on an object that its shared origin no longer holds keeps
-// nothing, and a coordinator's rebuild leaves it out. The claim failed every
-// rebuild, "owned object ... cannot be retained", and with them the cluster's
-// shared GC and every publication, for good. A node whose remote fork had
-// been rehydrated failed its start, "graph memory handoff failed", and went
-// offline: the coordinator collected the fork's handoff root, which only the
-// node's claims had kept, and compacted it out of the origin's pack, and the
-// node started again with the claims.
-func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
+// rebuildFixture is a cluster of one node, node-a, whose authority has a
+// shared origin published with one object, kept.
+type rebuildFixture struct {
+	authority             *cluster.AuthorityCatalog
+	incarnation           string
+	origin                ttcsnapshot.SnapshotID
+	kept                  ttcsnapshot.ObjectID
+	sharedRoot, localRoot string
+	packs                 *ttcsnapshot.SharedPackStore
+	graph                 *ttcsnapshot.Store
+}
+
+func newRebuildFixture(t *testing.T) *rebuildFixture {
+	t.Helper()
 	shared := cluster.NewSharedCluster(t.TempDir())
 	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
 	if err != nil {
@@ -872,7 +877,7 @@ func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
 	}
 	origin := ttcsnapshot.SnapshotID(allocation.First)
 
-	// The origin, published with one object, which a claim keeps.
+	// The origin, published with one object.
 	sharedRoot, localRoot := t.TempDir(), t.TempDir()
 	graph, err := ttcsnapshot.Open(filepath.Join(localRoot, "graph"))
 	if err != nil {
@@ -903,6 +908,36 @@ func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
 	if err := authority.PublishSnapshotOrigin("node-a", record.Incarnation, uint64(origin)); err != nil {
 		t.Fatal(err)
 	}
+	return &rebuildFixture{
+		authority: authority, incarnation: record.Incarnation, origin: origin, kept: kept,
+		sharedRoot: sharedRoot, localRoot: localRoot, packs: packs, graph: graph,
+	}
+}
+
+// coordinator returns the fixture's node's shared reference service, which
+// names what it leaves out on log, and the shared-GC lease it takes.
+func (f *rebuildFixture) coordinator(t *testing.T, log *bytes.Buffer) (*sharedReferenceService, cluster.SharedGCLease) {
+	t.Helper()
+	service := newSharedReferenceService(f.sharedRoot, f.localRoot, "node-a", f.incarnation, f.authority, f.packs, f.graph, &distributedSourceRuntime{})
+	service.stderr = log
+	lease, err := f.authority.AcquireSharedGCLease("node-a", f.incarnation, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, lease
+}
+
+// A node's claim on an object that its shared origin no longer holds keeps
+// nothing, and a coordinator's rebuild leaves it out. The claim failed every
+// rebuild, "owned object ... cannot be retained", and with them the cluster's
+// shared GC and every publication, for good. A node whose remote fork had
+// been rehydrated failed its start, "graph memory handoff failed", and went
+// offline: the coordinator collected the fork's handoff root, which only the
+// node's claims had kept, and compacted it out of the origin's pack, and the
+// node started again with the claims.
+func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
+	f := newRebuildFixture(t)
+	origin, kept := f.origin, f.kept
 	// The node's claims: one on the kept object, and one on an object the
 	// origin's pack no longer holds, its release not yet recorded.
 	collected := ttcsnapshot.ObjectID{Snapshot: origin, Ordinal: 0x97, Kind: ttcsnapshot.ObjectKindMemoryNode}
@@ -913,7 +948,7 @@ func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
 			Container: "family", Branch: "f", State: state, CreatedAt: time.Now().UTC(),
 			Groups: []graphReferenceGroup{{Origin: uint64(origin), Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: object.String()}}, Retained: true}},
 		}
-		path, err := graphReferenceIntentPath(localRoot, operation)
+		path, err := graphReferenceIntentPath(f.localRoot, operation)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -929,12 +964,7 @@ func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
 	collectedName := claim("handoff-fork-1-collected", "releasing", collected)
 
 	var log bytes.Buffer
-	service := newSharedReferenceService(sharedRoot, localRoot, "node-a", record.Incarnation, authority, packs, graph, &distributedSourceRuntime{})
-	service.stderr = &log
-	lease, err := authority.AcquireSharedGCLease("node-a", record.Incarnation, 15*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
+	service, lease := f.coordinator(t, &log)
 	if err := service.activate(lease); err != nil {
 		t.Fatalf("activating the coordinator with a claim on a collected object: %v", err)
 	}
@@ -958,6 +988,102 @@ func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
 	// The claim's release, which waited for a coordinator, finishes.
 	if err := service.mutateRoots(origin, "handoff-fork-1-collected", []cluster.SnapshotRootBinding{{Slot: 0, Object: collected.String()}}, false); err != nil {
 		t.Fatalf("releasing the claim on the collected object: %v", err)
+	}
+}
+
+// A durable branch's root that names an object its shared origin no longer
+// holds keeps nothing, and a coordinator's rebuild and its passes leave it
+// out, naming it once. It failed every rebuild and every pass, "owned object
+// ... cannot be retained", and with them the cluster's shared GC, every
+// publication and the stop of the coordinator's node, for good: a remote
+// fork's filesystem diff base, which only its node's claim kept, was
+// collected while the node was offline, and the fork's next dehydration
+// published a cold manifest that names it.
+func TestCoordinatorLeavesOutColdRootsOfCollectedObjects(t *testing.T) {
+	f := newRebuildFixture(t)
+	collected := ttcsnapshot.ObjectID{Snapshot: f.origin, Ordinal: 0x51, Kind: ttcsnapshot.ObjectKindMetadata}
+	// The fork's dehydration: its tree's root is the kept object, and its
+	// diff base the collected one.
+	const source = "/run/ttc/rootfs-upper"
+	filesystem := coldFilesystemSnapshot{
+		Root: cluster.FilesystemRootDescriptor{
+			Source: source, RepositoryID: "repository", RestoreID: "repository", BranchID: "ttc-publish-1",
+			Root: f.kept.String(), BaseRoot: collected.String(), NextInode: 10,
+		},
+		Origins: []uint64{uint64(f.origin)},
+	}
+	manifest := coldBranchManifest{
+		Version: 5, Container: "fork-1", Branch: "f", PublicationID: "publication-1", Kind: "stop",
+		CreatedAt: time.Now().UTC(), Filesystems: []coldFilesystemSnapshot{filesystem},
+	}
+	path := coldManifestPath(f.sharedRoot, manifest.Container, manifest.Branch, manifest.PublicationID)
+	if err := writeDurableJSON(path, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	relative, err := filepath.Rel(f.sharedRoot, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authority.Create(cluster.PlacementRecord{
+		FamilyID: "fork-1", BranchID: "f", PhysicalContainer: "fork-1", PhysicalBranch: "f",
+		OwnerNode: "node-a", OwnerIncarnation: f.incarnation, State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	roots := cluster.DurableRoots{FilesystemRoot: relative}
+	if _, err := f.authority.EnsurePublicationReady("fork-1", "f", manifest.PublicationID, "exited", roots); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authority.CommitPublication("fork-1", "f", manifest.PublicationID, roots, "node-a", f.incarnation, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The names of the branch's roots, the tree's and the base's.
+	names, err := coldFilesystemRootReferences(&cluster.AuthorityState{NextSnapshotID: uint64(f.origin) + 1, SharedOrigins: map[uint64]bool{uint64(f.origin): true}},
+		coldBranchReferenceIdentity("fork-1", "f", manifest.PublicationID), filesystem)
+	if err != nil || len(names) != 2 {
+		t.Fatalf("the branch's root names are (%v, %v), want two", names, err)
+	}
+	var treeName, baseName string
+	for name, object := range names {
+		if object == f.kept {
+			treeName = name
+		} else {
+			baseName = name
+		}
+	}
+
+	var log bytes.Buffer
+	service, lease := f.coordinator(t, &log)
+	if err := service.activate(lease); err != nil {
+		t.Fatalf("activating the coordinator with a branch root on a collected object: %v", err)
+	}
+	check := func(when string) {
+		t.Helper()
+		var references map[string]ttcsnapshot.ObjectID
+		if err := service.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+			references = ledger.References()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := references[treeName]; got != f.kept {
+			t.Fatalf("%s, the ledger's references are %v, want the tree's root %s as %q", when, references, f.kept, treeName)
+		}
+		if got, ok := references[baseName]; ok {
+			t.Fatalf("%s, the ledger retained the diff base as %s", when, got)
+		}
+	}
+	check("after the rebuild")
+	// The coordinator's passes go on, as its node's stop then does.
+	for pass := 1; pass <= 2; pass++ {
+		if _, err := service.collectAndRetire(context.Background(), lease, 64); err != nil {
+			t.Fatalf("collection pass %d: %v", pass, err)
+		}
+	}
+	check("after two collection passes")
+	want := fmt.Sprintf("ttcd: warning: the diff base of filesystem %q of branch \"f\" of \"fork-1\" is object %s, which shared origin %d no longer holds; the shared GC leaves it out\n", source, collected, f.origin)
+	if log.String() != want {
+		t.Fatalf("the coordinator logged %q, want %q", log.String(), want)
 	}
 }
 

@@ -315,9 +315,50 @@ type sharedReferenceService struct {
 	// numbers its passes; see coldReferenceMutations.
 	coldMu   sync.Mutex
 	coldPass uint64
-	// stderr, if not nil, is where a rebuild names the claims it leaves out;
-	// see heldClaimReferences.
-	stderr io.Writer
+	// stderr, if not nil, is where the service names the references it leaves
+	// out, which keep nothing; see heldReferences. staleNamed holds those it
+	// has named, each once, and staleMu guards it.
+	stderr     io.Writer
+	staleMu    sync.Mutex
+	staleNamed map[string]struct{}
+}
+
+// nameStale names, on stderr and once in the daemon's life, the reference
+// name, which keeps nothing; warning says what it is. A pass of the shared GC
+// finds a stale root of a durable branch each time.
+func (s *sharedReferenceService) nameStale(name, warning string) {
+	if s == nil || s.stderr == nil {
+		return
+	}
+	s.staleMu.Lock()
+	defer s.staleMu.Unlock()
+	if _, named := s.staleNamed[name]; named {
+		return
+	}
+	if s.staleNamed == nil {
+		s.staleNamed = make(map[string]struct{})
+	}
+	s.staleNamed[name] = struct{}{}
+	fmt.Fprintf(s.stderr, "ttcd: warning: %s\n", warning)
+}
+
+// staleColdRoot is the warning that names a durable branch's root object that
+// keeps nothing, name; owner describes the root, if it is known.
+func staleColdRoot(name, owner string, object ttcsnapshot.ObjectID) string {
+	if owner == "" {
+		owner = fmt.Sprintf("shared reference %q", name)
+	}
+	return fmt.Sprintf("%s is object %s, which shared origin %d no longer holds; the shared GC leaves it out", owner, object, object.Snapshot)
+}
+
+// coldRootOwner describes root, which the cold manifest of branch of family
+// names for filesystem, for a warning: its tree's root, or its diff base.
+func coldRootOwner(family, branch string, filesystem coldFilesystemSnapshot, root ttcsnapshot.ObjectID) string {
+	what := "root"
+	if root.String() != filesystem.Root.Root {
+		what = "diff base"
+	}
+	return fmt.Sprintf("the %s of filesystem %q of branch %q of %q", what, filesystem.Root.Source, branch, family)
 }
 
 // electCoordinator asks this node's coordinator election to try for the
@@ -706,35 +747,43 @@ func incomingEdgeParent(name string) (ttcsnapshot.ObjectID, bool, error) {
 	return parent, true, nil
 }
 
-// heldClaimReferences splits claims, the roots nodes claim of an origin whose
-// objects are objects, into those whose object the origin holds and the sorted
-// names of the rest. An origin's pack keeps every object it was published with
-// until the coordinator collects one, once nothing it counts refers to it, and
-// compacts it out. A node may claim such an object still. The coordinator
-// counts no claim of a node gone offline, as a node goes whose start fails,
-// and the node keeps its claims to start again with: a node whose remote fork
-// had been rehydrated failed its start so, "graph memory handoff failed" (see
+// heldReferences splits references, roots that name objects of an origin
+// whose objects are objects, into those whose object the origin holds and the
+// sorted names of the rest, which keep nothing. An origin's pack keeps every
+// object it was published with until the coordinator collects one, once
+// nothing it counts refers to it, and compacts it out.
+//
+// A node may claim such an object still. The coordinator counts no claim of a
+// node gone offline, as a node goes whose start fails, and the node keeps its
+// claims to start again with: a node whose remote fork had been rehydrated
+// failed its start so, "graph memory handoff failed" (see
 // refreshDistributedGraphHandoffsAtStartup), and the fork's handoff root,
 // which only the node's claims kept, was collected. A node also claims a
 // collected object if it died after its release reached the ledger and before
 // its intent recorded that, or if it retained the object again by an
 // operation the ledger had applied and released before, which the ledger
-// takes for a replay and counts nothing of. Retained in the rebuild, the
-// claim failed it, "owned object ... cannot be retained", and every rebuild
-// after: no node could coordinate the shared GC, no publication could commit,
-// and the claim's own release, which waits for a coordinator, could not
-// finish either.
-func heldClaimReferences(objects []ttcsnapshot.Object, claims map[string]ttcsnapshot.ObjectID) (map[string]ttcsnapshot.ObjectID, []string) {
-	if len(claims) == 0 {
-		return claims, nil
+// takes for a replay and counts nothing of. A durable branch names one too:
+// the fork's filesystem diff base, which only its node's claim kept, was
+// collected with the handoff root, and the fork's next dehydration published
+// a cold manifest that names it.
+//
+// Retained in a rebuild, such a reference failed it, "owned object ...
+// cannot be retained", and every rebuild after: no node could coordinate the
+// shared GC, no publication could commit, and a claim's own release, which
+// waits for a coordinator, could not finish either. Retained by a pass of the
+// coordinator's, a branch's root failed the pass, and every one after, and
+// the stop of the coordinator's node with them.
+func heldReferences(objects []ttcsnapshot.Object, references map[string]ttcsnapshot.ObjectID) (map[string]ttcsnapshot.ObjectID, []string) {
+	if len(references) == 0 {
+		return references, nil
 	}
 	present := make(map[ttcsnapshot.ObjectID]struct{}, len(objects))
 	for _, object := range objects {
 		present[object.ID] = struct{}{}
 	}
-	held := make(map[string]ttcsnapshot.ObjectID, len(claims))
+	held := make(map[string]ttcsnapshot.ObjectID, len(references))
 	var stale []string
-	for name, object := range claims {
+	for name, object := range references {
 		if _, ok := present[object]; ok {
 			held[name] = object
 		} else {
@@ -787,10 +836,14 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 	// from immutable objects, never copied reference counters.
 	coldMemoryReferences := make(map[ttcsnapshot.SnapshotID]map[string]ttcsnapshot.ObjectID)
 	coldFilesystemReferences := make(map[ttcsnapshot.SnapshotID]map[string]ttcsnapshot.ObjectID)
-	addFilesystemRoots := func(identity, relative string) error {
+	// coldFilesystemOwners describes each of coldFilesystemReferences' roots,
+	// for the warning that names one that keeps nothing.
+	coldFilesystemOwners := make(map[string]string)
+	addFilesystemRoots := func(family, branch, publication, relative string) error {
 		if relative == "" {
 			return nil
 		}
+		identity := coldBranchReferenceIdentity(family, branch, publication)
 		path := filepath.Join(s.sharedRoot, relative)
 		if err := validateColdManifestPath(s.sharedRoot, path); err != nil {
 			return err
@@ -809,6 +862,7 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 					coldFilesystemReferences[root.Snapshot] = make(map[string]ttcsnapshot.ObjectID)
 				}
 				coldFilesystemReferences[root.Snapshot][name] = root
+				coldFilesystemOwners[name] = coldRootOwner(family, branch, filesystem, root)
 			}
 		}
 		return nil
@@ -832,8 +886,7 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			}
 		}
 		if !branch.Corrupted {
-			identity := coldBranchReferenceIdentity(branch.FamilyID, branch.BranchID, branch.PublicationID)
-			if err := addFilesystemRoots(identity, branch.Roots.FilesystemRoot); err != nil {
+			if err := addFilesystemRoots(branch.FamilyID, branch.BranchID, branch.PublicationID, branch.Roots.FilesystemRoot); err != nil {
 				return fail(fmt.Errorf("reading branch filesystem roots: %w", err))
 			}
 		}
@@ -866,8 +919,7 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			}
 		}
 		if publication.CandidateRoots.FilesystemRoot != "" {
-			identity := coldBranchReferenceIdentity(publication.FamilyID, publication.BranchID, publication.PublicationID)
-			if err := addFilesystemRoots(identity, publication.CandidateRoots.FilesystemRoot); err != nil {
+			if err := addFilesystemRoots(publication.FamilyID, publication.BranchID, publication.PublicationID, publication.CandidateRoots.FilesystemRoot); err != nil {
 				// Ready is committed before the publisher creates the cold
 				// manifest. Until the first origin handoff, the provider remains
 				// authoritative, so a missing candidate manifest is expected and
@@ -969,11 +1021,9 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 		for name, object := range coldMemoryReferences[manifest.Snapshot] {
 			references[name] = object
 		}
-		claims, stale := heldClaimReferences(objects, claimReferences[manifest.Snapshot])
+		claims, stale := heldReferences(objects, claimReferences[manifest.Snapshot])
 		for _, name := range stale {
-			if s.stderr != nil {
-				fmt.Fprintf(s.stderr, "ttcd: warning: shared reference claim %q names object %s, which shared origin %d no longer holds; the claim keeps nothing\n", name, claimReferences[manifest.Snapshot][name], manifest.Snapshot)
-			}
+			s.nameStale(name, fmt.Sprintf("shared reference claim %q names object %s, which shared origin %d no longer holds; the claim keeps nothing", name, claimReferences[manifest.Snapshot][name], manifest.Snapshot))
 		}
 		for name, object := range claims {
 			if previous, exists := references[name]; exists && previous != object {
@@ -981,7 +1031,11 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 			}
 			references[name] = object
 		}
-		for name, object := range coldFilesystemReferences[manifest.Snapshot] {
+		roots, stale := heldReferences(objects, coldFilesystemReferences[manifest.Snapshot])
+		for _, name := range stale {
+			s.nameStale(name, staleColdRoot(name, coldFilesystemOwners[name], coldFilesystemReferences[manifest.Snapshot][name]))
+		}
+		for name, object := range roots {
 			if previous, exists := references[name]; exists && previous != object {
 				return fail(fmt.Errorf("reference %q selects both %s and %s", name, previous, object))
 			}
@@ -1480,12 +1534,14 @@ func coldFilesystemRootReferences(state *cluster.AuthorityState, identity string
 // authoritativeColdReferences derives the small mutable root set selected by
 // the authority. The immutable object graph and its per-edge counts remain outside
 // consensus; only these branch-level roots change when a durable branch is
-// published, replaced, or removed.
-func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.AuthorityState) (map[string]ttcsnapshot.ObjectID, error) {
+// published, replaced, or removed. It describes each filesystem root by name,
+// for the warning that names one that keeps nothing (see coldRootOwner).
+func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.AuthorityState) (map[string]ttcsnapshot.ObjectID, map[string]string, error) {
 	if s == nil || state == nil || s.packs == nil {
-		return nil, errors.New("shared authority roots are unavailable")
+		return nil, nil, errors.New("shared authority roots are unavailable")
 	}
 	desired := make(map[string]ttcsnapshot.ObjectID)
+	owners := make(map[string]string)
 	memory := make(map[ttcsnapshot.SnapshotID]map[string]struct{})
 	addMemory := func(snapshot uint64, identity string) {
 		if snapshot == 0 {
@@ -1499,10 +1555,11 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 			memory[origin][identity] = struct{}{}
 		}
 	}
-	addFilesystem := func(identity, relative string) error {
+	addFilesystem := func(family, branch, publication, relative string) error {
 		if relative == "" {
 			return nil
 		}
+		identity := coldBranchReferenceIdentity(family, branch, publication)
 		path := filepath.Join(s.sharedRoot, relative)
 		if err := validateColdManifestPath(s.sharedRoot, path); err != nil {
 			return err
@@ -1521,6 +1578,7 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 					return fmt.Errorf("authority root %q selects both %s and %s", name, previous, root)
 				}
 				desired[name] = root
+				owners[name] = coldRootOwner(family, branch, filesystem, root)
 			}
 		}
 		return nil
@@ -1531,8 +1589,8 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 		}
 		identity := coldBranchReferenceIdentity(branch.FamilyID, branch.BranchID, branch.PublicationID)
 		addMemory(branch.Roots.MemorySnapshot, identity)
-		if err := addFilesystem(identity, branch.Roots.FilesystemRoot); err != nil {
-			return nil, err
+		if err := addFilesystem(branch.FamilyID, branch.BranchID, branch.PublicationID, branch.Roots.FilesystemRoot); err != nil {
+			return nil, nil, err
 		}
 	}
 	// Candidate roots bridge the committed provider-to-shared switch and the
@@ -1545,16 +1603,16 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 		}
 		identity := coldBranchReferenceIdentity(publication.FamilyID, publication.BranchID, publication.PublicationID)
 		addMemory(publication.CandidateRoots.MemorySnapshot, identity)
-		if err := addFilesystem(identity, publication.CandidateRoots.FilesystemRoot); err != nil {
+		if err := addFilesystem(publication.FamilyID, publication.BranchID, publication.PublicationID, publication.CandidateRoots.FilesystemRoot); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	}
 	for snapshot, identities := range memory {
 		manifest, err := s.packs.Manifest(snapshot)
 		if err != nil {
-			return nil, fmt.Errorf("reading authoritative memory origin %d: %w", snapshot, err)
+			return nil, nil, fmt.Errorf("reading authoritative memory origin %d: %w", snapshot, err)
 		}
 		for identity := range identities {
 			for name, object := range manifest.References {
@@ -1565,7 +1623,7 @@ func (s *sharedReferenceService) authoritativeColdReferences(state *cluster.Auth
 			}
 		}
 	}
-	return desired, nil
+	return desired, owners, nil
 }
 
 // reconcileAuthoritativeColdReferences keeps coordinator-local reference
@@ -1588,7 +1646,7 @@ func (s *sharedReferenceService) reconcileAuthoritativeColdReferences() error {
 // which holds coldMu, over state, the authority's, in the ledger withLedger
 // lends.
 func (s *sharedReferenceService) reconcileColdReferencesOf(state *cluster.AuthorityState, withLedger func(func(*ttcsnapshot.ReferenceLedger) error) error) error {
-	desired, err := s.authoritativeColdReferences(state)
+	desired, owners, err := s.authoritativeColdReferences(state)
 	if err != nil {
 		return err
 	}
@@ -1651,6 +1709,23 @@ func (s *sharedReferenceService) reconcileColdReferencesOf(state *cluster.Author
 	if err := s.importMissedSharedOrigins(state, desired, retain, withLedger); err != nil {
 		return err
 	}
+	// A root that names an object its origin no longer holds keeps nothing
+	// (see heldReferences). Its retain failed this pass and every one after,
+	// with them the coordinator's collections, and its node's stop.
+	if err := withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+		held := retain[:0]
+		for _, name := range retain {
+			if ledger.Collected(desired[name]) {
+				s.nameStale(name, staleColdRoot(name, owners[name], desired[name]))
+				continue
+			}
+			held = append(held, name)
+		}
+		retain = held
+		return nil
+	}); err != nil {
+		return err
+	}
 	s.coldPass++
 	mutations := coldReferenceMutations(desired, current, retain, release, s.coldPass)
 	return withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
@@ -1690,7 +1765,10 @@ func (s *sharedReferenceService) importMissedSharedOrigins(state *cluster.Author
 		for index, packed := range manifest.Objects {
 			objects[index] = packed.Object
 		}
-		references, err := missedOriginBaseline(state, origin, manifest.References, missed[origin])
+		// A name that selects an object the origin no longer holds keeps
+		// nothing; the pass leaves it out once the origin is in.
+		selecting, _ := heldReferences(objects, missed[origin])
+		references, err := missedOriginBaseline(state, origin, manifest.References, selecting)
 		if err != nil {
 			return err
 		}

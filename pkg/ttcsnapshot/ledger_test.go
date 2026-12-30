@@ -952,6 +952,42 @@ func TestReferenceLedgerRetiresOnlyEmptyDrainedOrigin(t *testing.T) {
 	}
 }
 
+// An object of an owned origin that the ledger no longer has is collected for
+// good: one it collected, or one the origin's manifest no longer held when the
+// origin came in. One still reclaiming is not, nor one of an origin the
+// ledger does not own.
+func TestReferenceLedgerCollected(t *testing.T) {
+	origin := SnapshotID(43)
+	kept := Object{ID: ObjectID{Snapshot: origin, Kind: ObjectKindMetadata, Ordinal: 1}}
+	dropped := Object{ID: ObjectID{Snapshot: origin, Kind: ObjectKindMetadata, Ordinal: 2}}
+	compacted := ObjectID{Snapshot: origin, Kind: ObjectKindMetadata, Ordinal: 3}
+	foreign := ObjectID{Snapshot: origin + 1, Kind: ObjectKindMetadata, Ordinal: 1}
+	ledger := NewReferenceLedger()
+	if err := ledger.ImportOrigin(origin, []Object{kept, dropped}, map[string]ObjectID{"root/kept": kept.ID, "root/dropped": dropped.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.ApplyReference("release-dropped", "root/dropped", dropped.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id   ObjectID
+		want bool
+	}{{kept.ID, false}, {dropped.ID, false}, {compacted, true}, {foreign, false}} {
+		if got := ledger.Collected(test.id); got != test.want {
+			t.Errorf("before collection, Collected(%s) = %t, want %t", test.id, got, test.want)
+		}
+	}
+	if got, err := ledger.Collect(16); err != nil || got != 1 {
+		t.Fatalf("Collect()=(%d, %v), want (1, nil)", got, err)
+	}
+	if !ledger.Collected(dropped.ID) || ledger.Collected(kept.ID) {
+		t.Fatalf("after collection, Collected() of the dropped object = %t and of the kept one = %t, want true and false", ledger.Collected(dropped.ID), ledger.Collected(kept.ID))
+	}
+	if err := ledger.ApplyReference("retain-dropped", "root/again", dropped.ID, true); err == nil {
+		t.Fatal("a collected object was retained again")
+	}
+}
+
 func TestReferenceLedgerOriginManifestExcludesPendingReclamation(t *testing.T) {
 	origin := SnapshotID(42)
 	child := Object{ID: ObjectID{Snapshot: origin, Kind: ObjectKindFile, Ordinal: 1}}
