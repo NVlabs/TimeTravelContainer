@@ -39,6 +39,15 @@ func makeSparse(t *testing.T, dir, name string, size int64, extents []Extent) (*
 		}
 		copy(want[e.Offset:], data)
 	}
+	// APFS allocates the gap that a write skips, and the extension of a
+	// truncate when data written before it is flushed: the gaps are punched
+	// once the data is flushed, and the file extended then.
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PunchZeros(file, size); err != nil {
+		t.Fatal(err)
+	}
 	if err := file.Truncate(size); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +119,12 @@ func TestDataExtentsAndCopyFile(t *testing.T) {
 	copied, err := DataExtents(destination, size)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// APFS allocates the extension of the copy's truncate as the data
+	// written before it is flushed, and a hole is punched in whole blocks:
+	// the block of the copy's last bytes may stay.
+	if n := len(copied); n == len(extents)+1 && copied[n-1].Offset == size&^(PageSize-1) && copied[n-1].End() == size {
+		copied = copied[:n-1]
 	}
 	if !reflect.DeepEqual(copied, extents) {
 		t.Errorf("the copy's extents are %v, want %v", copied, extents)

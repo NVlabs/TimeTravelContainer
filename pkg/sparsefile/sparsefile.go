@@ -109,7 +109,6 @@ func CopyFile(destination, source *os.File, size int64) error {
 	buffer := make([]byte, min(copyBufferSize, max(size, 1)))
 	var dataEnd int64
 	for _, e := range extents {
-		punchGap(destination, dataEnd, e.Offset-dataEnd)
 		for offset := e.Offset; offset < e.End(); {
 			n, err := source.ReadAt(buffer[:min(int64(len(buffer)), e.End()-offset)], offset)
 			if n > 0 {
@@ -126,6 +125,9 @@ func CopyFile(destination, source *os.File, size int64) error {
 				return err
 			}
 		}
+		// The gap before the extent, which APFS allocated as the extent's
+		// write skipped it: it is past the end until the write.
+		punchGap(destination, dataEnd, e.Offset-dataEnd)
 		dataEnd = e.End()
 	}
 	if err := destination.Truncate(size); err != nil {
