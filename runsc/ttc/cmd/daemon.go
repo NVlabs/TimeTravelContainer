@@ -9488,6 +9488,11 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 		if !forwarded {
 			s.recordCommandEvents(opts.dataRoot, request.Args, status, mutationBackend.resolvedFamilies, request.Requester)
 		}
+		if status != 0 && !unlocked {
+			if err := mutationBackend.releaseFailedLifecycleClaims(request.Args); err != nil {
+				fmt.Fprintf(&mutationStderr, "ttcd: warning: %v\n", err)
+			}
+		}
 		if status == 0 && !forwarded {
 			// Publication runs outside the lifecycle lock. It may unplace a
 			// dehydration after the pre-command claim but before rehydrate
@@ -9553,6 +9558,11 @@ func (s *daemonServer) handle(conn net.Conn, serverErrors io.Writer) {
 	// What the command changed, it resolves anew after.
 	backend.claimedAuthority.discard()
 	s.recordCommandEvents(opts.dataRoot, request.Args, status, backend.resolvedFamilies, request.Requester)
+	if status != 0 && !listing {
+		if err := backend.releaseFailedLifecycleClaims(request.Args); err != nil {
+			fmt.Fprintf(backend.stderr, "ttcd: warning: %v\n", err)
+		}
+	}
 	if status == 0 {
 		if err := s.reclaimCompletedLifecycleTargets(backend, request.Args); err != nil {
 			fmt.Fprintf(backend.stderr, "ttcd: claiming completed rehydration placement: %v\n", err)

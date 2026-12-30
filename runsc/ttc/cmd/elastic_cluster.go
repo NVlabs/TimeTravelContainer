@@ -418,8 +418,9 @@ func (e *branchMigratingError) Error() string {
 
 // materializingClaimWait is how long after a branch's claim for a node a
 // command of the branch waits for the start or rehydration that claimed it. A
-// claim older is one that a failed command left, which only a lifecycle
-// command retries.
+// claim older is one that a failed command could not release (see
+// releaseFailedLifecycleClaims), or a killed daemon left, which only a
+// lifecycle command retries.
 const materializingClaimWait = 90 * time.Second
 
 // placementAfterClaims is daemonCommandPlacementWithCatalog for a command a
@@ -570,9 +571,10 @@ func daemonCommandPlacementWithCatalog(dataRoot string, placements cluster.Place
 								claimMaterializing = true
 							case "dehydrated", "exited", "materializing":
 								// A branch whose rehydration or start failed
-								// stays claimed by the node it failed on, and
-								// can still be removed there. The claim made
-								// its lifecycle the placement's.
+								// and kept its claim stays claimed by the
+								// node it failed on, and can still be removed
+								// there. The claim made its lifecycle the
+								// placement's.
 								claimMaterializing = args[0] == "rm"
 							}
 						}
@@ -2670,9 +2672,11 @@ func lifecycleTargetsHeld(backend *runtimeBackend, args []string) (bool, error) 
 // unplaced branch, and a successful operation may remain routed to its former
 // owner.
 //
-// A claim intentionally remains owned by this node if rehydration itself
-// fails. Retrying is then routed back to the node that may hold local staging
-// state, while node drain can still move or republish the cold branch.
+// A command that fails releases the claim of a branch it made nothing of
+// (see releaseFailedLifecycleClaims). One whose branch it changed, or that a
+// runtime here may run, stays this node's: a retry is routed back to the node
+// that may hold state of the branch, and a drain can still move or republish
+// the cold branch.
 func (s *daemonServer) claimUnplacedLifecycleTargets(backend *runtimeBackend, args []string) error {
 	return s.claimLifecycleTargets(backend, args, true)
 }
@@ -8343,15 +8347,14 @@ var stopBranchesOfLostRuntimes = func(b *runtimeBackend, targets []string) error
 
 // releaseStaleClaims releases the placements this node holds claimed for a
 // start or a rehydration that did not make its branch run (see
-// claimUnplacedLifecycleTargets), and reports whether there were any. Such a
-// claim stays the node's when its command fails, so that a retry comes back
-// here, but a drain has no runtime of the branch to move: it refused the
-// claim, "branch ... remains transiently materializing on drained node", and
-// the node could not stop. The branch's record has it as the claim found it,
-// process-free and published, so that the shared root holds all of it, and
-// released, it can start or rehydrate again on any node. The caller holds the
-// data root's lock with no long operation under way, as a drain does: no
-// command is making such a branch run.
+// claimUnplacedLifecycleTargets), and reports whether there were any. A
+// command that failed so releases its claim itself (see
+// releaseFailedLifecycleClaims), but one a killed daemon left, or that its
+// command could not release, stays, and a drain has no runtime of the branch
+// to move: it refused the claim, "branch ... remains transiently
+// materializing on drained node", and the node could not stop. The caller
+// holds the data root's lock with no long operation under way, as a drain
+// does: no command is making such a branch run.
 func (b *runtimeBackend) releaseStaleClaims() (bool, error) {
 	placements, err := b.placementCatalog()
 	if err != nil {
@@ -8361,63 +8364,128 @@ func (b *runtimeBackend) releaseStaleClaims() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	store := b.containerStore()
 	released := false
 	for _, record := range records {
 		if record.OwnerNode != b.nodeID || record.State != cluster.PlacementMaterializing {
 			continue
 		}
-		physical, physicalBranch := record.PhysicalContainer, record.PhysicalBranch
-		if physical == "" {
-			physical = record.FamilyID
+		ok, err := b.releaseStaleClaim(placements, record)
+		released = released || ok
+		if err != nil {
+			return released, err
 		}
-		if physicalBranch == "" {
-			physicalBranch = record.BranchID
-		}
-		info, err := store.LoadContainer(physical)
-		if errors.Is(err, os.ErrNotExist) {
-			// A claim of a branch of a family that nothing records, as a
-			// removal that failed after it deleted the family's record left
-			// one, can make nothing run, and goes, as reconciliation removes
-			// a placement of the node's whose branch it does not know. Kept,
-			// the drain refused it, "branch wf14@x remains transiently
-			// materializing on drained node", and the node could not stop.
-			if recordless, recordErr := b.familyRecordless(record.FamilyID); recordErr == nil && recordless {
-				if err := placements.Remove(record.FamilyID, record.BranchID, record.Generation); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return released, fmt.Errorf("removing the claim of %s@%s, a branch of a family that has no record: %w", record.FamilyID, record.BranchID, err)
-				}
-				released = true
-				if err := b.retireTransactionsForRemovedPlacement(record); err != nil {
-					return released, err
-				}
-				log.Infof("Removed the claim of %s@%s, a branch of a family that has no record", record.FamilyID, record.BranchID)
+	}
+	return released, nil
+}
+
+// releaseStaleClaim releases record, a placement this node holds claimed for
+// a start or a rehydration, if the claim made nothing run: the branch's
+// record has it as the claim found it, process-free and published, so that
+// the shared root holds all of it, and no runtime here may run it. Released,
+// the branch can start or rehydrate again on any node. It reports whether it
+// released the claim. The caller holds the branch's lifecycle lock, and no
+// long operation is working on the branch.
+func (b *runtimeBackend) releaseStaleClaim(placements cluster.PlacementCatalog, record cluster.PlacementRecord) (bool, error) {
+	store := b.containerStore()
+	physical, physicalBranch := record.PhysicalContainer, record.PhysicalBranch
+	if physical == "" {
+		physical = record.FamilyID
+	}
+	if physicalBranch == "" {
+		physicalBranch = record.BranchID
+	}
+	info, err := store.LoadContainer(physical)
+	if errors.Is(err, os.ErrNotExist) {
+		// A claim of a branch of a family that nothing records, as a
+		// removal that failed after it deleted the family's record left
+		// one, can make nothing run, and goes, as reconciliation removes
+		// a placement of the node's whose branch it does not know. Kept,
+		// the drain refused it, "branch wf14@x remains transiently
+		// materializing on drained node", and the node could not stop.
+		if recordless, recordErr := b.familyRecordless(record.FamilyID); recordErr == nil && recordless {
+			if err := placements.Remove(record.FamilyID, record.BranchID, record.Generation); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return false, fmt.Errorf("removing the claim of %s@%s, a branch of a family that has no record: %w", record.FamilyID, record.BranchID, err)
 			}
-			continue
+			if err := b.retireTransactionsForRemovedPlacement(record); err != nil {
+				return true, err
+			}
+			log.Infof("Removed the claim of %s@%s, a branch of a family that has no record", record.FamilyID, record.BranchID)
+			return true, nil
 		}
+		return false, nil
+	}
+	if err != nil {
+		return false, nil
+	}
+	branch, err := persistentBranchInfo(info, physicalBranch)
+	if err != nil || !staleClaimRecord(b.nodeID, branch) || b.runtimeMayRun(physical, physicalBranch) {
+		return false, nil
+	}
+	name := record.FamilyName
+	if name == "" {
+		name = record.FamilyID
+	}
+	target := selector{container: name, branch: record.BranchID}
+	if _, err := placements.Unplace(record.FamilyID, record.BranchID, b.nodeID, record.OwnerIncarnation, record.Generation, time.Now()); err != nil {
+		return false, fmt.Errorf("releasing the claim of %s: %w", target, err)
+	}
+	// The authority first, then the record, as a publication does: a
+	// later claim reads the record's owner as it is.
+	if err := store.CompareAndSwapBranchNodeID(info.ID, physicalBranch, b.nodeID, ""); err != nil {
+		return true, fmt.Errorf("recording the release of the claim of %s: %w", target, err)
+	}
+	log.Infof("Released the claim of %s, which a start or a rehydration left", target)
+	return true, nil
+}
+
+// releaseFailedLifecycleClaims releases, as a drain does (see
+// releaseStaleClaim), the claims this node holds of the branches that args,
+// a start, rehydration or restart that failed, names and made nothing of.
+// Kept, such a claim stranded its branch on the node: a rehydration that
+// failed on a node whose disk was full left the branch materializing there,
+// every other command of it waited 90 s and was refused, "only lifecycle
+// recovery may retry it", and so was a rehydration on another node, "branch
+// is already placed on node ...", until the node had room again or stopped.
+// A branch that another request's long operation is working on keeps its
+// claim. Other commands, whose operands lifecycleCommandOperands does not
+// name, release nothing, and neither does an attached start that made its
+// branch run and gave up its locks (see signalLifecycleReady), whatever its
+// process's status: another request may have claimed the branch since. The
+// caller holds the lifecycle locks the command held.
+func (b *runtimeBackend) releaseFailedLifecycleClaims(args []string) error {
+	if b.nodeID == "" || b.releasedForAttach {
+		return nil
+	}
+	operands, err := lifecycleCommandOperands(args)
+	if err != nil || len(operands) == 0 {
+		return nil
+	}
+	placements, err := b.placementCatalog()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, operand := range operands {
+		target, err := parseSelector(operand)
 		if err != nil {
 			continue
 		}
-		branch, err := persistentBranchInfo(info, physicalBranch)
-		if err != nil || !staleClaimRecord(b.nodeID, branch) || b.runtimeMayRun(physical, physicalBranch) {
+		resolved, info, err := b.resolveSelectorOf(target)
+		if err != nil {
 			continue
 		}
-		name := record.FamilyName
-		if name == "" {
-			name = record.FamilyID
+		record, err := placements.Lookup(logicalFamilyID(info), target.branch)
+		if err != nil || record.OwnerNode != b.nodeID || record.State != cluster.PlacementMaterializing {
+			continue
 		}
-		target := selector{container: name, branch: record.BranchID}
-		if _, err := placements.Unplace(record.FamilyID, record.BranchID, b.nodeID, record.OwnerIncarnation, record.Generation, time.Now()); err != nil {
-			return released, fmt.Errorf("releasing the claim of %s: %w", target, err)
+		if _, busy := b.operations.conflicting(info.ID, []string{resolved.branch}); busy {
+			continue
 		}
-		released = true
-		// The authority first, then the record, as a publication does: a
-		// later claim reads the record's owner as it is.
-		if err := store.CompareAndSwapBranchNodeID(info.ID, physicalBranch, b.nodeID, ""); err != nil {
-			return released, fmt.Errorf("recording the release of the claim of %s: %w", target, err)
+		if _, err := b.releaseStaleClaim(placements, *record); err != nil {
+			errs = append(errs, err)
 		}
-		log.Infof("Released the claim of %s, which a start or a rehydration left", target)
 	}
-	return released, nil
+	return errors.Join(errs...)
 }
 
 // staleClaimRecord reports whether branch, the record of a branch whose

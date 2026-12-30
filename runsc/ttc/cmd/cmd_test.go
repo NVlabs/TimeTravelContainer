@@ -7436,29 +7436,11 @@ exit 2
 // rehydrate again on any node.
 func TestDrainReleasesAClaimAFailedCommandLeft(t *testing.T) {
 	claimed := func(owner string, edit func(*ttcbundle.BranchInfo)) (*runtimeBackend, *cluster.PlacementStore) {
-		b, _ := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
-			main := &info.Branches[0]
-			main.PublicationID, main.StorageState, main.NodeID = "publication-old", "shared", "node-a"
-			if edit != nil {
-				edit(main)
-			}
-		})
-		placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := placements.Create(cluster.PlacementRecord{
-			FamilyID: "demo", BranchID: defaultBranchID, PhysicalContainer: "demo", PhysicalBranch: defaultBranchID,
-			OwnerNode: owner, OwnerIncarnation: "inc", State: cluster.PlacementMaterializing,
-		}, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-		b.nodeID = "node-a"
-		b.distributedSource = &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}}
-		return b, placements
+		return claimedBranchFixture(t, owner, cluster.PlacementMaterializing, edit)
 	}
 	check := func(name string, b *runtimeBackend, placements *cluster.PlacementStore, release bool) {
 		t.Helper()
+		before := claimedBranchRecord(t, b)
 		released, err := b.releaseStaleClaims()
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -7466,24 +7448,7 @@ func TestDrainReleasesAClaimAFailedCommandLeft(t *testing.T) {
 		if released != release {
 			t.Errorf("%s: released %t, want %t", name, released, release)
 		}
-		record, err := placements.Lookup("demo", defaultBranchID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if unplaced := record.State == cluster.PlacementUnplaced && record.OwnerNode == ""; unplaced != release {
-			t.Errorf("%s: placement %s on %q, want it unplaced %t", name, record.State, record.OwnerNode, release)
-		}
-		info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
-		if err != nil {
-			t.Fatal(err)
-		}
-		branch, err := persistentBranchInfo(info, defaultBranchID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if unplaced := branch.Unplaced && branch.NodeID == ""; unplaced != release {
-			t.Errorf("%s: record on %q, unplaced %t, want it unplaced %t", name, branch.NodeID, branch.Unplaced, release)
-		}
+		checkClaimReleased(t, name, b, placements, before, release)
 	}
 	for _, test := range []struct {
 		name    string
@@ -7530,6 +7495,159 @@ exit 2
 		t.Fatal(err)
 	}
 	check("in a runtime that cannot be listed", b, placements, false)
+}
+
+// claimedBranchFixture is failedStartFixture's backend, a cluster node,
+// node-a, whose family demo has its main branch exited, published and
+// recorded on node-a, as edit then changes it, and placed on owner in state,
+// as PlacementMaterializing claims it for a start or a rehydration.
+func claimedBranchFixture(t *testing.T, owner string, state cluster.PlacementState, edit func(*ttcbundle.BranchInfo)) (*runtimeBackend, *cluster.PlacementStore) {
+	t.Helper()
+	b, _ := failedStartFixture(t, "", func(info *ttcbundle.ContainerInfo) {
+		main := &info.Branches[0]
+		main.PublicationID, main.StorageState, main.NodeID = "publication-old", "shared", "node-a"
+		if edit != nil {
+			edit(main)
+		}
+	})
+	placements, err := cluster.OpenPlacementStore(filepath.Join(t.TempDir(), "placements"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placements.Create(cluster.PlacementRecord{
+		FamilyID: "demo", BranchID: defaultBranchID, PhysicalContainer: "demo", PhysicalBranch: defaultBranchID,
+		OwnerNode: owner, OwnerIncarnation: "inc", State: state,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	b.nodeID = "node-a"
+	b.distributedSource = &distributedSourceRuntime{placements: placements, transactions: &listedTransactions{}}
+	return b, placements
+}
+
+// claimedBranchRecord is the record of claimedBranchFixture's branch.
+func claimedBranchRecord(t *testing.T, b *runtimeBackend) ttcbundle.BranchInfo {
+	t.Helper()
+	info, err := ttcbundle.Store{Root: b.dataRoot}.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := persistentBranchInfo(info, defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return branch
+}
+
+// checkClaimReleased checks that the claim of claimedBranchFixture's branch
+// was released, in the authority and in the branch's record, if release, and
+// otherwise that the claim is kept and the record's owner is as it was before.
+func checkClaimReleased(t *testing.T, name string, b *runtimeBackend, placements *cluster.PlacementStore, before ttcbundle.BranchInfo, release bool) {
+	t.Helper()
+	record, err := placements.Lookup("demo", defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unplaced := record.State == cluster.PlacementUnplaced && record.OwnerNode == ""; unplaced != release {
+		t.Errorf("%s: placement %s on %q, want it unplaced %t", name, record.State, record.OwnerNode, release)
+	}
+	branch := claimedBranchRecord(t, b)
+	if release && (!branch.Unplaced || branch.NodeID != "") {
+		t.Errorf("%s: record on %q, unplaced %t, want it unplaced", name, branch.NodeID, branch.Unplaced)
+	}
+	if !release && (branch.Unplaced != before.Unplaced || branch.NodeID != before.NodeID) {
+		t.Errorf("%s: record on %q, unplaced %t, want it on %q, unplaced %t, as before", name, branch.NodeID, branch.Unplaced, before.NodeID, before.Unplaced)
+	}
+}
+
+// claimTakenAfterLookup is a placement catalog whose branches node-b claims
+// once the first lookup has read the branch's claim, as a node that fenced the
+// claim's node takes its placements while a command of that node runs.
+type claimTakenAfterLookup struct {
+	*cluster.PlacementStore
+	t     *testing.T
+	taken bool
+}
+
+func (p *claimTakenAfterLookup) Lookup(family, branch string) (*cluster.PlacementRecord, error) {
+	record, err := p.PlacementStore.Lookup(family, branch)
+	if err != nil || p.taken {
+		return record, err
+	}
+	p.taken = true
+	now := time.Now()
+	unplaced, err := p.PlacementStore.Unplace(family, branch, record.OwnerNode, record.OwnerIncarnation, record.Generation, now)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if _, err := p.PlacementStore.ClaimUnplaced(family, branch, "node-b", "inc-b", record.PhysicalContainer, record.PhysicalBranch, unplaced.Generation, cluster.PlacementMaterializing, now); err != nil {
+		p.t.Fatal(err)
+	}
+	return record, nil
+}
+
+// A start, rehydration or restart of a branch of a cluster that fails once it
+// has claimed the branch for its node, as a rehydration on a node whose disk
+// is full does, releases the claim of a branch it made nothing of, as a
+// drain does. Kept, every other command of the branch waited 90 s and was
+// refused, "only lifecycle recovery may retry it", and so was a rehydration
+// on another node, "branch is already placed on node ...". Another command's
+// claim stays, and so does the claim of a branch that the command changed,
+// one that another node holds or took after the release resolved the branch,
+// one of a branch placed here, one of a branch that another request's long
+// operation is working on, and any of an attached start that ran its branch
+// and gave up its locks, which ends with its process's status.
+func TestAFailedLifecycleCommandReleasesItsClaim(t *testing.T) {
+	dehydrated := func(branch *ttcbundle.BranchInfo) { branch.State = "dehydrated" }
+	for _, test := range []struct {
+		name  string
+		args  []string
+		owner string
+		state cluster.PlacementState
+		edit  func(*ttcbundle.BranchInfo)
+		busy  bool
+		ran   bool
+		// taken has node-b claim the branch once the release's resolution
+		// has read node-a's claim.
+		taken   bool
+		release bool
+	}{
+		{name: "rehydrate", args: []string{"rehydrate", "demo@main"}, owner: "node-a", edit: dehydrated, release: true},
+		{name: "start", args: []string{"start", "demo@main"}, owner: "node-a", release: true},
+		{name: "attached start", args: []string{"start", "-ai", "demo@main"}, owner: "node-a", release: true},
+		{name: "restart", args: []string{"restart", "--time", "3", "demo@main"}, owner: "node-a", release: true},
+		{name: "another command", args: []string{"exec", "demo@main", "true"}, owner: "node-a"},
+		{name: "recorded running", args: []string{"start", "demo@main"}, owner: "node-a", edit: func(branch *ttcbundle.BranchInfo) { branch.State = "running" }},
+		// A claim of another node's that its record has yet to name.
+		{name: "claimed by another node", args: []string{"rehydrate", "demo@main"}, owner: "node-b", edit: func(branch *ttcbundle.BranchInfo) {
+			branch.State, branch.NodeID, branch.Unplaced = "dehydrated", "", true
+		}},
+		{name: "taken after the resolution", args: []string{"rehydrate", "demo@main"}, owner: "node-a", edit: dehydrated, taken: true},
+		{name: "placed running", args: []string{"start", "demo@main"}, owner: "node-a", state: cluster.PlacementRunning},
+		{name: "worked on", args: []string{"rehydrate", "demo@main"}, owner: "node-a", edit: dehydrated, busy: true},
+		{name: "attached start that ran", args: []string{"start", "-a", "demo@main"}, owner: "node-a", ran: true},
+	} {
+		state := test.state
+		if state == "" {
+			state = cluster.PlacementMaterializing
+		}
+		b, placements := claimedBranchFixture(t, test.owner, state, test.edit)
+		b.releasedForAttach = test.ran
+		if test.taken {
+			b.distributedSource.placements = &claimTakenAfterLookup{PlacementStore: placements, t: t}
+		}
+		if test.busy {
+			b.operations = &familyOperations{}
+			if err := b.operations.begin(&familyOperation{longOperation: longOperation{branch: defaultBranchID, state: "dehydrating"}, id: "demo", name: "demo", started: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := claimedBranchRecord(t, b)
+		if err := b.releaseFailedLifecycleClaims(test.args); err != nil {
+			t.Errorf("%s: %v", test.name, err)
+		}
+		checkClaimReleased(t, test.name, b, placements, before, test.release)
+	}
 }
 
 // recordlessFamilyFixture is failedStartFixture's backend, a cluster node,
