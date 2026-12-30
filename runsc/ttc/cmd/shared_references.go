@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -314,6 +315,9 @@ type sharedReferenceService struct {
 	// numbers its passes; see coldReferenceMutations.
 	coldMu   sync.Mutex
 	coldPass uint64
+	// stderr, if not nil, is where a rebuild names the claims it leaves out;
+	// see heldClaimReferences.
+	stderr io.Writer
 }
 
 // electCoordinator asks this node's coordinator election to try for the
@@ -702,6 +706,45 @@ func incomingEdgeParent(name string) (ttcsnapshot.ObjectID, bool, error) {
 	return parent, true, nil
 }
 
+// heldClaimReferences splits claims, the roots nodes claim of an origin whose
+// objects are objects, into those whose object the origin holds and the sorted
+// names of the rest. An origin's pack keeps every object it was published with
+// until the coordinator collects one, once nothing it counts refers to it, and
+// compacts it out. A node may claim such an object still. The coordinator
+// counts no claim of a node gone offline, as a node goes whose start fails,
+// and the node keeps its claims to start again with: a node whose remote fork
+// had been rehydrated failed its start so, "graph memory handoff failed" (see
+// refreshDistributedGraphHandoffsAtStartup), and the fork's handoff root,
+// which only the node's claims kept, was collected. A node also claims a
+// collected object if it died after its release reached the ledger and before
+// its intent recorded that, or if it retained the object again by an
+// operation the ledger had applied and released before, which the ledger
+// takes for a replay and counts nothing of. Retained in the rebuild, the
+// claim failed it, "owned object ... cannot be retained", and every rebuild
+// after: no node could coordinate the shared GC, no publication could commit,
+// and the claim's own release, which waits for a coordinator, could not
+// finish either.
+func heldClaimReferences(objects []ttcsnapshot.Object, claims map[string]ttcsnapshot.ObjectID) (map[string]ttcsnapshot.ObjectID, []string) {
+	if len(claims) == 0 {
+		return claims, nil
+	}
+	present := make(map[ttcsnapshot.ObjectID]struct{}, len(objects))
+	for _, object := range objects {
+		present[object.ID] = struct{}{}
+	}
+	held := make(map[string]ttcsnapshot.ObjectID, len(claims))
+	var stale []string
+	for name, object := range claims {
+		if _, ok := present[object]; ok {
+			held[name] = object
+		} else {
+			stale = append(stale, name)
+		}
+	}
+	sort.Strings(stale)
+	return held, stale
+}
+
 func manifestReferenceIsLive(state *cluster.AuthorityState, name string) (bool, error) {
 	parent, edge, err := incomingEdgeParent(name)
 	if err != nil || !edge {
@@ -926,7 +969,13 @@ func (s *sharedReferenceService) rebuildLedger(lease cluster.SharedGCLease) (*tt
 		for name, object := range coldMemoryReferences[manifest.Snapshot] {
 			references[name] = object
 		}
-		for name, object := range claimReferences[manifest.Snapshot] {
+		claims, stale := heldClaimReferences(objects, claimReferences[manifest.Snapshot])
+		for _, name := range stale {
+			if s.stderr != nil {
+				fmt.Fprintf(s.stderr, "ttcd: warning: shared reference claim %q names object %s, which shared origin %d no longer holds; the claim keeps nothing\n", name, claimReferences[manifest.Snapshot][name], manifest.Snapshot)
+			}
+		}
+		for name, object := range claims {
 			if previous, exists := references[name]; exists && previous != object {
 				return fail(fmt.Errorf("reference %q selects both %s and %s", name, previous, object))
 			}

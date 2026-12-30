@@ -7593,6 +7593,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 	var sharedReferences *sharedReferenceService
 	if clusterRuntime != nil {
 		sharedReferences = newSharedReferenceService(dataRoot, localRoot, clusterRuntime.nodeRecord.NodeID, clusterRuntime.nodeRecord.Incarnation, clusterRuntime.catalog, sharedObjects, snapshotGraph, clusterRuntime.source)
+		sharedReferences.stderr = stderr
 		server.sharedReferences = sharedReferences
 	}
 	var publicationQueue *ttcstorage.Queue

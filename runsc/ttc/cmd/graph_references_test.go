@@ -666,6 +666,143 @@ func TestSharedSingleReleaseSurvivesCoordinatorReceiptLoss(t *testing.T) {
 	}
 }
 
+// A node's claim on an object that its shared origin no longer holds keeps
+// nothing, and a coordinator's rebuild leaves it out. The claim failed every
+// rebuild, "owned object ... cannot be retained", and with them the cluster's
+// shared GC and every publication, for good. A node whose remote fork had
+// been rehydrated failed its start, "graph memory handoff failed", and went
+// offline: the coordinator collected the fork's handoff root, which only the
+// node's claims had kept, and compacted it out of the origin's pack, and the
+// node started again with the claims.
+func TestCoordinatorRebuildLeavesOutClaimsOnCollectedObjects(t *testing.T) {
+	shared := cluster.NewSharedCluster(t.TempDir())
+	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heartbeat.Stop)
+	self := cluster.AuthorityRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute, ControlURL: "http://node-a:7443", Epoch: 1}
+	if won, err := shared.ClaimEpoch(self); err != nil || !won {
+		t.Fatalf("claiming epoch 1: %t, %v", won, err)
+	}
+	if err := shared.WriteAuthority(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.PrepareEpoch(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+	node := cluster.NewAuthorityNode("node-a", 0, shared.ReadAuthority)
+	if err := node.Hold(cluster.AuthorityOptions{NodeID: "node-a", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	authority, err := cluster.NewAuthorityCatalog(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	allocation, err := authority.AllocateSnapshotOrigins("node-a", record.Incarnation, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := ttcsnapshot.SnapshotID(allocation.First)
+
+	// The origin, published with one object, which a claim keeps.
+	sharedRoot, localRoot := t.TempDir(), t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(localRoot, "graph"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { graph.Close() })
+	local, err := ttcsnapshot.OpenLocalDataStore(filepath.Join(localRoot, "local"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	packs, err := ttcsnapshot.OpenSharedPackStore(filepath.Join(sharedRoot, "snapshot-packs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.AdoptWorking(origin); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := graph.CreateObject(origin, "construction/kept", ttcsnapshot.ObjectKindMetadata, []byte("kept"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := graph.Seal(origin, ttcsnapshot.SnapshotSealedLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := packs.Publish(context.Background(), graph, origin, local); err != nil {
+		t.Fatal(err)
+	}
+	if err := authority.PublishSnapshotOrigin("node-a", record.Incarnation, uint64(origin)); err != nil {
+		t.Fatal(err)
+	}
+	// The node's claims: one on the kept object, and one on an object the
+	// origin's pack no longer holds, its release not yet recorded.
+	collected := ttcsnapshot.ObjectID{Snapshot: origin, Ordinal: 0x97, Kind: ttcsnapshot.ObjectKindMemoryNode}
+	claim := func(operation, state string, object ttcsnapshot.ObjectID) string {
+		t.Helper()
+		intent := graphReferenceIntent{
+			Version: graphReferenceIntentVersion, Purpose: graphReferencePurposeBranch, Transaction: "fork-1", Operation: operation,
+			Container: "family", Branch: "f", State: state, CreatedAt: time.Now().UTC(),
+			Groups: []graphReferenceGroup{{Origin: uint64(origin), Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: object.String()}}, Retained: true}},
+		}
+		path, err := graphReferenceIntentPath(localRoot, operation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeDurableJSON(path, &intent); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("remote/%d/%s/00000000", origin, operation)
+	}
+	keptName := claim("branch-kept", "active", kept)
+	collectedName := claim("handoff-fork-1-collected", "releasing", collected)
+
+	var log bytes.Buffer
+	service := newSharedReferenceService(sharedRoot, localRoot, "node-a", record.Incarnation, authority, packs, graph, &distributedSourceRuntime{})
+	service.stderr = &log
+	lease, err := authority.AcquireSharedGCLease("node-a", record.Incarnation, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.activate(lease); err != nil {
+		t.Fatalf("activating the coordinator with a claim on a collected object: %v", err)
+	}
+	var references map[string]ttcsnapshot.ObjectID
+	if err := service.withLedger(func(ledger *ttcsnapshot.ReferenceLedger) error {
+		references = ledger.References()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := references[keptName]; !ok || got != kept {
+		t.Fatalf("the rebuilt ledger's references are %v, want %q on %s", references, keptName, kept)
+	}
+	if got, ok := references[collectedName]; ok {
+		t.Fatalf("the rebuilt ledger retained %q on %s", collectedName, got)
+	}
+	want := fmt.Sprintf("ttcd: warning: shared reference claim %q names object %s, which shared origin %d no longer holds; the claim keeps nothing\n", collectedName, collected, origin)
+	if log.String() != want {
+		t.Fatalf("the rebuild logged %q, want %q", log.String(), want)
+	}
+	// The claim's release, which waited for a coordinator, finishes.
+	if err := service.mutateRoots(origin, "handoff-fork-1-collected", []cluster.SnapshotRootBinding{{Slot: 0, Object: collected.String()}}, false); err != nil {
+		t.Fatalf("releasing the claim on the collected object: %v", err)
+	}
+}
+
 func TestSharedReferenceBatchesLargeReconciliation(t *testing.T) {
 	ledger := ttcsnapshot.NewReferenceLedger()
 	origin := ttcsnapshot.SnapshotID(29)
