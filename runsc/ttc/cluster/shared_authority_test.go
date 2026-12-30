@@ -6,8 +6,10 @@ package cluster
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +43,91 @@ func TestSharedBlockRoundTripAndTornBlock(t *testing.T) {
 	}
 	if err := readSharedBlock(path, &got); err == nil {
 		t.Fatal("read a torn block")
+	}
+}
+
+// The first block of a path, as the first authority record of a cluster or the
+// first member record of a node, is made whole before it is linked into place:
+// a write that fails leaves none. One made empty and written after was, if the
+// write failed, as on a full shared root, or its daemon was killed before it,
+// one that no daemon could read.
+func TestSharedBlockOfANewPathIsMadeWhole(t *testing.T) {
+	shared := NewSharedCluster(t.TempDir())
+	if err := os.MkdirAll(shared.authorityDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A record that does not fit its block fails as a full shared root does.
+	large := AuthorityRecord{Epoch: 1, NodeID: "node-a", ControlURL: strings.Repeat("x", sharedBlockSize)}
+	if err := shared.WriteAuthority(large); err == nil {
+		t.Fatal("a record larger than its block was written")
+	}
+	if _, err := os.Stat(shared.recordPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a failed first write left a record: %v", err)
+	}
+	want := AuthorityRecord{Epoch: 1, NodeID: "node-a", Incarnation: "i-1", Role: RoleCompute}
+	if err := shared.WriteAuthority(want); err != nil {
+		t.Fatal(err)
+	}
+	want.Epoch = 2
+	if err := shared.WriteAuthority(want); err != nil {
+		t.Fatal(err)
+	}
+	if got, recorded, err := shared.ReadAuthority(); err != nil || !recorded || got != want {
+		t.Fatalf("ReadAuthority() = %+v, %t, %v; want %+v", got, recorded, err, want)
+	}
+	entries, err := os.ReadDir(shared.authorityDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			t.Fatalf("a temporary file %q was left", entry.Name())
+		}
+	}
+}
+
+// An authority record that holds nothing, as a build through
+// 20261217-6fc3035d8f left one whose first write failed, is none: every daemon
+// of the cluster refused to start, "holds no whole record". The claimant of the
+// first epoch holds it, and records it again; an empty member record is no
+// member.
+func TestDecideAuthorityTakesAnEmptyRecordForNone(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		block []byte
+	}{
+		{name: "empty"},
+		{name: "zeros", block: make([]byte, sharedBlockSize)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			shared := NewSharedCluster(t.TempDir())
+			_, a := startTestMember(t, shared, "node-a", "i-1", RoleCompute)
+			claim := a
+			claim.Epoch = 1
+			if won, err := shared.ClaimEpoch(claim); err != nil || !won {
+				t.Fatalf("ClaimEpoch() = %t, %v", won, err)
+			}
+			if err := os.WriteFile(shared.recordPath(), test.block, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(shared.memberPath("node-z"), test.block, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, recorded, err := shared.ReadAuthority(); err != nil || recorded {
+				t.Fatalf("ReadAuthority() = %t, %v; want no record", recorded, err)
+			}
+			if members, err := shared.ReadMembers(); err != nil || len(members) != 1 {
+				t.Fatalf("ReadMembers() = %+v, %v; want node-a's alone", members, err)
+			}
+			var liveness Liveness
+			held, err := shared.DecideAuthority(context.Background(), a, &liveness)
+			if err != nil || !held.Hold || held.Record.Epoch != 1 || held.Record.Previous != 0 {
+				t.Fatalf("the claimant decided %+v, %v", held, err)
+			}
+			if record, recorded, err := shared.ReadAuthority(); err != nil || !recorded || record.Epoch != 1 || record.NodeID != "node-a" {
+				t.Fatalf("ReadAuthority() = %+v, %t, %v; want epoch 1 of node-a", record, recorded, err)
+			}
+		})
 	}
 }
 

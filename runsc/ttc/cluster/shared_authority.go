@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,9 +144,49 @@ func (c SharedCluster) readBlock(path string, value any) error {
 	return c.files.use(path, unix.O_RDONLY, func(fd int) error { return readSharedBlockFrom(fd, path, value) })
 }
 
-// writeBlock writes value as the shared block of path.
+// writeBlock writes value as the shared block of path. The block of a path
+// that has none is made whole before it is linked into place: a block made
+// empty and written after was, if the write failed, as on a full shared root,
+// or its daemon was killed before it, one that no daemon could read. Of the
+// authority's record, every daemon of the cluster refused to start, "holds no
+// whole record".
 func (c SharedCluster) writeBlock(path string, value any) error {
-	return c.files.use(path, unix.O_WRONLY|unix.O_CREAT, func(fd int) error { return writeSharedBlockTo(fd, path, value) })
+	write := func(fd int) error { return writeSharedBlockTo(fd, path, value) }
+	err := c.files.use(path, unix.O_WRONLY, write)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if created, err := createSharedBlock(path, value); err != nil || created {
+		return err
+	}
+	// Another daemon made it first.
+	return c.files.use(path, unix.O_WRONLY, write)
+}
+
+// createSharedBlock makes path a file whose block holds value, written and
+// synced before it is linked into place, unless path exists: it reports false
+// then.
+func createSharedBlock(path string, value any) (bool, error) {
+	dir := filepath.Dir(path)
+	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(file.Name())
+	err = writeSharedBlockTo(int(file.Fd()), file.Name(), value)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := os.Link(file.Name(), path); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, syncDir(dir)
 }
 
 // NewSharedCluster returns the cluster anchored in sharedRoot.
@@ -925,7 +966,9 @@ func writeSharedBlockTo(fd int, path string, value any) error {
 }
 
 // readSharedBlock reads the block of path into value. A torn block, which a
-// write in progress leaves, it reads again.
+// write in progress leaves, it reads again. A block that holds nothing at all,
+// as a file made empty and never written left, is no record: its error is
+// fs.ErrNotExist's.
 func readSharedBlock(path string, value any) error {
 	return (*sharedFiles)(nil).use(path, unix.O_RDONLY, func(fd int) error { return readSharedBlockFrom(fd, path, value) })
 }
@@ -937,6 +980,7 @@ func readSharedBlockFrom(fd int, path string, value any) error {
 		return err
 	}
 	defer release()
+	empty := true
 	for attempt := 0; ; attempt++ {
 		n, err := unix.Pread(fd, block, 0)
 		if err != nil {
@@ -944,14 +988,18 @@ func readSharedBlockFrom(fd int, path string, value any) error {
 		}
 		if n >= 8 {
 			length := binary.LittleEndian.Uint32(block[0:])
-			if length <= sharedBlockSize-8 && int(length)+8 <= n {
+			if length != 0 && length <= sharedBlockSize-8 && int(length)+8 <= n {
 				data := block[8 : 8+length]
 				if crc32.Checksum(data, sharedBlockTable) == binary.LittleEndian.Uint32(block[4:]) {
 					return json.Unmarshal(data, value)
 				}
 			}
 		}
+		empty = empty && !slices.ContainsFunc(block[:n], func(b byte) bool { return b != 0 })
 		if attempt == 20 {
+			if empty {
+				return fmt.Errorf("%s holds no record: %w", path, fs.ErrNotExist)
+			}
 			return fmt.Errorf("%s holds no whole record", path)
 		}
 		time.Sleep(10 * time.Millisecond)
