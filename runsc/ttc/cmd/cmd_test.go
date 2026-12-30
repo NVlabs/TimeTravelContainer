@@ -16842,6 +16842,9 @@ func TestWithBranchStateLeavesTheRecordItCopies(t *testing.T) {
 // what the Sentry did.
 func unrecordedRehydrationFixture(t *testing.T) (runsc, dataRoot string) {
 	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes whatever the modes say")
+	}
 	dir := t.TempDir()
 	runsc = filepath.Join(dir, "runsc")
 	dataRoot = filepath.Join(dir, "data")
@@ -17035,6 +17038,9 @@ func TestDaemonReconcilesAgainOnRequest(t *testing.T) {
 // standalone daemon reconcile again, which pauses or resumes the branch as
 // its record does.
 func TestUnrecordedPauseOrResumeIsTakenBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes whatever the modes say")
+	}
 	for _, test := range []struct {
 		name, verb, branch, undo, recorded, nodeID string
 		stuck                                      bool
@@ -17150,6 +17156,9 @@ esac
 // written, as on a full disk, has a standalone daemon reconcile again, which
 // records the exit from the wait status; a cluster node asks for nothing.
 func TestUnrecordedExitAsksForReconciliation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes whatever the modes say")
+	}
 	for _, nodeID := range []string{"", "n1"} {
 		t.Run("node "+nodeID, func(t *testing.T) {
 			dataRoot := filepath.Join(t.TempDir(), "data")
@@ -17198,6 +17207,9 @@ func TestUnrecordedExitAsksForReconciliation(t *testing.T) {
 // record can be written, finishes the removal: the branch, which ps listed
 // as running and exec could not find, is gone.
 func TestUnrecordedRemovalIsFinished(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads and writes whatever the modes say")
+	}
 	dir := t.TempDir()
 	runsc := filepath.Join(dir, "runsc")
 	dataRoot := filepath.Join(dir, "data")
@@ -17377,6 +17389,9 @@ func TestLaunchRecordsItsStart(t *testing.T) {
 		})
 	}
 	t.Run("unrecorded", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads and writes whatever the modes say")
+		}
 		b, _ := failedStartFixture(t, "", nil)
 		if err := os.WriteFile(b.runsc, []byte("#!/bin/sh\necho \"$*\" >> \"$0.log\"\n"), 0755); err != nil {
 			t.Fatal(err)
@@ -17463,6 +17478,9 @@ func TestRecordLaunchState(t *testing.T) {
 			}
 			if requests != 0 {
 				t.Errorf("a recorded exit asked for reconciliation %d times", requests)
+			}
+			if os.Geteuid() == 0 {
+				t.Skip("root reads and writes whatever the modes say")
 			}
 			b, _ = failedStartFixture(t, "", running)
 			b.nodeID = nodeID
