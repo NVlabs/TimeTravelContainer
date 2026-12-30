@@ -393,9 +393,10 @@ func TestRecordJournalAppliesWholeAppends(t *testing.T) {
 			// The next change goes where the changes applied end, and
 			// zeros what follows.
 			applied := len(prefix)
-			if test.name == "whole" {
+			switch test.name {
+			case "whole":
 				applied += len(test.lines[0]) + len(test.lines[1])
-			} else if test.name == "out of place" {
+			case "out of place":
 				applied += len(whole)
 			}
 			if err := store.UpdateBranchState("demo", "b1", "stopped"); err != nil {
