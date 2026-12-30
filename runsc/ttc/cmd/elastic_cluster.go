@@ -9427,11 +9427,16 @@ func resumeFencedElasticRuntimes(backend *runtimeBackend, nodeID, incarnation st
 	var result error
 	for _, process := range record.Processes {
 		start, err := processStartTime(process.PID)
-		if errors.Is(err, os.ErrNotExist) {
+		// A process of another start time is another process, which the PID
+		// went to once the Sentry was gone, as after the host's reboot or
+		// the OOM killer's kill of a stopped Sentry: the Sentry is gone, and
+		// the process not signaled. Every start after refused it, "fenced
+		// Sentry PID ... identity changed", until the other process exited.
+		if errors.Is(err, os.ErrNotExist) || (err == nil && start != process.StartTime) {
 			continue
 		}
-		if err != nil || start != process.StartTime {
-			result = errors.Join(result, fmt.Errorf("fenced Sentry PID %d identity changed", process.PID))
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("reading the start time of fenced Sentry PID %d: %w", process.PID, err))
 			continue
 		}
 		containerID := process.ContainerID

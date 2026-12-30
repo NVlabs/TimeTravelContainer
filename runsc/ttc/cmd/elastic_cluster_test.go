@@ -4748,6 +4748,73 @@ func TestResumeFencedElasticRuntimeChecksProcessIdentity(t *testing.T) {
 	}
 }
 
+// TestResumeFencedElasticRuntimeLeavesAnotherProcessOfItsPID checks that the
+// PID of a fenced Sentry that another process took, as after the host's
+// reboot, is taken for a Sentry gone: the other process is not signaled, and
+// the fence is lifted. Every start of the node's daemon refused it before,
+// "identity changed", until the other process exited.
+func TestResumeFencedElasticRuntimeLeavesAnotherProcessOfItsPID(t *testing.T) {
+	command := exec.Command("sleep", "60")
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+	}()
+	pid := command.Process.Pid
+	start, err := processStartTime(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRoot := t.TempDir()
+	path := elasticFencePath(localRoot)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(path, elasticFenceRecord{
+		Version: 1, NodeID: "node-a", Incarnation: "old", FencedAt: time.Now(),
+		Processes: []elasticFencedProcess{{PID: pid, StartTime: start + "0", ContainerID: "gone"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		state, err := processState(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == 'T' {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the process did not stop: state %c", state)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	backend := &runtimeBackend{localRoot: localRoot}
+	if err := resumeFencedElasticRuntimes(backend, "node-a", "new"); err != nil {
+		t.Fatalf("resumeFencedElasticRuntimes: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("execution fence remains after resume: %v", err)
+	}
+	// A SIGCONT wakes a stopped process at once.
+	for deadline := time.Now().Add(100 * time.Millisecond); time.Now().Before(deadline); {
+		state, err := processState(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state != 'T' {
+			t.Fatalf("another process of the fenced PID was signaled: state %c", state)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestFencedRuntimeRequiresEveryBranchInCurrentIncarnation(t *testing.T) {
 	family := Family{ID: "family", Branches: []Branch{{ID: "main"}, {ID: "child"}}}
 	placements := map[string]cluster.PlacementRecord{
