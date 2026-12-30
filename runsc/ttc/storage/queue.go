@@ -120,6 +120,9 @@ type Queue struct {
 	// which may wait for locks whose holders wait for the cancellation's
 	// caller.
 	attempts map[string]context.CancelFunc
+	// recoveryErr is what the recovery of captures failed to do as the queue
+	// opened: see RecoveryError.
+	recoveryErr error
 }
 
 // Open opens a node-local queue and starts its worker.
@@ -138,15 +141,23 @@ func Open(localRoot string, publisher Publisher) (*Queue, error) {
 		done: make(chan struct{}), stopped: make(chan struct{}),
 		inFlight: make(map[string]struct{}), attempts: make(map[string]context.CancelFunc),
 	}
-	if err := q.recoverCaptures(); err != nil {
-		return nil, err
-	}
+	// What the recovery fails to do, the next open does again, or the worker
+	// finishes: the queue opens. Every start of a cluster's daemon refused it,
+	// "opening durable publication queue", and on a full disk every one.
+	q.recoveryErr = q.recoverCaptures()
 	if err := q.pruneTerminalMarkers(); err != nil {
 		return nil, err
 	}
 	go q.run()
 	q.signal()
 	return q, nil
+}
+
+// RecoveryError returns what the recovery of the captures that the last
+// daemon left unsettled failed to do as the queue opened, for a warning: the
+// next open does it again, or the worker finishes it.
+func (q *Queue) RecoveryError() error {
+	return q.recoveryErr
 }
 
 // Activate commits the local capture fence. Workers never inspect the
@@ -713,11 +724,18 @@ func (q *Queue) pruneTerminalMarkers() error {
 	return nil
 }
 
+// recoverCaptures settles each intent whose capture the last daemon left
+// unsettled: one whose capture is ready goes on, and the others are canceled.
+// It goes on past an intent that it fails to settle, as on a full disk: the
+// next open settles it, or, once its cancellation is recorded, as when its
+// fence failed for a family that another node removed while this one was
+// down, the worker cleans it up, as it does every canceled intent.
 func (q *Queue) recoverCaptures() error {
 	intents, err := q.Pending()
 	if err != nil {
 		return err
 	}
+	var result error
 	for _, intent := range intents {
 		if intent.CaptureReady || q.canceled(intent.ID) {
 			continue
@@ -726,7 +744,7 @@ func (q *Queue) recoverCaptures() error {
 		if readyErr == nil && ready {
 			intent.CaptureReady = true
 			if err := writeJSONAtomic(q.path("pending", intent.ID), intent); err != nil {
-				return err
+				result = errors.Join(result, fmt.Errorf("recording the recovered capture of %s@%s: %w", intent.Container, intent.Branch, err))
 			}
 			continue
 		}
@@ -736,10 +754,10 @@ func (q *Queue) recoverCaptures() error {
 		}
 		_ = q.publisher.Failed(intent, cause, time.Time{})
 		if err := q.Cancel(intent.Container, intent.Branch, intent.PublicationID); err != nil {
-			return err
+			result = errors.Join(result, fmt.Errorf("canceling the unrecovered capture of %s@%s: %w", intent.Container, intent.Branch, err))
 		}
 	}
-	return nil
+	return result
 }
 
 func (q *Queue) read(name string) (Intent, error) {

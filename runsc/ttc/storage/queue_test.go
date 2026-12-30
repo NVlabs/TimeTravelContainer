@@ -440,6 +440,105 @@ func TestOpenRejectsIncompleteRecoveredCapture(t *testing.T) {
 	}
 }
 
+// failingFencePublisher's captures are never ready, and the fence of their
+// cancellation fails, as for a family that another node removed.
+type failingFencePublisher struct {
+	recoveryPublisher
+}
+
+func (p *failingFencePublisher) FenceCancellation(Intent) error {
+	return fmt.Errorf("loading the family: %w", os.ErrNotExist)
+}
+
+// A recovery of captures that fails to settle one opens the queue all the
+// same: every start of a cluster's daemon refused it. A failed cancellation's
+// cleanup is the worker's, and a capture that the open could not record is
+// the next open's.
+func TestOpenGoesOnPastAFailedRecovery(t *testing.T) {
+	enqueue := func(t *testing.T, root string) {
+		t.Helper()
+		queue, err := Open(root, &testPublisher{completed: make(chan Intent, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer queue.Close()
+		if err := queue.Enqueue(Intent{Container: "family", Branch: "main", PublicationID: "publication-3", Kind: "stop", FilesystemBranch: "capture"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("cancel", func(t *testing.T) {
+		root := t.TempDir()
+		enqueue(t, root)
+		recovery := &failingFencePublisher{recoveryPublisher{
+			testPublisher: testPublisher{completed: make(chan Intent, 1)},
+			failed:        make(chan error, 1), cleaned: make(chan Intent, 1),
+		}}
+		queue, err := Open(root, recovery)
+		if err != nil {
+			t.Fatalf("opening the queue: %v", err)
+		}
+		defer queue.Close()
+		if err := queue.RecoveryError(); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the recovery's error: %v", err)
+		}
+		select {
+		case cleaned := <-recovery.cleaned:
+			if cleaned.PublicationID != "publication-3" {
+				t.Fatalf("cleaned %+v", cleaned)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the worker did not clean up the canceled capture")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := queue.Drain(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if pending, err := queue.Pending(); err != nil || len(pending) != 0 {
+			t.Fatalf("pending = %+v, %v; want empty", pending, err)
+		}
+	})
+	t.Run("capture", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes in a directory of mode 0500")
+		}
+		root := t.TempDir()
+		enqueue(t, root)
+		pending := filepath.Join(root, "publication-queue", "pending")
+		if err := os.Chmod(pending, 0500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(pending, 0700)
+		publisher := &testPublisher{completed: make(chan Intent, 1)}
+		queue, err := Open(root, publisher)
+		if err != nil {
+			t.Fatalf("opening the queue: %v", err)
+		}
+		if err := queue.RecoveryError(); err == nil {
+			t.Fatal("a capture whose recovery was not recorded was taken for recovered")
+		}
+		queue.Close()
+		if err := os.Chmod(pending, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if queue, err = Open(root, publisher); err != nil {
+			t.Fatal(err)
+		}
+		defer queue.Close()
+		if err := queue.RecoveryError(); err != nil {
+			t.Fatalf("the second recovery's error: %v", err)
+		}
+		select {
+		case completed := <-publisher.completed:
+			if completed.PublicationID != "publication-3" {
+				t.Fatalf("completed %+v", completed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the recovered capture was not published")
+		}
+	})
+}
+
 // fencedCapturePublisher's capture is not ready when it is activated; the
 // worker's check of it then waits for release, and fails as a publication
 // identity the cancellation fenced fails.

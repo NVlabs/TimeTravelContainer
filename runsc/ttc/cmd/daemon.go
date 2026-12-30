@@ -7588,6 +7588,9 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 		if err != nil {
 			return fmt.Errorf("opening durable publication queue: %w", err)
 		}
+		if err := publicationQueue.RecoveryError(); err != nil && stderr != nil {
+			fmt.Fprintf(stderr, "ttcd: warning: recovering publication captures: %v\n", err)
+		}
 		defer publicationQueue.Close()
 	}
 	server.publicationQueue = publicationQueue
