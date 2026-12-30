@@ -149,6 +149,122 @@ func TestOpenRejectsUnmarkedLegacyGraphWithoutModification(t *testing.T) {
 	}
 }
 
+// A first creation of a graph that a kill or a full disk cut short leaves what
+// it wrote before the head, which it writes last: generation 1's checkpoint and
+// journal, or the temporary file of either or of the head. Every open after
+// refused the graph, "unmarked or legacy TTC snapshot graph contains ...", and
+// a daemon whose graph it was never started again. The creation is made again;
+// a journal that holds records is no creation's, and is refused as it is.
+func TestOpenMakesAnInterruptedFirstCreationAgain(t *testing.T) {
+	made := t.TempDir()
+	store, err := Open(made)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := os.ReadFile(filepath.Join(made, graphCheckpointName(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal, err := os.ReadFile(filepath.Join(made, graphJournalName(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		files map[string][]byte
+	}{
+		{name: "checkpoint", files: map[string][]byte{graphCheckpointName(1): checkpoint, ".graph-journal-0000000000000007": journal[:100]}},
+		{name: "journal", files: map[string][]byte{graphCheckpointName(1): checkpoint, graphJournalName(1): journal}},
+		{name: "head's temporary", files: map[string][]byte{graphCheckpointName(1): checkpoint, graphJournalName(1): journal, ".graph-head-0000000000000009": nil}},
+		{name: "checkpoint's temporary", files: map[string][]byte{".graph-checkpoint-0000000000000003": checkpoint[:10]}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, data := range test.files {
+				if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, "graph.lock"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			store, err := Open(dir)
+			if err != nil {
+				t.Fatalf("opening the graph of an interrupted creation: %v", err)
+			}
+			if _, err := store.AllocateWorking(); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if store, err = Open(dir); err != nil {
+				t.Fatalf("opening the graph again: %v", err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), ".graph-") {
+					t.Errorf("the creation's temporary file %q stays", entry.Name())
+				}
+			}
+		})
+	}
+
+	// A graph whose journal holds records lost its head otherwise.
+	dir := t.TempDir()
+	if store, err = Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AllocateWorking(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := os.ReadFile(filepath.Join(dir, graphJournalName(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if journalHoldsNoRecords(recorded) {
+		t.Fatal("the journal of a graph that allocated a snapshot holds no records")
+	}
+	if err := os.Remove(filepath.Join(dir, headFileName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); err == nil || !strings.Contains(err.Error(), "unmarked or legacy TTC snapshot graph contains") {
+		t.Fatalf("opening a graph without its head whose journal holds records: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, graphJournalName(1))); err != nil || !bytes.Equal(got, recorded) {
+		t.Fatalf("the refused graph's journal changed: %v", err)
+	}
+
+	// A journal synced past its start holds records, whatever follows, and so
+	// does one with bytes after its start.
+	if !journalHoldsNoRecords(newJournal()) {
+		t.Error("a new generation's journal holds records")
+	}
+	synced := newJournal()
+	binary.BigEndian.PutUint64(synced[len(journalHeader):], uint64(journalStart+16))
+	sized := newJournal()
+	copy(sized, sizedJournalHeader)
+	unsynced := newJournal()
+	unsynced[journalStart+5] = 1
+	for name, data := range map[string][]byte{"synced past its start": synced, "of the sized format": sized, "short": synced[:journalStart-1], "with a record not synced": unsynced} {
+		if journalHoldsNoRecords(data) {
+			t.Errorf("a journal %s holds no records", name)
+		}
+	}
+}
+
 func TestCollectEmptySnapshotsNeverReusesIdentity(t *testing.T) {
 	store := openTestStore(t)
 	first, err := store.AllocateWorking()

@@ -539,7 +539,7 @@ func preflightGraphDirectory(dir string) (bool, error) {
 	}
 	if !hasHead {
 		for _, entry := range entries {
-			if entry.Name() != "graph.lock" {
+			if entry.Name() != "graph.lock" && !interruptedCreationEntry(entry.Name()) {
 				return false, fmt.Errorf("unmarked or legacy TTC snapshot graph contains %q", entry.Name())
 			}
 		}
@@ -1170,6 +1170,31 @@ func newJournal() []byte {
 	return journal
 }
 
+// interruptedCreationEntry reports whether name, in the directory of a graph
+// that has no head, is one that the graph's first creation writes before the
+// head (initializeGeneration): generation 1's checkpoint and journal, and the
+// temporary files that they and the head are written through.
+func interruptedCreationEntry(name string) bool {
+	return name == graphCheckpointName(1) || name == graphJournalName(1) ||
+		strings.HasPrefix(name, ".graph-head-") || strings.HasPrefix(name, ".graph-checkpoint-") ||
+		strings.HasPrefix(name, ".graph-journal-")
+}
+
+// journalHoldsNoRecords reports whether data is the journal of a new
+// generation, as newJournal makes it: synced to its start, and zeros after.
+func journalHoldsNoRecords(data []byte) bool {
+	if len(data) < journalStart || string(data[:len(journalHeader)]) != journalHeader ||
+		binary.BigEndian.Uint64(data[len(journalHeader):]) != uint64(journalStart) {
+		return false
+	}
+	for _, b := range data[journalStart:] {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) initializeGeneration() error {
 	state := newGraphState()
 	checkpoint, err := encodeGraphCheckpoint(&state)
@@ -1203,9 +1228,32 @@ func (s *Store) loadCurrentGeneration(repairTail bool) error {
 		if readErr != nil {
 			return readErr
 		}
+		// A first creation that a kill or a full disk cut short leaves what
+		// it wrote before the head, which it writes last, and no record: it
+		// is made again. Every open after refused the graph, and a daemon
+		// whose graph it was never started again.
+		var interrupted []string
 		for _, entry := range entries {
-			if entry != "graph.lock" {
+			if entry == "graph.lock" {
+				continue
+			}
+			if !interruptedCreationEntry(entry) {
 				return fmt.Errorf("unmarked or legacy TTC snapshot graph contains %q", entry)
+			}
+			if entry == graphJournalName(1) {
+				data, err := s.readFile(entry)
+				if err != nil {
+					return err
+				}
+				if !journalHoldsNoRecords(data) {
+					return fmt.Errorf("unmarked or legacy TTC snapshot graph contains %q", entry)
+				}
+			}
+			interrupted = append(interrupted, entry)
+		}
+		for _, entry := range interrupted {
+			if err := unix.Unlinkat(int(s.dirFD.Fd()), entry, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+				return err
 			}
 		}
 		if err := s.initializeGeneration(); err != nil {
