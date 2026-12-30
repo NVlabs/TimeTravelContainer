@@ -1437,7 +1437,34 @@ func (s *AuthorityState) releaseMaterializingPlacement(key string, placement Pla
 		branch.Lifecycle = string(PlacementUnplaced)
 		branch.UpdatedAt = at
 		s.Branches[key] = branch
+		// A publication of the claim, as of a stop of a created branch, can
+		// never commit now. Kept, it was one that its branch no longer
+		// fenced, and no node could restore the authority's next snapshot.
+		s.cancelSupersededPublication(key, at)
 	}
+}
+
+// cancelSupersededPublication cancels the publication that the branch of key
+// names, if the branch's generation has moved past it so that it can never
+// commit, and the branch no longer names it.
+func (s *AuthorityState) cancelSupersededPublication(key string, at time.Time) {
+	branch, ok := s.Branches[key]
+	if !ok || branch.PublicationID == "" {
+		return
+	}
+	id := publicationKey(branch.FamilyID, branch.BranchID, branch.PublicationID)
+	publication, ok := s.Publications[id]
+	if ok && (publication.State == PublicationCommitted || publication.BranchGeneration == branch.Generation) {
+		return
+	}
+	if ok && publication.State != PublicationCanceled {
+		publication.State, publication.Failure = PublicationCanceled, ""
+		publication.Revision++
+		publication.UpdatedAt = at
+		s.Publications[id] = publication
+	}
+	branch.PublicationID = ""
+	s.Branches[key] = branch
 }
 
 func (s *AuthorityState) invalidateNodeIncarnation(nodeID, incarnation string, includePlacements bool, reason string, at time.Time) {
@@ -2241,11 +2268,17 @@ func (s *AuthorityState) applyPublication(command AuthorityCommand) (json.RawMes
 		}
 		record.State = PublicationCanceled
 		current := s.Branches[branchKey]
-		if current.Generation == record.BranchGeneration && !current.Corrupted && current.PublicationID == record.PublicationID {
-			if record.Lifecycle == "dehydrated" {
-				current.Lifecycle = record.PreviousLifecycle
-			} else {
-				current.Lifecycle = record.Lifecycle
+		if current.PublicationID != "" && current.PublicationID == record.PublicationID {
+			// A branch whose generation moved past the publication keeps
+			// the lifecycle of its new generation, but no longer names the
+			// publication: one that named a canceled publication was a
+			// snapshot that no node could restore.
+			if current.Generation == record.BranchGeneration && !current.Corrupted {
+				if record.Lifecycle == "dehydrated" {
+					current.Lifecycle = record.PreviousLifecycle
+				} else {
+					current.Lifecycle = record.Lifecycle
+				}
 			}
 			current.PublicationID = ""
 			current.UpdatedAt = command.IssuedAt
@@ -2575,6 +2608,28 @@ func RestoreAuthorityState(data []byte) (*AuthorityState, error) {
 			if _, ok := state.Transactions[dependency.TransactionID]; !ok {
 				return nil, errors.New("authority snapshot branch references missing transaction")
 			}
+		}
+	}
+	// A publication that its branch's generation moved past can never
+	// commit. Builds through 20261217-6fc3035d8f kept one active when the
+	// lease of a node that published a stop of a created branch expired, or
+	// the node was removed, and the branch named it still once the node
+	// canceled it: no node could restore their snapshots. It is canceled,
+	// as such a release cancels it now, and the branch no longer names it.
+	for key, publication := range state.Publications {
+		branchKey := logicalBranchKey(publication.FamilyID, publication.BranchID)
+		branch, ok := state.Branches[branchKey]
+		if !ok || publication.BranchGeneration == 0 || publication.BranchGeneration >= branch.Generation {
+			continue
+		}
+		if publication.State == PublicationPreparing || publication.State == PublicationReady {
+			publication.State = PublicationCanceled
+			publication.Revision++
+			state.Publications[key] = publication
+		}
+		if publication.State == PublicationCanceled && branch.PublicationID == publication.PublicationID {
+			branch.PublicationID = ""
+			state.Branches[branchKey] = branch
 		}
 	}
 	for key, publication := range state.Publications {

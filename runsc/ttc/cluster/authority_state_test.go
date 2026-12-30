@@ -1482,6 +1482,158 @@ func TestAuthorityExpiryRevokesMaterializingWithoutCorruption(t *testing.T) {
 	}
 }
 
+// A node whose lease expires, or that is removed, while it publishes the stop
+// of a branch that it claimed and never made loses its claim, and the
+// publication, which can never commit then, goes with it. Kept, it was one
+// that its branch no longer fenced, and no node could restore the authority's
+// next snapshot: "authority snapshot active publication is not fenced by its
+// branch".
+func TestAuthorityReleaseOfAClaimCancelsItsPublication(t *testing.T) {
+	for _, release := range []string{"expiry", "removal"} {
+		t.Run(release, func(t *testing.T) {
+			at := time.Unix(3950, 0).UTC()
+			state := NewAuthorityState()
+			registerReadyAuthorityNode(t, state, "node-a", "incarnation-a", at)
+			key := logicalBranchKey("family", "main")
+			unplaced := decodeAuthorityResultForTest[PlacementRecord](t, applyAuthorityForTest(t, state, "place", at.Add(time.Second), AuthorityPlacementCreate, AuthorityPlacementPayload{Record: PlacementRecord{
+				FamilyID: "family", BranchID: "main", State: PlacementUnplaced,
+			}}))
+			applyAuthorityForTest(t, state, "claim", at.Add(2*time.Second), AuthorityPlacementClaim, AuthorityPlacementPayload{
+				Family: "family", Branch: "main", Owner: "node-a", Incarnation: "incarnation-a",
+				PhysicalContainer: "family", PhysicalBranch: "main", Generation: unplaced.Generation, State: PlacementMaterializing,
+			})
+			stop := decodeAuthorityResultForTest[PublicationRecord](t, applyAuthorityForTest(t, state, "stop", at.Add(3*time.Second), AuthorityPublicationBegin, AuthorityPublicationPayload{
+				Family: "family", Branch: "main", PublicationID: "publication-1", Lifecycle: "exited",
+				BranchGeneration: state.Branches[key].Generation,
+			}))
+			if release == "expiry" {
+				node := state.Nodes["node-a"]
+				applyAuthorityForTest(t, state, "expire", node.LeaseExpiresAt, AuthorityNodeExpire, AuthorityNodeExpirePayload{
+					NodeID: node.NodeID, Incarnation: node.Incarnation, Revision: node.Revision,
+				})
+			} else {
+				applyAuthorityForTest(t, state, "draining", at.Add(4*time.Second), AuthorityNodeTransition, AuthorityNodeTransitionPayload{
+					NodeID: "node-a", Incarnation: "incarnation-a", State: NodeDraining, LeaseDuration: time.Hour,
+				})
+				applyAuthorityForTest(t, state, "offline", at.Add(5*time.Second), AuthorityNodeTransition, AuthorityNodeTransitionPayload{
+					NodeID: "node-a", Incarnation: "incarnation-a", State: NodeOffline,
+				})
+				node := state.Nodes["node-a"]
+				applyAuthorityForTest(t, state, "remove", at.Add(6*time.Second), AuthorityNodeRemove, AuthorityNodeRemovePayload{
+					NodeID: node.NodeID, Incarnation: node.Incarnation, Revision: node.Revision,
+				})
+			}
+			branch := state.Branches[key]
+			publication := state.Publications[publicationKey("family", "main", stop.PublicationID)]
+			if branch.PublicationID != "" || publication.State != PublicationCanceled {
+				t.Fatalf("the released claim kept its publication: branch=%+v publication=%+v", branch, publication)
+			}
+			if placement := state.Placements[key]; placement.State != PlacementUnplaced || branch.Generation != placement.Generation || branch.Corrupted {
+				t.Fatalf("the released claim's branch: %+v, placement %+v", branch, placement)
+			}
+			data, err := state.SnapshotBytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RestoreAuthorityState(data); err != nil {
+				t.Fatalf("restoring the authority after the release: %v", err)
+			}
+		})
+	}
+}
+
+// A publication canceled once its branch's generation moved past it, as by
+// the adoption of its node's new incarnation, is no longer the branch's: the
+// branch named it canceled, and no node could restore the authority's next
+// snapshot, "authority snapshot branch references missing or inactive
+// publication". The branch keeps its generation's lifecycle.
+func TestAuthorityCancelOfASupersededPublication(t *testing.T) {
+	at := time.Unix(4040, 0).UTC()
+	state := NewAuthorityState()
+	key := logicalBranchKey("family", "main")
+	state.Branches[key] = BranchAuthority{
+		FamilyID: "family", BranchID: "main", Generation: 2,
+		PublicationID: "publication-one", Lifecycle: "running", UpdatedAt: at,
+	}
+	state.Publications[publicationKey("family", "main", "publication-one")] = PublicationRecord{
+		FamilyID: "family", BranchID: "main", BranchGeneration: 1,
+		PublicationID: "publication-one", Lifecycle: "exited", PreviousLifecycle: "running",
+		State: PublicationReady, Revision: 2, UpdatedAt: at,
+	}
+	applyAuthorityForTest(t, state, "cancel", at.Add(time.Second), AuthorityPublicationCancel, AuthorityPublicationPayload{
+		Family: "family", Branch: "main", PublicationID: "publication-one", BranchGeneration: 1, Revision: 2,
+	})
+	if branch := state.Branches[key]; branch.PublicationID != "" || branch.Lifecycle != "running" || branch.Generation != 2 {
+		t.Fatalf("the branch after its superseded publication's cancel: %+v", branch)
+	}
+	data, err := state.SnapshotBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreAuthorityState(data); err != nil {
+		t.Fatalf("restoring the authority after the cancel: %v", err)
+	}
+}
+
+// Builds through 20261217-6fc3035d8f wrote snapshots with a publication that
+// its branch's generation had moved past, active, or canceled and named by its
+// branch still; a node restores them, the publication canceled and the branch
+// without it, as their writers now leave them. A publication that its branch
+// fences restores as it was.
+func TestAuthoritySnapshotRestoresASupersededPublication(t *testing.T) {
+	at := time.Unix(4045, 0).UTC()
+	for _, test := range []struct {
+		name   string
+		state  PublicationState
+		named  bool
+		fenced bool
+	}{
+		{name: "preparing", state: PublicationPreparing, named: true},
+		{name: "ready", state: PublicationReady, named: true},
+		{name: "ready after a claim", state: PublicationReady},
+		{name: "canceled", state: PublicationCanceled, named: true},
+		{name: "fenced", state: PublicationReady, named: true, fenced: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := NewAuthorityState()
+			key := logicalBranchKey("family", "main")
+			branch := BranchAuthority{FamilyID: "family", BranchID: "main", Generation: 3, Lifecycle: "unplaced", UpdatedAt: at}
+			if test.named {
+				branch.PublicationID = "publication-one"
+			}
+			state.Branches[key] = branch
+			generation := uint64(2)
+			if test.fenced {
+				generation = branch.Generation
+			}
+			state.Publications[publicationKey("family", "main", "publication-one")] = PublicationRecord{
+				FamilyID: "family", BranchID: "main", BranchGeneration: generation,
+				PublicationID: "publication-one", Lifecycle: "exited", PreviousLifecycle: "created",
+				State: test.state, Revision: 2, UpdatedAt: at,
+			}
+			data, err := state.SnapshotBytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			restored, err := RestoreAuthorityState(data)
+			if err != nil {
+				t.Fatalf("restoring the snapshot: %v", err)
+			}
+			publication := restored.Publications[publicationKey("family", "main", "publication-one")]
+			got := restored.Branches[key]
+			if test.fenced {
+				if got.PublicationID != "publication-one" || publication.State != PublicationReady || publication.Revision != 2 {
+					t.Fatalf("restored a fenced publication as branch %+v, publication %+v", got, publication)
+				}
+				return
+			}
+			if got.PublicationID != "" || got.Generation != 3 || publication.State != PublicationCanceled {
+				t.Fatalf("restored branch %+v, publication %+v", got, publication)
+			}
+		})
+	}
+}
+
 func TestAuthoritySnapshotRoundTrip(t *testing.T) {
 	at := time.Unix(4000, 0).UTC()
 	state := NewAuthorityState()
