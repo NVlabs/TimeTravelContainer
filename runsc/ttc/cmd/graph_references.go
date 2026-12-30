@@ -244,10 +244,16 @@ func graphHandoffReferenceIntent(intent graphReferenceIntent) bool {
 }
 
 func (b *runtimeBackend) resumeGraphReferenceRetain(path string, intent *graphReferenceIntent) error {
+	return b.resumeGraphReferenceRetainBy(path, intent, b.retryGraphReferenceMutation)
+}
+
+// resumeGraphReferenceRetainBy resumes intent's retain, each attempt at it
+// made by attempt.
+func (b *runtimeBackend) resumeGraphReferenceRetainBy(path string, intent *graphReferenceIntent, attempt func(func(context.Context) error) error) error {
 	if intent == nil || intent.State == "releasing" {
 		return errors.New("graph reference operation is already releasing")
 	}
-	return b.retryGraphReferenceMutation(func(ctx context.Context) error {
+	return attempt(func(ctx context.Context) error {
 		if b.sharedReferences != nil {
 			// Coordinator turnover rebuilds from these durable intent states.
 			// Keep one provider attempt and its matching local transition on one
@@ -414,6 +420,21 @@ func (b *runtimeBackend) releaseDistributedGraphReferencesEventually(operation s
 	return nil
 }
 
+// sharedReferenceCoordinatorAbsent reports whether the authority shows no
+// daemon holding the shared-GC lease, or the lease one held run out: then no
+// coordinator can collect anything (each collection checks its lease), and the
+// next one rebuilds its ledger from every live node's claims before any
+// collection. A lease held by a coordinator this node cannot reach is not
+// absent: that coordinator may collect by a ledger made before this node's
+// claim.
+func (b *runtimeBackend) sharedReferenceCoordinatorAbsent() bool {
+	if b == nil || b.distributedSource == nil || b.distributedSource.authority == nil {
+		return false
+	}
+	lease, err := b.distributedSource.authority.SharedGCLease()
+	return err == nil && (lease.Generation == 0 || !time.Now().Before(lease.ExpiresAt))
+}
+
 func isSharedReferenceCoordinatorTransition(err error) bool {
 	if err == nil {
 		return false
@@ -508,8 +529,9 @@ func (b *runtimeBackend) flushGraphReferenceReleases(timeout time.Duration) erro
 // an incomplete retain is fatal because executing without it could let an
 // origin collect pages still needed by this node. strictRetain is a start's
 // reconciliation, made while the node is still joining: a release then waits
-// for no coordinator, as releaseJoiningGraphReferences says, which tells log
-// of each release it defers.
+// for no coordinator, as releaseJoiningGraphReferences says, nor does a retain
+// while no coordinator holds the shared-GC lease, as no origin is collected
+// then; log is told of each release and retain it defers.
 func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, log io.Writer) error {
 	if b == nil || b.distributedSource == nil {
 		return nil
@@ -582,8 +604,27 @@ func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, 
 			continue
 		}
 		if intent.State == "retaining" {
-			if err := b.resumeGraphReferenceRetain(path, &intent); err != nil {
+			attempt := b.retryGraphReferenceMutation
+			if strictRetain {
+				// The start's own reconciliation retries the whole pass.
+				attempt = attemptGraphReferenceMutation
+			}
+			if err := b.resumeGraphReferenceRetainBy(path, &intent, attempt); err != nil {
 				failure := fmt.Errorf("resuming graph reference retain %q: %w", intent.Operation, err)
+				if strictRetain && isSharedReferenceCoordinatorTransition(err) && b.sharedReferenceCoordinatorAbsent() {
+					// No origin is collected while no coordinator holds the
+					// shared-GC lease, and one that takes it rebuilds its ledger
+					// first from the claims of every node not fenced, which
+					// include this retain, retaining as it is. A cluster's last
+					// compute node killed in a retain, whose start waited for a
+					// coordinator that only a ready node can be, never came up.
+					// The node's reference maintenance finishes the retain once
+					// a coordinator is active.
+					if log != nil {
+						fmt.Fprintf(log, "ttcd: deferred graph-reference retain %q until a shared coordinator is active: %v\n", intent.Operation, err)
+					}
+					continue
+				}
 				if strictRetain {
 					return failure
 				}

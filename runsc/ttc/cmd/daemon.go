@@ -2160,6 +2160,14 @@ func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime, stderr io.
 		if !distributedGraphHandoffHasLiveRuntime(branch) || distributedGraphHandoffSuperseded(*tx.GraphHandoff, branch) {
 			continue
 		}
+		// The refresh retains the handoff's roots again, which a retain the
+		// start's reconciliation deferred cannot do until a node coordinates
+		// the shared GC, as this one can only once it is ready: the refresh
+		// waited 45 s for none, a fork at a time.
+		if r.backend.graphHandoffRetainDeferred(tx) {
+			fmt.Fprintf(stderr, "ttcd: warning: the graph handoff of remote fork %q waits for its roots' retain, which a shared GC coordinator finishes; its branch keeps the memory reader it has\n", tx.Identity.TransactionID)
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		err = r.Handoff(ctx, tx, *tx.GraphHandoff)
 		if err == nil {
@@ -2171,6 +2179,21 @@ func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime, stderr io.
 		}
 	}
 	return nil
+}
+
+// graphHandoffRetainDeferred reports whether the retain of the roots of tx's
+// graph handoff is one that a start's reconciliation deferred: its intent is
+// still retaining, and no node coordinates the shared GC.
+func (b *runtimeBackend) graphHandoffRetainDeferred(tx *cluster.Transaction) bool {
+	if b == nil || tx == nil || tx.GraphHandoff == nil {
+		return false
+	}
+	path, err := graphReferenceIntentPath(b.activeDataRoot(), graphHandoffReferenceOperation(tx.Identity.TransactionID, tx.GraphHandoff.GraphSnapshot))
+	if err != nil {
+		return false
+	}
+	intent, err := readGraphReferenceIntent(path)
+	return err == nil && intent.State == "retaining" && b.sharedReferenceCoordinatorAbsent()
 }
 
 func transactionPlacementOwnedBy(tx cluster.Transaction, state *cluster.AuthorityState, nodeID, incarnation string) bool {

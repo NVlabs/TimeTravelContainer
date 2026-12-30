@@ -1848,6 +1848,85 @@ func TestGraphHandoffLeavesARehydratedForkBe(t *testing.T) {
 	}
 }
 
+// A start that deferred the retain of the roots of a remote fork's graph
+// handoff, no node coordinating the shared GC, leaves the fork's handoff as it
+// is: its refresh retains the roots again, and waited 45 s for a coordinator,
+// which the node could not be until it was ready, a fork at a time. Once a
+// node coordinates, the refresh is made.
+func TestGraphHandoffRefreshLeavesADeferredRetain(t *testing.T) {
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	f := newLostForkFixture(t, fork, false, "")
+	graph := cluster.GraphHandoffDescriptor{
+		GraphManifest: "handoffs/" + fork, GraphSnapshot: 6, GraphRootObjects: "0000000000000006-03-0000000000000001",
+	}
+	if _, err := f.transactions.BindGraphHandoff(fork, f.tx.Revision, graph, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	operation := graphHandoffReferenceOperation(fork, 6)
+	if err := f.r.backend.containerStore().UpdateBranchMemoryGraph(fork, "copy", 6, graphMemoryRootNames("copy", 1),
+		strings.Split(graph.GraphRootObjects, ","), operation); err != nil {
+		t.Fatal(err)
+	}
+	// A crash interrupted the retain of the handoff's roots.
+	path, err := graphReferenceIntentPath(f.root, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	intent := graphReferenceIntent{
+		Version: graphReferenceIntentVersion, Transaction: fork, Operation: operation, Purpose: graphReferencePurposeBranch,
+		Container: fork, Branch: "copy", State: "retaining", CreatedAt: time.Now().UTC(),
+		Groups: []graphReferenceGroup{{Origin: 6, Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: graph.GraphRootObjects}}}},
+	}
+	if err := writeDurableJSON(path, &intent); err != nil {
+		t.Fatal(err)
+	}
+	refresh := func() string {
+		t.Helper()
+		var stderr bytes.Buffer
+		started := time.Now()
+		if err := refreshDistributedGraphHandoffsAtStartup(f.r, &stderr); err != nil {
+			t.Fatalf("refreshing the handoffs at startup: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 10*time.Second {
+			t.Fatalf("the refresh took %v", elapsed)
+		}
+		return stderr.String()
+	}
+	deferred := `warning: the graph handoff of remote fork "` + fork + `" waits for its roots' retain`
+	if log := refresh(); !strings.Contains(log, deferred) {
+		t.Fatalf("no node coordinating, the refresh warned %q, want %q", log, deferred)
+	}
+	if commands, _ := os.ReadFile(f.commands); bytes.Contains(commands, []byte("distributed-handoff")) {
+		t.Fatalf("the fork's runtime was asked of the handoff: %s", commands)
+	}
+	// A retain that finished needs no coordinator: the refresh is made, and
+	// fails here, the handoff's origin unknown to the authority.
+	made := `warning: refreshing the graph handoff of remote fork "` + fork + `"`
+	retained := intent
+	retained.State = "active"
+	retained.Groups = []graphReferenceGroup{intent.Groups[0]}
+	retained.Groups[0].Retained = true
+	if err := writeDurableJSON(path, &retained); err != nil {
+		t.Fatal(err)
+	}
+	if log := refresh(); strings.Contains(log, deferred) || !strings.Contains(log, made) {
+		t.Fatalf("its retain finished, the refresh warned %q, want it made", log)
+	}
+	// A node coordinates: the refresh of a retain left is made.
+	if err := writeDurableJSON(path, &intent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authority.AcquireSharedGCLease("node-b", f.r.incarnation, 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if log := refresh(); strings.Contains(log, deferred) || !strings.Contains(log, made) {
+		t.Fatalf("a node coordinating, the refresh warned %q, want it made", log)
+	}
+}
+
 func TestDaemonRootMustBeOnALocalFilesystem(t *testing.T) {
 	original := daemonStatfs
 	t.Cleanup(func() { daemonStatfs = original })
