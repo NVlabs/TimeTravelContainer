@@ -2664,8 +2664,15 @@ func RestoreAuthorityState(data []byte) (*AuthorityState, error) {
 			if err := validateDurableRoots(publication.CandidateRoots); err != nil {
 				return nil, fmt.Errorf("authority snapshot committed publication roots: %w", err)
 			}
-			if err := state.validateSnapshotRootAuthority(publication.CandidateRoots); err != nil {
-				return nil, fmt.Errorf("authority snapshot committed publication roots: %w", err)
+			// A corrupted branch keeps its committed publication as history
+			// until its removal, but its roots, cleared, no longer keep the
+			// publication's origin (see markBranchCorrupted), and shared GC
+			// may retire it: every snapshot after named a dead origin, which
+			// no node could restore.
+			if !state.Branches[logicalBranchKey(publication.FamilyID, publication.BranchID)].Corrupted {
+				if err := state.validateSnapshotRootAuthority(publication.CandidateRoots); err != nil {
+					return nil, fmt.Errorf("authority snapshot committed publication roots: %w", err)
+				}
 			}
 		case PublicationFailed:
 			if publication.Failure == "" {

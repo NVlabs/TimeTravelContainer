@@ -1634,6 +1634,68 @@ func TestAuthoritySnapshotRestoresASupersededPublication(t *testing.T) {
 	}
 }
 
+// A corrupted branch keeps its committed publication, whose origin shared GC
+// may retire, as the branch's cleared roots no longer keep it: every snapshot
+// after named a dead origin, and no node could restore one. A healthy
+// branch's committed publication names the branch's roots, which shared GC
+// cannot retire; one that names a dead origin still fails the restore.
+func TestAuthoritySnapshotRestoresACorruptedBranchsRetiredPublication(t *testing.T) {
+	at := time.Unix(4100, 0).UTC()
+	state := NewAuthorityState()
+	state.NextSnapshotID = 8
+	registerReadyAuthorityNode(t, state, "node-a", "incarnation-a", at.Add(-time.Second))
+	state.VolatileOrigins[6] = SnapshotOriginProvider{SnapshotID: 6, NodeID: "node-a"}
+	state.VolatileOrigins[7] = SnapshotOriginProvider{SnapshotID: 7, NodeID: "node-a"}
+	key := logicalBranchKey("family", "main")
+	created := decodeAuthorityResultForTest[PlacementRecord](t, applyAuthorityForTest(t, state, "place", at, AuthorityPlacementCreate, AuthorityPlacementPayload{Record: PlacementRecord{
+		FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementPaused,
+	}}))
+	begin := decodeAuthorityResultForTest[PublicationRecord](t, applyAuthorityForTest(t, state, "publish-begin", at.Add(time.Second), AuthorityPublicationBegin, AuthorityPublicationPayload{
+		Family: "family", Branch: "main", PublicationID: "publication-1", Lifecycle: "exited", BranchGeneration: created.Generation,
+	}))
+	ready := decodeAuthorityResultForTest[PublicationRecord](t, applyAuthorityForTest(t, state, "publish-ready", at.Add(2*time.Second), AuthorityPublicationReady, AuthorityPublicationPayload{
+		Family: "family", Branch: "main", PublicationID: "publication-1", BranchGeneration: created.Generation, Revision: begin.Revision,
+		Roots: DurableRoots{MemorySnapshot: 7},
+	}))
+	applyAuthorityForTest(t, state, "publish-commit", at.Add(3*time.Second), AuthorityPublicationCommit, AuthorityPublicationPayload{
+		Family: "family", Branch: "main", PublicationID: "publication-1", BranchGeneration: created.Generation, Revision: ready.Revision,
+		Roots:        DurableRoots{MemorySnapshot: 7, FilesystemRoot: "cold/manifests/family/main/0000000000000001.json"},
+		ProviderNode: "node-a", ProviderIncarnation: "incarnation-a", SnapshotOrigins: []uint64{6, 7},
+	})
+	state.markBranchCorrupted(key, "provider lost", at.Add(4*time.Second))
+	lease := decodeAuthorityResultForTest[SharedGCLease](t, applyAuthorityForTest(t, state, "lease", at.Add(5*time.Second), AuthoritySharedGCAcquire, AuthoritySharedGCPayload{
+		NodeID: "node-a", Incarnation: "incarnation-a", Lease: 10 * time.Second,
+	}))
+	applyAuthorityForTest(t, state, "retire", at.Add(6*time.Second), AuthoritySharedGCRetire, AuthoritySharedGCPayload{
+		NodeID: "node-a", Incarnation: "incarnation-a", Generation: lease.Generation, SnapshotID: 7,
+	})
+	data, err := state.SnapshotBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := RestoreAuthorityState(data)
+	if err != nil {
+		t.Fatalf("restoring a corrupted branch's committed publication of a retired origin: %v", err)
+	}
+	if publication := restored.Publications[publicationKey("family", "main", "publication-1")]; publication.State != PublicationCommitted || publication.CandidateRoots.MemorySnapshot != 7 {
+		t.Fatalf("the corrupted branch's publication restored as %+v, want it kept", publication)
+	}
+
+	// A healthy branch, its roots of a live origin, with a committed
+	// publication of the retired one.
+	branch := state.Branches[key]
+	branch.Corrupted, branch.CorruptionReason, branch.Lifecycle = false, "", "exited"
+	branch.Roots = DurableRoots{MemorySnapshot: 6}
+	state.Branches[key] = branch
+	if data, err = state.SnapshotBytes(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RestoreAuthorityState(data); err == nil || !strings.Contains(err.Error(), "committed publication roots") {
+		t.Fatalf("restoring a healthy branch's committed publication of a retired origin: %v", err)
+	}
+}
+
 func TestAuthoritySnapshotRoundTrip(t *testing.T) {
 	at := time.Unix(4000, 0).UTC()
 	state := NewAuthorityState()
