@@ -307,12 +307,32 @@ func TestGraphChunkReaderCommitsEachRunAtOnce(t *testing.T) {
 		held = append(held, [2]int{int(start) / hostarch.PageSize, int(end) / hostarch.PageSize})
 		off = end
 	}
-	if !reflect.DeepEqual(held, runs) {
-		t.Errorf("the host holds pages %v, want %v", held, runs)
+	if want := hostPageRuns(runs, os.Getpagesize()/hostarch.PageSize); !reflect.DeepEqual(held, want) {
+		t.Errorf("the host holds pages %v, want %v", held, want)
 	}
 	if !bytes.Equal(unit, content) {
 		t.Error("the unit does not hold the chunk")
 	}
+}
+
+// hostPageRuns returns runs, of pages, as a host whose pages are perHost of
+// them holds them: in whole host pages, as on an arm64 kernel of 64 KiB
+// pages, where runs that share or meet at a host page are one.
+func hostPageRuns(runs [][2]int, perHost int) [][2]int {
+	if perHost <= 1 {
+		return runs
+	}
+	var held [][2]int
+	for _, run := range runs {
+		start := run[0] / perHost * perHost
+		end := (run[1] + perHost - 1) / perHost * perHost
+		if n := len(held); n > 0 && start <= held[n-1][1] {
+			held[n-1][1] = max(held[n-1][1], end)
+			continue
+		}
+		held = append(held, [2]int{start, end})
+	}
+	return held
 }
 
 // TestGraphChunkReaderReusesItsChunkBuffers tests that reads of a chunk from
