@@ -9763,7 +9763,18 @@ func TestCommandRacingTheCancelOfItsFork(t *testing.T) {
 			case "logs":
 				err = b.logs(target, logsOptions{Tail: -1})
 			case "stats":
-				_, err = b.resourceStats(target)
+				var stats FamilyResourceStats
+				stats, err = b.resourceStats(target)
+				if err == nil && tc.removing && !slices.ContainsFunc(stats.Branches, func(branch BranchResourceStats) bool {
+					return strings.HasSuffix(branch.Target, "@x")
+				}) {
+					// The removal took the branch's placement before the
+					// accounting read the family's placements, as on a
+					// loaded host: the node leaves the branch out, and the
+					// stats that asked it refuses the branch then (see
+					// executeDistributedStats).
+					return
+				}
 			case "exec":
 				// The exec's runtime fails it as the teardown does.
 				failure := errors.New(`executing processes for container: no control socket found for sandbox "` + fork + `"`)
