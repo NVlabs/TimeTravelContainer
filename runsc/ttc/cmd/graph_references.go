@@ -277,7 +277,9 @@ func advanceGraphReferenceRetain(path string, intent *graphReferenceIntent, muta
 	}
 	for index := range intent.Groups {
 		group := &intent.Groups[index]
-		if group.Retained {
+		// A group released while retaining is one whose origin died; see
+		// settleDeadGraphReferenceGroups.
+		if group.Retained || group.Released {
 			continue
 		}
 		if err := mutate(*group); err != nil {
@@ -531,7 +533,9 @@ func (b *runtimeBackend) flushGraphReferenceReleases(timeout time.Duration) erro
 // reconciliation, made while the node is still joining: a release then waits
 // for no coordinator, as releaseJoiningGraphReferences says, nor does a retain
 // while no coordinator holds the shared-GC lease, as no origin is collected
-// then; log is told of each release and retain it defers.
+// then; log is told of each release and retain it defers. Nor does it make the
+// part of a retain whose origin died, which it settles and names on log (see
+// settleDeadGraphReferenceGroups).
 func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, log io.Writer) error {
 	if b == nil || b.distributedSource == nil {
 		return nil
@@ -608,6 +612,13 @@ func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, 
 			if strictRetain {
 				// The start's own reconciliation retries the whole pass.
 				attempt = attemptGraphReferenceMutation
+				dead, err := b.settleDeadGraphReferenceGroups(path, &intent)
+				if err != nil {
+					return fmt.Errorf("settling graph reference retain %q: %w", intent.Operation, err)
+				}
+				if len(dead) != 0 && log != nil {
+					fmt.Fprintf(log, "ttcd: warning: graph-reference retain %q leaves out snapshot origins %v, which the shared GC retired or their providers abandoned: branch %q of %q can no longer read what they held\n", intent.Operation, dead, intent.Branch, intent.Container)
+				}
 			}
 			if err := b.resumeGraphReferenceRetainBy(path, &intent, attempt); err != nil {
 				failure := fmt.Errorf("resuming graph reference retain %q: %w", intent.Operation, err)
@@ -633,6 +644,45 @@ func (b *runtimeBackend) reconcileDistributedGraphReferences(strictRetain bool, 
 		}
 	}
 	return retryable
+}
+
+// settleDeadGraphReferenceGroups marks released each group of intent, a
+// retain a crash interrupted, whose origin the authority says is dead, and
+// returns those origins. Such a group can never be retained: the shared GC
+// retired its origin, or its provider abandoned it, before the retain was
+// made. The GC does so when the retaining node's lease runs out while it is
+// down, as it counts no claim of a node offline: a node killed in a retain of
+// its remote fork's handoff, and started again after its lease had run out,
+// failed every start, "resuming graph reference retain ...: file does not
+// exist". A group released claims nothing (see snapshotReferenceClaims), and
+// a release of the intent skips it.
+func (b *runtimeBackend) settleDeadGraphReferenceGroups(path string, intent *graphReferenceIntent) ([]uint64, error) {
+	var origins []uint64
+	for _, group := range intent.Groups {
+		if !group.Retained && !group.Released {
+			origins = append(origins, group.Origin)
+		}
+	}
+	if len(origins) == 0 || b.distributedSource.authority == nil {
+		return nil, nil
+	}
+	state, err := b.distributedSource.authority.AuthorityStateOf(cluster.OriginsQuery(origins...))
+	if err != nil {
+		return nil, err
+	}
+	var dead []uint64
+	for index := range intent.Groups {
+		group := &intent.Groups[index]
+		if group.Retained || group.Released || !state.OriginDead(group.Origin) {
+			continue
+		}
+		group.Released = true
+		dead = append(dead, group.Origin)
+	}
+	if len(dead) == 0 {
+		return nil, nil
+	}
+	return dead, writeDurableJSON(path, intent)
 }
 
 // containerHasGraphReferenceIntent matches the immutable branch ownership

@@ -528,16 +528,20 @@ func TestStartDefersReleasesNoCoordinatorTakes(t *testing.T) {
 	}
 }
 
-// A start defers a retain that a crash interrupted while no coordinator holds
-// the shared-GC lease, as it defers a release: the cluster's last compute
-// node, killed in a retain of its remote fork's handoff and started again
-// alone once its lease had run out, waited for a coordinator that only a
-// ready node can be, and failed, "resuming graph reference retain ...: shared
-// reference coordinator has no active lease", on every start. No origin is
-// collected without a coordinator, and the next one's ledger counts the
-// retaining claim. While a coordinator holds the lease, a retain it cannot
-// take is not deferred, nor is one that fails otherwise: the start fails.
-func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
+// joiningNodeFixture is a cluster of two ready compute nodes, node-a and
+// node-b, in which node-a allocated snapshot origins; rejoin starts node-a
+// again, with retains of a family's branches that a crash interrupted.
+type joiningNodeFixture struct {
+	authority  *cluster.AuthorityCatalog
+	records    map[string]cluster.NodeRecord
+	allocation cluster.SnapshotAllocation
+	root       string
+	backend    *runtimeBackend
+	info       ttcbundle.ContainerInfo
+}
+
+func newJoiningNodeFixture(t *testing.T, origins uint32) *joiningNodeFixture {
+	t.Helper()
 	shared := cluster.NewSharedCluster(t.TempDir())
 	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
 	if err != nil {
@@ -564,7 +568,7 @@ func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := make(map[string]cluster.NodeRecord)
+	f := &joiningNodeFixture{authority: authority, records: make(map[string]cluster.NodeRecord)}
 	for _, id := range []string{"node-a", "node-b"} {
 		record, err := authority.Register(testElasticCapacityRecord(id, 0, 1<<60), time.Now(), time.Minute)
 		if err != nil {
@@ -573,81 +577,103 @@ func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
 		if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), time.Minute); err != nil {
 			t.Fatal(err)
 		}
-		records[id] = *record
+		f.records[id] = *record
 	}
-	allocation, err := authority.AllocateSnapshotOrigins("node-a", records["node-a"].Incarnation, 1)
-	if err != nil {
+	if f.allocation, err = authority.AllocateSnapshotOrigins("node-a", f.records["node-a"].Incarnation, origins); err != nil {
 		t.Fatal(err)
 	}
-	if err := authority.PublishSnapshotOrigin("node-a", records["node-a"].Incarnation, allocation.First); err != nil {
-		t.Fatal(err)
-	}
-	// node-a starts again, and joins.
-	record, err := authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
+	return f
+}
+
+// rejoin starts node-a again: it registers, joining, with the runtime
+// backend its start reconciles in, from which node-b is unreachable.
+func (f *joiningNodeFixture) rejoin(t *testing.T) {
+	t.Helper()
+	record, err := f.authority.Register(testElasticCapacityRecord("node-a", 0, 1<<60), time.Now(), time.Minute)
 	if err != nil || record.State != cluster.NodeJoining {
 		t.Fatalf("registering again: %+v, %v", record, err)
 	}
-
-	root := t.TempDir()
-	graph, err := ttcsnapshot.Open(filepath.Join(root, "graph"))
+	f.root = t.TempDir()
+	graph, err := ttcsnapshot.Open(filepath.Join(f.root, "graph"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { graph.Close() })
-	backend := &runtimeBackend{
-		dataRoot: root, nodeID: "node-a", snapshotGraph: graph,
+	f.backend = &runtimeBackend{
+		dataRoot: f.root, nodeID: "node-a", snapshotGraph: graph,
 		distributedSource: &distributedSourceRuntime{
-			authority: authority, incarnation: record.Incarnation,
-			// Nothing listens on port 1: node-b, coordinating, is unreachable.
+			authority: f.authority, incarnation: record.Incarnation,
+			// Nothing listens on port 1: node-b, if it coordinates, is
+			// unreachable.
 			peers: map[string]*cluster.Client{"node-b": {BaseURL: "http://127.0.0.1:1", HTTP: &http.Client{Timeout: time.Second}}},
 		},
 	}
-	// Two branches of the family retain roots: one of the published origin,
-	// one of an origin the authority never allocated. A crash interrupted
-	// each retain.
-	containerDir := filepath.Join(root, "containers", "family")
-	info := ttcbundle.ContainerInfo{ID: "family", Name: "family", BundleDir: filepath.Join(containerDir, "bundle")}
-	retain := func(origin uint64) (string, string) {
-		t.Helper()
-		operation := fmt.Sprintf("branch-%d", origin)
+	f.info = ttcbundle.ContainerInfo{ID: "family", Name: "family", BundleDir: filepath.Join(f.root, "containers", "family", "bundle")}
+}
+
+// retain records a retain by a branch of the family, operation, of a root of
+// each of origins, which a crash interrupted. It returns the operation, quoted,
+// and the path of its intent.
+func (f *joiningNodeFixture) retain(t *testing.T, operation string, origins ...uint64) (string, string) {
+	t.Helper()
+	f.info.Branches = append(f.info.Branches, ttcbundle.BranchInfo{ID: operation, State: "running", DistributedGraphReferenceOperation: operation})
+	intent := graphReferenceIntent{
+		Version: graphReferenceIntentVersion, Purpose: graphReferencePurposeBranch, Operation: operation,
+		Container: "family", Branch: operation, State: "retaining", CreatedAt: time.Now().UTC(),
+	}
+	for _, origin := range origins {
 		object := fmt.Sprintf("%016x-03-0000000000000001", origin)
-		info.Branches = append(info.Branches, ttcbundle.BranchInfo{ID: operation, State: "running", DistributedGraphReferenceOperation: operation})
-		intent := graphReferenceIntent{
-			Version: graphReferenceIntentVersion, Purpose: graphReferencePurposeBranch, Operation: operation,
-			Container: "family", Branch: operation, State: "retaining", CreatedAt: time.Now().UTC(),
-			Groups: []graphReferenceGroup{{Origin: origin, Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: object}}}},
-		}
-		path, err := graphReferenceIntentPath(root, operation)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeDurableJSON(path, &intent); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.MkdirAll(info.BundleDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), info); err != nil {
-			t.Fatal(err)
-		}
-		return fmt.Sprintf("%q", operation), path
+		intent.Groups = append(intent.Groups, graphReferenceGroup{Origin: origin, Roots: []cluster.SnapshotRootBinding{{Slot: 0, Object: object}}})
 	}
-	reconcile := func() (string, error) {
-		t.Helper()
-		started := time.Now()
-		var log bytes.Buffer
-		err := backend.reconcileDistributedGraphReferences(true, &log)
-		if elapsed := time.Since(started); elapsed > 10*time.Second {
-			t.Fatalf("the start's reconciliation took %v", elapsed)
-		}
-		return log.String(), err
+	path, err := graphReferenceIntentPath(f.root, operation)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeDurableJSON(path, &intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(f.info.BundleDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.info.BundleDir, "config.json"), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCurrentBundleFixture(filepath.Join(f.root, "containers", "family", "container.json"), f.info); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%q", operation), path
+}
+
+// reconcile is node-a's start's reconciliation; it returns what it logged.
+func (f *joiningNodeFixture) reconcile(t *testing.T) (string, error) {
+	t.Helper()
+	started := time.Now()
+	var log bytes.Buffer
+	err := f.backend.reconcileDistributedGraphReferences(true, &log)
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		t.Fatalf("the start's reconciliation took %v", elapsed)
+	}
+	return log.String(), err
+}
+
+// A start defers a retain that a crash interrupted while no coordinator holds
+// the shared-GC lease, as it defers a release: the cluster's last compute
+// node, killed in a retain of its remote fork's handoff and started again
+// alone once its lease had run out, waited for a coordinator that only a
+// ready node can be, and failed, "resuming graph reference retain ...: shared
+// reference coordinator has no active lease", on every start. No origin is
+// collected without a coordinator, and the next one's ledger counts the
+// retaining claim. While a coordinator holds the lease, a retain it cannot
+// take is not deferred, nor is one that fails otherwise: the start fails.
+func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
+	f := newJoiningNodeFixture(t, 1)
+	if err := f.authority.PublishSnapshotOrigin("node-a", f.records["node-a"].Incarnation, f.allocation.First); err != nil {
+		t.Fatal(err)
+	}
+	f.rejoin(t)
 	retaining := func(path string) {
 		t.Helper()
 		if intent, err := readGraphReferenceIntent(path); err != nil || intent.State != "retaining" || intent.Groups[0].Retained {
@@ -655,9 +681,12 @@ func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
 		}
 	}
 
-	// No coordinator: the start defers the retain from the published origin.
-	published, publishedPath := retain(allocation.First)
-	log, err := reconcile()
+	// Two branches of the family retain roots: one of the published origin,
+	// one of an origin the authority never allocated. A crash interrupted
+	// each retain. No coordinator: the start defers the retain from the
+	// published origin.
+	published, publishedPath := f.retain(t, fmt.Sprintf("branch-%d", f.allocation.First), f.allocation.First)
+	log, err := f.reconcile(t)
 	if err != nil {
 		t.Fatalf("the start's reconciliation, no coordinator holding the lease: %v", err)
 	}
@@ -667,8 +696,8 @@ func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
 	retaining(publishedPath)
 
 	// A retain that fails otherwise fails the start.
-	unallocated, unallocatedPath := retain(allocation.First + 40)
-	if _, err := reconcile(); err == nil || !strings.Contains(err.Error(), unallocated) {
+	unallocated, unallocatedPath := f.retain(t, fmt.Sprintf("branch-%d", f.allocation.First+40), f.allocation.First+40)
+	if _, err := f.reconcile(t); err == nil || !strings.Contains(err.Error(), unallocated) {
 		t.Fatalf("the start's reconciliation returned %v, want the unallocated origin's retain", err)
 	}
 	if err := os.Remove(unallocatedPath); err != nil {
@@ -676,13 +705,112 @@ func TestStartDefersRetainsWhileNoCoordinatorHoldsTheLease(t *testing.T) {
 	}
 
 	// node-b holds the lease and is unreachable: the start fails.
-	if _, err := authority.AcquireSharedGCLease("node-b", records["node-b"].Incarnation, 15*time.Second); err != nil {
+	if _, err := f.authority.AcquireSharedGCLease("node-b", f.records["node-b"].Incarnation, 15*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if log, err := reconcile(); err == nil || !strings.Contains(err.Error(), published) || strings.Contains(log, "deferred graph-reference retain") {
+	if log, err := f.reconcile(t); err == nil || !strings.Contains(err.Error(), published) || strings.Contains(log, "deferred graph-reference retain") {
 		t.Fatalf("the start's reconciliation, an unreachable coordinator holding the lease: %v, %q", err, log)
 	}
 	retaining(publishedPath)
+}
+
+// A start settles the part of a retain a crash interrupted whose origin died
+// since: the shared GC retired it, or its provider abandoned it. A node
+// killed in a retain of its remote fork's handoff, and started again after
+// its node lease had run out, found the handoff's origin retired by a
+// coordinator that counted no claim of the node gone offline, and failed,
+// "resuming graph reference retain ...: file does not exist", on every start.
+// The start names what it settles; the rest of the retain is made, or
+// deferred, as any other.
+func TestStartSettlesRetainsFromDeadOrigins(t *testing.T) {
+	f := newJoiningNodeFixture(t, 3)
+	incarnation := f.records["node-a"].Incarnation
+	published, abandoned, retired := f.allocation.First, f.allocation.First+1, f.allocation.First+2
+	for _, origin := range []uint64{published, retired} {
+		if err := f.authority.PublishSnapshotOrigin("node-a", incarnation, origin); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.authority.AbandonSnapshotOrigin("node-a", incarnation, abandoned); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := f.authority.AcquireSharedGCLease("node-b", f.records["node-b"].Incarnation, 15*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authority.RetireSharedSnapshot(lease, retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.authority.ReleaseSharedGCLease(lease); err != nil {
+		t.Fatal(err)
+	}
+	f.rejoin(t)
+	settled := func(operation string, origin uint64) string {
+		return fmt.Sprintf("ttcd: warning: graph-reference retain %s leaves out snapshot origins [%d], which the shared GC retired or their providers abandoned", operation, origin)
+	}
+	intentOf := func(path string) graphReferenceIntent {
+		t.Helper()
+		intent, err := readGraphReferenceIntent(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return intent
+	}
+
+	// One retain is of the published origin and the abandoned one, another
+	// of the retired origin, and a third of the published origin, which it
+	// made, and the retired one. No coordinator: the start settles the dead
+	// origins' groups, and defers the rest.
+	mixed, mixedPath := f.retain(t, "branch-mixed", published, abandoned)
+	gone, gonePath := f.retain(t, "branch-gone", retired)
+	half, halfPath := f.retain(t, "branch-half", published, retired)
+	made := intentOf(halfPath)
+	made.Groups[0].Retained = true
+	if err := writeDurableJSON(halfPath, &made); err != nil {
+		t.Fatal(err)
+	}
+	log, err := f.reconcile(t)
+	if err != nil {
+		t.Fatalf("the start's reconciliation, with retains from dead origins: %v", err)
+	}
+	for _, want := range []string{settled(mixed, abandoned), settled(gone, retired), settled(half, retired), "deferred graph-reference retain " + mixed} {
+		if strings.Count(log, want) != 1 {
+			t.Fatalf("the start logged %q, want %q once", log, want)
+		}
+	}
+	if intent := intentOf(mixedPath); intent.State != "retaining" || intent.Groups[0].Retained || intent.Groups[0].Released || intent.Groups[1].Retained || !intent.Groups[1].Released {
+		t.Fatalf("the retain from a live and a dead origin is %+v, want the dead one's group released and the rest retaining", intent)
+	}
+	if intent := intentOf(gonePath); intent.State != "active" || intent.Groups[0].Retained || !intent.Groups[0].Released {
+		t.Fatalf("the retain from a dead origin alone is %+v, want it active, its group released", intent)
+	}
+	if intent := intentOf(halfPath); intent.State != "active" || !intent.Groups[0].Retained || intent.Groups[0].Released || intent.Groups[1].Retained || !intent.Groups[1].Released {
+		t.Fatalf("the retain made from a live origin and not from a dead one is %+v, want it active, the dead one's group released", intent)
+	}
+	if claims := snapshotReferenceClaims(intentOf(mixedPath), nil); len(claims) != 1 || claims[0].Origin != published {
+		t.Fatalf("the settled retain claims %+v, want the published origin's root alone", claims)
+	}
+
+	// The next start settles nothing again.
+	if log, err := f.reconcile(t); err != nil || strings.Contains(log, "leaves out") || !strings.Contains(log, "deferred graph-reference retain "+mixed) {
+		t.Fatalf("the next start: %v, %q", err, log)
+	}
+
+	// node-b coordinates, unreachable: a retain from a dead origin alone is
+	// settled with no word to it.
+	if err := os.Remove(mixedPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.authority.AcquireSharedGCLease("node-b", f.records["node-b"].Incarnation, 15*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	again, againPath := f.retain(t, "branch-again", abandoned)
+	if log, err := f.reconcile(t); err != nil || !strings.Contains(log, settled(again, abandoned)) {
+		t.Fatalf("the start's reconciliation, a coordinator holding the lease: %v, %q", err, log)
+	}
+	if intent := intentOf(againPath); intent.State != "active" || !intent.Groups[0].Released {
+		t.Fatalf("the retain from an abandoned origin is %+v, want it active, its group released", intent)
+	}
 }
 
 func TestGraphHandoffIntentIsKeptUntilRecorded(t *testing.T) {
