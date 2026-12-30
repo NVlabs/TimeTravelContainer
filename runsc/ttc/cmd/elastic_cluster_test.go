@@ -3097,7 +3097,7 @@ exit 2
 	if got := resumed(); len(got) != 0 {
 		t.Fatalf("while joining, resumed %q", got)
 	}
-	if node, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
+	if _, err = directory.Transition(node.NodeID, node.Incarnation, cluster.NodeReady, now, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	// A family a long operation works on is left to it.

@@ -10824,6 +10824,9 @@ func destroyedAny(commands string) bool {
 // lifecycle lock, and once one is published, takes the branch from beside
 // it. Taking the branch at once, it destroyed the branch's runtime and then
 // failed, "cannot retain an empty physical container record".
+//
+// +checklocksignore: the test takes the request's lifecycle lock back with
+// TryLock, which checklocks cannot follow.
 func TestRemovalBesideAnImportWaitsForItsPublication(t *testing.T) {
 	saved := importSettleWait
 	importSettleWait = 10 * time.Second

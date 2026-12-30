@@ -874,6 +874,9 @@ func TestRemovalsAreWaitedOut(t *testing.T) {
 // removal out without the lifecycle lock, which the removal may need, and
 // takes the lock back; one that repairs, or that cannot give the lock up,
 // does not wait (see repairUnderLock).
+//
+// +checklocksignore: the test takes the lock with TryLock, which checklocks
+// cannot follow.
 func TestAWaitForARemovalGivesTheLockUp(t *testing.T) {
 	var operations familyOperations
 	target := selector{container: "web", branch: "x"}

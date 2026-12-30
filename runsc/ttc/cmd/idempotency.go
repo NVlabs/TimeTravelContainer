@@ -365,14 +365,20 @@ func (l *requestLocks) lock(id string) func() {
 	held.users++
 	l.mu.Unlock()
 	held.Lock()
-	return func() {
-		held.Unlock()
-		l.mu.Lock()
-		if held.users--; held.users == 0 {
-			delete(l.held, id)
-		}
-		l.mu.Unlock()
+	return func() { l.unlock(id, held) }
+}
+
+// unlock gives up held, the lock of id that lock took.
+//
+// +checklocksignore: the lock is a map value, which checklocks cannot follow
+// from lock.
+func (l *requestLocks) unlock(id string, held *requestLock) {
+	held.Unlock()
+	l.mu.Lock()
+	if held.users--; held.users == 0 {
+		delete(l.held, id)
 	}
+	l.mu.Unlock()
 }
 
 func listDaemonMutations(dataRoot, state string) ([]daemonMutationRecord, error) {
