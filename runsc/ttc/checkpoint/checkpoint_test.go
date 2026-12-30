@@ -689,8 +689,20 @@ func TestCaptureKeepsHostMountMetadata(t *testing.T) {
 		"sparse":   0644,
 	}
 	for name, mode := range modes {
-		if err := os.Chmod(filepath.Join(source, name), mode); err != nil {
+		path := filepath.Join(source, name)
+		if err := os.Chmod(path, mode); err != nil {
 			t.Fatal(err)
+		}
+		// The sandbox that Bazel runs tests in on macOS clears the set-ID
+		// bits that a chmod sets: the restore keeps those the file has.
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setID := fs.ModeSetuid | fs.ModeSetgid
+		if kept := mode&^setID | info.Mode()&mode&setID; kept != mode {
+			t.Logf("%s: the host keeps mode %v of %v", name, kept, mode)
+			modes[name] = kept
 		}
 	}
 	xattrs := true

@@ -67,6 +67,15 @@ func TestCopyKeepsMetadata(t *testing.T) {
 	}
 	write("dir/file", []byte("file"), 0640)
 	write("setuid", []byte("setuid"), 0755|fs.ModeSetuid|fs.ModeSetgid)
+	// The sandbox that Bazel runs tests in on macOS clears the set-ID bits
+	// that a chmod sets: the copy keeps those that the file has.
+	setID := fs.ModeSetuid | fs.ModeSetgid
+	if info, err := os.Lstat(filepath.Join(source, "setuid")); err != nil {
+		t.Fatal(err)
+	} else if kept := info.Mode() & setID; kept != setID {
+		t.Logf("setuid: the host keeps set-ID bits %v of %v", kept, setID)
+		setID = kept
+	}
 	write("link1", []byte("linked"), 0644)
 	if err := os.Link(filepath.Join(source, "link1"), filepath.Join(source, "link2")); err != nil {
 		t.Fatal(err)
@@ -138,7 +147,7 @@ func TestCopyKeepsMetadata(t *testing.T) {
 		".":        0710 | fs.ModeDir,
 		"dir":      0750 | fs.ModeDir,
 		"dir/file": 0640,
-		"setuid":   0755 | fs.ModeSetuid | fs.ModeSetgid,
+		"setuid":   0755 | setID,
 		"link1":    0644,
 		"sticky":   0777 | fs.ModeSticky | fs.ModeDir,
 		"fifo":     0620 | fs.ModeNamedPipe,

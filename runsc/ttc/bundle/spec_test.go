@@ -1432,6 +1432,23 @@ func TestSeedManagedVolumeFillsSharedPackPlaceholders(t *testing.T) {
 	}
 }
 
+// setIDKept returns mode, which a chmod of the file at path set, without the
+// set-ID bits that the file does not have: the sandbox that Bazel runs tests
+// in on macOS clears them, and a copy of the file has those it has.
+func setIDKept(t *testing.T, path string, mode fs.FileMode) fs.FileMode {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setID := fs.ModeSetuid | fs.ModeSetgid
+	kept := mode&^setID | mode&info.Mode()&setID
+	if kept != mode {
+		t.Logf("%s: the host keeps mode %v of %v", path, kept, mode)
+	}
+	return kept
+}
+
 // A new volume at an image path keeps the special bits of the image's modes
 // there (a sticky /tmp above all), the modes that the image root's manifest
 // holds where the host files are more permissive, and the files' access
@@ -1496,7 +1513,12 @@ func TestSeedManagedVolumeKeepsImageModes(t *testing.T) {
 		}
 		return got
 	}
-	for name, want := range map[string]uint32{".": 01777, "shared": 02775, "tool": 04755, "secret": 0} {
+	for name, want := range map[string]uint32{
+		".":      01777,
+		"shared": filetree.UnixMode(setIDKept(t, shared, 0775|os.ModeSetgid)),
+		"tool":   filetree.UnixMode(setIDKept(t, tool, 0755|os.ModeSetuid)),
+		"secret": 0,
+	} {
 		if got := inode(name).Mode; got != want {
 			t.Errorf("%s: mode %#o, want %#o", name, got, want)
 		}
@@ -1548,7 +1570,12 @@ func TestSeedCopiedHostMountKeepsModesAndTimes(t *testing.T) {
 	if err := seedCopiedHostMount(repository, source, info); err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]uint32{".": 01777, "shared": 02775, "tool": 04755} {
+	toolMode := filetree.UnixMode(setIDKept(t, tool, 0755|os.ModeSetuid))
+	for name, want := range map[string]uint32{
+		".":      01777,
+		"shared": filetree.UnixMode(setIDKept(t, shared, 0775|os.ModeSetgid)),
+		"tool":   toolMode,
+	} {
 		number := ttcvolume.RootInode
 		if name != "." {
 			if number, err = repository.Lookup(ttcvolume.MainBranch, ttcvolume.RootInode, name); err != nil {
@@ -1593,8 +1620,8 @@ func TestSeedCopiedHostMountKeepsModesAndTimes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if root.Mode != 04755 || root.AtimeNsec != atime.UnixNano() {
-		t.Errorf("the file's root: mode %#o atime %d, want %#o %d", root.Mode, root.AtimeNsec, 04755, atime.UnixNano())
+	if root.Mode != toolMode || root.AtimeNsec != atime.UnixNano() {
+		t.Errorf("the file's root: mode %#o atime %d, want %#o %d", root.Mode, root.AtimeNsec, toolMode, atime.UnixNano())
 	}
 }
 
@@ -6166,11 +6193,13 @@ func TestMoveRestoreHostPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			modified := time.Date(2001, 2, 3, 4, 5, 6, 7, time.UTC)
+			modes := make(map[string]fs.FileMode, len(test.modes))
 			for _, name := range []string{"nested/data", "nested", "."} {
 				path := filepath.Join(source, name)
 				if err := os.Chmod(path, test.modes[name]); err != nil {
 					t.Fatal(err)
 				}
+				modes[name] = setIDKept(t, path, test.modes[name])
 				if err := os.Chtimes(path, modified, modified); err != nil {
 					t.Fatal(err)
 				}
@@ -6189,7 +6218,7 @@ func TestMoveRestoreHostPath(t *testing.T) {
 			if target, err := os.Readlink(filepath.Join(destination, "link")); err != nil || target != "nested/data" {
 				t.Fatalf("restored symlink=(%q, %v)", target, err)
 			}
-			for name, mode := range test.modes {
+			for name, mode := range modes {
 				want := mode
 				if name != "nested/data" {
 					want |= fs.ModeDir

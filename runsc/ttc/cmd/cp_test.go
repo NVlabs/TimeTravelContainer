@@ -599,6 +599,17 @@ func TestCopyArchiveKeepsSpecialModeBits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The copy keeps the mode that the file has: the sandbox that Bazel
+		// runs tests in on macOS clears the set-ID bits that a chmod sets.
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setID := os.ModeSetuid | os.ModeSetgid
+		if kept := mode&^setID | info.Mode()&mode&setID; kept != mode {
+			t.Logf("%s: the host keeps mode %v of %v", name, kept, mode)
+			modes[name] = kept
+		}
 	}
 	var archive bytes.Buffer
 	if err := writeCopyArchive(source, false, &archive); err != nil {
