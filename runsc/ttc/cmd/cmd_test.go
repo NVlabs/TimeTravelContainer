@@ -12038,6 +12038,17 @@ esac
 	}
 }
 
+// foldsCase returns whether the file system of dir takes two names that
+// differ only in case for one, as macOS's does unless asked not to.
+func foldsCase(t *testing.T, dir string) bool {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "case"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Lstat(filepath.Join(dir, "CASE"))
+	return err == nil
+}
+
 // A commit, or a stop of a paused branch, snapshots the branch's filesystems
 // as branches of the family's repositories, and removes them once done: ttcd
 // killed before that left them, and the space of what the branch changed
@@ -12058,12 +12069,20 @@ func TestReconcileTemporarySnapshots(t *testing.T) {
 	upper := func(family string) string {
 		return filepath.Join(dataRoot, "containers", family, "rootfs-upper")
 	}
+	// A name of a commit's snapshot but in capitals is not one, unless the
+	// file system takes it for the snapshot's.
+	web := []string{commit, pausedStop, recorded, "commit-latest", "commit-abcdef", "b-old"}
+	webKept := []string{"b-old", "commit-abcdef", recorded, "commit-latest", ttcvolume.MainBranch}
+	if !foldsCase(t, t.TempDir()) {
+		web = append(web, "commit-0123456789ABCDEF01234567")
+		webKept = append(webKept, "commit-0123456789ABCDEF01234567")
+	}
 	for _, family := range []struct {
 		id        string
 		snapshots []string
 		branches  []ttcbundle.BranchInfo
 	}{
-		{id: "web", snapshots: []string{commit, pausedStop, recorded, "commit-latest", "commit-abcdef", "commit-0123456789ABCDEF01234567", "b-old"}, branches: []ttcbundle.BranchInfo{
+		{id: "web", snapshots: web, branches: []ttcbundle.BranchInfo{
 			{ID: "main", FilesystemBranch: "main", State: "running"},
 			{ID: "old", FilesystemBranch: "b-old", State: "running"},
 			{ID: "kept", FilesystemBranch: recorded, State: "exited"},
@@ -12147,7 +12166,7 @@ func TestReconcileTemporarySnapshots(t *testing.T) {
 		t.Errorf("web's repository has %d bytes of data, %d before: the snapshot's file was not collected", after, before)
 	}
 	for family, want := range map[string][]string{
-		"web":  {"b-old", "commit-0123456789ABCDEF01234567", "commit-abcdef", recorded, "commit-latest", ttcvolume.MainBranch},
+		"web":  webKept,
 		"busy": {busy, ttcvolume.MainBranch},
 	} {
 		ids, err := ttcvolume.BranchIDs(upper(family))
@@ -12155,6 +12174,7 @@ func TestReconcileTemporarySnapshots(t *testing.T) {
 			t.Fatal(err)
 		}
 		slices.Sort(ids)
+		slices.Sort(want)
 		if !slices.Equal(ids, want) {
 			t.Errorf("%s's repository has branches %q, want %q", family, ids, want)
 		}
