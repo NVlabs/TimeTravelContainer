@@ -5076,6 +5076,19 @@ func TestTransactionPlacementOwnedByIgnoresHistoricalTargetNode(t *testing.T) {
 	}
 }
 
+// node rm of a node that the cluster does not have, as one that retired with
+// its daemon's stop, says that it does not have it.
+func TestRemovingAnUnregisteredNodeSaysSo(t *testing.T) {
+	directory, err := cluster.OpenNodeDirectory(filepath.Join(t.TempDir(), "nodes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &runtimeBackend{distributedSource: &distributedSourceRuntime{authority: &cluster.AuthorityCatalog{}, directory: directory}}
+	if err := b.removeNode("n3"); err == nil || err.Error() != `cluster node "n3" is not registered` {
+		t.Fatalf("removing an unregistered node: %v, want it not registered", err)
+	}
+}
+
 func TestNodeExecutionGrantsOnlyRequireEnforcementOnRevocation(t *testing.T) {
 	state := cluster.NewAuthorityState()
 	state.Placements["placed"] = cluster.PlacementRecord{

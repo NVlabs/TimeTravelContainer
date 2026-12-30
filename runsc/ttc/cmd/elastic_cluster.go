@@ -7421,6 +7421,11 @@ func (b *runtimeBackend) removeNode(nodeID string) error {
 		return errors.New("cluster authority is not configured")
 	}
 	record, err := b.distributedSource.directory.Lookup(nodeID)
+	if errors.Is(err, os.ErrNotExist) {
+		// The cluster does not have it, as a node that daemon stop retired:
+		// this said "file does not exist".
+		return fmt.Errorf("cluster node %q is not registered", nodeID)
+	}
 	if err != nil {
 		return err
 	}
