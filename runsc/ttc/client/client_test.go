@@ -49,7 +49,7 @@ func TestTerminateStartedDaemonKillsStartupSession(t *testing.T) {
 // the start failed, "checking running daemon: ... connection reset by peer".
 // It waits for such a daemon to be gone, to start another.
 func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := filepath.Join(shortSocketDir(t), "ttcd.sock")
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)

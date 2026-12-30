@@ -2219,7 +2219,7 @@ func TestDaemonWarnsWhenHostGSOMustBeDisabled(t *testing.T) {
 // the start failed, "checking running daemon: ... connection reset by peer".
 // It waits for such a daemon to be gone, to start another.
 func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -2241,7 +2241,7 @@ func TestDaemonStartWaitsOutAnExitingDaemon(t *testing.T) {
 // answers that it waits, and why, and leaves the socket to its own server
 // once it no longer waits.
 func TestADaemonWaitingForItsClusterAnswersWhy(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -2288,7 +2288,7 @@ func TestADaemonWaitingForItsClusterAnswersWhy(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A node that is not fenced waits without its sandboxes stopped.
-	other := filepath.Join(t.TempDir(), "ttcd.sock")
+	other := shortDaemonTestSocket(t)
 	unfenced, err := net.Listen("unix", other)
 	if err != nil {
 		t.Fatal(err)
@@ -2348,7 +2348,7 @@ func TestARegistrationThatKeepsFailingSaysWhy(t *testing.T) {
 func TestADaemonWaitingToJoinItsClusterAnswersWhy(t *testing.T) {
 	answer := clusterWaitAnswer
 	t.Cleanup(func() { clusterWaitAnswer = answer })
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	stale, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -2412,7 +2412,7 @@ func TestARestartingDaemonAnswersWhyAtOnce(t *testing.T) {
 	answer := clusterWaitAnswer
 	t.Cleanup(func() { clusterWaitAnswer = answer })
 	clusterWaitAnswer = time.Hour
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	restarting := &clusterJoinAnswer{socket: socket}
 	restarting.answerNow(errors.New("the node's execution lease ran out, and ttcd restarts"), true)
 	defer restarting.stop()
@@ -2464,7 +2464,7 @@ func TestADaemonRestartedForItsClusterAnswersAtOnce(t *testing.T) {
 	if value, ok := os.LookupEnv(daemonRestartEnv); ok {
 		t.Fatalf("the daemon left %s=%q to the processes it starts", daemonRestartEnv, value)
 	}
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	joining := &clusterJoinAnswer{socket: socket}
 	joining.answerNow(errors.New(restart), true)
 	defer joining.stop()
@@ -2487,7 +2487,7 @@ func TestADaemonRestartedForItsClusterAnswersAtOnce(t *testing.T) {
 // gone when the command went again: the failure said only that ttcd was not
 // running. The command may have run, so the failure names its request.
 func TestCommandWhoseDaemonDiedNamesItsRequest(t *testing.T) {
-	socket := filepath.Join(t.TempDir(), "ttcd.sock")
+	socket := shortDaemonTestSocket(t)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
