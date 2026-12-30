@@ -12613,8 +12613,7 @@ func installRetainedConsoleWaitStatus(paths ttcbundle.ConsolePaths, status uint3
 	if err := os.MkdirAll(filepath.Dir(paths.WaitStatus), 0700); err != nil {
 		return err
 	}
-	data := []byte(strconv.FormatUint(uint64(status), 10) + "\n")
-	if err := os.WriteFile(paths.WaitStatus, data, 0600); err != nil {
+	if err := ttcconsole.WriteWaitStatus(paths.WaitStatus, status); err != nil {
 		return fmt.Errorf("restoring retained exec wait status: %w", err)
 	}
 	return nil
@@ -19409,6 +19408,24 @@ func (b *runtimeBackend) reconcileStandaloneMemoryGraph() error {
 	return b.snapshotGraph.Verify()
 }
 
+// recordDiscardedWaitStatus records at path the wait status of an init that a
+// discard ends, SIGKILL's, unless a whole status is recorded there already.
+// The status is installed whole, or not at all: one written in place that a
+// full disk cut short was an empty status, which every start of a cluster's
+// daemon after refused, "parsing console wait status". A status that is not
+// one whole is replaced by the discard's.
+func recordDiscardedWaitStatus(path string) error {
+	_, found, err := readConsoleWaitStatus(path)
+	var notWhole *strconv.NumError
+	if err != nil && !errors.As(err, &notWhole) {
+		return err
+	}
+	if err == nil && found {
+		return nil
+	}
+	return ttcconsole.WriteWaitStatus(path, uint32(linux.WaitStatusTerminationSignal(linux.SIGKILL)))
+}
+
 // discard releases one branch's process/kernel/dehydration state while
 // retaining its persistent filesystem, logs, identity, and peer branches.
 func (b *runtimeBackend) discard(target selector) error {
@@ -19450,13 +19467,8 @@ func (b *runtimeBackend) discard(target selector) error {
 				_ = os.Remove(path)
 			}
 		}
-		if _, err := os.Stat(paths.WaitStatus); os.IsNotExist(err) {
-			status := uint32(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-			if err := os.WriteFile(paths.WaitStatus, []byte(strconv.FormatUint(uint64(status), 10)+"\n"), 0600); err != nil {
-				return fmt.Errorf("recording discarded wait status for %s: %w", target, err)
-			}
-		} else if err != nil {
-			return fmt.Errorf("checking wait status for %s: %w", target, err)
+		if err := recordDiscardedWaitStatus(paths.WaitStatus); err != nil {
+			return fmt.Errorf("recording discarded wait status for %s: %w", target, err)
 		}
 	}
 	if sessions, sessionsErr := b.execSessionsOf(target); sessionsErr == nil {

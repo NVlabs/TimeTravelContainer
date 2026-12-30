@@ -51,7 +51,9 @@ func WriteWaitStatus(path string, status uint32) error {
 	return nil
 }
 
-// ReadWaitStatus reads a status installed by WriteWaitStatus.
+// ReadWaitStatus reads a status installed by WriteWaitStatus. An empty file is
+// a status never written whole, as a write in place on a full disk, or one
+// that a host's crash lost before it reached the disk, left it: none.
 func ReadWaitStatus(path string) (uint32, bool, error) {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -61,6 +63,9 @@ func ReadWaitStatus(path string) (uint32, bool, error) {
 		return 0, false, fmt.Errorf("reading console wait status: %w", err)
 	}
 	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return 0, false, nil
+	}
 	status, err := strconv.ParseUint(value, 10, 32)
 	if err != nil {
 		return 0, false, fmt.Errorf("parsing console wait status %q: %w", value, err)

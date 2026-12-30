@@ -32,6 +32,7 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/ttcremote"
 	"gvisor.dev/gvisor/pkg/ttcsnapshot"
@@ -6889,6 +6890,57 @@ func TestReadConsoleWaitStatus(t *testing.T) {
 	}
 }
 
+// TestRecordDiscardedWaitStatus checks that a discard keeps a whole wait
+// status recorded, and replaces with SIGKILL's one missing or not whole: an
+// empty status, which a write in place on a full disk left, failed every start
+// of a cluster's daemon after. A status that cannot be read is left as it is.
+func TestRecordDiscardedWaitStatus(t *testing.T) {
+	killed := uint32(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	for _, test := range []struct {
+		name, content string
+		write         bool
+		want          uint32
+	}{
+		{name: "missing", want: killed},
+		{name: "empty", write: true, want: killed},
+		{name: "not a status", content: "partial", write: true, want: killed},
+		{name: "whole", content: "1792\n", write: true, want: 1792},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "main.wait-status")
+			if test.write {
+				if err := os.WriteFile(path, []byte(test.content), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := recordDiscardedWaitStatus(path); err != nil {
+				t.Fatalf("recordDiscardedWaitStatus: %v", err)
+			}
+			if status, found, err := readConsoleWaitStatus(path); err != nil || !found || status != test.want {
+				t.Fatalf("status=(%d, %t, %v), want (%d, true, nil)", status, found, err, test.want)
+			}
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root reads a file of mode 0")
+		}
+		path := filepath.Join(t.TempDir(), "main.wait-status")
+		if err := os.WriteFile(path, []byte("1792\n"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := recordDiscardedWaitStatus(path); err == nil {
+			t.Fatal("a status that could not be read was taken for none")
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if status, found, err := readConsoleWaitStatus(path); err != nil || !found || status != 1792 {
+			t.Fatalf("status=(%d, %t, %v), want (1792, true, nil)", status, found, err)
+		}
+	})
+}
+
 // observedInitExitFixture is a standalone family, demo, whose running branch's
 // init exited with status 7, as its console follower recorded, while nothing
 // has yet finalized the exit.
@@ -6971,6 +7023,38 @@ exit 2
 	}
 	if changed {
 		t.Error("an earlier init's exit was finalized")
+	}
+	info, err := store.LoadContainer("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch, err := persistentBranchInfo(info, defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch.State != "running" || branch.ExitStatus != nil {
+		t.Fatalf("a running branch became %q with status %v", branch.State, branch.ExitStatus)
+	}
+}
+
+// TestFinalizeObservedInitExitOfAnEmptyStatus checks that an empty wait
+// status, which a write in place that a full disk cut short left, is no exit:
+// refused, it failed every start of a cluster's daemon after.
+func TestFinalizeObservedInitExitOfAnEmptyStatus(t *testing.T) {
+	b, store := observedInitExitFixture(t)
+	paths, err := store.BranchConsolePaths("demo", defaultBranchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.WaitStatus, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := b.finalizeObservedInitExit(selector{container: "demo", branch: defaultBranchID})
+	if err != nil {
+		t.Fatalf("finalizeObservedInitExit: %v", err)
+	}
+	if changed {
+		t.Error("an empty status was finalized as an exit")
 	}
 	info, err := store.LoadContainer("demo")
 	if err != nil {
