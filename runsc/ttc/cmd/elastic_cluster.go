@@ -121,9 +121,14 @@ func withElasticDrainIntent(dataRoot, nodeID string, fn func(string, *elasticDra
 	return fn(path, &intent)
 }
 
+// validateElasticDrainIntent checks intent, the durable drain intent of the
+// node nodeID. Its times are the node's clock's, which may step back between
+// the intent's creation and an update, as an NTP correction does: an update
+// before the creation is no fault. Every start of the node's daemon refused
+// one, "invalid durable drain intent".
 func validateElasticDrainIntent(intent elasticDrainIntent, nodeID string) error {
 	if intent.Version != elasticDrainIntentVersion || intent.OperationID == "" || intent.NodeID != nodeID ||
-		(intent.State != elasticDrainActive && intent.State != elasticDrainComplete) || intent.CreatedAt.IsZero() || intent.UpdatedAt.Before(intent.CreatedAt) {
+		(intent.State != elasticDrainActive && intent.State != elasticDrainComplete) || intent.CreatedAt.IsZero() {
 		return fmt.Errorf("invalid durable drain intent for node %q", nodeID)
 	}
 	return nil

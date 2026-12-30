@@ -15643,6 +15643,33 @@ func TestElasticDrainIntentSurvivesRetryAndIsConsumedAfterCompletion(t *testing.
 	}
 }
 
+// The times of a drain intent are its node's clock's, which may step back
+// between the intent's creation and an update: every start of the node's
+// daemon refused such an intent, "invalid durable drain intent".
+func TestElasticDrainIntentTakesAClockThatSteppedBack(t *testing.T) {
+	dataRoot := t.TempDir()
+	first, err := beginElasticDrainIntent(dataRoot, "node-a", "node-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, err := elasticDrainIntentPath(dataRoot, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepped := *first
+	stepped.UpdatedAt = first.CreatedAt.Add(-time.Hour)
+	if err := writeDurableJSON(path, &stepped); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadElasticDrainIntent(dataRoot, "node-a")
+	if err != nil || loaded == nil || loaded.OperationID != first.OperationID {
+		t.Fatalf("an intent updated before its creation: (%+v, %v)", loaded, err)
+	}
+	if err := finishElasticDrainAttempt(dataRoot, "node-a", first.OperationID, nil); err != nil {
+		t.Fatalf("finishing the drain: %v", err)
+	}
+}
+
 func TestElasticCommandsTakeMutationLock(t *testing.T) {
 	for _, args := range [][]string{{"migrate", "--node", "node-b", "demo@main"}, {"node", "stop", "--migrate-all", "node-a"}, {"node", "rebalance", "node-a"}} {
 		if !daemonCommandNeedsMutationLock(args) {
