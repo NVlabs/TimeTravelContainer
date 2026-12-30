@@ -6,6 +6,7 @@ package cmd
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"gvisor.dev/gvisor/pkg/ttcvolume"
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/specutils"
 	ttcbundle "gvisor.dev/gvisor/runsc/ttc/bundle"
 	"gvisor.dev/gvisor/runsc/ttc/cluster"
@@ -787,6 +789,18 @@ func (b *runtimeBackend) runtimeBranchState(target selector) (string, error) {
 	return "", fmt.Errorf("branch %q does not exist", target.branch)
 }
 
+// standaloneDehydrationCaptureComplete reports whether branch's record, that
+// of a branch whose dehydration was interrupted, names the dehydration's
+// capture: the dehydration publishes the capture's image in the branch's
+// dehydrated directory first, and then records the capture's roots. Until it
+// does, the record of a rehydrated branch names the image the branch was
+// rehydrated from, or a prune of it, with its control root while the Kernel
+// still reads from that image, so the published image must be of the record's
+// snapshot. Taken for the capture, the image a branch was rehydrated from had
+// its record committed dehydrated, the runtime that held the capture deleted,
+// and the capture's roots, which no record named, released: the branch could
+// not be rehydrated, "branch ... has no local capture or committed shared
+// manifest".
 func (b *runtimeBackend) standaloneDehydrationCaptureComplete(containerID string, branch ttcbundle.BranchInfo) bool {
 	if branch.SnapshotID == 0 || len(branch.MemoryRoots) == 0 || len(branch.MemoryRootObjects) == 0 ||
 		branch.ControlRoot == "" || branch.ControlRootObject == "" {
@@ -799,7 +813,15 @@ func (b *runtimeBackend) standaloneDehydrationCaptureComplete(containerID string
 			return false
 		}
 	}
-	return true
+	control, err := os.ReadFile(filepath.Join(dir, "control.json"))
+	if err != nil {
+		return false
+	}
+	var capture boot.BranchDehydrateInfo
+	if err := json.Unmarshal(control, &capture); err != nil {
+		return false
+	}
+	return capture.SnapshotID == branch.SnapshotID
 }
 
 func (b *runtimeBackend) removeInterruptedDehydrationImages(containerID string, branch ttcbundle.BranchInfo) error {

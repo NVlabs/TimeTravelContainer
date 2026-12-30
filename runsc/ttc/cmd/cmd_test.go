@@ -11423,6 +11423,80 @@ func TestReconcileInterruptedStandaloneDehydrationRollsBackLiveCapture(t *testin
 	}
 }
 
+// A dehydration of a rehydrated branch interrupted once it published its
+// capture's image, and before it recorded the capture's roots, left a record
+// that names the image the branch was rehydrated from, with its control root,
+// as the branch's Kernel still read from that image. Reconciliation took it
+// for the capture's: it committed the branch dehydrated and deleted the
+// runtime that held the capture, and the branch could not be rehydrated. The
+// dehydration is rolled back instead, as one that published nothing is: the
+// runtime rehydrates the capture it holds, or, if the runtime is gone, the
+// branch has exited, and the image goes. So is one whose image's control
+// state cannot be read.
+func TestReconcileRollsBackADehydrationThatRecordedNoCapture(t *testing.T) {
+	for _, test := range []struct {
+		gone    bool
+		control string
+	}{
+		{control: `{"snapshot_id":9}` + "\n"},
+		{gone: true, control: `{"snapshot_id":9}` + "\n"},
+		{control: "capture\n"},
+	} {
+		gone := test.gone
+		runsc, dataRoot, images := interruptedDehydrationFixture(t)
+		if gone {
+			script := "#!/bin/sh\ncase \"$3\" in\nlist) echo '[]' ;;\n*) echo \"unexpected command: $*\" >&2; exit 2 ;;\nesac\n"
+			if err := os.WriteFile(runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		containerDir := filepath.Join(dataRoot, "containers", "web")
+		branch := ttcbundle.BranchInfo{
+			ID: "main", FilesystemBranch: "main", State: "dehydrating",
+			SnapshotID: 7, MemoryRoots: []string{"memory/0000000000000007/0"}, MemoryRootObjects: []string{"object-7"},
+			ControlRoot: "control/capture/0000000000000007", ControlRootObject: "control-object-7",
+		}
+		if err := writeCurrentBundleFixture(filepath.Join(containerDir, "container.json"), ttcbundle.ContainerInfo{
+			ID: "web", Name: "web", BundleDir: filepath.Join(containerDir, "bundle"), State: "dehydrating", Branches: []ttcbundle.BranchInfo{branch},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// The published image is the capture's, of snapshot 9.
+		captureDir := memoryBranchDir(dataRoot, "web", "dehydrated", branch)
+		for name, data := range map[string]string{"control.json": test.control, "metadata.state": "capture\n"} {
+			if err := os.WriteFile(filepath.Join(captureDir, name), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b := &runtimeBackend{root: "/runtime", runsc: runsc, dataRoot: dataRoot}
+		if _, err := b.reconcileInterruptedStandaloneLifecycles(); err != nil {
+			t.Fatalf("runtime gone %t, control state %q: reconcileInterruptedStandaloneLifecycles: %v", gone, test.control, err)
+		}
+		stored, err := (ttcbundle.Store{Root: dataRoot}).LoadContainer("web")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "running"
+		if gone {
+			want = "exited"
+		}
+		if got := stored.Branches[0].State; got != want {
+			t.Errorf("runtime gone %t, control state %q: branch state %q, want %q", gone, test.control, got, want)
+		}
+		if _, err := os.Stat(runsc + ".rehydrated"); (err == nil) == gone {
+			t.Errorf("runtime gone %t, control state %q: the runtime rehydrated the capture: %t", gone, test.control, err == nil)
+		}
+		if _, err := os.Stat(runsc + ".deleted"); !os.IsNotExist(err) {
+			t.Errorf("runtime gone %t, control state %q: the runtime was deleted: %v", gone, test.control, err)
+		}
+		for _, path := range images {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("runtime gone %t, control state %q: the interrupted dehydration's image %q remains: %v", gone, test.control, path, err)
+			}
+		}
+	}
+}
+
 // A dehydration a long operation is making durable looks, to reconciliation,
 // like one a crash interrupted. It is the operation's to finish, not
 // reconciliation's to roll back.
@@ -12135,8 +12209,9 @@ esac
 	if err := os.MkdirAll(captureDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"control.json", "metadata.state"} {
-		if err := os.WriteFile(filepath.Join(captureDir, name), []byte("complete\n"), 0600); err != nil {
+	// The image is of the record's snapshot.
+	for name, data := range map[string]string{"control.json": `{"snapshot_id":7}` + "\n", "metadata.state": "complete\n"} {
+		if err := os.WriteFile(filepath.Join(captureDir, name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
