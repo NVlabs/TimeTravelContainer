@@ -15808,11 +15808,15 @@ func TestDistributedMutationSourceTransactions(t *testing.T) {
 	if _, ok := retired["node-e"]["active-migration"]; !ok {
 		t.Fatalf("retirement record hid an active source dependency: %v", retired)
 	}
-	wrongIncarnation := distributedMutationSourceTransactions(transactions, info, "", map[string]string{
+	// The source restarted as a new incarnation, which then retired: what
+	// the old one held, its clean stop released, and the node, retired, takes
+	// no requests. Settling there failed for good, "cluster target node ...
+	// is not registered", and the family could not be stopped or removed.
+	replaced := distributedMutationSourceTransactions(transactions, info, "", map[string]string{
 		"node-d": "replacement-incarnation",
 	})
-	if _, ok := wrongIncarnation["node-d"]["independent-migration"]; !ok {
-		t.Fatalf("replacement node incarnation hid old migration cleanup: %v", wrongIncarnation)
+	if _, ok := replaced["node-d"]; ok {
+		t.Fatalf("a migration of a retired node's replaced incarnation still requires its source: %v", replaced)
 	}
 	child := distributedMutationSourceTransactions(transactions, info, "child", nil)
 	if len(child) != 3 {

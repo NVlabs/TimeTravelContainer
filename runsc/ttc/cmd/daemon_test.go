@@ -111,6 +111,13 @@ func TestMigrationSourceIncarnationFenced(t *testing.T) {
 			state.RetiredNodes["source"] = "old"
 			return state
 		}(), want: true},
+		// The node restarted after a clean stop, as a new incarnation, and
+		// then retired: its record names the new incarnation only.
+		{name: "retired after its replacement", state: func() *cluster.AuthorityState {
+			state := cluster.NewAuthorityState()
+			state.RetiredNodes["source"] = "new"
+			return state
+		}(), want: true},
 		{name: "replacement incarnation", state: func() *cluster.AuthorityState {
 			state := cluster.NewAuthorityState()
 			state.Nodes["source"] = cluster.NodeRecord{NodeID: "source", Incarnation: "new", State: cluster.NodeReady, LeaseExpiresAt: now.Add(time.Minute)}

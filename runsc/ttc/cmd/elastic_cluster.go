@@ -3217,7 +3217,12 @@ func (m distributedFamilyMutation) branchPrefix() []string {
 // the authority records the exact retired incarnation. Keeping the terminal transaction
 // is still necessary while its target placement exists, but routing a later
 // stop/dehydrate/rm to that deliberately removed node is neither necessary nor
-// possible.
+// possible. That holds for a migration of an earlier incarnation of the node
+// too, which the retired one replaced: a clean stop, which retires a node as
+// well, released what that incarnation held, or its local root, discarded,
+// went with it. Before, stop, dehydrate and rm of the migrated family were
+// routed to the retired node for good: "cluster target node ... is not
+// registered".
 func transactionNeedsReachableSourceSettlement(tx cluster.Transaction, retiredNodes map[string]string) bool {
 	if !transactionNeedsSourceSettlement(tx) {
 		return false
@@ -3225,7 +3230,8 @@ func transactionNeedsReachableSourceSettlement(tx cluster.Transaction, retiredNo
 	if !tx.Identity.Migration || tx.State != cluster.TransactionIndependent || tx.SourceIncarnation == "" {
 		return true
 	}
-	return retiredNodes[tx.Identity.SourceNodeID] != tx.SourceIncarnation
+	_, retired := retiredNodes[tx.Identity.SourceNodeID]
+	return !retired
 }
 
 func distributedMutationSourceTransactions(transactions []cluster.Transaction, info ttcbundle.ContainerInfo, branchID string, retiredNodes map[string]string) map[string]map[string]struct{} {

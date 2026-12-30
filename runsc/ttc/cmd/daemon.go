@@ -4298,12 +4298,15 @@ func (b *runtimeBackend) cleanupRemovedMigrationSource(tx cluster.Transaction) e
 // migration's former source cannot still execute. A replacement incarnation
 // is itself a fence for the old one; an offline/expired exact incarnation is
 // fenced by the lease protocol; and graceful retirement records an explicit
-// durable fence after local cleanup.
+// durable fence after local cleanup. A retired node's record names only its
+// last incarnation, whose registration replaced every earlier one: the source
+// of a migration that a restarted node made before its restart is fenced as
+// well once the node retires.
 func migrationSourceIncarnationFenced(state *cluster.AuthorityState, tx cluster.Transaction, now time.Time) bool {
 	if state == nil || tx.Identity.SourceNodeID == "" || tx.SourceIncarnation == "" {
 		return false
 	}
-	if retired, ok := state.RetiredNodes[tx.Identity.SourceNodeID]; ok && retired == tx.SourceIncarnation {
+	if _, retired := state.RetiredNodes[tx.Identity.SourceNodeID]; retired {
 		return true
 	}
 	record, ok := state.Nodes[tx.Identity.SourceNodeID]
