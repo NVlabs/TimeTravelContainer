@@ -20,6 +20,10 @@ own platform alone; a platform of none skips the test.
 - `daily-20261023.json`: pre-merge master, a9108907a (the dailies through
   20261023), the last build before TTC's merge of upstream gVisor through
   2026-10-28, in `linux-amd64/` and `darwin-arm64/`.
+- `daily-20261203.json` and `daily-20261217.json`: the releases
+  daily-20261203-c74cf77c5a and daily-20261217-6fc3035d8f, written by each
+  release's own published ttcd, in `linux-amd64/`, `linux-arm64/` and
+  `darwin-arm64/`.
 
 ## When the test fails
 
