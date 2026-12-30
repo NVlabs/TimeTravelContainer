@@ -15,7 +15,6 @@ import (
 	"slices"
 	"testing"
 
-	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
@@ -56,10 +55,7 @@ func newHugeMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 // Sentry's does under systrap.
 func newHugeHomeMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	t.Helper()
-	fd, err := unix.MemfdCreate("ttc-chunk-home", 0)
-	if err != nil {
-		t.Fatalf("memfd_create: %v", err)
-	}
+	fd := newMemfd(t, "ttc-chunk-home")
 	file := os.NewFile(uintptr(fd), "ttc-chunk-home")
 	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
 		DelayedEviction:         pgalloc.DelayedEvictionDisabled,

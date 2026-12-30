@@ -106,19 +106,25 @@ func relayTestStore(b testing.TB, lengths []int) (*SharedPackStore, []ObjectID, 
 }
 
 // relaySocketPair returns the two ends of a stream socket pair, as a relay
-// helper and the Sentry it serves hold them; flags may add
-// syscall.SOCK_NONBLOCK.
-func relaySocketPair(t testing.TB, flags int) (*os.File, *os.File) {
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC|flags, 0)
+// helper and the Sentry it serves hold them, nonblocking if asked. The flags
+// are set apart, as macOS takes none in socketpair(2).
+func relaySocketPair(t testing.TB, nonblocking bool) (*os.File, *os.File) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		syscall.CloseOnExec(fd)
+		if err := syscall.SetNonblock(fd, nonblocking); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return os.NewFile(uintptr(fds[0]), "relay-server"), os.NewFile(uintptr(fds[1]), "relay-client")
 }
 
 func TestObjectRelaySendsSharedPackObjects(t *testing.T) {
 	shared, ids, contents := relayTestStore(t, []int{MemoryChunkBytes, 4096, MemoryChunkBytes - 4096 + 17, 1})
-	server, client := relaySocketPair(t, 0)
+	server, client := relaySocketPair(t, false)
 	var token ObjectRelayToken
 	token[0] = 11
 	allowed := make(map[ObjectID]uint64, len(ids))
@@ -168,12 +174,12 @@ func TestSharedPackObjectSendsExtents(t *testing.T) {
 		{name: "past-end", n: int64(length) + 1, want: length, err: io.EOF},
 	} {
 		for _, socket := range []struct {
-			name  string
-			flags int
+			name        string
+			nonblocking bool
 		}{
 			{name: "blocking"},
 			// A nonblocking socket takes part of an extent at a time.
-			{name: "nonblocking", flags: syscall.SOCK_NONBLOCK},
+			{name: "nonblocking", nonblocking: true},
 		} {
 			t.Run(test.name+"-"+socket.name, func(t *testing.T) {
 				reader, _, err := shared.Fetch(context.Background(), ids[0])
@@ -181,7 +187,7 @@ func TestSharedPackObjectSendsExtents(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer reader.Close()
-				server, client := relaySocketPair(t, socket.flags)
+				server, client := relaySocketPair(t, socket.nonblocking)
 				received := make(chan []byte, 1)
 				go func() {
 					data, _ := io.ReadAll(client)
@@ -236,7 +242,7 @@ func TestSharedPackObjectCopiesWithoutSendfile(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Close()
-			server, client := relaySocketPair(t, 0)
+			server, client := relaySocketPair(t, false)
 			received := make(chan []byte, 1)
 			go func() {
 				data, _ := io.ReadAll(client)
@@ -269,7 +275,7 @@ func TestSharedPackObjectCopiesToWriters(t *testing.T) {
 	if sent, err := reader.(objectSender).sendObject(&buffer, 1000); sent != 1000 || err != nil || !bytes.Equal(buffer.Bytes(), contents[0][:1000]) {
 		t.Fatalf("sent %d bytes to a buffer, err %v", sent, err)
 	}
-	server, client := relaySocketPair(t, 0)
+	server, client := relaySocketPair(t, false)
 	received := make(chan []byte, 1)
 	go func() {
 		data, _ := io.ReadAll(client)
@@ -295,7 +301,7 @@ func BenchmarkObjectRelayFetch(b *testing.B) {
 		lengths[index] = MemoryChunkBytes
 	}
 	shared, ids, _ := relayTestStore(b, lengths)
-	server, client := relaySocketPair(b, 0)
+	server, client := relaySocketPair(b, false)
 	var token ObjectRelayToken
 	token[0] = 7
 	allowed := make(map[ObjectID]uint64, len(ids))

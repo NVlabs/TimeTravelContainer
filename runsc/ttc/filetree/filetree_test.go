@@ -26,14 +26,15 @@ func setTimes(t *testing.T, path string, atime, mtime time.Time) {
 	}
 }
 
-// stat returns the stat of the file at path, which it does not follow.
-func stat(t *testing.T, path string) *syscall.Stat_t {
+// stat returns the stat of the file at path, which it does not follow, with
+// its times in the fields of every host.
+func stat(t *testing.T, path string) *unix.Stat_t {
 	t.Helper()
-	info, err := os.Lstat(path)
-	if err != nil {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
 		t.Fatal(err)
 	}
-	return info.Sys().(*syscall.Stat_t)
+	return &st
 }
 
 // A copy of a tree has its files' modes, special bits too, times, to the

@@ -262,10 +262,7 @@ func TestGraphChunkReaderCommitsEachRunAtOnce(t *testing.T) {
 	ar := reader.AsyncReader(1)
 	defer ar.Close()
 	// The unit, in a memfd as the Sentry's memory file is.
-	fd, err := unix.MemfdCreate("ttc-chunk-runs", 0)
-	if err != nil {
-		t.Fatalf("memfd_create: %v", err)
-	}
+	fd := newMemfd(t, "ttc-chunk-runs")
 	defer unix.Close(fd)
 	if err := unix.Ftruncate(fd, pgalloc.SparseChunkBytes); err != nil {
 		t.Fatal(err)

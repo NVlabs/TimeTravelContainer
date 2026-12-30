@@ -632,11 +632,10 @@ func TestReadManifestRefusesAKernelCheckpoint(t *testing.T) {
 // which it does not follow.
 func fileTimes(t *testing.T, path string) (time.Time, time.Time) {
 	t.Helper()
-	info, err := os.Lstat(path)
-	if err != nil {
+	var stat unix.Stat_t
+	if err := unix.Lstat(path, &stat); err != nil {
 		t.Fatal(err)
 	}
-	stat := info.Sys().(*syscall.Stat_t)
 	return time.Unix(stat.Atim.Unix()), time.Unix(stat.Mtim.Unix())
 }
 

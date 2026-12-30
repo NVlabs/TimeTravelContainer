@@ -41,6 +41,8 @@ go_test(
         "huge_test.go",
         "manifest_test.go",
         "fetch_test.go",
+        "memfd_darwin_test.go",
+        "memfd_linux_test.go",
         "packed_reader_test.go",
     ],
     library = ":ttcchunk",
