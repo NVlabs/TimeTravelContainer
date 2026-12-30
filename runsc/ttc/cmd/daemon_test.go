@@ -1736,6 +1736,118 @@ func TestGraphHandoffAwaitingAnInheritedLoadIsReinstalled(t *testing.T) {
 	}
 }
 
+// A remote fork's target dehydrated and rehydrated since its graph handoff
+// names the image it was rehydrated from, and its runtime reads nothing
+// through the handoff. A node's restart refreshed the handoff all the same:
+// it recorded the handoff's origin over the image and switched what the
+// runtime had yet to load to the origin's pages, and the node refused to
+// start, "graph manifest offset 0x0 has no packed load range", on every
+// restart after. No install of the handoff touches such a branch now, nor
+// does the fork's release fence ask its runtime for the handoff; and a
+// refresh that fails for a fork the handoff serves, or cannot locate the
+// fork's branch, warns, and the node starts.
+func TestGraphHandoffLeavesARehydratedForkBe(t *testing.T) {
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	f := newLostForkFixture(t, fork, false, "")
+	graph := cluster.GraphHandoffDescriptor{
+		GraphManifest: "handoffs/" + fork, GraphSnapshot: 6, GraphRootObjects: "0000000000000006-03-0000000000000001",
+	}
+	tx, err := f.transactions.BindGraphHandoff(fork, f.tx.Revision, graph, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := f.r.backend.containerStore()
+	image := []string{"0000000000000007-03-0000000000000001"}
+	if err := store.UpdateBranchMemoryGraph(fork, "copy", 7, graphMemoryRootNames("copy", 1), image, ""); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func(when string) {
+		t.Helper()
+		_, branch, _, err := store.DistributedForkTargetBranch(fork, fork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if branch.SnapshotID != 7 || !slices.Equal(branch.MemoryRootObjects, image) || branch.DistributedGraphReferenceOperation != "" {
+			t.Errorf("%s, the rehydrated fork's record names snapshot %d, roots %v, reference %q; want its image's",
+				when, branch.SnapshotID, branch.MemoryRootObjects, branch.DistributedGraphReferenceOperation)
+		}
+		if commands, _ := os.ReadFile(f.commands); bytes.Contains(commands, []byte("distributed-handoff")) {
+			t.Errorf("%s, the rehydrated fork's runtime was asked of the handoff: %s", when, commands)
+		}
+	}
+	var stderr bytes.Buffer
+	if err := refreshDistributedGraphHandoffsAtStartup(f.r, &stderr); err != nil || stderr.Len() != 0 {
+		t.Fatalf("refreshing the handoffs at startup: %v, %q", err, stderr.String())
+	}
+	unchanged("refreshed at startup")
+	if err := f.r.Handoff(context.Background(), tx, graph); err != nil {
+		t.Fatalf("handing the rehydrated fork's memory off: %v", err)
+	}
+	unchanged("handed off")
+	if err := f.r.MarkIndependent(context.Background(), tx); err != nil {
+		t.Fatalf("the rehydrated fork's release fence: %v", err)
+	}
+	unchanged("released")
+
+	// A fork the handoff serves, handed off or not yet, refreshes it; here
+	// the handoff's manifest is missing, which fails the refresh.
+	handedOff := func() error {
+		return store.UpdateBranchMemoryGraph(fork, "copy", 6, graphMemoryRootNames("copy", 1),
+			strings.Split(graph.GraphRootObjects, ","), graphHandoffReferenceOperation(fork, 6))
+	}
+	notYet := func() error {
+		if err := store.UpdateBranchMemoryGraph(fork, "copy", 0, nil, nil, ""); err != nil {
+			return err
+		}
+		return store.UpdateDistributedForkDependencies(fork, fork, 4096, 0)
+	}
+	for _, served := range []struct {
+		name string
+		set  func() error
+	}{{"handed off", handedOff}, {"not yet handed off", notYet}} {
+		if err := served.set(); err != nil {
+			t.Fatal(err)
+		}
+		stderr.Reset()
+		if err := refreshDistributedGraphHandoffsAtStartup(f.r, &stderr); err != nil {
+			t.Fatalf("a failed refresh of a fork %s refused the node: %v", served.name, err)
+		}
+		if !strings.Contains(stderr.String(), `warning: refreshing the graph handoff of remote fork "`+fork+`"`) {
+			t.Errorf("a failed refresh of a fork %s warned %q", served.name, stderr.String())
+		}
+	}
+
+	// So does a refresh that cannot tell which branch of its target a fork is.
+	const unlocatable = "fork-0123456789abcdef0123456789abcde0"
+	g := newLostForkFixture(t, unlocatable, false, "")
+	if _, err := g.transactions.BindGraphHandoff(unlocatable, g.tx.Revision, cluster.GraphHandoffDescriptor{
+		GraphManifest: "handoffs/" + unlocatable, GraphSnapshot: 6, GraphRootObjects: graph.GraphRootObjects,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(g.root, "containers", unlocatable, "container.json")
+	encoded, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info ttcbundle.ContainerInfo
+	if err := json.Unmarshal(encoded, &info); err != nil {
+		t.Fatal(err)
+	}
+	info.Branches[0].DistributedForkTransactionID = ""
+	info.Branches = append(info.Branches, ttcbundle.BranchInfo{ID: "other", NodeID: "node-b", State: "running"})
+	if err := writeCurrentBundleFixture(path, info); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if err := refreshDistributedGraphHandoffsAtStartup(g.r, &stderr); err != nil {
+		t.Fatalf("a refresh that cannot locate a fork's target refused the node: %v", err)
+	}
+	if !strings.Contains(stderr.String(), `warning: locating the target of remote fork "`+unlocatable+`"`) {
+		t.Errorf("a refresh that cannot locate a fork's target warned %q", stderr.String())
+	}
+}
+
 func TestDaemonRootMustBeOnALocalFilesystem(t *testing.T) {
 	original := daemonStatfs
 	t.Cleanup(func() { daemonStatfs = original })

@@ -1975,6 +1975,11 @@ func (r *daemonTargetRuntime) handoffLocked(ctx context.Context, tx *cluster.Tra
 	if err != nil {
 		return r.forwardedDependencyError(tx, err)
 	}
+	if distributedGraphHandoffSuperseded(graph, branch) {
+		// Nothing of the branch reads through the handoff, which leaves its
+		// record and runtime as they are; see MarkIndependent.
+		return nil
+	}
 	objects := strings.Split(graph.GraphRootObjects, ",")
 	if err := validateGraphRootObjects(graph.GraphSnapshot, graphMemoryRootNames(branch.FilesystemBranch, len(objects)), objects); err != nil {
 		return fmt.Errorf("validating graph handoff roots: %w", err)
@@ -2109,7 +2114,10 @@ func (r *daemonTargetRuntime) reinstallGraphHandoffEventually(ctx context.Contex
 // identity is unchanged; only unresolved page faults are redirected to a new
 // detached helper. This repairs roots created by older daemons whose relay was
 // daemon-owned and also makes helper failure recoverable by restarting ttcd.
-func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime) error {
+// A fork whose refresh fails is named on stderr and keeps the reader it has:
+// one fork's repair refused every container of the node, on every restart
+// when a release had recorded a handoff over a branch rehydrated since.
+func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime, stderr io.Writer) error {
 	if r == nil || r.store == nil || r.authority == nil {
 		return nil
 	}
@@ -2138,17 +2146,18 @@ func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime) error {
 		}
 		_, branch, _, err := r.backend.containerStore().DistributedForkTargetBranch(tx.Identity.TargetContainer, tx.Identity.TransactionID)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
+			if !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(stderr, "ttcd: warning: locating the target of remote fork %q to refresh its graph handoff: %v\n", tx.Identity.TransactionID, err)
 			}
-			return fmt.Errorf("locating graph handoff target %q: %w", tx.Identity.TransactionID, err)
+			continue
 		}
 		// A graph handoff is a reader switch in a live Sentry, not a durable
 		// branch repair. Dehydrated, exited, and interrupted-dehydration targets
 		// have no reader to refresh; their immutable cold manifests are the
 		// authority. Retrying an obsolete transaction here can instead resurrect
 		// already-retired volatile origins and prevent the daemon from starting.
-		if !distributedGraphHandoffHasLiveRuntime(branch) {
+		// Nor has a runtime restored since from a graph of the branch's own.
+		if !distributedGraphHandoffHasLiveRuntime(branch) || distributedGraphHandoffSuperseded(*tx.GraphHandoff, branch) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -2158,7 +2167,7 @@ func refreshDistributedGraphHandoffsAtStartup(r *daemonTargetRuntime) error {
 		}
 		cancel()
 		if err != nil {
-			return fmt.Errorf("refreshing graph handoff %q: %w", tx.Identity.TransactionID, err)
+			fmt.Fprintf(stderr, "ttcd: warning: refreshing the graph handoff of remote fork %q: %v; its branch keeps the memory reader it has\n", tx.Identity.TransactionID, err)
 		}
 	}
 	return nil
@@ -2176,6 +2185,20 @@ func transactionPlacementOwnedBy(tx cluster.Transaction, state *cluster.Authorit
 		}
 	}
 	return false
+}
+
+// distributedGraphHandoffSuperseded reports whether branch, the target of a
+// remote fork whose memory was handed off to graph, has a memory graph of its
+// own since. Its record names no snapshot before the handoff and the
+// handoff's after it; any other snapshot is one its runtime was restored from
+// since, such as the image a dehydration captured and a rehydration loads, and
+// such a runtime reads nothing through the handoff. Installing the handoff
+// again would record its origin in place of the branch's own image, and point
+// what the runtime has yet to load at the origin's pages: a node restarted
+// after a remote fork was dehydrated and rehydrated on it refused to start,
+// "graph manifest offset 0x0 has no packed load range", every time after.
+func distributedGraphHandoffSuperseded(graph cluster.GraphHandoffDescriptor, branch ttcbundle.BranchInfo) bool {
+	return branch.SnapshotID != 0 && branch.SnapshotID != graph.GraphSnapshot
 }
 
 func distributedGraphHandoffHasLiveRuntime(branch ttcbundle.BranchInfo) bool {
@@ -2371,7 +2394,10 @@ func (r *daemonTargetRuntime) MarkIndependent(ctx context.Context, tx *cluster.T
 	if err != nil {
 		return r.forwardedDependencyError(tx, err)
 	}
-	if tx.GraphHandoff != nil {
+	// A branch with a memory graph of its own since the handoff runs in a
+	// runtime restored from that graph, which reads nothing through the
+	// handoff and holds none to report.
+	if tx.GraphHandoff != nil && !distributedGraphHandoffSuperseded(*tx.GraphHandoff, branch) {
 		status, err := r.graphHandoffStatus(tx)
 		if err != nil {
 			// The authority may contain a bound handoff intent whose first runtime attempt
@@ -7915,7 +7941,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 				clusterListener.Close()
 				return fmt.Errorf("recovering fenced branch placements: %w", err)
 			}
-			if err := refreshDistributedGraphHandoffsAtStartup(targetRuntime); err != nil {
+			if err := refreshDistributedGraphHandoffsAtStartup(targetRuntime, stderr); err != nil {
 				clusterListener.Close()
 				return fmt.Errorf("refreshing distributed memory relays: %w", err)
 			}
