@@ -26,6 +26,7 @@ go_test(
     name = "console_test",
     size = "small",
     srcs = [
+        "follower_darwin_test.go",
         "follower_test.go",
         "frame_test.go",
         "rotating_test.go",

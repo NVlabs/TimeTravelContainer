@@ -6,9 +6,7 @@
 package console
 
 import (
-	"crypto/rand"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -32,28 +30,33 @@ const darwinUnixPathMax = 104
 // SocketAddress returns a name for the socket at path that fits in a socket
 // address however long path is, and a function to call once the socket is
 // bound or connected. Darwin has no /proc/self/fd, so a long path is reached
-// through a short, private symbolic link to its directory.
+// through a symbolic link to its directory, in a directory that the call makes
+// for it alone in the temporary directory. That is /tmp for every user that
+// has no TMPDIR, as processes that launchd or sudo starts: a directory that
+// another user made there first may refuse this one's links, or let its maker
+// swap one for a link to a socket of their own.
 func SocketAddress(path string) (string, func(), error) {
 	if len(path) < darwinUnixPathMax {
 		return path, func() {}, nil
 	}
-	links := filepath.Join(os.TempDir(), "ttc-socket-links")
-	if err := os.MkdirAll(links, 0700); err != nil {
+	links, err := os.MkdirTemp("", "ttc-socket-")
+	if err != nil {
 		return "", nil, err
 	}
-	var name [8]byte
-	if _, err := rand.Read(name[:]); err != nil {
-		return "", nil, err
-	}
-	link := filepath.Join(links, hex.EncodeToString(name[:]))
+	link := filepath.Join(links, "d")
 	address := filepath.Join(link, filepath.Base(path))
 	if len(address) >= darwinUnixPathMax {
+		_ = os.Remove(links)
 		return "", nil, fmt.Errorf("socket path %q is too long for macOS even through %q", path, link)
 	}
 	if err := os.Symlink(filepath.Dir(path), link); err != nil {
+		_ = os.Remove(links)
 		return "", nil, err
 	}
-	return address, func() { _ = os.Remove(link) }, nil
+	return address, func() {
+		_ = os.Remove(link)
+		_ = os.Remove(links)
+	}, nil
 }
 
 // followerWriteLocks serializes frames written to one stream. Writers are
