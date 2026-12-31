@@ -9953,10 +9953,9 @@ func elasticHeartbeatAttemptBudget(remaining time.Duration) time.Duration {
 	return remaining * 2 / 3
 }
 
-// maintainAuthorityExpirations is holder-only failure reconciliation. The
-// resulting authority command atomically revokes the expired incarnation, its
-// placements, and every branch with an irreplaceable dependency on it.
-func maintainAuthorityExpirations(node *cluster.AuthorityNode, authority *cluster.AuthorityCatalog, lease time.Duration, stderr io.Writer, done <-chan struct{}) {
+// maintainAuthorityExpirations is holder-only failure reconciliation: a node
+// away for longer than its lease is dead. See nodeReaper.
+func maintainAuthorityExpirations(node *cluster.AuthorityNode, authority *cluster.AuthorityCatalog, self string, lease time.Duration, stderr io.Writer, done <-chan struct{}) {
 	if node == nil || authority == nil {
 		return
 	}
@@ -9966,6 +9965,7 @@ func maintainAuthorityExpirations(node *cluster.AuthorityNode, authority *cluste
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	reaper := newNodeReaper(authority, self, lease, stderr)
 	for {
 		select {
 		case <-done:
@@ -9973,40 +9973,177 @@ func maintainAuthorityExpirations(node *cluster.AuthorityNode, authority *cluste
 		case <-ticker.C:
 		}
 		if !node.Holds() {
-			continue
-		}
-		records, err := authority.List()
-		if err != nil {
-			if stderr != nil {
-				fmt.Fprintf(stderr, "ttcd: warning: listing execution leases for expiry: %v\n", err)
-			}
+			reaper.lapse()
 			continue
 		}
 		// Expiring a lease needs a holding as old as the lease; see
-		// Propose. Removing a stopped control holder, which ran nothing,
-		// does not.
-		expire := node.HeldFor(lease)
-		now := time.Now()
+		// Propose.
+		reaper.pass(node.HeldFor(lease), time.Now())
+	}
+}
+
+// nodeReaper gives up, on the authority's holder, the nodes away for longer
+// than their lease: a node whose daemon stopped renewing its lease, as one
+// that ended, or that is cut off from the holder, does; or one that went
+// offline without leaving the cluster, as a daemon that is not stopped
+// cleanly does, and did not come back within a lease. Expiring the node and
+// removing it gives up its branches, the forks that depend on it, what was
+// under way through it, and the incoming capacity reserved for what it was
+// sending; see cluster.AuthorityNodeRemove. A daemon of it that comes back
+// discards what it kept, and joins as a new incarnation.
+//
+// A holder that stalls, as its process or the shared root can, receives no
+// renewals meanwhile, and would find every lease lapsed once it resumes. It
+// gives up nodes only after a lease of passes on time, with its own record
+// renewed: every node has a lease to renew in.
+type nodeReaper struct {
+	authority *cluster.AuthorityCatalog
+	self      string
+	lease     time.Duration
+	stderr    io.Writer
+
+	// lastPass and steadySince are when the holder last passed, and since
+	// when it passed on time.
+	lastPass, steadySince time.Time
+	// expired has the incarnation, by node, that this holder expired, and
+	// removes without waiting; see pass.
+	expired map[string]string
+	// warned has the last warning given, by node, so that a removal refused
+	// pass after pass is reported once.
+	warned map[string]string
+}
+
+func newNodeReaper(authority *cluster.AuthorityCatalog, self string, lease time.Duration, stderr io.Writer) *nodeReaper {
+	return &nodeReaper{
+		authority: authority, self: self, lease: lease, stderr: stderr,
+		expired: make(map[string]string), warned: make(map[string]string),
+	}
+}
+
+// lapse has the reaper start over, as its node no longer holds the
+// authority.
+func (r *nodeReaper) lapse() {
+	r.lastPass, r.steadySince = time.Time{}, time.Time{}
+	clear(r.expired)
+}
+
+func (r *nodeReaper) warn(nodeID, format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	if r.warned[nodeID] == message {
+		return
+	}
+	r.warned[nodeID] = message
+	if r.stderr != nil {
+		fmt.Fprintf(r.stderr, "ttcd: warning: %s\n", message)
+	}
+}
+
+// pass gives up the nodes that are away for longer than their lease, if
+// held, the holding, is as old as the lease.
+func (r *nodeReaper) pass(held bool, now time.Time) {
+	records, err := r.authority.List()
+	if err != nil {
+		r.warn("", "listing execution leases for expiry: %v", err)
+		return
+	}
+	steady := !r.lastPass.IsZero() && now.Sub(r.lastPass) <= r.lease/2
+	if steady {
+		steady = false
 		for _, record := range records {
-			if record.State == cluster.NodeOffline && record.Labels[cluster.NodeRoleLabel] == cluster.RoleControl {
-				// A control holder that stopped held nothing but the
-				// authority, and the shared-GC lease until another node
-				// takes that; its node has no reason to be listed.
-				if lease, err := authority.SharedGCLease(); err != nil || (lease.NodeID == record.NodeID && lease.Incarnation == record.Incarnation) {
-					continue
-				}
-				if _, err := authority.RemoveNode(record.NodeID, record.Incarnation, record.Revision); err != nil && stderr != nil {
-					fmt.Fprintf(stderr, "ttcd: warning: removing stopped control holder %s/%s: %v\n", record.NodeID, record.Incarnation, err)
-				}
-				continue
-			}
-			if !expire || record.State == cluster.NodeOffline || record.LeaseActive(now) {
-				continue
-			}
-			if _, err := authority.ExpireNode(record.NodeID, record.Incarnation, record.Revision); err != nil && stderr != nil {
-				fmt.Fprintf(stderr, "ttcd: warning: expiring node %s/%s: %v\n", record.NodeID, record.Incarnation, err)
+			if record.NodeID == r.self {
+				steady = now.Sub(record.UpdatedAt) <= r.lease/2
 			}
 		}
+	}
+	r.lastPass = now
+	if !steady {
+		r.steadySince = now
+	}
+	expire := held && now.Sub(r.steadySince) >= r.lease
+	listed := make(map[string]bool, len(records))
+	for _, record := range records {
+		listed[record.NodeID] = true
+		if record.NodeID == r.self {
+			continue
+		}
+		if record.State == cluster.NodeOffline && record.Labels[cluster.NodeRoleLabel] == cluster.RoleControl {
+			// A control holder that stopped held nothing but the
+			// authority, and the shared-GC lease until another node
+			// takes that; its node has no reason to be listed.
+			if lease, err := r.authority.SharedGCLease(); err != nil || (lease.NodeID == record.NodeID && lease.Incarnation == record.Incarnation) {
+				continue
+			}
+			if _, err := r.authority.RemoveNode(record.NodeID, record.Incarnation, record.Revision); err != nil {
+				r.warn(record.NodeID, "removing stopped control holder %s/%s: %v", record.NodeID, record.Incarnation, err)
+			}
+			continue
+		}
+		if !expire {
+			continue
+		}
+		away := "its lease lapsed"
+		if record.State != cluster.NodeOffline {
+			if record.LeaseActive(now) {
+				continue
+			}
+			offline, err := r.authority.ExpireNode(record.NodeID, record.Incarnation, record.Revision)
+			if err != nil {
+				r.warn(record.NodeID, "expiring node %s/%s: %v", record.NodeID, record.Incarnation, err)
+				continue
+			}
+			record = *offline
+			r.expired[record.NodeID] = record.Incarnation
+		} else if r.expired[record.NodeID] != record.Incarnation {
+			// The node went offline without leaving the cluster, or an
+			// earlier holder expired it: it has a lease from then to come
+			// back.
+			if now.Before(record.LeaseExpiresAt.Add(r.lease)) {
+				continue
+			}
+			away = "it went offline and did not come back"
+		}
+		r.giveUp(records, record, now, away)
+	}
+	for nodeID := range r.expired {
+		if !listed[nodeID] {
+			delete(r.expired, nodeID)
+		}
+	}
+	for nodeID := range r.warned {
+		if !listed[nodeID] {
+			delete(r.warned, nodeID)
+		}
+	}
+}
+
+// giveUp removes the offline record of a node that is dead.
+func (r *nodeReaper) giveUp(records []cluster.NodeRecord, record cluster.NodeRecord, now time.Time, away string) {
+	// What other nodes reserved for what the node was sending them would keep
+	// its removal refused until the reservations expired.
+	for _, other := range records {
+		if other.NodeID == record.NodeID {
+			continue
+		}
+		for operation, reservation := range other.IncomingReservations {
+			if reservation.SourceNode != record.NodeID || !reservation.CompletedAt.IsZero() {
+				continue
+			}
+			if _, err := r.authority.ReleaseIncoming(other.NodeID, other.Incarnation, operation, now); err != nil {
+				r.warn(record.NodeID, "releasing the capacity node %s reserved for %s from node %s: %v", other.NodeID, operation, record.NodeID, err)
+			}
+		}
+	}
+	// Removal is refused while the node holds the shared-GC lease, which
+	// another node takes once it lapses, a lease or less before the node's;
+	// a later pass removes it then.
+	if _, err := r.authority.RemoveNode(record.NodeID, record.Incarnation, record.Revision); err != nil {
+		r.warn(record.NodeID, "giving up node %s/%s: %v", record.NodeID, record.Incarnation, err)
+		return
+	}
+	delete(r.expired, record.NodeID)
+	delete(r.warned, record.NodeID)
+	if r.stderr != nil {
+		fmt.Fprintf(r.stderr, "ttcd: gave up node %s, incarnation %s, as %s: its branches and the forks that depend on it are corrupted\n", record.NodeID, record.Incarnation, away)
 	}
 }
 

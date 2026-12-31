@@ -1290,8 +1290,8 @@ func (s *AuthorityState) applyNode(command AuthorityCommand) (json.RawMessage, e
 		if record.State != NodeOffline {
 			return nil, errors.New("node must be offline before removing its membership record")
 		}
-		// An expired node is only unavailable until it returns; removing it
-		// is what gives up what it held.
+		// Removing a node gives up what it held, as the holder does as soon as
+		// it expired the node; see the daemon's maintainAuthorityExpirations.
 		s.invalidateNodeIncarnation(p.NodeID, p.Incarnation, true,
 			"its node was removed while offline", command.IssuedAt)
 		if s.SharedGC.NodeID == p.NodeID && s.SharedGC.Incarnation == p.Incarnation {
@@ -1397,12 +1397,12 @@ func (s *AuthorityState) applyNode(command AuthorityCommand) (json.RawMessage, e
 }
 
 // suspendNodeIncarnation settles what an incarnation whose lease expired was
-// in the middle of. A node that stopped renewing is unavailable, not lost: it
-// may be cut off, or its daemon restarting, with its branches stopped in
-// memory and on disk. Operations in flight through it fail, and branches it
-// had not finished constructing go back to be built elsewhere. Its branches,
-// the snapshots it provides, and forks still paging from it wait for it to
-// return as the same incarnation, or for its removal to give them up.
+// in the middle of. Operations in flight through it fail, and branches it had
+// not finished constructing go back to be built elsewhere. Its branches, the
+// snapshots it provides, and forks still paging from it are given up by its
+// removal, which the holder that expires a node proposes next: a node away
+// for longer than its lease is dead, and never returns as the same
+// incarnation.
 func (s *AuthorityState) suspendNodeIncarnation(nodeID, incarnation, reason string, at time.Time) {
 	for id, tx := range s.Transactions {
 		// A published fork or migration exists, and only pages what it has not

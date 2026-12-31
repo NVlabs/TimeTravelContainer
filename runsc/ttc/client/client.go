@@ -742,7 +742,7 @@ Inspect and manage nodes in a distributed TTC cluster.
 
 Commands:
   ls [--json]                List nodes, load, capacity, state, and lease
-  rm NODE                    Forget a fenced, offline, expired node identity
+  rm NODE                    Give up an offline node without waiting out its lease
   stop NODE [POLICY]         Evacuate or dispose of workloads and stop a node
   rebalance NODE             Relieve a node's configured memory pressure
 

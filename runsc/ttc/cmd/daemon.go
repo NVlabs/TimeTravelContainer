@@ -5651,10 +5651,11 @@ func localNodeAuthorityReset(nodeID, incarnation, authToken string, clients map[
 }
 
 // localIncarnationReset reports whether the authority no longer knows the
-// node: `node rm` gives up what the node held, and forgets its record, so
-// its absence from a linearizable read authorizes discarding what the node
-// kept locally. An incarnation whose lease expired while it was away keeps
-// its placements, volatile dependencies and unpublished origins.
+// node: `node rm`, or the holder once the node was away for longer than its
+// lease, gives up what the node held, and forgets its record, so its absence
+// from a linearizable read authorizes discarding what the node kept locally.
+// An incarnation that went offline and comes back within a lease keeps its
+// placements, volatile dependencies and unpublished origins.
 func localIncarnationReset(state *cluster.AuthorityState, nodeID, incarnation string) (bool, error) {
 	if state == nil {
 		return false, errors.New("cluster authority state is nil")
@@ -8053,7 +8054,7 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 			server.stopOnce.Do(func() { _ = server.listener.Close() })
 		}, stderr, clusterDone)
 		if elasticRecord != nil {
-			go maintainAuthorityExpirations(clusterRuntime.authority, clusterRuntime.catalog, clusterRuntime.lease, stderr, clusterDone)
+			go maintainAuthorityExpirations(clusterRuntime.authority, clusterRuntime.catalog, elasticRecord.NodeID, clusterRuntime.lease, stderr, clusterDone)
 		}
 		resumeDistributedForkMonitors(targetRuntime, targetBackend, clusterRuntime)
 		resumeFrozenOriginPublications(targetBackend)

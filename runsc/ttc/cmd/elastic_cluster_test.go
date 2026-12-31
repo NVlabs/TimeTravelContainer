@@ -8110,3 +8110,211 @@ func TestMovedBranchEntry(t *testing.T) {
 		t.Error("movedBranchEntry without an authority state = true, want false")
 	}
 }
+
+// heldTestAuthority returns the catalog of an authority that node-a holds,
+// and the node.
+func heldTestAuthority(t *testing.T) (*cluster.AuthorityNode, *cluster.AuthorityCatalog) {
+	t.Helper()
+	shared := cluster.NewSharedCluster(t.TempDir())
+	heartbeat, err := cluster.StartHeartbeat(shared, cluster.MemberRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(heartbeat.Stop)
+	self := cluster.AuthorityRecord{NodeID: "node-a", Incarnation: "boot-node-a", Role: cluster.RoleCompute, ControlURL: "http://node-a:7443", Epoch: 1}
+	if won, err := shared.ClaimEpoch(self); err != nil || !won {
+		t.Fatalf("claiming epoch 1: %t, %v", won, err)
+	}
+	if err := shared.WriteAuthority(self); err != nil {
+		t.Fatal(err)
+	}
+	if err := shared.PrepareEpoch(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	holder := cluster.AuthorityHolder{Cluster: shared, Heartbeat: heartbeat, Record: self}
+	node := cluster.NewAuthorityNode("node-a", 0, shared.ReadAuthority)
+	if err := node.Hold(cluster.AuthorityOptions{NodeID: "node-a", Dir: shared.EpochDir(1), Epoch: 1, Held: holder.Held}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = node.Close() })
+	authority, err := cluster.NewAuthorityCatalog(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return node, authority
+}
+
+// readyTestNode registers node ready with lease, and returns its incarnation.
+func readyTestNode(t *testing.T, authority *cluster.AuthorityCatalog, node string, lease time.Duration) string {
+	t.Helper()
+	record, err := authority.Register(testElasticCapacityRecord(node, 0, 1<<60), time.Now(), lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record, err = authority.Transition(record.NodeID, record.Incarnation, cluster.NodeReady, time.Now(), lease); err != nil {
+		t.Fatal(err)
+	}
+	return record.Incarnation
+}
+
+// A node away for longer than its lease is dead: the holder expires it and
+// removes it, which corrupts its branches, after it released the capacity
+// other nodes reserved for what the node was sending them, which refused
+// the removal. A node that went offline without leaving the cluster has a
+// lease from then to come back. The holder renews its own lease throughout,
+// as its daemon does.
+func TestNodeReaperGivesUpNodesAwayLongerThanTheirLease(t *testing.T) {
+	const lease = time.Second
+	_, authority := heldTestAuthority(t)
+	self := readyTestNode(t, authority, "node-a", time.Minute)
+	away := readyTestNode(t, authority, "node-b", lease)
+	stopped := readyTestNode(t, authority, "node-c", time.Minute)
+	if _, err := authority.Placements().Create(cluster.PlacementRecord{
+		FamilyID: "web", BranchID: "main", PhysicalContainer: "web", PhysicalBranch: "main", FamilyName: "web",
+		OwnerNode: "node-b", OwnerIncarnation: away, State: cluster.PlacementRunning,
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authority.ReserveIncoming("node-a", self, "fork-from-b", "node-b", 1<<20, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	var output bytes.Buffer
+	reaper := newNodeReaper(authority, "node-a", lease, &output)
+	started := time.Now()
+	var gaveUpB, offlineC, gaveUpC time.Time
+	for deadline := started.Add(20 * time.Second); gaveUpC.IsZero() && time.Now().Before(deadline); time.Sleep(lease / 4) {
+		if _, err := authority.Heartbeat("node-a", self, 0, time.Now(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		if !gaveUpB.IsZero() && offlineC.IsZero() {
+			// node-c goes offline, as a daemon that is not stopped cleanly
+			// does, once the reaper gives nodes up.
+			offline, err := authority.Transition("node-c", stopped, cluster.NodeOffline, time.Now(), time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			offlineC = offline.LeaseExpiresAt
+		}
+		reaper.pass(true, time.Now())
+		if _, err := authority.Lookup("node-b"); errors.Is(err, os.ErrNotExist) && gaveUpB.IsZero() {
+			gaveUpB = time.Now()
+		}
+		if _, err := authority.Lookup("node-c"); errors.Is(err, os.ErrNotExist) {
+			gaveUpC = time.Now()
+		}
+	}
+	if gaveUpB.IsZero() || gaveUpC.IsZero() {
+		t.Fatalf("the reaper did not give the nodes up: node-b at %v, node-c at %v; output:\n%s", gaveUpB, gaveUpC, output.String())
+	}
+	// The first pass is not on time; a lease of passes on time follows.
+	if elapsed := gaveUpB.Sub(started); elapsed < lease {
+		t.Errorf("node-b was given up %v after the reaper started, before a lease of steady passes", elapsed)
+	}
+	if gaveUpC.Before(offlineC.Add(lease)) {
+		t.Errorf("node-c, offline at %v, was given up at %v, before a lease passed", offlineC, gaveUpC)
+	}
+	state, err := authority.AuthorityState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.RetiredNodes["node-b"] != away || state.RetiredNodes["node-c"] != stopped {
+		t.Errorf("retired nodes %v", state.RetiredNodes)
+	}
+	if branch, err := authority.Branch("web", "main"); err != nil || !branch.Corrupted {
+		t.Errorf("the branch of the node given up is %+v, %v; want it corrupted", branch, err)
+	}
+	if record, err := authority.Lookup("node-a"); err != nil {
+		t.Fatal(err)
+	} else if _, ok := record.IncomingReservations["fork-from-b"]; ok {
+		t.Errorf("the capacity reserved for node-b's fork is still held: %+v", record.IncomingReservations)
+	}
+	for _, want := range []string{"gave up node node-b", "as its lease lapsed", "gave up node node-c", "did not come back"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, output.String())
+		}
+	}
+}
+
+// A holder that stalls receives no renewals meanwhile. Once it resumes, it
+// gives every node a lease of passes on time, with its own record renewed,
+// before it gives up any.
+func TestNodeReaperWaitsOutItsOwnStall(t *testing.T) {
+	const lease = time.Second
+	_, authority := heldTestAuthority(t)
+	self := readyTestNode(t, authority, "node-a", time.Minute)
+	readyTestNode(t, authority, "node-b", lease)
+	var output bytes.Buffer
+	reaper := newNodeReaper(authority, "node-a", lease, &output)
+	renew := func() {
+		t.Helper()
+		if _, err := authority.Heartbeat("node-a", self, 0, time.Now(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+	}
+	renew()
+	for i := 0; i < 6; i++ {
+		reaper.pass(true, time.Now())
+		time.Sleep(lease / 4)
+	}
+	if _, err := authority.Lookup("node-b"); err != nil {
+		t.Fatalf("node-b, its lease running, is gone: %v", err)
+	}
+	// The holder stalls: no pass, and no renewal of its own, for two leases.
+	time.Sleep(2 * lease)
+	resumed := time.Now()
+	var gaveUp time.Time
+	for deadline := resumed.Add(20 * time.Second); gaveUp.IsZero() && time.Now().Before(deadline); time.Sleep(lease / 4) {
+		reaper.pass(true, time.Now())
+		renew()
+		if _, err := authority.Lookup("node-b"); errors.Is(err, os.ErrNotExist) {
+			gaveUp = time.Now()
+		}
+	}
+	if gaveUp.IsZero() {
+		t.Fatalf("node-b was never given up; output:\n%s", output.String())
+	}
+	if elapsed := gaveUp.Sub(resumed); elapsed < lease {
+		t.Errorf("node-b was given up %v after the holder resumed, within a lease", elapsed)
+	}
+}
+
+// A holder whose own renewals stall, as they do while the shared root holds
+// its log writes, is no more able to take other nodes' renewals: however
+// often it passes, it gives up no node until a lease after its own record
+// is renewed again.
+func TestNodeReaperWaitsForItsOwnRenewal(t *testing.T) {
+	const lease = time.Second
+	_, authority := heldTestAuthority(t)
+	self := readyTestNode(t, authority, "node-a", time.Minute)
+	readyTestNode(t, authority, "node-b", lease)
+	var output bytes.Buffer
+	reaper := newNodeReaper(authority, "node-a", lease, &output)
+	// The holder passes on time, but its own record was last renewed as it
+	// registered.
+	for stale := time.Now().Add(3 * lease); time.Now().Before(stale); time.Sleep(lease / 4) {
+		reaper.pass(true, time.Now())
+		if _, err := authority.Lookup("node-b"); err != nil {
+			t.Fatalf("node-b was given up while the holder's own renewals stalled: %v; output:\n%s", err, output.String())
+		}
+	}
+	renewed := time.Now()
+	var gaveUp time.Time
+	for deadline := renewed.Add(20 * time.Second); gaveUp.IsZero() && time.Now().Before(deadline); time.Sleep(lease / 4) {
+		if _, err := authority.Heartbeat("node-a", self, 0, time.Now(), time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		reaper.pass(true, time.Now())
+		if _, err := authority.Lookup("node-b"); errors.Is(err, os.ErrNotExist) {
+			gaveUp = time.Now()
+		}
+	}
+	if gaveUp.IsZero() {
+		t.Fatalf("node-b was never given up; output:\n%s", output.String())
+	}
+	// The lease runs from the last pass that found the holder's own record
+	// stale, a pass before the renewals resumed.
+	if elapsed := gaveUp.Sub(renewed); elapsed < lease-lease/4 {
+		t.Errorf("node-b was given up %v after the holder's renewals resumed, within a lease of its last stale pass", elapsed)
+	}
+}

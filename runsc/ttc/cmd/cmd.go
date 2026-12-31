@@ -272,7 +272,7 @@ Commands:
   fork [--node NODE] [--paused] SOURCE [DEST...] Fork SOURCE into live branches
   migrate --node NODE TARGET     Move a running branch to another cluster node
   node ls [--json]                 List elastic cluster nodes and memory load
-  node rm NODE                    Forget an offline, expired node identity
+  node rm NODE                    Give up an offline node without waiting out its lease
   node stop [POLICY] NODE         Evacuate a node and stop its daemon
   node rebalance NODE             Relieve a node's configured memory pressure
   checkpoint TARGET FILE          Save one branch as a standalone checkpoint
