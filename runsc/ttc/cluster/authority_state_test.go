@@ -5,6 +5,7 @@ package cluster
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1454,6 +1455,78 @@ func TestAuthorityExpiryKeepsBranchesForTheIncarnationToReturn(t *testing.T) {
 	}
 	if placement := state.Placements[key]; placement.State != PlacementCorrupted || placement.OwnerNode != "" || !state.Branches[key].Corrupted {
 		t.Fatalf("removing the node kept its branch: placement=%+v branch=%+v", placement, state.Branches[key])
+	}
+}
+
+// The holder gives up a node away for longer than its lease by expiring and
+// removing it. The incarnation is dead then: registering it again, as its
+// daemon does once it can reach the cluster, is refused, and changes nothing.
+func TestAuthorityRefusesAGivenUpIncarnation(t *testing.T) {
+	at := time.Unix(3970, 0).UTC()
+	state := NewAuthorityState()
+	registerReadyAuthorityNode(t, state, "node-a", "incarnation-a", at)
+	applyAuthorityForTest(t, state, "place", at.Add(time.Second), AuthorityPlacementCreate, AuthorityPlacementPayload{Record: PlacementRecord{
+		FamilyID: "family", BranchID: "main", PhysicalContainer: "family", PhysicalBranch: "main",
+		OwnerNode: "node-a", OwnerIncarnation: "incarnation-a", State: PlacementRunning,
+	}})
+	node := state.Nodes["node-a"]
+	applyAuthorityForTest(t, state, "expire", node.LeaseExpiresAt, AuthorityNodeExpire, AuthorityNodeExpirePayload{
+		NodeID: node.NodeID, Incarnation: node.Incarnation, Revision: node.Revision,
+	})
+	offline := state.Nodes["node-a"]
+	applyAuthorityForTest(t, state, "give-up", offline.UpdatedAt, AuthorityNodeRemove, AuthorityNodeRemovePayload{
+		NodeID: offline.NodeID, Incarnation: offline.Incarnation, Revision: offline.Revision,
+	})
+	key := logicalBranchKey("family", "main")
+	if !state.Branches[key].Corrupted || state.RetiredNodes["node-a"] != "incarnation-a" {
+		t.Fatalf("giving the node up: branch=%+v retired=%v", state.Branches[key], state.RetiredNodes)
+	}
+
+	back := offline.UpdatedAt.Add(time.Minute)
+	registrations := 0
+	register := func(id, incarnation string, labels map[string]string) AuthorityResult {
+		t.Helper()
+		registrations++
+		record := testAuthorityNode(back)
+		record.NodeID, record.Incarnation, record.Capabilities.NodeID, record.Labels = id, incarnation, id, labels
+		command, err := NewAuthorityCommand(fmt.Sprintf("register-%d", registrations), back, AuthorityNodeRegister, AuthorityNodeRegisterPayload{Record: record, LeaseDuration: time.Hour})
+		if err != nil {
+			t.Fatalf("NewAuthorityCommand: %v", err)
+		}
+		return state.Apply(command)
+	}
+	if err := register("node-a", "incarnation-a", nil).Err(); !IsRetiredIncarnation(err) {
+		t.Fatalf("registering the given-up incarnation again: %v, want %q", err, RetiredIncarnation)
+	}
+	if _, ok := state.Nodes["node-a"]; ok || state.RetiredNodes["node-a"] != "incarnation-a" {
+		t.Fatalf("the refused registration changed the state: nodes=%v retired=%v", state.Nodes, state.RetiredNodes)
+	}
+	// Its daemon discards what it kept, and joins as a new incarnation.
+	if err := register("node-a", "incarnation-b", nil).Err(); err != nil {
+		t.Fatalf("registering a new incarnation of the node: %v", err)
+	}
+	if record := state.Nodes["node-a"]; record.Incarnation != "incarnation-b" || record.State != NodeJoining {
+		t.Fatalf("new incarnation: %+v", record)
+	}
+	if _, ok := state.RetiredNodes["node-a"]; ok {
+		t.Fatalf("the node is still retired: %v", state.RetiredNodes)
+	}
+
+	// A control daemon's node ran nothing, and its daemon comes back as the
+	// same incarnation.
+	control := map[string]string{NodeRoleLabel: RoleControl}
+	if err := register("control", "incarnation-c", control).Err(); err != nil {
+		t.Fatalf("registering the control node: %v", err)
+	}
+	stopped := decodeAuthorityResultForTest[NodeRecord](t, applyAuthorityForTest(t, state, "control-offline", back.Add(time.Second), AuthorityNodeTransition, AuthorityNodeTransitionPayload{
+		NodeID: "control", Incarnation: "incarnation-c", State: NodeOffline,
+	}))
+	applyAuthorityForTest(t, state, "control-remove", back.Add(2*time.Second), AuthorityNodeRemove, AuthorityNodeRemovePayload{
+		NodeID: "control", Incarnation: "incarnation-c", Revision: stopped.Revision,
+	})
+	back = back.Add(time.Minute)
+	if err := register("control", "incarnation-c", control).Err(); err != nil {
+		t.Fatalf("registering the control node's incarnation again: %v", err)
 	}
 }
 

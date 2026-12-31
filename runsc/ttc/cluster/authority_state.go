@@ -1123,6 +1123,13 @@ func (s *AuthorityState) applyNode(command AuthorityCommand) (json.RawMessage, e
 			return nil, errors.New("node registration lease does not extend beyond command time")
 		}
 		record := p.Record
+		// An incarnation that the cluster gave up is dead: its branches, and
+		// the forks that depended on it, are corrupted, and registering it
+		// again would have its daemon run what it kept as if they were not.
+		// A control daemon's node ran nothing, and may come back.
+		if retired, ok := s.RetiredNodes[record.NodeID]; ok && retired == record.Incarnation && record.Labels[NodeRoleLabel] != RoleControl {
+			return nil, errors.New(RetiredIncarnation)
+		}
 		if current, ok := s.Nodes[record.NodeID]; ok {
 			if current.Incarnation != record.Incarnation && current.LeaseActive(command.IssuedAt) {
 				return nil, fmt.Errorf("node %q is owned by live incarnation %q", record.NodeID, current.Incarnation)
@@ -1809,6 +1816,17 @@ const NoExecutionLease = "node incarnation has no active execution lease"
 // remedy by renewing its lease.
 func IsNoExecutionLease(err error) bool {
 	return err != nil && strings.Contains(err.Error(), NoExecutionLease)
+}
+
+// RetiredIncarnation is the authority's refusal to register a node
+// incarnation that the cluster gave up: what it held is lost, and its daemon
+// must discard what it kept and join as a new incarnation.
+const RetiredIncarnation = "the cluster gave this node incarnation up"
+
+// IsRetiredIncarnation reports whether err is the authority's refusal to
+// register an incarnation that the cluster gave up.
+func IsRetiredIncarnation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), RetiredIncarnation)
 }
 
 func (s *AuthorityState) requireNodeIncarnation(nodeID, incarnation string, at time.Time, term uint64, accepting bool) error {

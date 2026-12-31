@@ -5086,6 +5086,11 @@ func RunDaemon(args []string, stdout, stderr io.Writer) int {
 			markDaemonRestart(daemonRestartLease)
 			return DaemonRestartExitCode
 		}
+		if errors.Is(err, errNodeIncarnationRetired) {
+			fmt.Fprintln(stderr, "ttcd: restarting to join the cluster as a new node; what this node ran is lost")
+			markDaemonRestart(daemonRestartRetired)
+			return DaemonRestartExitCode
+		}
 		if errors.Is(err, errClusterAuthorityChanged) {
 			if clusterOpts.ControlHolder {
 				// It held the authority only while no compute daemon ran.
@@ -5113,6 +5118,7 @@ const DaemonRestartExitCode = 75
 const (
 	daemonRestartLease     = "the node's execution lease ran out, and ttcd restarts"
 	daemonRestartAuthority = "the cluster's authority changed hands, and ttcd restarts"
+	daemonRestartRetired   = "the cluster gave this node up while it was away, and ttcd restarts as a new node"
 )
 
 // daemonRestartEnv carries, from a daemon restarting for its cluster to the
@@ -6030,6 +6036,14 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 	if err != nil {
 		return nil, err
 	}
+	// An earlier image of the daemon found that the cluster gave the node up.
+	if pending, err := retiredNodeResetPending(localRoot); err != nil {
+		return nil, err
+	} else if pending {
+		if incarnation, err = resetRetiredLocalNode(dataRoot, localRoot, opts.RepositoryID, opts.NodeID); err != nil {
+			return nil, err
+		}
+	}
 	controlListener, err := net.Listen("tcp", opts.Listen)
 	if err != nil {
 		return nil, fmt.Errorf("listening for cluster control on %s: %w", opts.Listen, err)
@@ -6131,9 +6145,17 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 			return nil, fmt.Errorf("configuring the cluster authority %q: %w", authority.NodeID, err)
 		}
 		clients = map[string]*cluster.Client{authority.NodeID: holderClient}
-		// Once the authority proves the node absent, as `node rm` leaves it,
-		// discard its node-local authority and rotate the execution epoch.
-		// Immutable image cache and shared snapshot authority remain.
+		// Once the authority proves the node absent, as `node rm`, or the
+		// holder that gave the node up, leaves it, discard its node-local
+		// authority and rotate the execution epoch.
+		resetNode := func() error {
+			var err error
+			if incarnation, err = resetRetiredLocalNode(dataRoot, localRoot, opts.RepositoryID, opts.NodeID); err != nil {
+				return err
+			}
+			self.Incarnation = incarnation
+			return heartbeat.Update(func(record *cluster.MemberRecord) { record.Incarnation = incarnation }, true)
+		}
 		if !recoveryChecked {
 			reset, err := localNodeAuthorityReset(opts.NodeID, incarnation, opts.AuthToken, clients)
 			if err != nil {
@@ -6141,25 +6163,7 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 			}
 			recoveryChecked = true
 			if reset {
-				// An absent incarnation has no remaining execution or storage
-				// authority, and its local journals must not be replayed under
-				// the replacement incarnation. Reap the guardian-stopped runtime
-				// before deleting the fence record and runsc sockets needed to
-				// identify and clean those processes.
-				if err := terminateRetiredElasticRuntimeRoot(filepath.Join(localRoot, "runtime", "runsc")); err != nil {
-					return nil, fmt.Errorf("reaping retired local runtimes: %w", err)
-				}
-				if err := discardRetiredLocalAuthority(localRoot); err != nil {
-					return nil, err
-				}
-				if incarnation, err = localNodeIncarnation(localRoot, opts.NodeID); err != nil {
-					return nil, err
-				}
-				self.Incarnation = incarnation
-				if err := heartbeat.Update(func(record *cluster.MemberRecord) { record.Incarnation = incarnation }, true); err != nil {
-					return nil, err
-				}
-				if _, err := prepareClusterIdentity(dataRoot, localRoot, opts.RepositoryID, opts.NodeID); err != nil {
+				if err := resetNode(); err != nil {
 					return nil, err
 				}
 			}
@@ -6173,6 +6177,15 @@ func prepareDaemonCluster(opts daemonClusterOptions, dataRoot, localRoot, runtim
 		cancel()
 		if joinErr == nil {
 			break
+		}
+		if cluster.IsRetiredIncarnation(joinErr) {
+			// The holder gave the node up after the check above: it is dead
+			// to the cluster, and joins as a new incarnation.
+			fmt.Fprintf(stderr, "ttcd: the cluster gave this node up while it was away; joining as a new node, what it ran is lost\n")
+			if err := resetNode(); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if !wait && time.Now().After(giveUp) {
 			return nil, fmt.Errorf("joining the cluster authority, node %s: %w", authority.NodeID, joinErr)
@@ -7883,6 +7896,14 @@ func serveDaemonWithCluster(socket, runtimePlatform string, cpuProfile daemonCPU
 			waiting := &clusterWaitResponder{listener: listener, access: access, fenced: holdsFencedRuntimes(localRoot)}
 			registered, err := registerClusterNodeWithRetry(clusterRuntime.directory, clusterRuntime.nodeRecord, clusterRuntime.lease, waiting.fenced, stderr, waiting.waiting)
 			waiting.stop()
+			if errors.Is(err, errNodeIncarnationRetired) {
+				// The node is dead to the cluster. Its next image resets it,
+				// and may hold the authority, which names this incarnation.
+				if markErr := markRetiredNodeReset(localRoot, clusterRuntime.nodeRecord.NodeID, clusterRuntime.nodeRecord.Incarnation); markErr != nil {
+					err = errors.Join(err, fmt.Errorf("marking the node for reset: %w", markErr))
+				}
+				releaseClusterAuthority(clusterRuntime)
+			}
 			if err != nil {
 				clusterListener.Close()
 				return fmt.Errorf("registering elastic cluster node: %w", err)
@@ -8392,6 +8413,75 @@ func waitDaemonWorkerFor(done <-chan struct{}, name string, timeout time.Duratio
 // holdsFencedRuntimes reports whether Sentries of this node's local root are
 // stopped by an execution fence, waiting for the cluster to authorize them
 // again.
+// errNodeIncarnationRetired is why a daemon restarts whose node the cluster
+// gave up while it was away: its next image discards what the node kept, and
+// joins as a new incarnation; see markRetiredNodeReset.
+var errNodeIncarnationRetired = errors.New("the cluster gave this node up while it was away")
+
+// retiredNodeResetPath is the mark that a daemon leaves when the cluster
+// refuses its node's incarnation, which it gave up: the next start of the
+// daemon discards what the node kept, as one that finds its node forgotten
+// does. discardRetiredLocalAuthority leaves the mark, so that a reset that
+// ends midway is done again.
+func retiredNodeResetPath(localRoot string) string {
+	return filepath.Join(localRoot, "retired-node-reset.json")
+}
+
+type retiredNodeReset struct {
+	Version     int    `json:"version"`
+	NodeID      string `json:"node_id"`
+	Incarnation string `json:"incarnation"`
+}
+
+func markRetiredNodeReset(localRoot, nodeID, incarnation string) error {
+	return writeDurableJSON(retiredNodeResetPath(localRoot), retiredNodeReset{Version: 1, NodeID: nodeID, Incarnation: incarnation})
+}
+
+// retiredNodeResetPending reports whether a daemon left the mark of
+// markRetiredNodeReset.
+func retiredNodeResetPending(localRoot string) (bool, error) {
+	path := retiredNodeResetPath(localRoot)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading %s: %w", path, err)
+	}
+	var mark retiredNodeReset
+	if err := json.Unmarshal(data, &mark); err != nil || mark.Version != 1 {
+		return false, fmt.Errorf("invalid retired node mark %s", path)
+	}
+	return true, nil
+}
+
+// resetRetiredLocalNode discards what the local root kept for a node
+// incarnation that the cluster forgot or gave up, and returns the node's new
+// incarnation. An absent incarnation has no remaining execution or storage
+// authority, and its local journals must not be replayed under the
+// replacement incarnation. The runtimes it ran are reaped first: the fence
+// record and runsc sockets deleted next are what identify and clean them.
+// Immutable image cache and shared snapshot authority remain.
+func resetRetiredLocalNode(dataRoot, localRoot, repositoryID, nodeID string) (string, error) {
+	if err := terminateRetiredElasticRuntimeRoot(filepath.Join(localRoot, "runtime", "runsc")); err != nil {
+		return "", fmt.Errorf("reaping retired local runtimes: %w", err)
+	}
+	if err := discardRetiredLocalAuthority(localRoot); err != nil {
+		return "", err
+	}
+	incarnation, err := localNodeIncarnation(localRoot, nodeID)
+	if err != nil {
+		return "", err
+	}
+	if _, err := prepareClusterIdentity(dataRoot, localRoot, repositoryID, nodeID); err != nil {
+		return "", err
+	}
+	if err := os.Remove(retiredNodeResetPath(localRoot)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return incarnation, syncDaemonRootDirectory(localRoot)
+}
+
 func holdsFencedRuntimes(localRoot string) bool {
 	_, err := os.Stat(elasticFencePath(localRoot))
 	return err == nil
@@ -8425,6 +8515,9 @@ func registerClusterNodeWithRetry(directory cluster.NodeCatalog, record cluster.
 		registered, err := directory.Register(record, time.Now(), lease)
 		if err == nil {
 			return registered, nil
+		}
+		if cluster.IsRetiredIncarnation(err) {
+			return nil, fmt.Errorf("%w: %w", errNodeIncarnationRetired, err)
 		}
 		lastErr = err
 		if !wait && !time.Now().Before(deadline) {

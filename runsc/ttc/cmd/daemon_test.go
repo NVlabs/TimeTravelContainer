@@ -2530,6 +2530,30 @@ func TestARegistrationThatKeepsFailingSaysWhy(t *testing.T) {
 	}
 }
 
+// retiredRegistrations is a node directory that refuses every registration,
+// as the authority refuses an incarnation that the cluster gave up.
+type retiredRegistrations struct {
+	cluster.NodeCatalog
+	attempts int
+}
+
+func (n *retiredRegistrations) Register(cluster.NodeRecord, time.Time, time.Duration) (*cluster.NodeRecord, error) {
+	n.attempts++
+	return nil, fmt.Errorf("cluster peer: %s", cluster.RetiredIncarnation)
+}
+
+// A node that the cluster gave up while it was away is dead, however long its
+// daemon waits: the registration ends at once, for the daemon to reset the
+// node and join as a new incarnation, even for a node whose fenced sandboxes
+// would otherwise have it wait for as long as the cluster is away.
+func TestARegistrationOfAGivenUpNodeEndsAtOnce(t *testing.T) {
+	directory := &retiredRegistrations{}
+	_, err := registerClusterNodeWithRetry(directory, cluster.NodeRecord{NodeID: "n1"}, time.Second, true, io.Discard, nil)
+	if !errors.Is(err, errNodeIncarnationRetired) || directory.attempts != 1 {
+		t.Fatalf("registerClusterNodeWithRetry = %v after %d attempts; want %v after 1", err, directory.attempts, errNodeIncarnationRetired)
+	}
+}
+
 // A node whose sandboxes a fence stopped waits to join its cluster's
 // authority before its daemon listens, for as long as the cluster is away:
 // its clients were told that ttcd was not running, and to start it, which
@@ -5659,6 +5683,68 @@ func TestDiscardRetiredLocalAuthority(t *testing.T) {
 		if data, err := os.ReadFile(filepath.Join(root, name, "keep")); err != nil || string(data) != "immutable or unknown" {
 			t.Errorf("preserved directory %q = %q, %v", name, data, err)
 		}
+	}
+}
+
+// A daemon that the cluster refused, as it gave its node up while it was
+// away, marks the node for reset, and its next image discards what the node
+// kept and starts as a new incarnation of the same cluster. The mark stays
+// until the reset is done.
+func TestRetiredNodeResetDiscardsAndRotates(t *testing.T) {
+	shared, local := t.TempDir(), t.TempDir()
+	clusterID, err := prepareClusterIdentity(shared, local, "repository", "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, err := localNodeIncarnation(local, "node-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"containers/web", "runtime/runsc", "images/layer"} {
+		if err := os.MkdirAll(filepath.Join(local, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if pending, err := retiredNodeResetPending(local); err != nil || pending {
+		t.Fatalf("retiredNodeResetPending() before the mark = %t, %v", pending, err)
+	}
+	// Discarding leaves the mark, for a reset cut short to be done again.
+	cut := t.TempDir()
+	if err := markRetiredNodeReset(cut, "node-a", retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := discardRetiredLocalAuthority(cut); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := retiredNodeResetPending(cut); err != nil || !pending {
+		t.Fatalf("retiredNodeResetPending() after a discard = %t, %v", pending, err)
+	}
+	if err := markRetiredNodeReset(local, "node-a", retired); err != nil {
+		t.Fatal(err)
+	}
+	incarnation, err := resetRetiredLocalNode(shared, local, "repository", "node-a")
+	if err != nil {
+		t.Fatalf("resetRetiredLocalNode: %v", err)
+	}
+	if incarnation == retired {
+		t.Fatalf("the reset node kept its incarnation %q", incarnation)
+	}
+	if again, err := localNodeIncarnation(local, "node-a"); err != nil || again != incarnation {
+		t.Fatalf("local incarnation after the reset = %q, %v; want %q", again, err, incarnation)
+	}
+	if bound, err := prepareClusterIdentity(shared, local, "repository", "node-a"); err != nil || bound != clusterID {
+		t.Fatalf("the reset node's cluster = %q, %v; want %q", bound, err, clusterID)
+	}
+	for _, name := range []string{"containers", "runtime"} {
+		if _, err := os.Stat(filepath.Join(local, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s remains after the reset: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(local, "images", "layer")); err != nil {
+		t.Errorf("the image cache was discarded: %v", err)
+	}
+	if pending, err := retiredNodeResetPending(local); err != nil || pending {
+		t.Fatalf("retiredNodeResetPending() after the reset = %t, %v", pending, err)
 	}
 }
 
