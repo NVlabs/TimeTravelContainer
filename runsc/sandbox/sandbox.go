@@ -3063,6 +3063,15 @@ func (s *Sandbox) CompleteDistributedForkSession(id string) error {
 	return nil
 }
 
+// AbortDistributedForkImport closes the streams with which a remote fork's
+// import reads its lost source.
+func (s *Sandbox) AbortDistributedForkImport(id string) error {
+	if err := s.call(boot.ContMgrAbortDistributedForkImport, &boot.DistributedForkSessionArgs{SessionID: id}, nil); err != nil {
+		return fmt.Errorf("aborting distributed fork import %q: %w", id, err)
+	}
+	return nil
+}
+
 // RestoreDistributedFork installs a hidden, paused remote target Kernel.
 func (s *Sandbox) RestoreDistributedFork(args *boot.DistributedForkRestoreArgs) (boot.DistributedForkRestoreInfo, error) {
 	var info boot.DistributedForkRestoreInfo

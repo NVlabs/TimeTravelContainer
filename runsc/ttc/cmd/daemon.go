@@ -1738,7 +1738,9 @@ func (r *daemonTargetRuntime) Prepare(ctx context.Context, tx *cluster.Transacti
 			commandArgs = append(commandArgs,
 				"--distributed-connections-start-fd="+strconv.Itoa(connectionsStartFD), "--distributed-connections-count="+strconv.Itoa(len(connectionFiles)),
 				info.ID, "distributed-restore", tx.Identity.TransactionID)
+			endWatch := r.abortImportIfFailed(info.ID, tx.Identity.TransactionID)
 			_, err = r.backend.commandWithFiles(files, commandArgs...)
+			endWatch()
 			reader.Close()
 			if sharedMetadata != nil {
 				sharedMetadata.Close()
@@ -2348,6 +2350,9 @@ func (r *daemonTargetRuntime) reclaimEndedForkTargets(transactions []cluster.Tra
 		if err != nil || (!unpublishedForkTarget(info, tx.Identity.TransactionID) && !r.lostForkTarget(tx, info, branch, transactions)) {
 			continue
 		}
+		if tx.State == cluster.TransactionFailed {
+			r.backend.abortRemoteForkImport(info.ID, tx.Identity.TransactionID)
+		}
 		if err := r.Cancel(context.Background(), &tx); err != nil {
 			result = errors.Join(result, fmt.Errorf("reclaiming the target of ended remote fork %s: %w", tx.Identity.TransactionID, err))
 		}
@@ -2615,6 +2620,40 @@ func (c *adaptivePrefetchController) observe(status pgalloc.AsyncPagesFileLoadSt
 	return c.behind, c.ahead, true
 }
 
+// importAbortPollInterval is how often a remote fork's restore checks
+// whether the fork failed: see abortImportIfFailed.
+var importAbortPollInterval = time.Second
+
+// abortImportIfFailed watches the remote fork transactionID while its import
+// into the runtime id restores, and aborts the import if the fork fails
+// meanwhile (see runtimeBackend.abortRemoteForkImport), as it does when the
+// cluster gives its source's node up: the restore's reads of the fork's
+// metadata and pages waited for good then. It returns what ends the watch.
+func (r *daemonTargetRuntime) abortImportIfFailed(id, transactionID string) func() {
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(importAbortPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+			}
+			if tx, err := r.monitorTransaction(transactionID); err == nil && tx.State == cluster.TransactionFailed {
+				r.backend.abortRemoteForkImport(id, transactionID)
+				return
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-stopped
+	}
+}
+
 func (r *daemonTargetRuntime) monitorDependency(transactionID, containerID string) {
 	if r == nil || r.store == nil || transactionID == "" || containerID == "" {
 		return
@@ -2644,6 +2683,7 @@ func (r *daemonTargetRuntime) monitorDependency(transactionID, containerID strin
 				if err == nil && tx.State == cluster.TransactionFailed {
 					// As the authority fails a fork whose source's node it
 					// lost, and marks the fork's branch corrupted.
+					r.backend.abortRemoteForkImport(containerID, transactionID)
 					r.backend.reclaimLostForks()
 				}
 				return
@@ -2830,6 +2870,7 @@ func decodeRuntimeStateStatus(encoded []byte) (string, error) {
 // fork gave it there, not by info, the fork's runtime on this node, which the
 // node then reclaims (see lostForkTarget).
 func (b *runtimeBackend) corruptRemoteForkBranch(info ttcbundle.ContainerInfo, branch ttcbundle.BranchInfo, tx *cluster.Transaction, reason string) {
+	b.abortRemoteForkImport(info.ID, tx.Identity.TransactionID)
 	if state, err := b.runtimeBranchLifecycle(info.ID, branch.ID); err == nil && state == "running" {
 		_, _ = b.command("timetravel", info.ID, "pause", branch.ID)
 	}
@@ -2838,6 +2879,22 @@ func (b *runtimeBackend) corruptRemoteForkBranch(info ttcbundle.ContainerInfo, b
 	}
 	_ = b.containerStore().UpdateBranchState(info.ID, branch.ID, "corrupted")
 	b.reclaimLostForks()
+}
+
+// abortRemoteForkImport has the runtime id close the streams with which it
+// imports the remote fork transactionID, which failed, from the fork's
+// source: see boot.Loader.abortDistributedImport. A fork fails so as the
+// cluster gives its source's node up, whose Sentry, stopped by its lease
+// guardian, kept the streams open and silent: the fork's tasks that waited on
+// a page or a file the fork had yet to read waited for good, and so did every
+// pause, stop and removal of the fork's branch, which wait for its tasks. A
+// runtime that has no such import, or is gone, or predates the abort, is left
+// as it is.
+func (b *runtimeBackend) abortRemoteForkImport(id, transactionID string) {
+	if id == "" || transactionID == "" {
+		return
+	}
+	_, _ = b.command("timetravel", id, "distributed-abort", transactionID)
 }
 
 // reclaimLostForks has the node reclaim the runtimes of the published forks

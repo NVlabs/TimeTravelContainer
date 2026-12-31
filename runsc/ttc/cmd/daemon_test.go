@@ -1047,6 +1047,12 @@ func TestRemoteForkThatLostItsSourceIsCorrupted(t *testing.T) {
 			if paused := strings.Contains(string(data), "timetravel "+fork+" pause copy"); paused != wantLost {
 				t.Errorf("the fork's runtime paused it=%t, want %t; runtime commands:\n%s", paused, wantLost, data)
 			}
+			// The fork's import is aborted before the pause, which waits on
+			// the fork's tasks, as they do on what the import reads.
+			abort := strings.Index(string(data), "timetravel "+fork+" distributed-abort "+fork)
+			if aborted := abort >= 0; aborted != wantLost || (wantLost && abort > strings.Index(string(data), "timetravel "+fork+" pause copy")) {
+				t.Errorf("the fork's runtime aborted its import=%t, want %t, before the pause; runtime commands:\n%s", aborted, wantLost, data)
+			}
 		})
 	}
 }
@@ -1123,6 +1129,10 @@ func TestLostRemoteForkTargetIsReclaimed(t *testing.T) {
 			if deleted := strings.Contains(string(data), "delete --force "+fork); deleted != test.reclaimed {
 				t.Errorf("the fork's runtime deleted=%t, want %t; runtime commands:\n%s", deleted, test.reclaimed, data)
 			}
+			abort := strings.Index(string(data), "timetravel "+fork+" distributed-abort "+fork)
+			if aborted := abort >= 0; aborted != test.reclaimed || (aborted && abort > strings.Index(string(data), "delete --force "+fork)) {
+				t.Errorf("the fork's runtime aborted its import=%t, want %t, before the deletion; runtime commands:\n%s", aborted, test.reclaimed, data)
+			}
 			_, statErr := os.Stat(filepath.Join(f.root, "containers", fork))
 			if left := statErr == nil; left == test.reclaimed {
 				t.Errorf("the fork's record left=%t, want %t (%v)", left, !test.reclaimed, statErr)
@@ -1156,6 +1166,9 @@ func TestLostRemoteForkTargetIsReclaimed(t *testing.T) {
 			if !strings.Contains(string(data), "delete --force "+fork) {
 				t.Errorf("the fork's runtime was not deleted; runtime commands:\n%s", data)
 			}
+			if abort := strings.Index(string(data), "timetravel "+fork+" distributed-abort "+fork); abort < 0 || abort > strings.Index(string(data), "delete --force "+fork) {
+				t.Errorf("the fork's runtime did not abort its import before its deletion; runtime commands:\n%s", data)
+			}
 		}
 	}
 	t.Run("lost", func(t *testing.T) {
@@ -1179,6 +1192,70 @@ func TestLostRemoteForkTargetIsReclaimed(t *testing.T) {
 		f.r.monitorDependency(fork, fork)
 		wait()
 	})
+}
+
+// A remote fork's target that sees the fork failed, as the cluster fails a
+// fork whose source's node it gave up, aborts the fork's import, whether or
+// not it reclaims the fork's runtime: it keeps one that a fork taken from it
+// reads from, whose tasks waited on what it had yet to read from the lost
+// source for good.
+func TestMonitorOfAFailedForkAbortsItsImport(t *testing.T) {
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	f := newLostForkFixture(t, fork, true, "")
+	done := make(chan struct{})
+	defer close(done)
+	f.r.done = done
+	if _, err := f.transactions.Advance(fork, f.tx.Revision, cluster.TransactionFailed, "unrecoverable volatile-state loss: the fork's source is lost", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.r.monitorDependency(fork, fork)
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		data, _ := os.ReadFile(f.commands)
+		if strings.Contains(string(data), "timetravel "+fork+" distributed-abort "+fork) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the failed fork's import was not aborted 10 s on; runtime commands:\n%s", data)
+		}
+	}
+}
+
+// A remote fork's restore that the fork's failure overtakes, as the cluster
+// fails a fork whose source's node it gave up, has its import aborted: the
+// restore's reads of the fork's metadata and pages waited for good. The
+// restore of a fork that does not fail is left to finish.
+func TestRestoreOfAFailedForkIsAborted(t *testing.T) {
+	const fork = "fork-0123456789abcdef0123456789abcdef"
+	defer func(saved time.Duration) { importAbortPollInterval = saved }(importAbortPollInterval)
+	importAbortPollInterval = 5 * time.Millisecond
+	f := newLostForkFixture(t, fork, true, "")
+	aborts := func() int {
+		data, _ := os.ReadFile(f.commands)
+		return strings.Count(string(data), "timetravel "+fork+" distributed-abort "+fork)
+	}
+
+	end := f.r.abortImportIfFailed(fork, fork)
+	time.Sleep(100 * time.Millisecond)
+	end()
+	if n := aborts(); n != 0 {
+		t.Fatalf("the restore of a fork that did not fail was aborted %d times", n)
+	}
+
+	end = f.r.abortImportIfFailed(fork, fork)
+	defer end()
+	if _, err := f.transactions.Advance(fork, f.tx.Revision, cluster.TransactionFailed, "unrecoverable volatile-state loss: the fork's source is lost", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); aborts() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			data, _ := os.ReadFile(f.commands)
+			t.Fatalf("the restore of the failed fork was not aborted 10 s on; runtime commands:\n%s", data)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := aborts(); n != 1 {
+		t.Errorf("the restore of the failed fork was aborted %d times, want once", n)
+	}
 }
 
 // The removal of a family's record removes the records of the family's

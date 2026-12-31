@@ -9187,6 +9187,9 @@ func enforceLocalPlacements(backend *runtimeBackend, nodeID, incarnation string)
 			}
 			continue
 		}
+		if infoErr == nil {
+			abortFailedImports(backend, family.ID, info, revoked)
+		}
 		for _, branch := range revoked {
 			if branch.State == "running" || branch.State == "restarting" {
 				if _, err := backend.command("timetravel", family.ID, "prepare-stop", branch.ID); err != nil {
@@ -9210,6 +9213,32 @@ func enforceLocalPlacements(backend *runtimeBackend, nodeID, incarnation string)
 		}
 	}
 	return nil
+}
+
+// abortFailedImports has the runtime family abort the imports of the remote
+// forks that the revoked branches of info read from, if they failed, as the
+// cluster fails a fork whose source's node it gave up: see
+// runtimeBackend.abortRemoteForkImport. A branch's tasks that wait on what
+// its fork had yet to read wait for good otherwise, and so does the branch's
+// prepare-stop, which the heartbeat waits for. Every such import is aborted
+// before any branch is stopped, since a branch's tasks may wait on another
+// branch's import, as a branch forked from an import's branch does.
+func abortFailedImports(backend *runtimeBackend, family string, info ttcbundle.ContainerInfo, revoked []Branch) {
+	seen := make(map[string]bool)
+	for _, branch := range revoked {
+		persistent, err := persistentBranchInfo(info, branch.ID)
+		if err != nil {
+			continue
+		}
+		transactionID := transactionIDForBranch(info, persistent)
+		if transactionID == "" || seen[transactionID] {
+			continue
+		}
+		seen[transactionID] = true
+		if tx, err := backend.distributedSource.authority.LoadTransaction(transactionID); err == nil && tx.State == cluster.TransactionFailed {
+			backend.abortRemoteForkImport(family, transactionID)
+		}
+	}
 }
 
 // nodeExecutionGrants returns the bounded set of logical runtimes that the authority

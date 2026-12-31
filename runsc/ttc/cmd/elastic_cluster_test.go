@@ -8318,3 +8318,82 @@ func TestNodeReaperWaitsForItsOwnRenewal(t *testing.T) {
 		t.Errorf("node-b was given up %v after the holder's renewals resumed, within a lease of its last stale pass", elapsed)
 	}
 }
+
+// A heartbeat that finds branches of a runtime revoked, the runtime still
+// running others, aborts the imports of the revoked branches' remote forks
+// that failed, as the cluster fails a fork whose source's node it gave up,
+// before it stops any of them: the prepare-stop of a branch whose tasks
+// waited on what its fork had yet to read from the lost source waited for
+// good, and the heartbeat with it. The import of a fork that did not fail,
+// as one that became independent of its source, is left as it is, and so is
+// the branch the runtime still runs.
+func TestRevokedBranchesOfAFailedForkAreAbortedFirst(t *testing.T) {
+	const (
+		fork   = "fork-0123456789abcdef0123456789abcdef"
+		reason = "unrecoverable volatile-state loss: the fork's source is lost"
+	)
+	for _, failed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("failed=%t", failed), func(t *testing.T) {
+			f := newLostForkFixture(t, fork, true, "")
+			if _, err := f.authority.Placements().Create(cluster.PlacementRecord{
+				FamilyID: "web", BranchID: "local", PhysicalContainer: fork, PhysicalBranch: "local", FamilyName: "web",
+				OwnerNode: "node-b", OwnerIncarnation: f.r.incarnation, State: cluster.PlacementRunning,
+			}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\nshift 2\necho \"$*\" >> " + f.commands + "\ncase \"$1\" in\n" +
+				"list) printf '[{\"id\":\"" + fork + "\",\"pid\":%s,\"status\":\"running\"}]\\n' \"$PPID\" ;;\n" +
+				"timetravel) if [ \"$3\" = branches ]; then echo '[{\"ID\":\"copy\",\"State\":\"running\"},{\"ID\":\"local\",\"State\":\"running\"}]'; fi ;;\n" +
+				"esac\nexit 0\n"
+			if err := os.WriteFile(f.r.backend.runsc, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			if failed {
+				if _, err := f.transactions.Advance(fork, f.tx.Revision, cluster.TransactionFailed, reason, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Activated, the fork's placement alone grants its execution;
+				// independent, the fork no longer reads its source, and the
+				// corruption of its branch leaves it so.
+				activator, ok := f.transactions.(interface {
+					MarkActivated(string, uint64, time.Time) (*cluster.Transaction, error)
+				})
+				if !ok {
+					t.Fatalf("%T cannot record the fork activated", f.transactions)
+				}
+				tx, err := activator.MarkActivated(fork, f.tx.Revision, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.transactions.Advance(fork, tx.Revision, cluster.TransactionIndependent, "", time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.authority.MarkBranchCorrupted("web", "copy", reason); err != nil {
+				t.Fatal(err)
+			}
+
+			if tx, err := f.transactions.Load(fork); err != nil || (tx.State == cluster.TransactionFailed) != failed {
+				t.Fatalf("the fork is %v (%v), want failed=%t", tx, err, failed)
+			}
+
+			if err := enforceLocalPlacements(f.r.backend, "node-b", f.r.incarnation); err != nil {
+				t.Fatalf("enforcing the node's placements: %v", err)
+			}
+			data, _ := os.ReadFile(f.commands)
+			commands := string(data)
+			stop := strings.Index(commands, "timetravel "+fork+" prepare-stop copy")
+			if stop < 0 || !strings.Contains(commands, "timetravel "+fork+" destroy copy") {
+				t.Fatalf("the revoked branch was not stopped and destroyed; runtime commands:\n%s", commands)
+			}
+			abort := strings.Index(commands, "timetravel "+fork+" distributed-abort "+fork)
+			if aborted := abort >= 0; aborted != failed || abort > stop {
+				t.Errorf("the runtime aborted the fork's import=%t, want %t, before the branch's stop; runtime commands:\n%s", aborted, failed, commands)
+			}
+			if strings.Contains(commands, "prepare-stop local") || strings.Contains(commands, "destroy local") || strings.Contains(commands, "delete") {
+				t.Errorf("the branch the runtime still runs was stopped; runtime commands:\n%s", commands)
+			}
+		})
+	}
+}

@@ -130,7 +130,7 @@ func (*TimeTravel) Usage() string {
 		"timetravel [flags] <container-id> distributed-filesystem-drain <branch-id>\n" +
 		"timetravel [flags] <container-id> distributed-filesystem-drain-status <branch-id>\n" +
 		"timetravel [flags] <container-id> distributed-handoff <branch-id>\n" +
-		"timetravel [flags] <container-id> distributed-status|distributed-cancel|distributed-complete <session-id>\n" +
+		"timetravel [flags] <container-id> distributed-status|distributed-cancel|distributed-complete|distributed-abort <session-id>\n" +
 		"timetravel [flags] <container-id> distributed-restore <session-id>\n" +
 		"timetravel [flags] <container-id> pause|resume|quarantine|unquarantine|destroy <branch-id>\n" +
 		"timetravel [flags] <container-id> filesystem-snapshot <branch-id> <volume-id> <child-filesystem-branch>\n" +
@@ -457,6 +457,8 @@ func (t *TimeTravel) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		err = cont.Sandbox.CancelDistributedForkSession(f.Arg(2))
 	case "distributed-complete":
 		err = cont.Sandbox.CompleteDistributedForkSession(f.Arg(2))
+	case "distributed-abort":
+		err = cont.Sandbox.AbortDistributedForkImport(f.Arg(2))
 	case "distributed-restore":
 		if t.distributedConfigFD < 0 {
 			util.Fatalf("--distributed-config-fd is required")

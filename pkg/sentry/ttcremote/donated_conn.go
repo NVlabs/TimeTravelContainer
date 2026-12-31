@@ -34,7 +34,7 @@ func (c *donatedTCPConn) Read(dst []byte) (int, error) {
 		if n != 0 || !isWouldBlock(err) {
 			return n, err
 		}
-		if err := waitDonatedFD(int(c.file.Fd()), unix.POLLIN); err != nil {
+		if err := waitDonatedFD(c.file, unix.POLLIN); err != nil {
 			return 0, err
 		}
 	}
@@ -48,7 +48,7 @@ func (c *donatedTCPConn) Write(src []byte) (int, error) {
 		if n != 0 || !isWouldBlock(err) {
 			return n, err
 		}
-		if err := waitDonatedFD(int(c.file.Fd()), unix.POLLOUT); err != nil {
+		if err := waitDonatedFD(c.file, unix.POLLOUT); err != nil {
 			return 0, err
 		}
 	}
@@ -64,7 +64,14 @@ func isWouldBlock(err error) bool {
 // intentionally preserves that status flag. Changing it with fcntl would also
 // change every duplicate and is unavailable under the isolated Sentry's
 // syscall policy.
-func waitDonatedFD(fd int, events int16) error {
+//
+// A Close between a read or write and the wait leaves file's descriptor -1,
+// which poll(2) ignores: the wait would last for good.
+func waitDonatedFD(file *os.File, events int16) error {
+	fd := int(file.Fd())
+	if fd < 0 {
+		return net.ErrClosed
+	}
 	pollFDs := []unix.PollFd{{Fd: int32(fd), Events: events}}
 	for {
 		_, err := unix.Poll(pollFDs, -1)

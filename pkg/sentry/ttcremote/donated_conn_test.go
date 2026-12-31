@@ -4,7 +4,9 @@
 package ttcremote
 
 import (
+	"errors"
 	"io"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -98,4 +100,29 @@ type unexpectedDonatedData struct {
 
 func (e *unexpectedDonatedData) Error() string {
 	return "unexpected donated connection data: " + e.got
+}
+
+// A wait on a donated stream that closed after its read or write ends at
+// once: the stream's descriptor is -1 then, which poll(2) ignores, and the
+// wait lasted for good.
+func TestDonatedTCPWaitOfAClosedStreamEnds(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fds[0]), "closed")
+	unix.Close(fds[1])
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- waitDonatedFD(file, unix.POLLIN) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the wait ended with %v, want %v", err, net.ErrClosed)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a wait on a closed donated stream waits on 10 s later")
+	}
 }

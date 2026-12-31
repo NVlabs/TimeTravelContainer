@@ -130,6 +130,10 @@ const (
 	// ContMgrCompleteDistributedForkSession releases a drained snapshot.
 	ContMgrCompleteDistributedForkSession = "containerManager.CompleteDistributedForkSession"
 
+	// ContMgrAbortDistributedForkImport closes the streams with which a
+	// remote fork's import reads its lost source.
+	ContMgrAbortDistributedForkImport = "containerManager.AbortDistributedForkImport"
+
 	// ContMgrRestoreDistributedFork installs a remotely paged target Kernel.
 	ContMgrRestoreDistributedFork = "containerManager.RestoreDistributedFork"
 	// ContMgrRestoreDurableDehydration installs a process-free branch image.
@@ -1317,6 +1321,19 @@ func (cm *containerManager) CompleteDistributedForkSession(args *DistributedFork
 		return errors.New("missing distributed fork session arguments")
 	}
 	return cm.l.family.CompleteDistributedForkSession(args.SessionID)
+}
+
+// AbortDistributedForkImport closes the streams with which the import of the
+// remote fork of args' session into the sandbox reads the fork's source,
+// which the cluster lost: see Loader.abortDistributedImport.
+func (cm *containerManager) AbortDistributedForkImport(args *DistributedForkSessionArgs, _ *struct{}) error {
+	if args == nil || args.SessionID == "" {
+		return errors.New("missing distributed fork session arguments")
+	}
+	if closed := cm.l.abortDistributedImport(args.SessionID); closed != 0 {
+		log.Infof("Aborted distributed fork import %q: closed %d streams", args.SessionID, closed)
+	}
+	return nil
 }
 
 // ListBranches returns the sandbox branch family: without what forks of the

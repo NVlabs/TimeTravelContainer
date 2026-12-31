@@ -122,6 +122,154 @@ func pinRemoteFilesystemRestore(volumes map[string]ttcVolumeRepository) func() {
 	}
 }
 
+// distributedImport is what the import of one remote fork into the sandbox
+// reads the fork's source with: see Loader.trackDistributedImport.
+type distributedImport struct {
+	// streams holds the import's open streams.
+	streams map[*importStream]struct{}
+
+	// aborted is whether the import was aborted: a stream it opens later is
+	// aborted as it opens.
+	aborted bool
+}
+
+// importStream is one stream of a remote fork's import.
+type importStream struct {
+	// abort ends what is under way on the stream, and what would be.
+	abort func()
+}
+
+// trackDistributedImport records conn as one of the streams with which the
+// import of a remote fork, session, reads the fork's source, for as long as
+// it is open, and returns conn as the import is to use it: its close leaves
+// the record. Loader.abortDistributedImport closes conn.
+func (l *Loader) trackDistributedImport(session string, conn net.Conn) net.Conn {
+	tracked := &trackedImportConn{Conn: conn}
+	tracked.untrack = l.trackImportStream(session, func() { _ = conn.Close() })
+	return tracked
+}
+
+// trackDistributedImportFile is trackDistributedImport for file, the socket
+// of a graph relay client, which closes it: an abort shuts the socket down,
+// which ends the client's requests, and leaves the file to the client, which
+// may be in the midst of one.
+func (l *Loader) trackDistributedImportFile(session string, file *os.File) io.ReadWriteCloser {
+	tracked := &trackedImportFile{File: file}
+	tracked.untrack = l.trackImportStream(session, func() { shutdownSocket(file) })
+	return tracked
+}
+
+// trackImportStream records abort as the abort of an open stream of the
+// import session, and returns what forgets it as the stream closes. The
+// stream of an import aborted already is aborted at once.
+func (l *Loader) trackImportStream(session string, abort func()) func() {
+	stream := &importStream{abort: abort}
+	l.distributedImportsMu.Lock()
+	imp := l.distributedImports[session]
+	if imp == nil {
+		if l.distributedImports == nil {
+			l.distributedImports = make(map[string]*distributedImport)
+		}
+		imp = &distributedImport{streams: make(map[*importStream]struct{})}
+		l.distributedImports[session] = imp
+	}
+	aborted := imp.aborted
+	if !aborted {
+		imp.streams[stream] = struct{}{}
+	}
+	l.distributedImportsMu.Unlock()
+	if aborted {
+		abort()
+		return func() {}
+	}
+	return func() {
+		l.distributedImportsMu.Lock()
+		defer l.distributedImportsMu.Unlock()
+		delete(imp.streams, stream)
+		if len(imp.streams) == 0 && !imp.aborted && l.distributedImports[session] == imp {
+			delete(l.distributedImports, session)
+		}
+	}
+}
+
+// abortDistributedImport ends the import of the remote fork session into the
+// sandbox, whose source is lost to the cluster: it closes the streams with
+// which the import reads the source, and each one that it opens later. The
+// reads on them wait for as long as the source is silent, which the source,
+// its node given up, stays for good: the fork's tasks that fault on a page
+// the fork has yet to load, or read a file it has yet to, waited with them,
+// and could be neither paused nor destroyed. Now the reads fail, and those
+// tasks with them. It reports how many streams it closed.
+func (l *Loader) abortDistributedImport(session string) int {
+	l.distributedImportsMu.Lock()
+	imp := l.distributedImports[session]
+	if imp == nil {
+		if l.distributedImports == nil {
+			l.distributedImports = make(map[string]*distributedImport)
+		}
+		imp = &distributedImport{}
+		l.distributedImports[session] = imp
+	}
+	imp.aborted = true
+	streams := imp.streams
+	imp.streams = nil
+	l.distributedImportsMu.Unlock()
+	for stream := range streams {
+		stream.abort()
+	}
+	return len(streams)
+}
+
+// distributedImportAborted reports whether the import session was aborted.
+func (l *Loader) distributedImportAborted(session string) bool {
+	l.distributedImportsMu.Lock()
+	defer l.distributedImportsMu.Unlock()
+	imp := l.distributedImports[session]
+	return imp != nil && imp.aborted
+}
+
+// trackedImportConn is a stream of a remote fork's import, which leaves the
+// import's record as it closes.
+type trackedImportConn struct {
+	net.Conn
+	untrack func()
+}
+
+// Close implements net.Conn.Close.
+func (c *trackedImportConn) Close() error {
+	err := c.Conn.Close()
+	c.untrack()
+	return err
+}
+
+// trackedImportFile is trackedImportConn for a graph relay client's socket.
+type trackedImportFile struct {
+	*os.File
+	untrack func()
+}
+
+// Close implements io.Closer.Close.
+func (f *trackedImportFile) Close() error {
+	err := f.File.Close()
+	f.untrack()
+	return err
+}
+
+// shutdownSocket shuts the socket file down for reading and writing, if the
+// file is open: what waits on it ends. close(2) alone wakes no read(2) under
+// way.
+func shutdownSocket(file *os.File) {
+	raw, err := file.SyscallConn()
+	if err != nil {
+		return
+	}
+	// Control holds the descriptor open, or fails if it is closed, so the
+	// shutdown never reaches another file that took its number.
+	_ = raw.Control(func(fd uintptr) {
+		_ = unix.Shutdown(int(fd), unix.SHUT_RDWR)
+	})
+}
+
 // DistributedForkRestoreInfo reports the hidden target's initial dependency.
 type DistributedForkRestoreInfo struct {
 	SessionID      string
@@ -137,6 +285,9 @@ func (l *Loader) restoreDistributedFork(args *DistributedForkRestoreArgs) (*Dist
 	}
 	if args.MetadataBytes == 0 || args.MaxTransferBytes == 0 || args.MaxParallel <= 0 || args.Timeout <= 0 || args.RetryLimit < 0 || args.AckBatchPages <= 0 || args.AckInterval < 0 {
 		return nil, errors.New("distributed target restore has invalid transfer bounds")
+	}
+	if l.distributedImportAborted(args.SessionID) {
+		return nil, fmt.Errorf("distributed fork %q was aborted: its source is lost", args.SessionID)
 	}
 	if args.Peer {
 		if args.VisibleBranchID == "" || args.FilesystemBranch == "" {
@@ -207,7 +358,7 @@ func (l *Loader) restoreDistributedFork(args *DistributedForkRestoreArgs) (*Dist
 				graphData.Close()
 				return nil, dupErr
 			}
-			graphRemote, readErr = ttcsnapshot.NewObjectRelayClient(os.NewFile(uintptr(fd), "distributed-graph-memory-stream"), args.GraphRemoteToken)
+			graphRemote, readErr = ttcsnapshot.NewObjectRelayClient(l.trackDistributedImportFile(args.SessionID, os.NewFile(uintptr(fd), "distributed-graph-memory-stream")), args.GraphRemoteToken)
 			if readErr != nil {
 				graphData.Close()
 				return nil, readErr
@@ -233,7 +384,7 @@ func (l *Loader) restoreDistributedFork(args *DistributedForkRestoreArgs) (*Dist
 			}
 			return nil, fmt.Errorf("opening donated distributed page connection: %w", err)
 		}
-		donated = append(donated, conn)
+		donated = append(donated, l.trackDistributedImport(args.SessionID, conn))
 	}
 	donatedOwned := true
 	defer func() {
@@ -652,7 +803,7 @@ func (l *Loader) restoreDistributedForkPeer(args *DistributedForkRestoreArgs) (_
 			}
 			return nil, fmt.Errorf("opening donated distributed peer connection: %w", err)
 		}
-		donated = append(donated, conn)
+		donated = append(donated, l.trackDistributedImport(args.SessionID, conn))
 	}
 	donatedOwned := true
 	defer func() {
@@ -891,7 +1042,7 @@ func (l *Loader) restoreDistributedDurablePeer(args *DistributedForkRestoreArgs)
 			graphData.Close()
 			return nil, err
 		}
-		graphRemote, err = ttcsnapshot.NewObjectRelayClient(os.NewFile(uintptr(fd), "distributed-durable-peer-graph-stream"), args.GraphRemoteToken)
+		graphRemote, err = ttcsnapshot.NewObjectRelayClient(l.trackDistributedImportFile(args.SessionID, os.NewFile(uintptr(fd), "distributed-durable-peer-graph-stream")), args.GraphRemoteToken)
 		if err != nil {
 			graphData.Close()
 			return nil, err

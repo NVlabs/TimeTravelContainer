@@ -279,6 +279,18 @@ type Loader struct {
 	// proportion to the branch's memory.
 	restoring atomicbitops.Bool
 
+	// distributedImportsMu guards distributedImports. It is never held with
+	// mu, which a distributed target's restore holds for as long as the
+	// restore takes: an abort ends such a restore.
+	distributedImportsMu sync.Mutex
+
+	// distributedImports holds, by session, the open streams with which the
+	// imports of remote forks into the sandbox read from the forks' sources:
+	// see abortDistributedImport.
+	//
+	// +checklocks:distributedImportsMu
+	distributedImports map[string]*distributedImport
+
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
