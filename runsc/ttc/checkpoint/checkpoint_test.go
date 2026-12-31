@@ -644,7 +644,18 @@ func fileTimes(t *testing.T, path string) (time.Time, time.Time) {
 // one file as names of one file, its FIFOs, and its sparse files' holes,
 // which the archive holds no zeros of.
 func TestCaptureKeepsHostMountMetadata(t *testing.T) {
+	// macOS gives a new file its directory's group rather than its
+	// creator's: under /tmp, where the GitLab runner's tests make their
+	// temporary directories, wheel's. The source's files take their
+	// creator's group from the source directory, and the restore, which
+	// makes its files under /tmp too, has to give that group back.
 	source := filepath.Join(t.TempDir(), "source")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(source, -1, os.Getegid()); err != nil {
+		t.Fatal(err)
+	}
 	for _, dir := range []string{"dir", "sticky"} {
 		if err := os.MkdirAll(filepath.Join(source, dir), 0700); err != nil {
 			t.Fatal(err)
