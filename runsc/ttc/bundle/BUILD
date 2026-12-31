@@ -46,7 +46,9 @@ go_library(
 
 go_test(
     name = "bundle_test",
-    size = "small",
+    # It takes half a minute on macOS, and over a minute beside the other
+    # tests there.
+    size = "medium",
     srcs = [
         "clone_test.go",
         "gpu_test.go",
